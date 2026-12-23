@@ -21,73 +21,15 @@
     },
     "gemm": {
       "use_int8_accumulator_seed": false,
-      "rules": [
-        {
-          "max_rows": 16,
-          "div128": true,
-          "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "block_k": 128, "num_stages": 2, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 16,
-          "div128": false,
-          "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "block_k": 64, "num_stages": 2, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 32,
-          "div128": true,
-          "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "num_warps": 4, "block_k": 128, "num_stages": 2, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 32,
-          "div128": false,
-          "cfg": {"block_m": 32, "block_n": 64, "warps_m": 2, "num_warps": 4, "block_k": 64, "num_stages": 2, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 64,
-          "div128": true,
-          "cfg": {"block_m": 64, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 2, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 64,
-          "div128": false,
-          "cfg": {"block_m": 64, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 2, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 128,
-          "div128": true,
-          "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 0}
-        },
-        {
-          "max_rows": 128,
-          "div128": false,
-          "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 2, "evict_b": false, "group_m": 0}
-        },
-        {
-          "max_rows": 256,
-          "div128": true,
-          "cfg": {"block_m": 256, "block_n": 64, "warps_m": 8, "num_warps": 16, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 0}
-        },
-        {
-          "max_rows": 256,
-          "div128": false,
-          "cfg": {"block_m": 256, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 1, "evict_b": false, "group_m": 0}
-        },
-        {
-          "max_rows": 384,
-          "div128": true,
-          "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 4}
-        },
-        {
-          "max_rows": 384,
-          "div128": false,
-          "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 2, "evict_b": false, "group_m": 4}
-        },
-        {
-          "div128": true,
-          "max_out_features_lt": 4096,
-          "cfg": {"block_m": 256, "block_n": 128, "warps_m": 8, "num_warps": 16, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 8}
-        },
-        {"cfg": {"block_m": 512, "block_n": 128, "warps_m": 16, "num_warps": 32, "block_k": 64, "num_stages": 1, "evict_b": false, "group_m": 0}}
+      "tiles": [
+        {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4},
+        {"block_m": 32, "block_n": 32, "warps_m": 2, "num_warps": 4, "num_stages": 2, "cta_cost": 0.55},
+        {"block_m": 64, "block_n": 32, "warps_m": 2, "num_warps": 4, "num_stages": 2, "cta_cost": 0.74},
+        {"block_m": 64, "block_n": 64, "warps_m": 4, "num_warps": 8, "num_stages": 2, "cta_cost": 1.39},
+        {"block_m": 128, "block_n": 32, "warps_m": 2, "num_warps": 4, "cta_cost": 1.06},
+        {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "cta_cost": 1.91},
+        {"block_m": 256, "block_n": 64, "warps_m": 4, "num_warps": 8, "cta_cost": 3.0},
+        {"block_m": 512, "block_n": 128, "warps_m": 8, "num_warps": 32, "cta_cost": 11.01}
       ]
     },
     "scratch": {"default_bytes": 33554432, "large_bytes": 33554432}
@@ -102,8 +44,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "0126235c",
-        "src_hash": "f4887c94540e",
+        "git": "4e914dbb",
+        "src_hash": "96f1edf3d447",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -122,74 +64,15 @@
     },
     "gemm": {
       "use_int8_accumulator_seed": true,
-      "splitk_target_warps_per_sm": 32,
-      "rules": [
-        {
-          "max_rows": 16,
-          "div128": true,
-          "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 0}
-        },
-        {
-          "max_rows": 16,
-          "div128": false,
-          "cfg": {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4, "block_k": 64, "num_stages": 2, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 32,
-          "div128": true,
-          "cfg": {"block_m": 32, "block_n": 64, "warps_m": 2, "num_warps": 4, "block_k": 128, "num_stages": 2, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 32,
-          "div128": false,
-          "cfg": {"block_m": 32, "block_n": 64, "warps_m": 2, "num_warps": 4, "block_k": 64, "num_stages": 2, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 64,
-          "div128": true,
-          "cfg": {"block_m": 64, "block_n": 32, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 64,
-          "div128": false,
-          "cfg": {"block_m": 64, "block_n": 32, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 1, "evict_b": false, "group_m": 0}
-        },
-        {
-          "max_rows": 128,
-          "div128": true,
-          "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 16, "block_k": 128, "num_stages": 2, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 128,
-          "div128": false,
-          "cfg": {"block_m": 128, "block_n": 32, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 1, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 256,
-          "div128": true,
-          "cfg": {"block_m": 256, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1, "evict_b": true, "group_m": 0}
-        },
-        {
-          "max_rows": 256,
-          "div128": false,
-          "cfg": {"block_m": 256, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 64, "num_stages": 1, "evict_b": false, "group_m": 0}
-        },
-        {
-          "max_rows": 384,
-          "div128": true,
-          "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 4}
-        },
-        {
-          "max_rows": 384,
-          "div128": false,
-          "cfg": {"block_m": 256, "block_n": 128, "warps_m": 8, "num_warps": 16, "block_k": 64, "num_stages": 1, "evict_b": true, "group_m": 4}
-        },
-        {
-          "div128": true,
-          "max_out_features_lt": 4096,
-          "cfg": {"block_m": 256, "block_n": 64, "warps_m": 4, "num_warps": 8, "block_k": 128, "num_stages": 1, "evict_b": false, "group_m": 4}
-        },
-        {"cfg": {"block_m": 512, "block_n": 128, "warps_m": 16, "num_warps": 32, "block_k": 64, "num_stages": 1, "evict_b": true, "group_m": 0}}
+      "tiles": [
+        {"block_m": 16, "block_n": 64, "warps_m": 1, "num_warps": 4},
+        {"block_m": 32, "block_n": 32, "warps_m": 2, "num_warps": 4, "num_stages": 2, "cta_cost": 0.55},
+        {"block_m": 64, "block_n": 32, "warps_m": 2, "num_warps": 4, "num_stages": 2, "cta_cost": 0.74},
+        {"block_m": 64, "block_n": 64, "warps_m": 4, "num_warps": 8, "num_stages": 2, "cta_cost": 1.39},
+        {"block_m": 128, "block_n": 32, "warps_m": 2, "num_warps": 4, "cta_cost": 1.06},
+        {"block_m": 128, "block_n": 64, "warps_m": 4, "num_warps": 8, "cta_cost": 1.91},
+        {"block_m": 256, "block_n": 64, "warps_m": 4, "num_warps": 8, "cta_cost": 3.0},
+        {"block_m": 512, "block_n": 128, "warps_m": 8, "num_warps": 32, "cta_cost": 11.01}
       ]
     },
     "scratch": {"large_bytes": 67108864, "large_min_rows": 256, "large_min_in_features": 8192, "default_bytes": 33554432},

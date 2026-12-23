@@ -79,9 +79,7 @@ class AmdGemmLaunch:
     num_warps: int
     block_k: int = 64
     split_k: int = 1
-    group_m: int = 0
     num_stages: int = 1
-    evict_b: bool = False
     accumulator_seed: int = 0
 
 
@@ -231,9 +229,7 @@ def _gemm_constexprs(
         "has_bias": has_bias,
         "accumulator_seed": spec.accumulator_seed,
         "is_splitk": spec.split_k > 1,
-        "group_m": spec.group_m,
         "num_stages": spec.num_stages,
-        "evict_b": spec.evict_b,
         "has_row_offsets": has_row_offsets,
     }
 
@@ -445,10 +441,9 @@ def launch_gemm(
     """Launch the AMD LDS W8A8 WMMA GEMM kernel."""
     m, in_features = input_qdata.shape
     n, blocks_per_row = block_scales.shape
-    m_tiles = triton.cdiv(m, spec.block_m)
-    n_tiles = triton.cdiv(n, spec.block_n)
+    tiles = triton.cdiv(m, spec.block_m) * triton.cdiv(n, spec.block_n)
     is_splitk = spec.split_k > 1
-    blk_per_split = triton.cdiv(blocks_per_row, spec.split_k)
+    grid: tuple[int, ...] = (tiles, spec.split_k) if is_splitk else (tiles,)
     constexprs = _gemm_constexprs(
         spec,
         block_size=in_features // blocks_per_row,
@@ -464,12 +459,7 @@ def launch_gemm(
             split_k=spec.split_k,
             m=m,
             n=n,
-            num_tiles=m_tiles * n_tiles,
-        )
-        grid: tuple[int, ...] = (
-            (n_tiles, m_tiles, spec.split_k)
-            if is_splitk
-            else ((m_tiles * n_tiles,) if spec.group_m > 0 else (n_tiles, m_tiles))
+            num_tiles=tiles,
         )
         trellis_w8a8_gemm_amd_kernel[grid](
             input_qdata,
@@ -485,7 +475,6 @@ def launch_gemm(
             m,
             n,
             blocks_per_row,
-            blk_per_split,
             spec.split_k,
             uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,

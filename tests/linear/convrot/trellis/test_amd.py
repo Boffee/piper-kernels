@@ -27,6 +27,7 @@ from ._helpers import (
     gpu_mark,
     make_trellis_inputs,
     make_weight,
+    plan_amd_gemm,
     rdna4_mark,
     tolerance,
     variable_row_widths,
@@ -404,11 +405,15 @@ def test_gpu_rdna4_gluon_w8a8_4b_aligned_and_single_block_match_int8(
     "spec",
     _spec_params(
         (
+            ("m16-n256-k2048-narrow-bf16", 16, 256, 2048, 256, 128, False, _BF16),
+            ("m16-n256-k2304-empty-tail-bf16", 16, 256, 2304, 256, 128, False, _BF16),
+            ("m48-n256-k4096-narrow-var-bf16", 48, 256, 4096, 256, None, True, _BF16),
+            ("m48-n256-k4352-empty-tail-var-bf16", 48, 256, 4352, 256, None, True, _BF16),
+            ("m64-n256-k2048-narrow-fp16", 64, 256, 2048, 256, 144, False, _FP16),
             ("m16-n4096-k4096-bf16", 16, 4096, 4096, 256, 128, False, _BF16),
             ("m16-n2048-w1-bf16", 16, 2048, 8192, 256, 144, False, _BF16),
             ("m19-n1797-w2-fp16", 19, 1797, 8192, 256, 192, False, _FP16),
             ("m32-n2048-w1-fp32", 32, 2048, 8192, 256, 144, False, _FP32),
-            # Variable rows include 1.0/1.5 bpw; K=10240 keeps stream > 8 MiB Split-K threshold.
             ("m16-n2048-var-bf16", 16, 2048, 10240, 256, None, True, _BF16),
             ("m32-n1921-var-fp16", 32, 1921, 10240, 256, None, True, _FP16),
         )
@@ -439,6 +444,19 @@ def test_gpu_rdna4_gluon_w8a8_splitk_matches_int8(
         if rdna4_available():
             assert _K_GEMM in launched
             assert "int8_splitk_reduce_kernel" not in launched
+            if out_f <= 256:
+                num_wgps = torch.cuda.get_device_properties(x.device).multi_processor_count
+                planned = plan_amd_gemm(
+                    AcceleratorTarget.from_device(x.device),
+                    num_wgps,
+                    rows,
+                    out_features=out_f,
+                    in_features=in_f,
+                    block_size=bs,
+                    stream_bytes=w_t.bitstreams.numel(),
+                )
+                assert planned is not None
+                assert planned.split_k > 1
 
 
 @rdna4_mark
@@ -733,3 +751,53 @@ def test_gpu_rdna4_padded_grid_compile_and_hip_graph() -> None:
 
     _assert_dynamic_compile_single_graph(_lin, (2, 4, 8), in_f=in_f, exact=False)
     _assert_hip_graph_replay(_lin, _lin, 1, out_f, in_f, seed_base=1460)
+
+
+@rdna4_mark
+def test_gpu_rdna4_gluon_w8a8_compile_and_hip_graph() -> None:
+    """Verify dynamic compile across GEMV/Split-K/GEMM tiles and HIP Graph replay."""
+    w_narrow, dec_narrow = _make_var_pair(256, 4096, seed=1810)
+    bias_narrow = torch.randn(256, dtype=_BF16, device="cuda") * 0.05
+
+    def _narrow_prep(t: torch.Tensor) -> torch.Tensor:
+        return linear(prepare_input(t, w_narrow), w_narrow, bias_narrow)
+
+    _assert_dynamic_compile_single_graph(_narrow_prep, (4, 16, 48, 128, 256, 512), in_f=4096)
+    _assert_hip_graph_replay(
+        _narrow_prep,
+        lambda t: F.linear(t, dec_narrow, bias_narrow),
+        48,
+        256,
+        4096,
+        seed_base=1820,
+    )
+
+    w_uni = make_weight(
+        2048,
+        4096,
+        block_size=256,
+        group_size=256,
+        dtype=_BF16,
+        device="cuda",
+        bytes_per_block=144,
+        uniform_2d=True,
+        seed=1830,
+    )
+    dec_uni = _decode_int8(w_uni)
+    bias_uni = torch.randn(2048, dtype=_BF16, device="cuda") * 0.05
+    # Exercise (64, 64), (128, 64), and (256, 64) palette tiles live on GPU + HIP Graph replay.
+    for rows_uni in (64, 128):
+        x_uni = torch.randn(rows_uni, 4096, dtype=_BF16, device="cuda") * 0.1
+        actual_uni, launched_uni = record_triton_launches(
+            lambda x=x_uni: linear(prepare_input(x, w_uni), w_uni, bias_uni)
+        )
+        assert _K_GEMM in launched_uni
+        assert torch.equal(actual_uni, F.linear(x_uni, dec_uni, bias_uni))
+    _assert_hip_graph_replay(
+        lambda t: linear(prepare_input(t, w_uni), w_uni, bias_uni),
+        lambda t: F.linear(t, dec_uni, bias_uni),
+        256,
+        2048,
+        4096,
+        seed_base=1840,
+    )

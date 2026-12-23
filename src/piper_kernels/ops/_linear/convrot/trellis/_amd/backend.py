@@ -6,7 +6,7 @@ from functools import partial
 
 from piper_kernels._triton._amd.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.targets import int8_accumulator_seed_for_width
-from piper_kernels.ops._linear._splitk import INT8_MIN_SPLITK_WEIGHT_BYTES, select_split_k
+from piper_kernels.ops._linear._splitk import select_split_k
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
 
 from ..contracts import (
@@ -35,12 +35,14 @@ from .launch import (
     launch_gemv_multiwarp_splitk,
 )
 from .tuning import (
+    GEMM_SPLITK_MAX_BLOCK_M,
     AmdArchTuning,
+    AmdGemmTileConfig,
     AmdGemvLdsConfig,
     AmdGemvSplitkConfig,
     AmdGemvWaveConfig,
     clamp_lds_warps,
-    match_gemm_tile,
+    gemm_tile_block_k,
     match_gemv_config,
     match_gemv_max_rows,
     resolve_arch_tuning,
@@ -49,9 +51,14 @@ from .tuning import (
     resolve_splitk_warps,
 )
 
-# Single-warp wave32 GEMV Split-K occupancy target (4 x 64 wave-slots/WGP; capped by rule).
+# Fixed AMD kernel ABI and mechanical Split-K safety bounds (shared across gfx1200/gfx1201).
 _WAVE_GEMV_SPLITK_CTA_MULT = 256
 _WAVE_GEMV_MAX_PART_BYTES = 32 * 1024 * 1024
+_GEMM_SPLITK_TARGET_WARPS_PER_SM = 16
+_GEMM_SPLITK_MAX = 8
+_GEMM_SPLITK_MAX_PART_BYTES = 16 * 1024 * 1024
+_GEMM_MIN_K_PER_SPLIT = 512
+_GEMM_SPLITK_MIN_WEIGHT_BYTES = 128 * 1024
 
 
 def _multiwarp_base_aligned(inp: LinearPlanInputs) -> bool:
@@ -225,6 +232,40 @@ def _select_gemv_launch(
     )
 
 
+def _gemm_tile_split_k(
+    tile: AmdGemmTileConfig,
+    inp: LinearPlanInputs,
+    *,
+    blocks_per_row: int,
+    weight_bytes: int,
+    output_tiles: int,
+) -> int:
+    """Compute power-of-2 Split-K from WGP warp occupancy and partial-buffer bounds."""
+    if tile.block_m > GEMM_SPLITK_MAX_BLOCK_M or inp.num_sms <= 0:
+        return 1
+    max_sk = min(
+        _GEMM_SPLITK_MAX,
+        _GEMM_SPLITK_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4),
+    )
+    if max_sk <= 1:
+        return 1
+    ctas_per_sm = max(1, _GEMM_SPLITK_TARGET_WARPS_PER_SM // tile.num_warps)
+    min_blocks_per_split = max(2, (_GEMM_MIN_K_PER_SPLIT + inp.block_size - 1) // inp.block_size)
+    raw_sk = select_split_k(
+        inp.num_sms,
+        output_tiles=output_tiles,
+        k_tiles=blocks_per_row,
+        weight_bytes=weight_bytes,
+        min_weight_bytes=_GEMM_SPLITK_MIN_WEIGHT_BYTES,
+        max_split_k=max_sk,
+        cta_multiplier=ctas_per_sm,
+        min_k_tiles=min_blocks_per_split * 2,
+        min_tiles_per_split=min_blocks_per_split,
+        round_up=False,
+    )
+    return 1 << (raw_sk.bit_length() - 1)
+
+
 def _select_gemm_launch(
     arch: AmdArchTuning,
     inp: LinearPlanInputs,
@@ -242,8 +283,6 @@ def _select_gemm_launch(
         or inp.out_features <= 0
         or inp.in_features <= 0
         or inp.in_features % inp.block_size != 0
-        or inp.rows * inp.in_features >= 2**31
-        or inp.rows * inp.out_features >= 2**31
     ):
         return None
     blocks_per_row = inp.in_features // inp.block_size
@@ -258,36 +297,35 @@ def _select_gemm_launch(
     if weight_bytes >= 2**31:
         return None
 
-    tile = match_gemm_tile(
-        arch,
-        rows=inp.rows,
-        block_size=inp.block_size,
-        out_features=inp.out_features,
-    )
-    output_tiles = ((inp.rows + tile.block_m - 1) // tile.block_m) * (
-        (inp.out_features + tile.block_n - 1) // tile.block_n
-    )
-    split_k = (
-        select_split_k(
-            inp.num_sms,
-            output_tiles=output_tiles,
-            k_tiles=blocks_per_row,
-            weight_bytes=weight_bytes,
-            min_weight_bytes=INT8_MIN_SPLITK_WEIGHT_BYTES,
-            max_split_k=gm.splitk_max,
-            cta_multiplier=gm.splitk_target_warps_per_sm // tile.num_warps,
-            min_k_tiles=gm.splitk_min_blocks_per_row,
-            min_tiles_per_split=4,
-            round_up=True,
-        )
-        if (
-            inp.rows <= gm.splitk_max_rows
-            and inp.num_sms > 0
-            and inp.in_features >= gm.splitk_min_in_features
-        )
-        else 1
-    )
+    max_bm = max(16, 1 << (inp.rows - 1).bit_length())
+    candidates = [t for t in gm.tiles if t.block_m <= max_bm]
+    if not candidates:
+        min_bm = min(t.block_m for t in gm.tiles)
+        candidates = [t for t in gm.tiles if t.block_m == min_bm]
 
+    sms = max(1, inp.num_sms)
+    best: tuple[float, AmdGemmTileConfig, int, int] | None = None
+    for tile in candidates:
+        m_tiles = (inp.rows + tile.block_m - 1) // tile.block_m
+        padded_rows = m_tiles * tile.block_m
+        if padded_rows * inp.in_features >= 2**31 or padded_rows * inp.out_features >= 2**31:
+            continue
+        output_tiles = m_tiles * ((inp.out_features + tile.block_n - 1) // tile.block_n)
+        split_k = _gemm_tile_split_k(
+            tile,
+            inp,
+            blocks_per_row=blocks_per_row,
+            weight_bytes=weight_bytes,
+            output_tiles=output_tiles,
+        )
+        ctas_per_wgp = (output_tiles * split_k + sms - 1) // sms
+        cost = ctas_per_wgp * tile.cta_cost / split_k
+        if best is None or cost < best[0]:
+            best = (cost, tile, split_k, output_tiles)
+
+    if best is None:
+        return None
+    _, chosen, split_k, output_tiles = best
     accumulator_seed = 0
     if gm.use_int8_accumulator_seed:
         blks_per_split = (blocks_per_row + split_k - 1) // split_k
@@ -299,15 +337,13 @@ def _select_gemm_launch(
         accumulator_seed = int8_accumulator_seed_for_width(split_reduction, output_tiles * split_k)
 
     return AmdGemmLaunch(
-        block_m=tile.block_m,
-        block_n=tile.block_n,
-        warps_m=tile.warps_m,
-        num_warps=tile.num_warps,
-        block_k=tile.block_k,
+        block_m=chosen.block_m,
+        block_n=chosen.block_n,
+        warps_m=chosen.warps_m,
+        num_warps=chosen.num_warps,
+        block_k=gemm_tile_block_k(chosen, inp.block_size),
         split_k=split_k,
-        group_m=0 if split_k > 1 else tile.group_m,
-        num_stages=tile.num_stages,
-        evict_b=tile.evict_b,
+        num_stages=chosen.num_stages,
         accumulator_seed=accumulator_seed,
     )
 

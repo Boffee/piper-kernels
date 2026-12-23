@@ -20,8 +20,8 @@ from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 
 from ..engine import (
     CandidateFamily,
+    ColdWeightRing,
     Guard,
-    Refine,
     ShapeResult,
     StageDefinition,
     StageHarness,
@@ -49,17 +49,16 @@ _AMD = VendorPlugin(
     make_backend=amd_backend.make_backend,
 )
 
-# (rows, tier) mirroring the 14 rule tiers in _amd/tuning.json:
-# - rows <= 384: "div128" (block_size=128/256) vs "non_div128" (block_size=64)
-# - rows == 512: "div128" (narrow-N < 4096) vs "catchall" (wide-N & non-div128)
-_AMD_GEMM_SHAPES: tuple[tuple[int, str], ...] = (
-    *((r, tier) for r in (16, 32, 64, 128, 256, 384) for tier in ("div128", "non_div128")),
-    (512, "div128"),
-    (512, "catchall"),
-)
-
-_AMD_SPLITK_ROW_CUTOFFS: tuple[int, ...] = tuple(
-    sorted({a.gemm.splitk_max_rows for a in amd_tuning.ARCH_TUNINGS.values()})
+# Canonical LDS W8A8 WMMA GEMM tile geometries; the occupancy-cost selector picks at runtime.
+_AMD_GEMM_TILE_SHAPES: tuple[tuple[int, int], ...] = (
+    (16, 64),
+    (32, 32),
+    (64, 32),
+    (64, 64),
+    (128, 32),
+    (128, 64),
+    (256, 64),
+    (512, 128),
 )
 
 type _AmdGemvShape = tuple[int, int, int | None, int | None]
@@ -92,92 +91,52 @@ _AMD_GEMV_SHAPES: tuple[_AmdGemvShape, ...] = (
 
 
 # ---------------------------------------------------------------------------
-# AMD LDS W8A8 WMMA GEMM (writable -> gemm.rules)
+# AMD LDS W8A8 WMMA GEMM tile palette (writable -> gemm.tiles)
 # ---------------------------------------------------------------------------
 
 
-def _match_amd_gemm_prod(
-    arch: amd_tuning.AmdArchTuning, shape: tuple[int, str]
+def _match_amd_gemm_tile_prod(
+    arch: amd_tuning.AmdArchTuning, shape: tuple[int, int]
 ) -> amd_tuning.AmdGemmTileConfig:
-    rows, tier = shape
-    block_size = 256 if tier == "div128" else 64
-    out_features = 4096 if tier == "catchall" else 2048
-    return amd_tuning.match_gemm_tile(
-        arch, rows=rows, block_size=block_size, out_features=out_features
-    )
+    bm, bn = shape
+    for tile in arch.gemm.tiles:
+        if (tile.block_m, tile.block_n) == (bm, bn):
+            return replace(tile, cta_cost=1.0)
+    raise ValueError(f"AMD gemm.tiles is missing canonical shape {(bm, bn)}")
 
 
-def build_amd_gemm_rules(
-    report: StageReport[tuple[int, str], amd_tuning.AmdGemmTileConfig],
-) -> tuple[amd_tuning.AmdGemmTileRule, ...]:
-    """Compress winning AMD WMMA tile configs into minimal ordered ``AmdGemmTileRule`` rows."""
-    finite_res = [r for r in report.results if r.shape[0] <= 384]
-    max_finite_m = max((r.shape[0] for r in finite_res), default=384)
-    compressed = compress_rules(finite_res, exact_key=lambda s: s[1], range_key=lambda s: s[0])
-    finite_rules = [
-        amd_tuning.AmdGemmTileRule(
-            max_rows=max_finite_m if bound is None else bound,
-            div128=(tier == "div128"),
-            cfg=cfg,
+def _build_amd_gemm_tiles_patch(
+    report: StageReport[tuple[int, int], amd_tuning.AmdGemmTileConfig],
+) -> dict[str, tuple[amd_tuning.AmdGemmTileConfig, ...]]:
+    """Attach normalized per-CTA relative costs measured on exact-wave wide-N workloads."""
+    if not report.results:
+        raise ValueError("_build_amd_gemm_tiles_patch received empty results")
+    # Every shape runs the same exact-wave unsplit (N=4*128*num_sms, K=4096, bs=256) matrix with
+    # M=block_m (m_tiles=1, n_tiles=N/block_n), so per-CTA time scales with winner_ms * block_n.
+    raw = [res.winner_ms * res.winner.block_n for res in report.results]
+    base = raw[0]
+    if not (0.0 < base < float("inf")):
+        raise ValueError(f"_build_amd_gemm_tiles_patch got non-finite/non-positive base {base}")
+    return {
+        "tiles": tuple(
+            replace(res.winner, cta_cost=max(0.01, round(cost / base, 2)))
+            for res, cost in zip(report.results, raw, strict=True)
         )
-        for tier, bound, cfg in compressed
-    ]
-    finite_rules.sort(key=lambda r: (r.max_rows or 0, not bool(r.div128)))
-
-    by_shape = {r.shape: r.winner for r in report.results}
-    catchall_cfg = by_shape.get((512, "catchall"), report.results[-1].winner)
-    narrow_cfg = by_shape.get((512, "div128"))
-    tail_rules: list[amd_tuning.AmdGemmTileRule] = []
-    if narrow_cfg is not None and narrow_cfg != catchall_cfg:
-        tail_rules.append(
-            amd_tuning.AmdGemmTileRule(div128=True, max_out_features_lt=4096, cfg=narrow_cfg)
-        )
-    tail_rules.append(amd_tuning.AmdGemmTileRule(cfg=catchall_cfg))
-    return (*finite_rules, *tail_rules)
-
-
-def _amd_gemm_candidate_rule(
-    shape: tuple[int, str],
-    cfg: amd_tuning.AmdGemmTileConfig,
-) -> amd_tuning.AmdGemmTileRule:
-    rows, tier = shape
-    if tier == "catchall":
-        return amd_tuning.AmdGemmTileRule(cfg=cfg)
-    if rows <= 384:
-        return amd_tuning.AmdGemmTileRule(max_rows=rows, div128=(tier == "div128"), cfg=cfg)
-    return amd_tuning.AmdGemmTileRule(div128=True, max_out_features_lt=4096, cfg=cfg)
-
-
-def _amd_gemm_workloads(rows: int, tier: str) -> tuple[tuple[int, int, int], ...]:
-    if tier == "catchall":
-        return (
-            (8192, 4096, 256),
-            (4096, 8192, 256),
-            (4096, 4096, 256),
-            (4096, 4096, 64),
-        )
-    if tier == "div128":
-        if rows > 384:
-            # Matches the narrow-N (out_features < 4096) div128 rule tier.
-            return ((2048, 4096, 256), (2048, 8192, 256), (2048, 4096, 128))
-        # Ordered with square (4096, 4096, 256) at anchor index len // 2.
-        # (2048, 8192, 256) adds narrow-N high-K Split-K alongside square, wide-N, and bs=128.
-        return (
-            (2048, 8192, 256),
-            (8192, 4096, 256),
-            (4096, 4096, 256),
-            (4096, 4096, 128),
-        )
-    # Ordered with square (4096, 4096, 64) at anchor index len // 2.
-    return ((8192, 4096, 64), (4096, 4096, 64), (2048, 8192, 64))
+    }
 
 
 def _prepare_amd_gemm(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, str], amd_tuning.AmdGemmTileConfig]:
+) -> StageHarness[tuple[int, int], amd_tuning.AmdGemmTileConfig]:
     prod = _AMD.resolve_prod(target)
     num_sms = max(1, device_sm_count(dev))
-    make_be = _AMD.rules_backend(target, "gemm", lambda cfg: amd_tuning.AmdGemmTileRule(cfg=cfg))
+    # 4 * 128 * num_sms gives exact integer waves and split_k=1 for every block_n in {32, 64, 128}
+    # and num_warps in {4, 8, 16, 32}, avoiding wave-tail bias in cta_cost measurements.
+    n_wide = 4 * 128 * num_sms
+
+    @cache
+    def make_be(cfg: amd_tuning.AmdGemmTileConfig) -> amd_backend.AmdBackend:
+        return amd_backend.make_backend(replace(prod, gemm=replace(prod.gemm, tiles=(cfg,))))
 
     spill_fixtures: dict[int, PreparedLinearFixture] = {
         bs: make_prepared_fixture(
@@ -185,20 +144,15 @@ def _prepare_amd_gemm(
         )
         for bs in (256, 128, 64)
     }
+    spill_bias = torch.zeros(1024, device=dev, dtype=torch.bfloat16)
 
-    def spills(shape: tuple[int, str], cfg: amd_tuning.AmdGemmTileConfig) -> int:
-        rows, tier = shape
-        # Probe every block_size, split_k, and accumulator_seed specialization reachable by this
-        # rule tier (including k_chunks=4 bs=256 on catchall, write_raw_int32 split_k=2 for small M,
-        # and GFX1201_INT8_ACCUMULATOR_SEED on gfx1201 K>=4096 workloads).
-        block_sizes = (
-            (256, 64) if tier == "catchall" else ((256, 128) if tier == "div128" else (64,))
-        )
-        split_ks = (1, 2) if rows <= prod.gemm.splitk_max_rows else (1,)
-        seeds = (0, GFX1201_INT8_ACCUMULATOR_SEED) if prod.gemm.use_int8_accumulator_seed else (0,)
+    def spills(_shape: tuple[int, int], cfg: amd_tuning.AmdGemmTileConfig) -> int:
         probes: list[Callable[[], object]] = []
-        for bs in block_sizes:
-            fix = spill_fixtures[bs]
+        split_ks = (1, 2) if cfg.block_m <= amd_tuning.GEMM_SPLITK_MAX_BLOCK_M else (1,)
+        seeds = (0, GFX1201_INT8_ACCUMULATOR_SEED) if prod.gemm.use_int8_accumulator_seed else (0,)
+        for bs, fix in spill_fixtures.items():
+            block_k = amd_tuning.gemm_tile_block_k(cfg, bs)
+            uniform_bs = fix.bitstreams.view(fix.block_scales.shape[0], -1)
             for sk in split_ks:
                 for seed in seeds:
                     spec = amd_launch.AmdGemmLaunch(
@@ -206,65 +160,81 @@ def _prepare_amd_gemm(
                         block_n=cfg.block_n,
                         warps_m=cfg.warps_m,
                         num_warps=cfg.num_warps,
-                        block_k=cfg.block_k,
+                        block_k=block_k,
                         split_k=sk,
-                        group_m=0 if sk > 1 else cfg.group_m,
                         num_stages=cfg.num_stages,
-                        evict_b=cfg.evict_b,
                         accumulator_seed=seed,
                     )
-                    probes.append(
-                        lambda f=fix, s=spec: amd_launch.launch_gemm(
-                            f.input_qdata,
-                            f.input_scale,
-                            f.bitstreams,
-                            f.block_scales,
-                            f.scale,
-                            f.row_offsets,
-                            None,
-                            f.output,
-                            spec=s,
-                        )
-                    )
+                    for bs_arg, roff_arg in (
+                        (fix.bitstreams, fix.row_offsets),
+                        (uniform_bs, None),
+                    ):
+                        for b in (None, spill_bias):
+                            probes.append(
+                                lambda f=fix, bs_t=bs_arg, roff=roff_arg, bias_arg=b, s=spec: (
+                                    amd_launch.launch_gemm(
+                                        f.input_qdata,
+                                        f.input_scale,
+                                        bs_t,
+                                        f.block_scales,
+                                        f.scale,
+                                        roff,
+                                        bias_arg,
+                                        f.output,
+                                        spec=s,
+                                    )
+                                )
+                            )
         return all_launched_spills(target, probes)
 
+    ring = ColdWeightRing(dev, dtype=torch.uint8, seed=199)
+
     def runners(
-        shape: tuple[int, str],
+        shape: tuple[int, int],
     ) -> list[Callable[[amd_tuning.AmdGemmTileConfig], torch.Tensor]]:
-        rows, tier = shape
-        out: list[Callable[[amd_tuning.AmdGemmTileConfig], torch.Tensor]] = []
-        for n, k, bs in _amd_gemm_workloads(rows, tier):
-            fix = make_prepared_fixture(
-                dev,
-                rows=rows,
-                out_features=n,
-                in_features=k,
-                block_size=bs,
-                seed=200 + rows + n + k + bs,
+        bm, _bn = shape
+        # 4.5-bpw (144 B/block, 2304 B/row at K=4096) avoids RDNA4's 1024 B GDDR6 channel-aliasing
+        # stride on uniform 4.0-bpw (2048 B/row) so cta_cost reflects true tile throughput.
+        fix = make_prepared_fixture(
+            dev,
+            rows=bm,
+            out_features=n_wide,
+            in_features=4096,
+            block_size=256,
+            code_bits=4.5,
+            seed=250,
+        )
+        inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
+        return [
+            make_cached_plan_runner(
+                make_be,
+                fix,
+                inp,
+                label="AMD GEMM",
+                bitstream_ring=ring.views(fix.bitstreams, max_slots=16),
             )
-            inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
-            out.append(make_cached_plan_runner(make_be, fix, inp, label="AMD GEMM"))
-        return out
+        ]
 
     return StageHarness(runners=runners, spills=spills)
 
 
 GEMM = register_stage(
-    StageDefinition[tuple[int, str], amd_tuning.AmdGemmTileConfig](
+    StageDefinition[tuple[int, int], amd_tuning.AmdGemmTileConfig](
         stage_id="trellis_linear.gemm",
         backends=("hip",),
         description=(
-            "Tune AMD gemm.rules across M=16..512 and div128/non_div128/catchall with spill checks."
+            "Tune AMD gemm.tiles warp layout, stages, and per-CTA costs under cold-DRAM HIP Graphs."
         ),
         tuning=amd_tuning,
-        rules_field="gemm",
-        shapes=_AMD_GEMM_SHAPES,
+        patch_field="gemm",
+        shapes=_AMD_GEMM_TILE_SHAPES,
         space=(
             CandidateFamily(
                 amd_tuning.AmdGemmTileConfig,
+                name="AmdGemmTileConfig",
                 axes={
-                    "block_m": (16, 32, 64, 128, 256, 512),
-                    "block_n": (32, 64, 128, 256),
+                    "block_m": lambda _t, s: (s[0],),
+                    "block_n": lambda _t, s: (s[1],),
                     ("num_warps", "warps_m"): (
                         (4, 1),
                         (4, 2),
@@ -276,24 +246,9 @@ GEMM = register_stage(
                         (32, 8),
                         (32, 16),
                     ),
-                    "block_k": (64, 128),
                     "num_stages": (1, 2),
-                    "evict_b": Refine((False, True), coarse=False),
-                    "group_m": Refine((0, 4, 8), coarse=0),
                 },
                 where=(
-                    Guard(
-                        "block_m <= rows (avoid zero-padded dummy M-tiles)",
-                        lambda _t, s, c: c.block_m <= s[0],
-                    ),
-                    Guard(
-                        "block_k <= 64 when bs=64 can match (block_size // block_k >= 1)",
-                        lambda _t, s, c: s[1] == "div128" or c.block_k <= 64,
-                    ),
-                    Guard(
-                        "skip dead group_m swizzle when m_tiles == 1 (block_m == rows)",
-                        lambda _t, s, c: c.block_m < s[0] or c.group_m == 0,
-                    ),
                     Guard(
                         "accumulator VGPRs/lane <= 64 (RDNA4 wave32 256-VGPR file; >=128 spills)",
                         lambda _t, _s, c: (c.block_m * c.block_n) // (32 * c.num_warps) <= 64,
@@ -301,23 +256,14 @@ GEMM = register_stage(
                 ),
             ),
         ),
-        spill_key=lambda s, c: (
-            s[1],
-            tuple(s[0] <= cutoff for cutoff in _AMD_SPLITK_ROW_CUTOFFS),
-            c.block_m,
-            c.block_n,
-            c.warps_m,
-            c.num_warps,
-            c.block_k,
-            c.num_stages,
-            c.evict_b,
-            c.group_m > 0,
-        ),
-        prod_cfg=_match_amd_gemm_prod,
-        build_rules=build_amd_gemm_rules,
-        candidate_rule=_amd_gemm_candidate_rule,
+        spill_key=lambda _s, c: (c.block_m, c.block_n, c.warps_m, c.num_warps, c.num_stages),
+        prod_cfg=_match_amd_gemm_tile_prod,
+        build_patch=_build_amd_gemm_tiles_patch,
+        candidate_patch=lambda _s, c: {"tiles": (c,)},
         prepare=_prepare_amd_gemm,
+        coarse_anchor_only=False,
         use_cuda_graph=True,
+        cold_l2=False,
     )
 )
 
@@ -750,6 +696,5 @@ __all__ = [
     "GEMM",
     "GEMV",
     "SCRATCH",
-    "build_amd_gemm_rules",
     "build_amd_gemv_rules",
 ]
