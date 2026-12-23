@@ -14,6 +14,7 @@ from .validation import (
     EWMA_RENORM_THRESH,
     EWMA_SAMPLE_K,
     S3_FIFO_META_LEN,
+    resolve_fetch_plan_limits,
     s3_fifo_ring_layout,
 )
 
@@ -367,6 +368,31 @@ def _pack_fetch_plan_outputs(
     )
 
 
+def _resolve_ref_fetch_limits(
+    req_len: int,
+    cnt: int,
+    directory: SlotDirectory,
+    *,
+    promote: bool,
+    max_promote: int | None,
+    max_ops: int | None,
+    out_bufs: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
+) -> tuple[int, int, int]:
+    """Return ``(eff_max_promote, default_cap, max_plan)`` for reference fetch oracles."""
+    eff_max, default_cap = resolve_fetch_plan_limits(
+        req_len,
+        cnt,
+        num_resident=directory.num_resident,
+        num_scratch=directory.num_scratch,
+        promote=promote,
+        max_promote=-1 if max_promote is None else max_promote,
+        max_ops=-1 if max_ops is None else max_ops,
+    )
+    cap_int = int(default_cap)
+    max_plan = next((int(b.shape[0]) for b in out_bufs if b is not None), cap_int)
+    return int(eff_max), cap_int, max_plan
+
+
 def _s3_fifo_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fetch_ signature
     requested_ids: torch.Tensor,
     directory: SlotDirectory,
@@ -375,6 +401,7 @@ def _s3_fifo_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan
     item_count: int | None,
     promote: bool,
     max_promote: int | None,
+    max_ops: int | None,
     record_evictions: bool,
     out_fetch_items: torch.Tensor | None,
     out_dst_slots: torch.Tensor | None,
@@ -387,19 +414,14 @@ def _s3_fifo_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan
     req_flat = requested_ids.detach().cpu().reshape(-1).tolist()
     slot_lo = directory.slot_base
     slot_hi = slot_lo + directory.num_resident
-
-    eff_max = len(req_flat) if max_promote is None else min(len(req_flat), max_promote)
-    if not promote or directory.num_resident == 0:
-        eff_max = 0
-    default_cap = min(len(req_flat), eff_max + directory.num_scratch, cnt)
-    max_plan = (
-        int(out_fetch_items.shape[0])
-        if out_fetch_items is not None
-        else (
-            int(out_dst_slots.shape[0])
-            if out_dst_slots is not None
-            else (int(out_evict_items.shape[0]) if out_evict_items is not None else default_cap)
-        )
+    eff_max, default_cap, max_plan = _resolve_ref_fetch_limits(
+        len(req_flat),
+        cnt,
+        directory,
+        promote=promote,
+        max_promote=max_promote,
+        max_ops=max_ops,
+        out_bufs=(out_fetch_items, out_dst_slots, out_evict_items),
     )
 
     seen_miss: set[int] = set()
@@ -424,6 +446,8 @@ def _s3_fifo_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan
     dst_out: list[int] = []
     evict_out: list[int] = []
     for e in misses:
+        if len(miss_out) >= default_cap:
+            break
         promoted = False
         if promote and directory.num_resident > 0 and promotes_done < eff_max:
             v, occ = st.commit_admit(e)
@@ -662,13 +686,14 @@ def _resolve_directory_fetch_candidates(  # noqa: PLR0913 - internal reference o
     cur_step: int,
     empty_cursor: int,
     eff_max: int,
+    eff_max_ops: int,
     hysteresis: float,
 ) -> tuple[list[int], list[int], list[int], int]:
     """Promote hot misses or spill into scratch, returning ``(miss, dst, evict, cursor)``."""
     slot_lo = directory.slot_base
     multi_tier = len(tier_ranges) > 1
-    can_promote = eff_max > 0
-    can_scratch = directory.num_scratch > 0
+    can_promote = eff_max > 0 and eff_max_ops > 0
+    can_scratch = directory.num_scratch > 0 and eff_max_ops > 0
     promotes_done = 0
     miss_out: list[int] = []
     dst_out: list[int] = []
@@ -676,7 +701,7 @@ def _resolve_directory_fetch_candidates(  # noqa: PLR0913 - internal reference o
     hyst_f32 = _f32(hysteresis)
 
     for cand_ord, best_e in enumerate(candidates):
-        if not can_promote and not can_scratch:
+        if len(miss_out) >= eff_max_ops or (not can_promote and not can_scratch):
             break
         t_id = int(item_tier[best_e]) if (multi_tier and item_tier is not None) else 0
         res_lo, res_hi = tier_ranges[t_id] if multi_tier else (0, directory.num_resident)
@@ -735,6 +760,7 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
     item_count: int | None = None,
     promote: bool = True,
     max_promote: int | None = None,
+    max_ops: int | None = None,
     decay: float | None = None,
     hysteresis: float | None = None,
     record_evictions: bool = False,
@@ -752,6 +778,7 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
             item_count=item_count,
             promote=promote,
             max_promote=max_promote,
+            max_ops=max_ops,
             record_evictions=record_evictions,
             out_fetch_items=out_fetch_items,
             out_dst_slots=out_dst_slots,
@@ -782,18 +809,14 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
 
     slot_lo = directory.slot_base
     scr_end = slot_lo + directory.num_resident + directory.num_scratch
-    eff_max = len(req_flat) if max_promote is None else min(len(req_flat), max_promote)
-    if not promote or directory.num_resident == 0:
-        eff_max = 0
-    default_cap = min(len(req_flat), eff_max + directory.num_scratch, cnt)
-    max_plan = (
-        int(out_fetch_items.shape[0])
-        if out_fetch_items is not None
-        else (
-            int(out_dst_slots.shape[0])
-            if out_dst_slots is not None
-            else (int(out_evict_items.shape[0]) if out_evict_items is not None else default_cap)
-        )
+    eff_max, default_cap, max_plan = _resolve_ref_fetch_limits(
+        len(req_flat),
+        cnt,
+        directory,
+        promote=promote,
+        max_promote=max_promote,
+        max_ops=max_ops,
+        out_bufs=(out_fetch_items, out_dst_slots, out_evict_items),
     )
 
     candidates = _score_directory_fetch_tiles(
@@ -809,7 +832,7 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
         scr_end=scr_end,
         cur_step=cur_step,
         inv_sc_f32=_f32(inv_sc),
-        can_stage=eff_max > 0 or directory.num_scratch > 0,
+        can_stage=default_cap > 0,
     )
     miss_out, dst_out, evict_out, state_list[2] = _resolve_directory_fetch_candidates(
         candidates,
@@ -824,6 +847,7 @@ def cache_plan_fetch_reference_(  # noqa: PLR0913 - mirrors public cache_plan_fe
         cur_step=cur_step,
         empty_cursor=int(state_list[2]),
         eff_max=eff_max,
+        eff_max_ops=default_cap,
         hysteresis=resolved_hyst,
     )
 

@@ -338,6 +338,7 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
     num_scratch,
     slot_base,
     max_promote,
+    max_ops,
     max_plan,
     decay,
     hysteresis,
@@ -370,8 +371,10 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
         tl.store(out_num_misses_ptr, 0)
         return
 
-    can_promote = 1 if (promote and (num_resident > 0) and (max_promote > 0)) else 0
-    can_scratch = 1 if num_scratch > 0 else 0
+    can_promote = (
+        1 if (promote and (num_resident > 0) and (max_promote > 0) and (max_ops > 0)) else 0
+    )
+    can_scratch = 1 if ((num_scratch > 0) and (max_ops > 0)) else 0
     q_offs = tl.arange(0, block_q)
 
     # 2. Vectorized scoring, speculative out_slots, active pinning, and unique miss compaction.
@@ -472,7 +475,7 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
     total_copies = 0
     promotes_done = 0
     m_i = 0
-    while (m_i < num_misses) & ((can_promote != 0) | (can_scratch != 0)):
+    while (m_i < num_misses) & (total_copies < max_ops) & ((can_promote != 0) | (can_scratch != 0)):
         if pre_sorted:
             best_e = tl.load(miss_buf_ptr + m_i, cache_modifier=cm)
         else:

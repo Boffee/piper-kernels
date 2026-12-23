@@ -19,7 +19,7 @@ from .contracts import (
     SlotCacheBackend,
     SlotCacheInputs,
 )
-from .validation import host_mailbox_slot_layout
+from .validation import host_mailbox_slot_layout, resolve_fetch_plan_limits
 
 
 def _align16(n: int) -> int:
@@ -72,6 +72,7 @@ def launch_directory_plan_fetch(  # noqa: PLR0913 - validated host-less EWMA fet
     max_promote: int,
     decay: float,
     hysteresis: float,
+    max_ops: int = -1,
     target: AcceleratorTarget | None = None,
     backend: SlotCacheBackend | None = None,
 ) -> torch.Tensor:
@@ -87,13 +88,21 @@ def launch_directory_plan_fetch(  # noqa: PLR0913 - validated host-less EWMA fet
     num_tiers = int(tier_ranges.shape[1]) if tier_ranges is not None else 1
     has_evict_out = out_evicted_items is not None
 
-    eff_max_promote = min(num_req, max_promote) if (promote and num_resident > 0) else 0
-    max_copies = min(num_req, eff_max_promote + num_scratch, item_count)
+    eff_promote_val, eff_ops_val = resolve_fetch_plan_limits(
+        num_req,
+        item_count,
+        num_resident=num_resident,
+        num_scratch=num_scratch,
+        promote=promote,
+        max_promote=max_promote,
+        max_ops=max_ops,
+    )
+    eff_max_promote, eff_max_ops = int(eff_promote_val), int(eff_ops_val)
 
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
     ewma_plan = _select_backend(resolved_target, backend).plan_ewma(
         resolved_target,
-        SlotCacheInputs(num_requested=num_req, max_copies=max_copies),
+        SlotCacheInputs(num_requested=num_req, max_copies=eff_max_ops),
     )
 
     miss_buf = torch.empty((max(1, min(num_req, item_count)),), dtype=torch.int32, device=dev)
@@ -136,6 +145,7 @@ def launch_directory_plan_fetch(  # noqa: PLR0913 - validated host-less EWMA fet
             num_scratch,
             slot_base,
             eff_max_promote,
+            eff_max_ops,
             max_plan,
             float(decay),
             float(hysteresis),
@@ -173,6 +183,7 @@ def launch_s3_fifo_plan_fetch(  # noqa: PLR0913 - validated host-less S3-FIFO fe
     item_count: int,
     promote: bool,
     max_promote: int,
+    max_ops: int = -1,
     use_pdl: bool = False,
     target: AcceleratorTarget | None = None,
     backend: SlotCacheBackend | None = None,
@@ -185,13 +196,21 @@ def launch_s3_fifo_plan_fetch(  # noqa: PLR0913 - validated host-less S3-FIFO fe
     num_req = int(requested_ids_flat.shape[0])
     max_plan = int(out_miss_items.shape[0])
     has_evict_out = out_evicted_items is not None
-    eff_max_promote = min(num_req, max_promote) if (promote and num_resident > 0) else 0
-    max_copies = min(num_req, eff_max_promote + num_scratch, item_count)
+    eff_promote_val, eff_ops_val = resolve_fetch_plan_limits(
+        num_req,
+        item_count,
+        num_resident=num_resident,
+        num_scratch=num_scratch,
+        promote=promote,
+        max_promote=max_promote,
+        max_ops=max_ops,
+    )
+    eff_max_promote, eff_max_ops = int(eff_promote_val), int(eff_ops_val)
 
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
     s3_plan = _select_backend(resolved_target, backend).plan_s3_fifo(
         resolved_target,
-        SlotCacheInputs(num_requested=num_req, max_copies=max_copies, use_pdl=use_pdl),
+        SlotCacheInputs(num_requested=num_req, max_copies=eff_max_ops, use_pdl=use_pdl),
     )
 
     nr_len = _align16(max(1, num_req))
@@ -226,6 +245,7 @@ def launch_s3_fifo_plan_fetch(  # noqa: PLR0913 - validated host-less S3-FIFO fe
             num_scratch,
             slot_base,
             eff_max_promote,
+            eff_max_ops,
             max_plan,
             nr_len,
             promote=promote,
@@ -539,7 +559,10 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
     be = _select_backend(resolved_target, backend)
     max_chunk_items = min(active_len, max_items)
-    off_evict, off_src, off_dst, slot_stride_bytes = host_mailbox_slot_layout(max_items, max_slabs)
+    off_evict, off_promoted, off_src, off_dst, slot_stride_bytes = host_mailbox_slot_layout(
+        max_items, max_slabs
+    )
+    doorbell_tile = min(max_items, 256)
 
     fetch_arg = fetch_items if (fetch_items is not None and fetch_items.numel() > 0) else num_ops
     evict_arg = evict_items if (evict_items is not None and evict_items.numel() > 0) else num_ops
@@ -604,17 +627,19 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
                     num_ring_slots,
                     slot_stride_bytes,
                     off_evict,
+                    off_promoted,
                     off_src,
                     off_dst,
-                    n_slabs=n_total,
-                    max_items=max_items,
-                    max_slabs=max_slabs,
+                    n_total,
+                    max_items,
+                    max_slabs,
+                    tile=doorbell_tile,
                     has_fetch=has_fetch,
                     has_evict=has_evict,
                     has_slots=has_slots,
                     use_pdl=pdl_first,
                     accelerator_backend=resolved_target.backend,
-                    num_warps=2,
+                    num_warps=4,
                     **pdl_opts,
                 )
 

@@ -122,7 +122,7 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
         assert small.ewma.wave_map_cache_modifier == ""
         assert small.s3_fifo.cache_modifier == ".cg"
         assert large.ewma.fetch_cache_modifier == ".cg"
-        assert large.transfer.exchange_max_grid == 16
+        assert large.transfer.exchange_max_grid == (32 if arch == "gfx1201" else 16)
         transfer_key = (
             large.transfer.block_words,
             large.transfer.tiles_per_item,
@@ -160,7 +160,7 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
             amd_base,
             ewma=replace(amd_base.ewma, small_warps=2),
             s3_fifo=replace(amd_base.s3_fifo, num_warps=4),
-            transfer=replace(amd_base.transfer, small_warps=2, exchange_max_grid=32),
+            transfer=replace(amd_base.transfer, small_warps=2, exchange_max_grid=16),
         )
     )
     overridden = amd_override.plan(gfx1201, inp_small)

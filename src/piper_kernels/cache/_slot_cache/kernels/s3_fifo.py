@@ -751,6 +751,7 @@ def slot_cache_s3_fifo_plan_fetch_kernel(
     num_scratch,
     slot_base,
     max_promote,
+    max_ops,
     max_plan,
     nr_stride,
     promote: tl.constexpr,
@@ -818,27 +819,31 @@ def slot_cache_s3_fifo_plan_fetch_kernel(
         tl.debug_barrier()
         tl.store(s3_stamp_ptr + local_v, new_pk, mask=need_pin, cache_modifier=cm)
 
-        cand = valid & (~is_hit)
-        if tl.max(cand.to(tl.int32), axis=0) != 0:
-            if q_base > 0:
-                cand = cand & (
-                    tl.load(s3_flags_ptr + e, mask=cand, other=1, cache_modifier=cm) == 0
-                )
-            n_cand = tl.sum(cand.to(tl.int32), axis=0)
-            if n_cand > 0:
-                rank = tl.cumsum(cand.to(tl.int32), axis=0) - 1
-                if _dedup_tile_has_dups(e, cand, rank, n_cand, s3_flags_ptr, multi_tile, cm) == 0:
-                    tl.store(miss_buf_ptr + num_misses + rank, e, mask=cand, cache_modifier=cm)
-                    num_misses += n_cand
-                else:
-                    u_e, _, n_uniq = _sort_dedup_tile(e, cand, offs, False, block)
-                    tl.store(
-                        miss_buf_ptr + num_misses + offs,
-                        u_e,
-                        mask=offs < n_uniq,
-                        cache_modifier=cm,
+        if num_misses < max_ops:
+            cand = valid & (~is_hit)
+            if tl.max(cand.to(tl.int32), axis=0) != 0:
+                if q_base > 0:
+                    cand = cand & (
+                        tl.load(s3_flags_ptr + e, mask=cand, other=1, cache_modifier=cm) == 0
                     )
-                    num_misses += n_uniq
+                n_cand = tl.sum(cand.to(tl.int32), axis=0)
+                if n_cand > 0:
+                    rank = tl.cumsum(cand.to(tl.int32), axis=0) - 1
+                    if (
+                        _dedup_tile_has_dups(e, cand, rank, n_cand, s3_flags_ptr, multi_tile, cm)
+                        == 0
+                    ):
+                        tl.store(miss_buf_ptr + num_misses + rank, e, mask=cand, cache_modifier=cm)
+                        num_misses += n_cand
+                    else:
+                        u_e, _, n_uniq = _sort_dedup_tile(e, cand, offs, False, block)
+                        tl.store(
+                            miss_buf_ptr + num_misses + offs,
+                            u_e,
+                            mask=offs < n_uniq,
+                            cache_modifier=cm,
+                        )
+                        num_misses += n_uniq
 
         if multi_tile:
             tl.debug_barrier()
@@ -856,9 +861,10 @@ def slot_cache_s3_fifo_plan_fetch_kernel(
 
     tl.debug_barrier()
 
-    # 2. Batch-admit unique misses via S3-FIFO and spill remaining misses to scratch.
+    # 2. Batch-admit unique misses via S3-FIFO and spill remaining misses to scratch (<= max_ops).
+    eff_ops = tl.minimum(num_misses, max_ops)
     m_promote_lim = tl.maximum(
-        tl.minimum(num_misses, max_promote) if (promote and num_resident > 0) else 0, 0
+        tl.minimum(eff_ops, max_promote) if (promote and num_resident > 0) else 0, 0
     )
     m_done = 0
     if m_promote_lim > 0:
@@ -885,7 +891,7 @@ def slot_cache_s3_fifo_plan_fetch_kernel(
         )
 
     b_offs = tl.arange(0, batch_w)
-    n_scr = tl.minimum(num_misses - m_done, num_scratch)
+    n_scr = tl.minimum(eff_ops - m_done, num_scratch)
     s_off = 0
     while s_off < n_scr:
         s_idx = s_off + b_offs

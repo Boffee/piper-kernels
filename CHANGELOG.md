@@ -15,6 +15,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.cache` (#840): added optional `max_ops: int | None = None` to
+  `cache_plan_fetch_` (`piper_kernels::cache_plan_fetch_` and
+  `piper_kernels::cache_plan_s3_fifo_fetch_` gain defaulted `SymInt max_ops=-1`) to cap total
+  planned promotions plus scratch spills across both EWMA and S3-FIFO directories (leaving
+  excess misses unmapped `-1` without mutating residency) so callers with duplicate-heavy ID
+  tensors can safely reuse bounded `[max_active]` plan buffers; also tightened default fetch
+  plan capacities by `num_resident`.
 - `piper_kernels.ops`: added optional sparse candidate probability support to `speculative_verify`
   (`piper_kernels::speculative_verify`) via `draft_prob_indices` (`int32`/`int64[B, K, C]`,
   `C >= 1`) paired with compact `draft_probs` (`[B, K, C]`), enabling zero-glue handoff from
@@ -33,6 +40,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.cache` (**breaking pre-1.0**, #840): raised `HostMailbox` `max_items` limit
+  from `256` to `2048` by moving per-item promotion flags out of Cacheline 0 into a 64B-aligned
+  `promoted_flags: uint8[max_items]` payload array (`HostMailboxSpecs.off_promoted_flags`
+  replacing `off_promoted_mask`), tiled `slot_cache_mailbox_doorbell_kernel` in
+  `min(max_items, 256)` loops at 4 warps with early-exit scans and fused pointer caching (0
+  spills on NVIDIA and AMD RDNA4, eliminating 8-chunk serialization on 2,048-item small-page
+  fetches), and raised AMD `gfx1201` `exchange_max_grid` from `16` to `32` (1.5×–5.2× faster
+  HIP Graph fetches on RX 9070 XT).
 - `piper_kernels.ops`: replaced NVIDIA MoE `trellis_gluon` `(is_bs256, max_avg_m)` rule tables
   with a compact zero-spill 6-tile palette (`trellis_gluon.tiles` with inline autotuned `cta_cost`
   and `bs256_maxnreg`) paired with a pure expected-tile wave-occupancy selector scaling with live

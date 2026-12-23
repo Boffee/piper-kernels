@@ -141,7 +141,7 @@ class _MailboxHostFixture:
         self.exclusive_live = None if exclusive_live is None else set(exclusive_live)
         self.reqs_handled, self.error = 0, None
         self.seen_tags, self.seen_flags, self.seen_num_slabs = [], [], []
-        self.seen_promoted_masks: list[tuple[int, int, int, int]] = []
+        self.seen_promoted_flags: list[list[int]] = []
         self._allocs: list[_MappedHostBuffer] = []
         self._item_bytes_cpu = (
             [None] * len(host_store) if item_bytes_cpu is None else list(item_bytes_cpu)
@@ -225,16 +225,14 @@ class _MailboxHostFixture:
                     if nb > 0:
                         self.host_store[s][ei, :nb].copy_(eb.tensor[i * sb : i * sb + nb])
 
-    def _apply_exclusive_post_done(
-        self, f_ids: list[int], e_ids: list[int], pm: tuple[int, int, int, int]
-    ) -> None:
+    def _apply_exclusive_post_done(self, f_ids: list[int], e_ids: list[int], pf: list[int]) -> None:
         live = self.exclusive_live
         if live is None:
             return
         n_store = int(self.host_store[0].shape[0])
         live.update(ei for ei in e_ids if 0 <= ei < n_store)
         for i, fi in enumerate(f_ids):
-            if 0 <= fi < n_store and ((pm[i >> 6] >> (i & 63)) & 1):
+            if 0 <= fi < n_store and pf[i] != 0:
                 if fi not in live:
                     raise AssertionError(f"exclusive delete of non-live host item {fi}")
                 live.remove(fi)
@@ -252,12 +250,12 @@ class _MailboxHostFixture:
 
         n_f = i32(sp.off_num_fetch).value
         n_e, n_slabs = i32(sp.off_num_evict).value, i32(sp.off_num_slabs).value
-        pm_arr = (ctypes.c_uint64 * 4).from_address(addr + sp.off_promoted_mask)
-        pm = (int(pm_arr[0]), int(pm_arr[1]), int(pm_arr[2]), int(pm_arr[3]))
+        pf_arr = (ctypes.c_uint8 * sp.max_items).from_address(addr + sp.off_promoted_flags)
+        pf = [int(pf_arr[i]) for i in range(n_f)]
         self.seen_tags.append(i32(sp.off_tag).value)
         self.seen_flags.append(i32(sp.off_flags).value)
         self.seen_num_slabs.append(n_slabs)
-        self.seen_promoted_masks.append(pm)
+        self.seen_promoted_flags.append(pf)
 
         if self.fail_on_seq is not None and seq == self.fail_on_seq:
             i32(sp.off_status).value = -7
@@ -283,7 +281,7 @@ class _MailboxHostFixture:
 
         if self.mode == "bounce" and n_e > 0:
             self._drain_bounce_evicts(s_idx, n_slabs, e_ids)
-        self._apply_exclusive_post_done(f_ids, e_ids, pm)
+        self._apply_exclusive_post_done(f_ids, e_ids, pf)
         i64(sp.off_free_gen).value = gen + 1
         self.reqs_handled += 1
         return True
@@ -431,10 +429,6 @@ def _empty_dir(num_items: int, num_resident: int, num_scratch: int, **kw: Any) -
     )
 
 
-def _pm_bits(pm: tuple[int, int, int, int], count: int) -> list[int]:
-    return [((pm[i >> 6] >> (i & 63)) & 1) for i in range(count)]
-
-
 # ---------------------------------------------------------------------------
 # Pure-CPU / meta / FakeTensorMode contract & validation tests
 # ---------------------------------------------------------------------------
@@ -442,19 +436,31 @@ def _pm_bits(pm: tuple[int, int, int, int], count: int) -> list[int]:
 
 def test_host_mailbox_specs_and_meta_fake_tracing() -> None:
     """Validate HostMailboxSpecs alignment, wide specs, meta tracing, and FakeTensorMode."""
+    assert HOST_MAILBOX_MAX_ITEMS == 2048
     specs = host_mailbox_specs(num_slots=2, max_items=64, max_slabs=3)
     assert isinstance(specs, HostMailboxSpecs)
     assert (specs.num_slots, specs.max_items, specs.max_slabs) == (2, 64, 3)
     off_seq = ("off_req_seq", "off_ack_seq", "off_done_seq", "off_free_gen", "slot_bytes")
-    off_arr = ("off_fetch_items", "off_evict_items", "off_src_ptrs", "off_dst_ptrs")
+    off_arr = (
+        "off_fetch_items",
+        "off_evict_items",
+        "off_promoted_flags",
+        "off_src_ptrs",
+        "off_dst_ptrs",
+    )
     assert all(getattr(specs, f) % 64 == 0 for f in (*off_seq, *off_arr))
     assert specs.ring_bytes == specs.num_slots * specs.slot_bytes
-    assert (specs.off_promoted_mask, HOST_MAILBOX_MAX_ITEMS) == (32, 256)
-    assert specs.off_promoted_mask + (HOST_MAILBOX_MAX_ITEMS // 8) == specs.off_ack_seq
+    assert specs.off_fetch_items == 256
+    assert (
+        specs.off_evict_items < specs.off_promoted_flags < specs.off_src_ptrs < specs.off_dst_ptrs
+    )
     assert (specs.state_shape, specs.scratch_ptrs_shape) == ((4,), (6, 64))
 
-    wide = host_mailbox_specs(num_slots=2, max_items=32, max_slabs=16)
-    assert (wide.max_slabs, wide.scratch_ptrs_shape, wide.slot_bytes % 64) == (16, (32, 32), 0)
+    for m_items in (16, 32, 256, 2048):
+        s = host_mailbox_specs(num_slots=2, max_items=m_items, max_slabs=16)
+        assert all(getattr(s, f) % 64 == 0 for f in (*off_seq, *off_arr))
+        assert s.off_src_ptrs - s.off_promoted_flags >= m_items
+        assert s.scratch_ptrs_shape == (32, m_items)
 
     mb_meta = HostMailbox(device="meta", ring_ptr=_meta((1,), torch.int64), specs=specs)
     assert (mb_meta.device.type, mb_meta.status.shape) == ("meta", (1,))
@@ -491,6 +497,7 @@ def test_host_mailbox_validation_errors() -> None:
     for match, exc, kw in (
         ("num_slots", ValueError, {"num_slots": 0}),
         ("power of two", ValueError, {"max_items": 48}),
+        ("max_items", ValueError, {"max_items": 4096}),
         ("max_slabs", ValueError, {"max_slabs": 17}),
         ("num_slots", TypeError, {"num_slots": True}),
     ):
@@ -1100,8 +1107,8 @@ def test_gpu_exchange_aliasing_and_autograd_guards() -> None:
 @pytest.mark.gpu
 @_GPU
 @pytest.mark.parametrize("policy", ["ewma", "s3_fifo"])
-def test_gpu_exchange_promoted_mask_bits_and_edge_cases(policy: str) -> None:
-    """Verify exact promoted_mask bits across EWMA/S3-FIFO, scratch, slots=None, OOB, and reuse."""
+def test_gpu_exchange_promoted_flags_and_edge_cases(policy: str) -> None:
+    """Verify exact promoted_flags across EWMA/S3-FIFO, scratch, slots=None, OOB, and reuse."""
     gen = torch.Generator(device="cpu").manual_seed(8001)
     num_items, num_res, num_scr, sb = 32, 4, 4, 128
     dev_slab = torch.zeros((num_res + num_scr, sb), dtype=torch.uint8, device=_DEV)
@@ -1120,10 +1127,9 @@ def test_gpu_exchange_promoted_mask_bits_and_edge_cases(policy: str) -> None:
         _wait_reqs(fix, 1)
         assert fp1.dst_slots is not None
         exp1 = [int(0 <= int(s) < num_res) for s in fp1.dst_slots[:5].cpu().tolist()]
-        assert (sum(exp1), _pm_bits(fix.seen_promoted_masks[0], 5)) == (2, exp1)
-        assert fix.seen_promoted_masks[0][1:] == (0, 0, 0)
+        assert (sum(exp1), fix.seen_promoted_flags[0]) == (2, exp1)
 
-        # 2. promote=False -> scratch; 3. slot-0 evict reuse -> 0; 4. contiguous & OOB clamp.
+        # 2. promote=False -> scratch; 3. slot-0 evict reuse -> no fetch; 4. contiguous & OOB clamp.
         cases: tuple[dict[str, Any], ...] = (
             {"plan": cache_plan_fetch_(_int32([10, 11, 12]), directory, promote=False)},
             {
@@ -1149,46 +1155,102 @@ def test_gpu_exchange_promoted_mask_bits_and_edge_cases(policy: str) -> None:
             cache_exchange_slabs_([dev_slab], fix.mailbox, **kw)
         torch.cuda.synchronize()
         _wait_reqs(fix, 5)
-        assert fix.seen_promoted_masks[1:3] == [(0, 0, 0, 0), (0, 0, 0, 0)]
-        assert _pm_bits(fix.seen_promoted_masks[3], 4) == [1, 1, 0, 0]
-        assert _pm_bits(fix.seen_promoted_masks[4], 4) == [1, 0, 0, 1]
+        assert fix.seen_promoted_flags[1:3] == [[0, 0, 0], []]
+        assert fix.seen_promoted_flags[3] == [1, 1, 0, 0]
+        assert fix.seen_promoted_flags[4] == [1, 0, 0, 1]
 
 
 @pytest.mark.gpu
 @_GPU
-def test_gpu_exchange_promoted_mask_auto_chunk_and_256_bits() -> None:
-    """Verify promoted_mask across auto-chunked >max_items plans and all 4 uint64 words (256b)."""
+def test_gpu_exchange_promoted_flags_auto_chunk_and_2048_single_chunk() -> None:
+    """Verify auto-chunked promoted_flags and single-chunk 2048-item full-duplex swap parity."""
     gen = torch.Generator(device="cpu").manual_seed(8002)
-
-    def _run_mask_case(
-        n_items: int, max_items: int, slots: list[int], num_res: int, exp_reqs: int
-    ) -> list[tuple[int, int, int, int]]:
-        plan = ExchangePlan(
-            num_ops=_int32([len(slots)]),
-            fetch_items=_arange_i32(len(slots)),
-            dst_slots=_int32(slots),
-            num_resident=num_res,
-        )
-        with _host_mailbox_fixture(
-            [_rand_bytes((n_items, 64), gen, hi=250)], max_items=max_items
-        ) as fix:
-            slab = torch.zeros((n_items, 64), dtype=torch.uint8, device=_DEV)
-            cache_exchange_slabs_([slab], fix.mailbox, plan=plan)
-            torch.cuda.synchronize()
-            _wait_reqs(fix, exp_reqs)
-            return list(fix.seen_promoted_masks)
 
     # 1. Auto-chunked 40-item plan on max_items=16 (3 chunks: 16 + 16 + 8).
     raw_slots = [(i % 20) if (i % 3 != 1) else (20 + (i % 20)) for i in range(40)]
     exp_bits = [int(s < 20) for s in raw_slots]
-    masks40 = _run_mask_case(48, 16, raw_slots, 20, 3)
-    for chunk_i, (lo, hi) in enumerate(((0, 16), (16, 32), (32, 40))):
-        assert _pm_bits(masks40[chunk_i], hi - lo) == exp_bits[lo:hi]
+    plan40 = ExchangePlan(
+        num_ops=_int32([len(raw_slots)]),
+        fetch_items=_arange_i32(len(raw_slots)),
+        dst_slots=_int32(raw_slots),
+        num_resident=20,
+    )
+    with _host_mailbox_fixture([_rand_bytes((48, 64), gen, hi=250)], max_items=16) as fix:
+        slab40 = torch.zeros((48, 64), dtype=torch.uint8, device=_DEV)
+        cache_exchange_slabs_([slab40], fix.mailbox, plan=plan40)
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 3)
+        for chunk_i, (lo, hi) in enumerate(((0, 16), (16, 32), (32, 40))):
+            assert fix.seen_promoted_flags[chunk_i] == exp_bits[lo:hi]
 
-    # 2. Full 256-bit promoted_mask exercising all 4 uint64 words (boundary bits 0..255).
-    prom_idx = {0, 5, 63, 64, 100, 127, 128, 177, 191, 192, 230, 255}
-    masks256 = _run_mask_case(256, 256, [0 if i in prom_idx else 200 for i in range(256)], 128, 1)
-    assert _pm_bits(masks256[0], 256) == [int(i in prom_idx) for i in range(256)]
+    # 2. Full 2048-item single-chunk swap (8x256 doorbell tiles) + partial count + 0-miss fast path.
+    n_items, sb = 2048, 64
+    host_init = _rand_bytes((n_items, sb), gen, hi=250)
+    dev_act = _rand_bytes((n_items, sb), gen, _DEV, hi=250)
+    dev_ref, host_ref = dev_act.clone(), host_init.clone()
+    # Distinct destination slots: even indices -> 0..1023 (resident), odd -> 1024..2047 (scratch).
+    slots_distinct = [(i // 2) if (i % 2 == 0) else (1024 + (i // 2)) for i in range(n_items)]
+    plan2048 = ExchangePlan(
+        num_ops=_int32([n_items]),
+        fetch_items=_arange_i32(n_items),
+        evict_items=_arange_i32(n_items).flip(0),
+        dst_slots=_int32(slots_distinct),
+        num_resident=1024,
+    )
+    with _host_mailbox_fixture([host_init], max_items=2048, max_slabs=1, num_slots=2) as fix:
+        launched = _exchange_with_ref([dev_act], [dev_ref], fix, [host_ref], plan=plan2048)
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 1)
+        assert launched == [_DOORBELL_KERNEL, _EXCHANGE_KERNEL]
+        _assert_store_parity([dev_act], [dev_ref], fix.host_store, [host_ref])
+        exp_flags = [int(s < 1024) for s in slots_distinct]
+        assert fix.seen_promoted_flags[0] == exp_flags
+
+        # Partial count (300 items, crossing 1 tile boundary) + 0-miss fast exit (0 wakeups).
+        plan300 = ExchangePlan(
+            num_ops=_int32([300]),
+            fetch_items=plan2048.fetch_items,
+            evict_items=plan2048.evict_items,
+            dst_slots=plan2048.dst_slots,
+            num_resident=1024,
+        )
+        launched300 = _exchange_with_ref([dev_act], [dev_ref], fix, [host_ref], plan=plan300)
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 2)
+        assert launched300 == [_DOORBELL_KERNEL, _EXCHANGE_KERNEL]
+        assert fix.seen_promoted_flags[1] == exp_flags[:300]
+        _assert_store_parity([dev_act], [dev_ref], fix.host_store, [host_ref])
+
+        # Sparse 2048-item scan (tiles 0..6 all -1, first active at index 1900) reusing ring slot 0
+        # with num_resident=0 to confirm multi-tile scan and stale promoted_flags clearing to 0.
+        sparse_f = torch.full((n_items,), -1, dtype=torch.int32, device=_DEV)
+        sparse_e = torch.full((n_items,), -1, dtype=torch.int32, device=_DEV)
+        sparse_f[1900], sparse_e[1900] = 7, 13
+        plan_sparse = ExchangePlan(
+            num_ops=_int32([n_items]),
+            fetch_items=sparse_f,
+            evict_items=sparse_e,
+            dst_slots=plan2048.dst_slots,
+            num_resident=0,
+        )
+        launched_sp = _exchange_with_ref([dev_act], [dev_ref], fix, [host_ref], plan=plan_sparse)
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 3)
+        assert launched_sp == [_DOORBELL_KERNEL, _EXCHANGE_KERNEL]
+        assert fix.seen_promoted_flags[2] == [0] * n_items
+        _assert_store_parity([dev_act], [dev_ref], fix.host_store, [host_ref])
+
+        plan0 = ExchangePlan(
+            num_ops=_int32([0]),
+            fetch_items=plan2048.fetch_items,
+            evict_items=plan2048.evict_items,
+            dst_slots=plan2048.dst_slots,
+            num_resident=1024,
+        )
+        launched0 = _exchange_with_ref([dev_act], [dev_ref], fix, [host_ref], plan=plan0)
+        torch.cuda.synchronize()
+        assert launched0 == [_DOORBELL_KERNEL, _EXCHANGE_KERNEL]
+        assert fix.reqs_handled == 3
 
 
 def _assert_exclusive_invariant(
@@ -1284,6 +1346,19 @@ def test_gpu_exclusive_host_store_deletes_promoted_and_retains_scratch() -> None
             fp_b = cache_plan_fetch_(_int32(batch), directory, record_evictions=True)
             _exec_and_check(req_i, plan=fp_b)
             _check_fetched(fp_b, batch)
+
+        # 6. Capped max_ops fetch with duplicate-heavy IDs keeps the exclusive invariant intact.
+        cap_bufs = {
+            "out_fetch_items": torch.empty((4,), dtype=torch.int32, device=_DEV),
+            "out_dst_slots": torch.empty((4,), dtype=torch.int32, device=_DEV),
+            "out_evict_items": torch.empty((4,), dtype=torch.int32, device=_DEV),
+            "out_num_ops": torch.empty((1,), dtype=torch.int32, device=_DEV),
+        }
+        dup_batch = [*range(24), *range(24)]
+        fp_cap = cache_plan_fetch_(_int32(dup_batch), directory, max_ops=4, **cap_bufs)
+        assert int(fp_cap.num_ops.item()) <= 4
+        _exec_and_check(fix.reqs_handled + 1, plan=fp_cap)
+        _check_fetched(fp_cap, dup_batch)
 
 
 def test_host_mailbox_mixed_cuda_meta_rejects_without_device_probes(

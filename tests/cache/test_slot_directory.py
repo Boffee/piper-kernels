@@ -15,6 +15,7 @@ from _accelerators import (
 )
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels.cache import (
     ExchangePlan,
@@ -208,6 +209,45 @@ def test_slot_directory_specs_meta_and_fake_tracing() -> None:
         assert fake_wp.fetch_items is out_kw["out_fetch_items"]
         assert cache_build_wave_map_(fake_wp, fake_dir, wave=1, double_buffer=True).shape == (32,)
         _empty_dir(32, 9, 4, "cuda").copy_scores_from_(fake_dir)
+
+
+def test_slot_directory_symbolic_max_ops_and_tight_cap() -> None:
+    """Validate num_resident-tightened default cap and symbolic max_ops/max_promote tracing."""
+    for policy in ("ewma", "s3_fifo"):
+        tight_dir = _empty_dir(64, 4, 2, "meta", policy=policy)
+        tight_fp = cache_plan_fetch_(_meta_int32(20), tight_dir)
+        assert tight_fp.fetch_items is not None
+        assert tight_fp.fetch_items.shape == (6,)
+        zero_fp = cache_plan_fetch_(_meta_int32(20), tight_dir, max_ops=0)
+        assert zero_fp.fetch_items is not None
+        assert zero_fp.fetch_items.shape == (0,)
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            sym_ops = shape_env.create_unbacked_symint()
+            sym_prom = shape_env.create_unbacked_symint()
+            torch._check(sym_ops >= 1)
+            torch._check(sym_ops <= 12)
+            torch._check(sym_prom >= 0)
+            torch._check(sym_prom <= 8)
+            s_dir = _empty_dir(64, 8, 4, "cuda", policy=policy)
+            s_req = torch.empty((20,), dtype=torch.int32, device="cuda")
+            s_buf_f = torch.empty((sym_ops,), dtype=torch.int32, device="cuda")
+            s_buf_d = torch.empty((sym_ops,), dtype=torch.int32, device="cuda")
+            s_num = torch.empty((1,), dtype=torch.int32, device="cuda")
+            s_fp = cache_plan_fetch_(
+                s_req,
+                s_dir,
+                max_promote=sym_prom,  # type: ignore[arg-type]
+                max_ops=s_buf_f.shape[0],  # type: ignore[arg-type]
+                out_fetch_items=s_buf_f,
+                out_dst_slots=s_buf_d,
+                out_num_ops=s_num,
+            )
+            assert s_fp.slot_ids is not None
+            assert s_fp.slot_ids.shape == (20,)
+            assert s_fp.fetch_items is s_buf_f
+            assert s_fp.dst_slots is s_buf_d
 
 
 def test_slot_directory_meta_validation_and_policy_errors() -> None:
@@ -520,8 +560,8 @@ def test_directory_opcheck() -> None:
     req, wmap = _int32([0, 1, 10, 11], dev), torch.zeros((64,), dtype=torch.int32, device=dev)
     ts = d.directory_tensors()
 
-    for ev_arg in (None, ev):
-        fetch_tail = (0, 0, 64, True, 2, 0.99, 1.05)
+    for ev_arg, max_ops_arg in ((None, ()), (ev, (2,))):
+        fetch_tail = (0, 0, 64, True, 2, 0.99, 1.05, *max_ops_arg)
         torch.library.opcheck(
             torch.ops.piper_kernels.cache_plan_fetch_.default,
             (req, *ts, None, None, miss, dst, ev_arg, num, *fetch_tail),
@@ -1194,3 +1234,91 @@ def test_slot_directory_planners_unsupported_gpu_preserve_version(
     assert [t._version for t in watched] == versions
     for t, snap in zip(watched, snaps, strict=True):
         assert torch.equal(t, snap)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_ewma_fetch_max_ops_parity_and_compile() -> None:
+    """Verify max_ops caps EWMA promotions+scratch (including multi-tile and max_ops=0)."""
+    dev = torch.device("cuda:0")
+    gd = _empty_dir(1024, 32, 16, dev, initial_resident_items=list(range(32)))
+    rd = _empty_dir(1024, 32, 16, dev, initial_resident_items=list(range(32)))
+
+    _expect_error("max_ops", lambda: cache_plan_fetch_(_int32([0, 1], dev), gd, max_ops=-1))
+    _expect_error(
+        "max_ops",
+        lambda: cache_plan_fetch_(_int32([0, 1], dev), gd, max_ops=False),  # type: ignore[arg-type]
+        exc=TypeError,
+    )
+
+    # 1. max_ops=0 updates EWMA scores on all owned items but emits 0 ops and leaves misses -1.
+    req0 = _int32([0, 1, 50, 50, 51, 52], dev)
+    fp0 = cache_plan_fetch_(req0, gd, max_ops=0, record_evictions=True)
+    ref0 = cache_plan_fetch_reference_(req0, rd, max_ops=0, record_evictions=True)
+    _assert_fetch_plan_parity(fp0, ref0)
+    _assert_dir_parity(gd, rd)
+    assert fp0.fetch_items is not None
+    assert (fp0.fetch_items.shape, int(fp0.num_ops.item())) == ((0,), 0)
+    assert int(gd.item_to_slot[50].item()) == -1
+
+    # 2. Multi-tile (>512) duplicate-heavy request capped at max_ops=12 with reusable [12] buffers.
+    # Item 50 has higher EWMA from step 1, verifying EWMA still ranks globally before capping.
+    req_mt = torch.cat(
+        (
+            torch.arange(0, 16, dtype=torch.int32, device=dev),
+            torch.arange(50, 90, dtype=torch.int32, device=dev),
+            torch.arange(0, 16, dtype=torch.int32, device=dev).repeat(40),
+        )
+    )
+    buf12 = _fetch_out_buffers(dev, 12, fill=99)
+    fp_mt = cache_plan_fetch_(req_mt, gd, max_promote=8, max_ops=12, **buf12)
+    ref_mt = cache_plan_fetch_reference_(
+        req_mt, rd, max_promote=8, max_ops=12, record_evictions=True
+    )
+    assert int(fp_mt.num_ops.item()) == 12
+    _assert_fetch_plan_parity(fp_mt, ref_mt)
+    _assert_dir_parity(gd, rd)
+
+    # 2b. >512 unique misses (pre_sorted=False EWMA fallback path) capped at max_ops=12.
+    req_unsorted = torch.arange(100, 700, dtype=torch.int32, device=dev)
+    fp_us = cache_plan_fetch_(req_unsorted, gd, max_promote=8, max_ops=12, **buf12)
+    ref_us = cache_plan_fetch_reference_(
+        req_unsorted, rd, max_promote=8, max_ops=12, record_evictions=True
+    )
+    assert int(fp_us.num_ops.item()) == 12
+    _assert_fetch_plan_parity(fp_us, ref_us)
+    _assert_dir_parity(gd, rd)
+
+    # 3. Oversized buffer (len=20 > max_ops=6) pads [6:20] with -1 and compiles fullgraph/dynamic.
+    with torch.inference_mode():
+        buf20 = _fetch_out_buffers(dev, 20, fill=88)
+
+        @torch.compile(fullgraph=True, dynamic=True)
+        def compiled_ewma(req_ids: torch.Tensor) -> torch.Tensor:
+            out = cache_plan_fetch_(req_ids, gd, max_ops=6, **buf20).slot_ids
+            assert out is not None
+            return out
+
+        for req_c in (
+            torch.arange(100, 130, dtype=torch.int32, device=dev),
+            torch.arange(130, 175, dtype=torch.int32, device=dev),
+        ):
+            got_s = compiled_ewma(req_c)
+            ref_c = cache_plan_fetch_reference_(
+                req_c,
+                rd,
+                max_ops=6,
+                record_evictions=True,
+                out_fetch_items=torch.empty((20,), dtype=torch.int32, device=dev),
+                out_dst_slots=torch.empty((20,), dtype=torch.int32, device=dev),
+                out_evict_items=torch.empty((20,), dtype=torch.int32, device=dev),
+                out_num_ops=torch.empty((1,), dtype=torch.int32, device=dev),
+            )
+            assert ref_c.slot_ids is not None
+            assert ref_c.fetch_items is not None
+            assert torch.equal(got_s, ref_c.slot_ids)
+            assert torch.equal(buf20["out_fetch_items"], ref_c.fetch_items)
+            assert torch.all(buf20["out_fetch_items"][6:] == -1)
+            assert torch.all(buf20["out_dst_slots"][6:] == -1)
+            assert torch.all(buf20["out_evict_items"][6:] == -1)
+            _assert_dir_parity(gd, rd)

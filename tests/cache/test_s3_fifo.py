@@ -385,10 +385,10 @@ def test_gpu_s3_fifo_opcheck_compile_launches_and_compiled_reset() -> None:
     oa, ob, oc = (torch.zeros((4,), dtype=torch.int32, device=dev) for _ in range(3))
     on, dt = torch.zeros((1,), dtype=torch.int32, device=dev), gd.directory_tensors()
     op_utils = ("test_schema", "test_autograd_registration", "test_faketensor")
-    for ev_arg in (None, oc):
+    for ev_arg, max_ops_arg in ((None, ()), (oc, (2,))):
         torch.library.opcheck(
             torch.ops.piper_kernels.cache_plan_s3_fifo_fetch_.default,
-            (req, *dt, oa, ob, ev_arg, on, 0, 0, 16, True, -1),
+            (req, *dt, oa, ob, ev_arg, on, 0, 0, 16, True, -1, *max_ops_arg),
             test_utils=op_utils,
         )
     torch.library.opcheck(
@@ -895,5 +895,106 @@ def test_gpu_s3_fifo_invalidate_guards_and_compile_parity() -> None:
             fp_r = cache_plan_fetch_reference_(req_t, rd, record_evictions=True)
             assert torch.equal(ev, _req(fp_r.evict_items))
             assert torch.all(ev == -1)
+            _assert_s3_eq(gd, rd)
+        _verify_invariants(gd)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_s3_fifo_fetch_max_ops_parity_validation_and_compile() -> None:
+    """Verify max_ops caps promotions+scratch, allows bounded plan buffers, and compiles cleanly."""
+    dev = torch.device("cuda:0")
+    gd, rd = _pair(1024, 64, 16, True, dev)
+
+    # Validation: bad max_ops rejected; undersized output below min(..., max_ops) rejected.
+    with pytest.raises(ValueError, match="max_ops"):
+        cache_plan_fetch_(_rng(0, 8, dev), gd, max_ops=-1)
+    with pytest.raises(TypeError, match="max_ops"):
+        cache_plan_fetch_(_rng(0, 8, dev), gd, max_ops=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="out_fetch_items length"):
+        cache_plan_fetch_(
+            _rng(0, 128, dev),
+            gd,
+            max_ops=16,
+            out_fetch_items=torch.empty((8,), dtype=torch.int32, device=dev),
+            out_dst_slots=torch.empty((8,), dtype=torch.int32, device=dev),
+        )
+
+    # 1. max_ops=0: resident hits still pinned and mapped; misses stay -1 with 0 ops.
+    req0 = _i32([0, 1, 100, 101, 2], dev)
+    fp0 = cache_plan_fetch_(req0, gd, max_ops=0, record_evictions=True)
+    ref0 = cache_plan_fetch_reference_(req0, rd, max_ops=0, record_evictions=True)
+    _assert_plan_eq(fp0, ref0)
+    _assert_s3_eq(gd, rd)
+    assert (_req(fp0.fetch_items).shape, int(fp0.num_ops.item())) == ((0,), 0)
+    assert _req(fp0.slot_ids).cpu().tolist() == [0, 1, -1, -1, 2]
+
+    # 2. Duplicate-heavy multi-tile 2048-element request (> block=512) capped at max_ops=16 with
+    # pre-allocated [16] buffers (reproducing speculative verify 4 x 512 with excess misses).
+    dup_req = torch.cat(
+        (
+            _rng(0, 32, dev),  # 32 resident hits
+            _rng(100, 130, dev),  # 30 unique misses (> max_ops=16)
+            _rng(0, 32, dev).repeat(30),
+            _rng(100, 130, dev).repeat(34),
+        )
+    )[:2048]
+    buf16 = {
+        "out_fetch_items": torch.empty((16,), dtype=torch.int32, device=dev),
+        "out_dst_slots": torch.empty((16,), dtype=torch.int32, device=dev),
+        "out_evict_items": torch.empty((16,), dtype=torch.int32, device=dev),
+        "out_num_ops": torch.empty((1,), dtype=torch.int32, device=dev),
+    }
+    fp_cap = cache_plan_fetch_(dup_req, gd, max_ops=16, **buf16)
+    ref_cap = cache_plan_fetch_reference_(dup_req, rd, max_ops=16, record_evictions=True)
+    _assert_plan_eq(fp_cap, ref_cap)
+    _assert_s3_eq(gd, rd)
+    _verify_invariants(gd)
+    assert int(fp_cap.num_ops.item()) == 16
+    assert torch.all(gd.directory_tensors()[5] == 0)  # s3_flags cleanly cleared
+    # Excess misses beyond max_ops stay -1 in slot_ids and directory.
+    assert int(gd.item_to_slot[115].item()) >= 0
+    assert int(gd.item_to_slot[116].item()) == -1
+
+    # 3. Oversized out_* buffer (len=24 > max_ops=10) with max_promote=6 + scratch=4:
+    # caps total_copies <= 10 and pads [10:24] with -1.
+    buf24 = {
+        "out_fetch_items": torch.full((24,), 77, dtype=torch.int32, device=dev),
+        "out_dst_slots": torch.full((24,), 77, dtype=torch.int32, device=dev),
+        "out_evict_items": torch.full((24,), 77, dtype=torch.int32, device=dev),
+        "out_num_ops": torch.empty((1,), dtype=torch.int32, device=dev),
+    }
+    req_mix = _rng(200, 240, dev)
+    fp_pad = cache_plan_fetch_(req_mix, gd, max_promote=6, max_ops=10, **buf24)
+    ref_pad = cache_plan_fetch_reference_(
+        req_mix,
+        rd,
+        max_promote=6,
+        max_ops=10,
+        record_evictions=True,
+        out_fetch_items=torch.empty((24,), dtype=torch.int32, device=dev),
+        out_dst_slots=torch.empty((24,), dtype=torch.int32, device=dev),
+        out_evict_items=torch.empty((24,), dtype=torch.int32, device=dev),
+        out_num_ops=torch.empty((1,), dtype=torch.int32, device=dev),
+    )
+    _assert_plan_eq(fp_pad, ref_pad)
+    _assert_s3_eq(gd, rd)
+    _verify_invariants(gd)
+    assert int(fp_pad.num_ops.item()) == 10
+    assert torch.all(buf24["out_fetch_items"][10:] == -1)
+    assert torch.all(buf24["out_dst_slots"][10:] == -1)
+    assert torch.all(buf24["out_evict_items"][10:] == -1)
+
+    # 4. torch.compile(fullgraph=True, dynamic=True) with reusable [16] buffers & max_ops=16.
+    @torch.compile(fullgraph=True, dynamic=True)
+    def compiled_capped_fetch(req_ids: _T) -> _T:
+        return _req(cache_plan_fetch_(req_ids, gd, max_ops=16, **buf16).slot_ids)
+
+    with torch.inference_mode():
+        for req_c in (_rng(300, 325, dev), _rng(325, 360, dev)):
+            got_s = compiled_capped_fetch(req_c)
+            ref_c = cache_plan_fetch_reference_(req_c, rd, max_ops=16, record_evictions=True)
+            assert torch.equal(got_s, _req(ref_c.slot_ids))
+            assert torch.equal(buf16["out_fetch_items"], _req(ref_c.fetch_items))
             _assert_s3_eq(gd, rd)
         _verify_invariants(gd)

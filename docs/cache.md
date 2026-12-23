@@ -49,20 +49,17 @@ with torch.inference_mode():
 
 ## HostMailbox wire contract
 
-`host_mailbox_specs(num_slots=2, max_items=64, max_slabs=3)` (`1 <= max_slabs <= 16`) defines
-the 64-byte-aligned per-slot wire layout shared between GPU kernels and the caller's host
-polling worker:
+`host_mailbox_specs(num_slots=2, max_items=64, max_slabs=3)` (`16 <= max_items <= 2048` power
+of two, `1 <= max_slabs <= 16`) defines the 64-byte-aligned per-slot wire layout shared
+between GPU kernels and the caller's host polling worker:
 
 - **Host memory coherence:** Allocate the ring in fine-grained, system-coherent mapped host
   memory (`cudaHostAllocMapped` on CUDA; **`hipHostMallocCoherent`** on AMD ROCm/HIP). Do not
   use non-coherent mapped buffers on ROCm—system-scope `release`/`acquire` polling requires
   coherent PCIe visibility.
 - **Cacheline 0 (GPU → CPU):** `req_seq: int64` (offset `0`, release-store after writing header
-  and item IDs), `num_fetch: int32` (`8`), `num_evict: int32` (`12`), `num_slabs: int32` (`16`),
-  `tag: int32` (`20`), `flags: int32` (`24`), `promoted_mask: uint64[4]` (offset `32`,
-  `specs.off_promoted_mask`, packed into Cacheline 0 padding with 0 extra bytes/PCIe traffic;
-  bit `i` = `(promoted_mask[i >> 6] >> (i & 63)) & 1` is `1` iff `fetch_items[i]` landed in a
-  resident slot `< num_resident`).
+  and payload arrays), `num_fetch: int32` (`8`), `num_evict: int32` (`12`), `num_slabs: int32`
+  (`16`), `tag: int32` (`20`), `flags: int32` (`24`); bytes `28..63` are reserved padding.
 - **Cacheline 1 (CPU → GPU):** `ack_seq: int64` (offset `64`, release-store after populating
   `src_ptrs`/`dst_ptrs` and `status`), `status: int32` (`72`; `0` = OK, nonzero = error
   sentinel). On nonzero `status`, the GPU latches `mailbox.status` and short-circuits without
@@ -73,11 +70,14 @@ polling worker:
 - **Cacheline 3 (CPU → GPU):** `free_gen: int64` (offset `192`, exact-equality generation
   counter written by the host worker as `gen + 1` once post-`done_seq` cleanup finishes, polled
   by the GPU when reusing that ring slot for generation `gen >= 1`).
-- **Payload arrays (64-byte aligned from offset `256`):** `fetch_items: int32[max_items]`,
-  `evict_items: int32[max_items]`, `src_ptrs: uint64[max_slabs, max_items]`,
-  `dst_ptrs: uint64[max_slabs, max_items]`. Pointers are GPU-accessible device addresses (`0`
-  skips that item/direction); the host worker returns direct mapped pinned pointers for
-  zero-copy hits or bounce-buffer pointers for pageable/storage fallback.
+- **Payload arrays (64-byte aligned from offset `256`):** `fetch_items: int32[max_items]`
+  (offset `256`), `evict_items: int32[max_items]` (`specs.off_evict_items`),
+  `promoted_flags: uint8[max_items]` (`specs.off_promoted_flags`; for `i in [0, num_fetch)`,
+  byte `i` is `1` iff `fetch_items[i]` landed in a resident slot `< num_resident`, else `0`),
+  `src_ptrs: uint64[max_slabs, max_items]` (`specs.off_src_ptrs`), and
+  `dst_ptrs: uint64[max_slabs, max_items]` (`specs.off_dst_ptrs`). Pointers are GPU-accessible
+  device addresses (`0` skips that item/direction); the host worker returns direct mapped
+  pinned pointers for zero-copy hits or bounce-buffer pointers for pageable/storage fallback.
 - **128-bit vector transfer alignment:** For any slab whose `slot_bytes`, `slab.data_ptr()`,
   and (for 2-D slabs) `slab.stride(0)` are multiples of 16 bytes, `cache_exchange_slabs_`
   issues 128-bit (`v4`/`b128`) streaming loads/stores on NVIDIA and AMD RDNA4 and **requires
@@ -102,13 +102,14 @@ polling worker:
   groups of 3 (publishing `done_seq` on the final chunk); slices exceeding `specs.max_items`
   auto-chunk into back-to-back `max_items` slices (unused trailing chunks exit with 0 host
   wakeups).
-- **Exclusive resident vs. scratch handoff (`promoted_mask`):** Promoted items land in local
+- **Exclusive resident vs. scratch handoff (`promoted_flags`):** Promoted items land in local
   slots `< directory.num_resident` while temporary scratch spills land in `>= num_resident`
   (always reporting `evict_items[i] == -1`). `ExchangePlan` carries `num_resident` into
-  `cache_exchange_slabs_` (or pass `num_resident=` for raw tensors), setting bit `i` in
-  `promoted_mask` iff `fetch_items[i]` landed in a resident slot. Exclusive host stores must
-  keep `src_ptrs` alive through `ack_seq` → `done_seq`, then on `done_seq` (`status == 0`)
-  release `fetch_items[i]` iff bit `i` is `1` and retain it iff bit `i` is `0`.
+  `cache_exchange_slabs_` (or pass `num_resident=` for raw tensors), setting byte `i` of
+  `promoted_flags` (`uint8[max_items]`) to `1` iff `fetch_items[i]` landed in a resident slot
+  (for `i in [0, num_fetch)`). Exclusive host stores must keep `src_ptrs` alive through
+  `ack_seq` → `done_seq`, then on `done_seq` (`status == 0`) release `fetch_items[i]` iff
+  `promoted_flags[i] != 0` and retain it iff `0`.
 - **Stream ownership & lifecycle methods:** See `HostMailbox` (one mailbox per concurrent GPU
   stream) and `SlotDirectory` (`invalidate_`, `clear_scratch_`, `reset_scores_`,
   `copy_scores_from_`, `reset_`) docstrings in [`piper_kernels.cache`](../src/piper_kernels/cache/_cache.py).

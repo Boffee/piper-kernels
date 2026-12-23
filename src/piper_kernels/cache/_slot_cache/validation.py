@@ -316,14 +316,16 @@ def s3_fifo_state_len(num_items: int, num_resident: int) -> int:
     return S3_FIFO_META_LEN + rings_len + num_items
 
 
-def host_mailbox_slot_layout(max_items: int, max_slabs: int) -> tuple[int, int, int, int]:
-    """Return ``(off_evict_items, off_src_ptrs, off_dst_ptrs, slot_bytes)`` (all 64B-aligned)."""
+def host_mailbox_slot_layout(max_items: int, max_slabs: int) -> tuple[int, int, int, int, int]:
+    """Return ``(off_evict, off_promoted, off_src, off_dst, slot_bytes)`` (all 64B-aligned)."""
     items_bytes = align_up(4 * max_items, HOST_MAILBOX_ALIGNMENT)
+    promoted_bytes = align_up(max_items, HOST_MAILBOX_ALIGNMENT)
     ptrs_bytes = align_up(8 * max_slabs * max_items, HOST_MAILBOX_ALIGNMENT)
     off_evict = HOST_MAILBOX_OFF_FETCH_ITEMS + items_bytes
-    off_src = off_evict + items_bytes
+    off_promoted = off_evict + items_bytes
+    off_src = off_promoted + promoted_bytes
     off_dst = off_src + ptrs_bytes
-    return off_evict, off_src, off_dst, off_dst + ptrs_bytes
+    return off_evict, off_promoted, off_src, off_dst, off_dst + ptrs_bytes
 
 
 def validate_host_mailbox_specs_args(
@@ -624,26 +626,32 @@ def _validate_plan_common(
     return checked_ids, off, cnt, fake
 
 
-def _fetch_min_cap(
+def resolve_fetch_plan_limits(
     req_numel: int | torch.SymInt,
-    cnt: int | torch.SymInt,
+    item_count: int | torch.SymInt,
     *,
-    num_resident: int,
-    num_scratch: int,
+    num_resident: int | torch.SymInt,
+    num_scratch: int | torch.SymInt,
     promote: bool,
-    max_promote: int,
-    fake: bool,
-) -> tuple[int | torch.SymInt, str]:
-    if not promote or num_resident == 0:
-        eff_max: int | torch.SymInt = 0
-    elif max_promote < 0:
-        eff_max = req_numel
+    max_promote: int | torch.SymInt,
+    max_ops: int | torch.SymInt = -1,
+    is_fake: bool = False,
+) -> tuple[int | torch.SymInt, int | torch.SymInt]:
+    """Return ``(eff_max_promote, max_possible_ops)`` for ``cache_plan_fetch_``."""
+    if not promote:
+        eff_promote: int | torch.SymInt = 0
     else:
-        eff_max = _sym_or_int_min(req_numel, max_promote, is_fake=fake)
-    min_cap = _sym_or_int_min(
-        _sym_or_int_min(req_numel, eff_max + num_scratch, is_fake=fake), cnt, is_fake=fake
+        eff_promote = _sym_or_int_min(req_numel, num_resident, is_fake=is_fake)
+        if max_promote >= 0:
+            eff_promote = _sym_or_int_min(eff_promote, max_promote, is_fake=is_fake)
+    cap = _sym_or_int_min(
+        _sym_or_int_min(req_numel, eff_promote + num_scratch, is_fake=is_fake),
+        item_count,
+        is_fake=is_fake,
     )
-    return min_cap, "max possible ops"
+    if max_ops >= 0:
+        cap = _sym_or_int_min(cap, max_ops, is_fake=is_fake)
+    return eff_promote, cap
 
 
 def _validate_directory_tier_metadata(
@@ -701,6 +709,7 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified EWMA directory pl
     out_evict_items: torch.Tensor | None = None,
     promote: bool = True,
     max_promote: int = -1,
+    max_ops: int = -1,
     hysteresis: float = 0.0,
     num_resident: int = 0,
     num_tiers: int = 1,
@@ -713,6 +722,7 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified EWMA directory pl
         assert slot_to_item is not None
         require_bool(promote, name="promote")
         validate_int_in_range(max_promote, name="max_promote", minimum=-1)
+        validate_int_in_range(max_ops, name="max_ops", minimum=-1)
         resolved_hyst = validate_hysteresis(hysteresis)
         n_res = slot_to_item.shape[0]
         mut_stats = True
@@ -765,14 +775,18 @@ def validate_directory_plan_inputs(  # noqa: PLR0913 - unified EWMA directory pl
         range_dims=(slot_base, n_res, num_scratch, item_offset, item_count),
         min_cap_fn=(
             (
-                lambda n, c, f: _fetch_min_cap(
-                    n,
-                    c,
-                    num_resident=n_res,
-                    num_scratch=num_scratch,
-                    promote=promote,
-                    max_promote=max_promote,
-                    fake=f,
+                lambda n, c, f: (
+                    resolve_fetch_plan_limits(
+                        n,
+                        c,
+                        num_resident=n_res,
+                        num_scratch=num_scratch,
+                        promote=promote,
+                        max_promote=max_promote,
+                        max_ops=max_ops,
+                        is_fake=f,
+                    )[1],
+                    "max possible ops",
                 )
             )
             if is_fetch
@@ -826,10 +840,12 @@ def validate_s3_fifo_plan_fetch_inputs(  # noqa: PLR0913 - S3-FIFO fetch planner
     item_count: int,
     promote: bool,
     max_promote: int,
+    max_ops: int = -1,
 ) -> tuple[torch.Tensor, int | torch.SymInt, int | torch.SymInt, bool]:
     """Validate inputs for host-less S3-FIFO ``cache_plan_fetch_``."""
     require_bool(promote, name="promote")
     validate_int_in_range(max_promote, name="max_promote", minimum=-1)
+    validate_int_in_range(max_ops, name="max_ops", minimum=-1)
     n_res = slot_to_item.shape[0]
     n_scr = scratch_items.shape[0]
     return _validate_plan_common(
@@ -845,14 +861,18 @@ def validate_s3_fifo_plan_fetch_inputs(  # noqa: PLR0913 - S3-FIFO fetch planner
         ),
         readonly_extras=(),
         range_dims=(slot_base, n_res, n_scr, item_offset, item_count),
-        min_cap_fn=lambda n, c, f: _fetch_min_cap(
-            n,
-            c,
-            num_resident=n_res,
-            num_scratch=n_scr,
-            promote=promote,
-            max_promote=max_promote,
-            fake=f,
+        min_cap_fn=lambda n, c, f: (
+            resolve_fetch_plan_limits(
+                n,
+                c,
+                num_resident=n_res,
+                num_scratch=n_scr,
+                promote=promote,
+                max_promote=max_promote,
+                max_ops=max_ops,
+                is_fake=f,
+            )[1],
+            "max possible ops",
         ),
     )
 
@@ -1287,6 +1307,7 @@ __all__ = [
     "require_strided",
     "require_supported_device",
     "resolve_device_arg",
+    "resolve_fetch_plan_limits",
     "s3_fifo_ring_layout",
     "s3_fifo_state_len",
     "validate_build_wave_map_inputs",
