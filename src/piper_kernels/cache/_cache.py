@@ -21,7 +21,6 @@ from ._slot_cache.contracts import (
     HOST_MAILBOX_OFF_NUM_EVICT,
     HOST_MAILBOX_OFF_NUM_FETCH,
     HOST_MAILBOX_OFF_NUM_SLABS,
-    HOST_MAILBOX_OFF_PROMOTED_MASK,
     HOST_MAILBOX_OFF_REQ_SEQ,
     HOST_MAILBOX_OFF_STATUS,
     HOST_MAILBOX_OFF_TAG,
@@ -617,22 +616,6 @@ class SlotDirectory:
         return self._policy_tensors[0]
 
     @classmethod
-    def storage_specs(
-        cls,
-        *,
-        num_items: int,
-        num_resident: int,
-        num_scratch: int = 0,
-        policy: CachePolicy = "ewma",
-    ) -> SlotDirectorySpecs:
-        return slot_directory_storage_specs(
-            num_items=num_items,
-            num_resident=num_resident,
-            num_scratch=num_scratch,
-            policy=policy,
-        )
-
-    @classmethod
     def from_tensors(
         cls,
         *,
@@ -1062,8 +1045,8 @@ class HostMailboxSpecs:
 
     Each ring slot starts with 4 isolated 64-byte cachelines (GPU->CPU ``req_seq`` + header,
     CPU->GPU ``ack_seq`` + ``status``, GPU->CPU ``done_seq``, CPU->GPU ``free_gen``), followed
-    by 64-byte-aligned ``fetch_items``, ``evict_items``, ``src_ptrs[max_slabs, max_items]``,
-    and ``dst_ptrs[max_slabs, max_items]`` arrays.
+    by 64-byte-aligned ``fetch_items``, ``evict_items``, ``promoted_flags`` (``uint8[max_items]``),
+    ``src_ptrs[max_slabs, max_items]``, and ``dst_ptrs[max_slabs, max_items]`` arrays.
     """
 
     num_slots: int
@@ -1082,13 +1065,13 @@ class HostMailboxSpecs:
     off_num_slabs: int
     off_tag: int
     off_flags: int
-    off_promoted_mask: int
     off_ack_seq: int
     off_status: int
     off_done_seq: int
     off_free_gen: int
     off_fetch_items: int
     off_evict_items: int
+    off_promoted_flags: int
     off_src_ptrs: int
     off_dst_ptrs: int
 
@@ -1103,7 +1086,9 @@ def host_mailbox_specs(
     n_slots, m_items, m_slabs = validate_host_mailbox_specs_args(
         num_slots=num_slots, max_items=max_items, max_slabs=max_slabs
     )
-    off_evict, off_src, off_dst, slot_bytes = host_mailbox_slot_layout(m_items, m_slabs)
+    off_evict, off_promoted, off_src, off_dst, slot_bytes = host_mailbox_slot_layout(
+        m_items, m_slabs
+    )
     return HostMailboxSpecs(
         num_slots=n_slots,
         max_items=m_items,
@@ -1121,13 +1106,13 @@ def host_mailbox_specs(
         off_num_slabs=HOST_MAILBOX_OFF_NUM_SLABS,
         off_tag=HOST_MAILBOX_OFF_TAG,
         off_flags=HOST_MAILBOX_OFF_FLAGS,
-        off_promoted_mask=HOST_MAILBOX_OFF_PROMOTED_MASK,
         off_ack_seq=HOST_MAILBOX_OFF_ACK_SEQ,
         off_status=HOST_MAILBOX_OFF_STATUS,
         off_done_seq=HOST_MAILBOX_OFF_DONE_SEQ,
         off_free_gen=HOST_MAILBOX_OFF_FREE_GEN,
         off_fetch_items=HOST_MAILBOX_OFF_FETCH_ITEMS,
         off_evict_items=off_evict,
+        off_promoted_flags=off_promoted,
         off_src_ptrs=off_src,
         off_dst_ptrs=off_dst,
     )

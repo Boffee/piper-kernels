@@ -24,7 +24,7 @@ HOST_MAILBOX_MAX_SLABS = 16
 HOST_MAILBOX_MIN_SLOTS = 2
 HOST_MAILBOX_MAX_SLOTS = 64
 HOST_MAILBOX_MIN_ITEMS = 16
-HOST_MAILBOX_MAX_ITEMS = 256
+HOST_MAILBOX_MAX_ITEMS = 2048
 HOST_MAILBOX_LINUX_DEFAULT_TIMEOUT_NS = 5_000_000_000
 HOST_MAILBOX_WINDOWS_DEFAULT_TIMEOUT_NS = 500_000_000
 
@@ -34,7 +34,6 @@ HOST_MAILBOX_OFF_NUM_EVICT = 12
 HOST_MAILBOX_OFF_NUM_SLABS = 16
 HOST_MAILBOX_OFF_TAG = 20
 HOST_MAILBOX_OFF_FLAGS = 24
-HOST_MAILBOX_OFF_PROMOTED_MASK = 32  # uint64[4] = 256 bits (requires HOST_MAILBOX_MAX_ITEMS == 256)
 HOST_MAILBOX_OFF_ACK_SEQ = 64
 HOST_MAILBOX_OFF_STATUS = 72
 HOST_MAILBOX_OFF_DONE_SEQ = 128
@@ -101,18 +100,8 @@ class SlotCacheTransferPlan:
     use_pdl: bool
 
 
-@dataclass(frozen=True, slots=True)
-class SlotCachePlan:
-    """Complete execution plan for ``SlotDirectory`` and ``HostMailbox`` stages on a target GPU."""
-
-    ewma: SlotCacheEwmaPlan
-    s3_fifo: SlotCacheS3FifoPlan
-    transfer: SlotCacheTransferPlan
-    use_pdl: bool = False
-
-
 class SlotCacheBackend(Protocol):
-    """Vendor planner protocol resolving shape/mode metadata into stage or full plans."""
+    """Vendor planner protocol resolving shape/mode metadata into per-stage plans."""
 
     def plan_ewma(
         self,
@@ -131,12 +120,6 @@ class SlotCacheBackend(Protocol):
         target: AcceleratorTarget,
         inputs: SlotCacheInputs,
     ) -> SlotCacheTransferPlan: ...
-
-    def plan(
-        self,
-        target: AcceleratorTarget,
-        inputs: SlotCacheInputs,
-    ) -> SlotCachePlan: ...
 
 
 __all__ = [
@@ -158,7 +141,6 @@ __all__ = [
     "HOST_MAILBOX_OFF_NUM_EVICT",
     "HOST_MAILBOX_OFF_NUM_FETCH",
     "HOST_MAILBOX_OFF_NUM_SLABS",
-    "HOST_MAILBOX_OFF_PROMOTED_MASK",
     "HOST_MAILBOX_OFF_REQ_SEQ",
     "HOST_MAILBOX_OFF_STATUS",
     "HOST_MAILBOX_OFF_TAG",
@@ -170,7 +152,6 @@ __all__ = [
     "SlotCacheBackend",
     "SlotCacheEwmaPlan",
     "SlotCacheInputs",
-    "SlotCachePlan",
     "SlotCacheS3FifoPlan",
     "SlotCacheTransferPlan",
 ]

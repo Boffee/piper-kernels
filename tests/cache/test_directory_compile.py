@@ -65,6 +65,7 @@ def test_directory_plan_fetch_compiles_zero_spills(
         "num_scratch": "i32",
         "slot_base": "i32",
         "max_promote": "i32",
+        "max_ops": "i32",
         "max_plan": "i32",
         "decay": "fp32",
         "hysteresis": "fp32",
@@ -225,6 +226,7 @@ def test_s3_fifo_plan_fetch_compiles_zero_spills(target: GPUTarget, has_evict_ou
         "num_scratch": "i32",
         "slot_base": "i32",
         "max_promote": "i32",
+        "max_ops": "i32",
         "max_plan": "i32",
         "nr_stride": "i32",
         "promote": "constexpr",
@@ -318,20 +320,25 @@ def test_s3_fifo_plan_put_compiles_zero_spills(target: GPUTarget) -> None:
             pytest.param(
                 target,
                 mode,
-                ((2, 64, 3, True), (5, 64, 8, False), (1, 256, 3, True)),
+                ((16, True), (64, True), (64, False), (256, True)),
                 marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
                 id=f"{target.backend}-{target.arch}-{mode}",
             )
             for target in (cuda_target(120), hip_target("gfx1201"))
             for mode in ("h2d", "swap", "put_evict")
         ),
-        pytest.param(cuda_target(80), "swap", ((2, 64, 3, True),), id="cuda-80-swap-canary"),
+        pytest.param(
+            cuda_target(80),
+            "swap",
+            ((64, True), (256, True)),
+            id="cuda-80-swap-canary",
+        ),
     ],
 )
 def test_mailbox_doorbell_and_exchange_compile_zero_spills(
     target: GPUTarget,
     mode: str,
-    doorbell_shapes: tuple[tuple[int, int, int, bool], ...],
+    doorbell_shapes: tuple[tuple[int, bool], ...],
 ) -> None:
     """Compile doorbell and vectorized multi-slab exchange kernels offline with zero spills."""
     use_pdl = target.backend == "cuda" and int(target.arch) >= 120
@@ -358,26 +365,26 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
         "num_ring_slots": "i32",
         "slot_stride_bytes": "i64",
         "off_evict_items": "i64",
+        "off_promoted_flags": "i64",
         "off_src_ptrs": "i64",
         "off_dst_ptrs": "i64",
-        "n_slabs": "constexpr",
-        "max_items": "constexpr",
-        "max_slabs": "constexpr",
+        "n_slabs": "i32",
+        "max_items": "i32",
+        "max_slabs": "i32",
+        "tile": "constexpr",
         "has_fetch": "constexpr",
         "has_evict": "constexpr",
         "has_slots": "constexpr",
         "use_pdl": "constexpr",
         "accelerator_backend": "constexpr",
     }
-    # Verify default (n_slabs=2, max_items=64), wide slabs (5/8), and full 256-bit promoted_mask.
-    for n_slabs, max_items, max_slabs, has_slots in doorbell_shapes:
+    # Verify min tile (16), default (64, slots on/off), and tiled max_items up to 2048 (tile=256).
+    for tile, has_slots in doorbell_shapes:
         doorbell_src = ASTSource(
             cache_kernels.slot_cache_mailbox_doorbell_kernel,
             doorbell_sig,
             constexprs={
-                "n_slabs": n_slabs,
-                "max_items": max_items,
-                "max_slabs": max_slabs,
+                "tile": tile,
                 "has_fetch": has_fetch,
                 "has_evict": has_evict,
                 "has_slots": has_slots,
@@ -386,7 +393,7 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
             },
             attrs={},
         )
-        compile_and_assert_zero_spills(doorbell_src, target, options={"num_warps": 2})
+        compile_and_assert_zero_spills(doorbell_src, target, options={"num_warps": 4})
 
     ex_sig = {
         "slab0_ptr": "*u8",
@@ -432,10 +439,10 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
         "num_blocks": "i32",
         "num_ring_slots": "i32",
         "slot_stride_bytes": "i64",
+        "max_items": "i32",
+        "max_slabs": "i32",
         "n_slabs": "constexpr",
         "slab_flags": "constexpr",
-        "max_items": "constexpr",
-        "max_slabs": "constexpr",
         "has_fetch": "constexpr",
         "has_evict": "constexpr",
         "has_put": "constexpr",
@@ -460,8 +467,6 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
         constexprs={
             "n_slabs": 1,
             "slab_flags": slab_flags,
-            "max_items": 64,
-            "max_slabs": 3,
             "has_fetch": has_fetch,
             "has_evict": has_evict,
             "has_put": has_put,
@@ -475,6 +480,18 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
         attrs=attrs,
     )
     compiled = compile_and_assert_zero_spills(ex_src, target, options={"num_warps": 8})
+    if mode == "swap":
+        ex3_src = ASTSource(
+            cache_kernels.slot_cache_exchange_slabs_u32_kernel,
+            ex_sig,
+            constexprs={
+                **ex_src.constants,
+                "n_slabs": 3,
+                "slab_flags": 4 | (7 << 3) | (3 << 6),
+            },
+            attrs=attrs,
+        )
+        compile_and_assert_zero_spills(ex3_src, target, options={"num_warps": 8})
     if (slab_flags & 4) != 0:
         if target.backend == "cuda":
             ptx = compiled.asm["ptx"]

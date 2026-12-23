@@ -19,9 +19,9 @@ from .validation import (
     is_symbolic_or_meta,
     reject_autograd,
     require_bool,
-    require_int_in_range,
     require_positive_aligned_bytes,
     require_strided,
+    resolve_fetch_plan_limits,
     validate_build_wave_map_inputs,
     validate_directory_plan_inputs,
     validate_directory_tensor,
@@ -141,6 +141,7 @@ def _cache_plan_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema re
     max_promote: int,
     decay: float,
     hysteresis: float,
+    max_ops: int = -1,
 ) -> torch.Tensor:
     cached = _PLAN_FETCH_GUARD.slot.consume(
         (
@@ -178,6 +179,7 @@ def _cache_plan_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema re
             item_count=item_count,
             promote=promote,
             max_promote=max_promote,
+            max_ops=max_ops,
             decay=decay,
             hysteresis=hysteresis,
         )
@@ -204,7 +206,8 @@ def _cache_plan_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schema re
         item_offset=int(off),
         item_count=int(cnt),
         promote=promote,
-        max_promote=req.numel() if max_promote < 0 else max_promote,
+        max_promote=max_promote,
+        max_ops=max_ops,
         decay=resolved_decay,
         hysteresis=resolved_hyst,
     )
@@ -247,6 +250,7 @@ def _cache_plan_s3_fifo_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op s
     item_count: int,
     promote: bool,
     max_promote: int,
+    max_ops: int = -1,
 ) -> torch.Tensor:
     cached = _S3_FETCH_GUARD.slot.consume(
         (
@@ -283,6 +287,7 @@ def _cache_plan_s3_fifo_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op s
             item_count=item_count,
             promote=promote,
             max_promote=max_promote,
+            max_ops=max_ops,
         )
         if cached is None
         else cached
@@ -307,7 +312,8 @@ def _cache_plan_s3_fifo_fetch_impl(  # noqa: PLR0913, PLR0917 - flat custom_op s
         item_offset=int(off),
         item_count=int(cnt),
         promote=promote,
-        max_promote=req.numel() if max_promote < 0 else max_promote,
+        max_promote=max_promote,
+        max_ops=max_ops,
     )
     return out_flat.view(req.shape)
 
@@ -770,6 +776,7 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
     item_count: int | None = None,
     promote: bool = True,
     max_promote: int | None = None,
+    max_ops: int | None = None,
     decay: float | None = None,
     hysteresis: float | None = None,
     record_evictions: bool = False,
@@ -784,7 +791,9 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
     or negative IDs map to ``-1``) and returns an :class:`ExchangePlan` ready to pass directly
     to :func:`cache_exchange_slabs_`. When ``record_evictions=True`` or ``out_evict_items`` is
     supplied, ``plan.evict_items`` carries 1-to-1 aligned resident victims (or ``-1`` for
-    empty/scratch slots) for 1-RTT exclusive full-duplex swaps.
+    empty/scratch slots) for 1-RTT exclusive full-duplex swaps. When ``max_ops`` is provided,
+    total planned promotions plus scratch spills are capped at ``max_ops`` and excess misses
+    remain unmapped (``-1`` in ``slot_ids``) without admitting them into resident or scratch slots.
     """
     resolved_dir = _require_directory(directory, operator="cache_plan_fetch_")
     require_bool(record_evictions, name="record_evictions")
@@ -792,7 +801,12 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
     resolved_max = (
         -1
         if max_promote is None
-        else require_int_in_range(max_promote, name="max_promote", minimum=0, maximum=INT64_MAX)
+        else validate_int_in_range(max_promote, name="max_promote", minimum=0, maximum=INT64_MAX)
+    )
+    resolved_max_ops = (
+        -1
+        if max_ops is None
+        else validate_int_in_range(max_ops, name="max_ops", minimum=0, maximum=INT64_MAX)
     )
     if resolved_dir.policy == "s3_fifo" and (decay is not None or hysteresis is not None):
         raise ValueError(
@@ -814,17 +828,15 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
     off, cnt = validate_item_subrange(
         item_offset, item_count, num_items=resolved_dir.num_items, is_fake=fake
     )
-    req_numel = checked_ids.numel()
-    if not promote or resolved_dir.num_resident == 0:
-        eff_max: int | torch.SymInt = 0
-    elif resolved_max < 0:
-        eff_max = req_numel
-    else:
-        eff_max = torch.sym_min(req_numel, resolved_max) if fake else min(req_numel, resolved_max)
-    default_cap: int | torch.SymInt = (
-        torch.sym_min(torch.sym_min(req_numel, eff_max + resolved_dir.num_scratch), cnt)
-        if fake
-        else min(int(req_numel), int(eff_max) + resolved_dir.num_scratch, int(cnt))
+    _, default_cap = resolve_fetch_plan_limits(
+        checked_ids.numel(),
+        cnt,
+        num_resident=resolved_dir.num_resident,
+        num_scratch=resolved_dir.num_scratch,
+        promote=promote,
+        max_promote=resolved_max,
+        max_ops=resolved_max_ops,
+        is_fake=fake,
     )
 
     want_evict = record_evictions or out_evict_items is not None
@@ -859,6 +871,7 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
             resolved_max,
             _DEFAULT_EWMA_DECAY if decay is None else decay,
             _DEFAULT_EWMA_HYSTERESIS if hysteresis is None else hysteresis,
+            resolved_max_ops,
         )
     else:
         slot_ids = _S3_FETCH_GUARD.call(
@@ -873,6 +886,7 @@ def cache_plan_fetch_(  # noqa: PLR0913 - public front door with optional caller
             cnt,
             promote,
             resolved_max,
+            resolved_max_ops,
         )
     return ExchangePlan(
         num_ops=num_ops,
@@ -1065,83 +1079,37 @@ def cache_build_wave_map_(
     return wave_to_slot
 
 
-def _unpack_exchange_plan(
-    plan: ExchangePlan | None,
-    *,
-    operator: str,
-    num_ops: torch.Tensor | None,
-    fetch_items: torch.Tensor | None,
-    evict_items: torch.Tensor | None,
-    src_indices: torch.Tensor | None,
-    slots: torch.Tensor | None,
-    num_resident: int | None,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    int | None,
-]:
-    if plan is not None:
-        if not isinstance(plan, ExchangePlan):
-            raise TypeError(f"{operator} plan must be an ExchangePlan, got {type(plan).__name__}")
-        num_ops = plan.num_ops if num_ops is None else num_ops
-        fetch_items = plan.fetch_items if fetch_items is None else fetch_items
-        evict_items = plan.evict_items if evict_items is None else evict_items
-        src_indices = plan.src_indices if src_indices is None else src_indices
-        slots = plan.dst_slots if slots is None else slots
-        num_resident = plan.num_resident if num_resident is None else num_resident
-    if num_ops is None:
-        raise ValueError(f"{operator}: plan or num_ops is required")
-    return num_ops, fetch_items, evict_items, src_indices, slots, num_resident
-
-
 def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox exchange front door
     slabs: Sequence[torch.Tensor],
     mailbox: HostMailbox,
+    plan: ExchangePlan,
     *,
-    plan: ExchangePlan | None = None,
-    num_ops: torch.Tensor | None = None,
-    fetch_items: torch.Tensor | None = None,
-    evict_items: torch.Tensor | None = None,
     put_sources: Sequence[torch.Tensor] | None = None,
-    src_indices: torch.Tensor | None = None,
     slot_offsets: Sequence[torch.Tensor | None] | None = None,
     slot_bytes: Sequence[int] | None = None,
     item_bytes: Sequence[torch.Tensor | None] | None = None,
-    slots: torch.Tensor | None = None,
     slot_start: int = 0,
     slice_start: int = 0,
     slice_len: int | None = None,
-    num_resident: int | None = None,
     tag: int = 0,
     flags: int = 0,
     timeout_ns: int | None = None,
 ) -> None:
     """Bidirectional GPU<->Host byte-slab exchange over a caller-owned ``HostMailbox``.
 
-    Accepts either a planned :class:`ExchangePlan` (from :func:`cache_plan_fetch_`,
-    :func:`cache_plan_put_`, or :func:`cache_plan_waves_`) or explicit raw tensors
-    (``num_ops`` plus ``fetch_items``, ``evict_items``, and/or ``put_sources``). Fast-paths
+    Executes an :class:`ExchangePlan` (returned by :func:`cache_plan_fetch_`,
+    :func:`cache_plan_put_`, or :func:`cache_plan_waves_`, or constructed directly). Fast-paths
     ``count <= 0`` and VRAM-only puts with zero evictions entirely on GPU without waking the
     host worker, and resolves up to ``mailbox.specs.max_slabs`` slabs in a single doorbell RTT.
-    When ``num_resident`` is provided (or carried on ``plan``), sets bit ``i`` in Cacheline 0
-    ``promoted_mask`` for each fetched item landing in a resident slot ``< num_resident``.
+    When ``plan.num_resident`` is set, sets byte ``i`` in ``promoted_flags``
+    (``uint8[max_items]``) to ``1`` for each fetched item landing in a resident slot
+    ``< plan.num_resident``.
     """
     operator = "cache_exchange_slabs_"
     if not isinstance(mailbox, HostMailbox):
         raise TypeError(f"{operator} mailbox must be a HostMailbox, got {type(mailbox).__name__}")
-    num_ops, fetch_items, evict_items, src_indices, slots, num_resident = _unpack_exchange_plan(
-        plan,
-        operator=operator,
-        num_ops=num_ops,
-        fetch_items=fetch_items,
-        evict_items=evict_items,
-        src_indices=src_indices,
-        slots=slots,
-        num_resident=num_resident,
-    )
+    if not isinstance(plan, ExchangePlan):
+        raise TypeError(f"{operator} plan must be an ExchangePlan, got {type(plan).__name__}")
 
     slab_list = _require_sequence_arg(slabs, name="slabs", operator=operator)
     n_slabs = len(slab_list)
@@ -1183,8 +1151,10 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
     )
     resolved_num_resident = (
         0
-        if num_resident is None
-        else validate_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
+        if plan.num_resident is None
+        else validate_int_in_range(
+            plan.num_resident, name="num_resident", minimum=0, maximum=INT32_MAX
+        )
     )
 
     _EXCHANGE_GUARD.call(
@@ -1196,11 +1166,11 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
         so_list,
         sb_list,
         ib_list,
-        fetch_items,
-        evict_items,
-        slots,
-        src_indices,
-        num_ops,
+        plan.fetch_items,
+        plan.evict_items,
+        plan.dst_slots,
+        plan.src_indices,
+        plan.num_ops,
         mailbox.specs.num_slots,
         mailbox.specs.max_items,
         mailbox.specs.max_slabs,

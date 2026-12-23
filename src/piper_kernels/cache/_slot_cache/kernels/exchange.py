@@ -35,7 +35,6 @@ from ..contracts import (
     HOST_MAILBOX_OFF_NUM_EVICT,
     HOST_MAILBOX_OFF_NUM_FETCH,
     HOST_MAILBOX_OFF_NUM_SLABS,
-    HOST_MAILBOX_OFF_PROMOTED_MASK,
     HOST_MAILBOX_OFF_REQ_SEQ,
     HOST_MAILBOX_OFF_STATUS,
     HOST_MAILBOX_OFF_TAG,
@@ -47,7 +46,6 @@ _OFF_NUM_EVICT = tl.constexpr(HOST_MAILBOX_OFF_NUM_EVICT)
 _OFF_NUM_SLABS = tl.constexpr(HOST_MAILBOX_OFF_NUM_SLABS)
 _OFF_TAG = tl.constexpr(HOST_MAILBOX_OFF_TAG)
 _OFF_FLAGS = tl.constexpr(HOST_MAILBOX_OFF_FLAGS)
-_OFF_PROMOTED_MASK = tl.constexpr(HOST_MAILBOX_OFF_PROMOTED_MASK)
 _OFF_ACK_SEQ = tl.constexpr(HOST_MAILBOX_OFF_ACK_SEQ)
 _OFF_STATUS = tl.constexpr(HOST_MAILBOX_OFF_STATUS)
 _OFF_DONE_SEQ = tl.constexpr(HOST_MAILBOX_OFF_DONE_SEQ)
@@ -169,11 +167,10 @@ def _exchange_slab_tile(
     num_item_bytes,
     num_put_rows,
     active_seq,
-    max_items: tl.constexpr,
-    max_slabs: tl.constexpr,
-    has_offsets: tl.constexpr,
-    has_item_bytes: tl.constexpr,
-    is_vec16: tl.constexpr,
+    max_items,
+    max_slabs,
+    slab_flags: tl.constexpr,
+    slab_shift: tl.constexpr,
     has_fetch: tl.constexpr,
     has_evict: tl.constexpr,
     has_put: tl.constexpr,
@@ -182,6 +179,9 @@ def _exchange_slab_tile(
     block_w: tl.constexpr,
 ):
     """Execute one ``block_w`` uint32 tile of H2D, D2H, Full-Duplex Swap, or GPU-put swap."""
+    has_offsets: tl.constexpr = ((slab_flags >> slab_shift) & 1) != 0
+    has_item_bytes: tl.constexpr = ((slab_flags >> (slab_shift + 1)) & 1) != 0
+    is_vec16: tl.constexpr = ((slab_flags >> (slab_shift + 2)) & 1) != 0
     plan_idx = tl.cast(slice_start, tl.int64) + local_j.to(tl.int64)
     v_id = (
         tl.load(slots_ptr + plan_idx).to(tl.int64)
@@ -330,41 +330,137 @@ def _exchange_slab_tile(
 
 
 @triton.jit
-def _store_promoted_mask(
+def _scan_doorbell_active(
+    fetch_items_ptr,
+    evict_items_ptr,
+    slice_start,
+    count,
+    tile: tl.constexpr,
+    has_fetch: tl.constexpr,
+    has_evict: tl.constexpr,
+):
+    """Early-exit tiled scan returning ``(any_fetch, any_evict)`` over ``[0, count)``."""
+    toffs = tl.arange(0, tile)
+    any_fetch = 0
+    any_evict = 0
+    want_fetch = 1 if has_fetch else 0
+    want_evict = 1 if has_evict else 0
+    base = 0
+    while (base < count) & ((any_fetch < want_fetch) | (any_evict < want_evict)):
+        idx = base + toffs
+        in_t = idx < count
+        p_idx = tl.cast(slice_start, tl.int64) + idx.to(tl.int64)
+        if has_fetch and (any_fetch == 0):
+            fi = tl.load(fetch_items_ptr + p_idx, mask=in_t, other=-1)
+            any_fetch = tl.max((in_t & (fi >= 0)).to(tl.int32), axis=0)
+        if has_evict and (any_evict == 0):
+            ei = tl.load(evict_items_ptr + p_idx, mask=in_t, other=-1)
+            any_evict = tl.max((in_t & (ei >= 0)).to(tl.int32), axis=0)
+        base += tile
+    return any_fetch, any_evict
+
+
+@triton.jit
+def _write_doorbell_payload(
     slot_u8,
+    fetch_items_ptr,
+    evict_items_ptr,
     slots_ptr,
-    fi,
-    ioffs,
-    in_slice,
-    plan_idx,
+    slice_start,
+    count,
     slot_start,
     prom_limit,
+    off_evict_items,
+    off_promoted_flags,
     any_fetch,
-    max_items: tl.constexpr,
+    any_evict,
+    tile: tl.constexpr,
     has_fetch: tl.constexpr,
+    has_evict: tl.constexpr,
     has_slots: tl.constexpr,
 ):
-    """Pack 256-bit promoted_mask (uint64[4]) into Cacheline 0 offsets 32..63."""
-    is_prom = tl.zeros((max_items,), dtype=tl.int1)
-    if has_fetch and ((any_fetch != 0) & (prom_limit > 0)):
-        slot_v = (
-            tl.load(slots_ptr + plan_idx, mask=in_slice, other=-1)
-            if has_slots
-            else (tl.cast(slot_start, tl.int32) + ioffs)
-        )
-        is_prom = in_slice & (fi >= 0) & (slot_v >= 0) & (slot_v < prom_limit)
-    pm_ptr = (slot_u8 + _OFF_PROMOTED_MASK).to(tl.pointer_type(tl.uint64))
-    word_idx = ioffs >> 6
-    bit_val = tl.cast(1, tl.uint64) << (ioffs & 63).to(tl.uint64)
-    for w in tl.static_range(4):
-        if w * 64 < max_items:
-            w_mask = tl.sum(
-                tl.where(is_prom & (word_idx == w), bit_val, tl.cast(0, tl.uint64)),
-                axis=0,
-            )
-        else:
-            w_mask = tl.cast(0, tl.uint64)
-        tl.store(pm_ptr + w, w_mask, cache_modifier=".cs")
+    """Stream ``fetch_items``, ``promoted_flags`` (u8), and ``evict_items`` over ``[0, count)``."""
+    toffs = tl.arange(0, tile)
+    f_dst = (slot_u8 + _OFF_FETCH_ITEMS).to(tl.pointer_type(tl.int32))
+    e_dst = (slot_u8 + off_evict_items).to(tl.pointer_type(tl.int32))
+    p_dst = (slot_u8 + off_promoted_flags).to(tl.pointer_type(tl.uint8))
+    zero_u8 = tl.zeros((tile,), dtype=tl.uint8)
+    base = 0
+    while base < count:
+        idx = base + toffs
+        in_t = idx < count
+        p_idx = tl.cast(slice_start, tl.int64) + idx.to(tl.int64)
+        if has_fetch and (any_fetch != 0):
+            fi = tl.load(fetch_items_ptr + p_idx, mask=in_t, other=-1)
+            tl.store(f_dst + idx, fi, mask=in_t, cache_modifier=".cs")
+            if prom_limit > 0:
+                sv = (
+                    tl.load(slots_ptr + p_idx, mask=in_t, other=-1)
+                    if has_slots
+                    else (tl.cast(slot_start, tl.int32) + idx)
+                )
+                is_p = (in_t & (fi >= 0) & (sv >= 0) & (sv < prom_limit)).to(tl.uint8)
+            else:
+                is_p = zero_u8
+            tl.store(p_dst + idx, is_p, mask=in_t, cache_modifier=".cs")
+        if has_evict and (any_evict != 0):
+            ei = tl.load(evict_items_ptr + p_idx, mask=in_t, other=-1)
+            tl.store(e_dst + idx, ei, mask=in_t, cache_modifier=".cs")
+        base += tile
+
+
+@triton.jit
+def _cache_doorbell_ptrs(
+    slot_u8,
+    scratch_ptrs_ptr,
+    count,
+    off_src_ptrs,
+    off_dst_ptrs,
+    any_fetch,
+    any_evict,
+    n_slabs,
+    max_items,
+    max_slabs,
+    tile: tl.constexpr,
+    has_fetch: tl.constexpr,
+    has_evict: tl.constexpr,
+):
+    """Cache returned per-slab GPU pointers from mapped host slot into local VRAM scratch."""
+    toffs = tl.arange(0, tile)
+    src_hdr_i64 = (slot_u8 + off_src_ptrs).to(tl.pointer_type(tl.int64))
+    dst_hdr_i64 = (slot_u8 + off_dst_ptrs).to(tl.pointer_type(tl.int64))
+    s = 0
+    while s < n_slabs:
+        slab_off = s * max_items
+        dst_row_off = (max_slabs + s) * max_items
+        base = 0
+        while base < count:
+            idx = base + toffs
+            in_t = idx < count
+            if has_fetch:
+                sp = tl.zeros((tile,), dtype=tl.int64)
+                if any_fetch != 0:
+                    sp = tl.load(
+                        src_hdr_i64 + slab_off + idx, mask=in_t, other=0, cache_modifier=".cs"
+                    )
+                tl.store(scratch_ptrs_ptr + slab_off + idx, sp, mask=in_t)
+            if has_evict:
+                dp = tl.zeros((tile,), dtype=tl.int64)
+                if any_evict != 0:
+                    dp = tl.load(
+                        dst_hdr_i64 + slab_off + idx, mask=in_t, other=0, cache_modifier=".cs"
+                    )
+                tl.store(scratch_ptrs_ptr + dst_row_off + idx, dp, mask=in_t)
+            base += tile
+        s += 1
+
+
+@triton.jit
+def _latch_doorbell_fault(state_ptr, seq, use_pdl: tl.constexpr):
+    """Poison the mailbox status latch, clear active_seq, and unblock PDL dependents."""
+    tl.atomic_store(state_ptr + _ST_STATUS, seq, sem="release", scope="gpu")
+    tl.store(state_ptr + _ST_ACTIVE, tl.cast(0, tl.int64))
+    gdc_launch_dependents(use_pdl)
 
 
 @triton.jit
@@ -387,18 +483,20 @@ def slot_cache_mailbox_doorbell_kernel(
     num_ring_slots,
     slot_stride_bytes,
     off_evict_items,
+    off_promoted_flags,
     off_src_ptrs,
     off_dst_ptrs,
-    n_slabs: tl.constexpr,
-    max_items: tl.constexpr,
-    max_slabs: tl.constexpr,
+    n_slabs,
+    max_items,
+    max_slabs,
+    tile: tl.constexpr,
     has_fetch: tl.constexpr,
     has_evict: tl.constexpr,
     has_slots: tl.constexpr,
     use_pdl: tl.constexpr,
     accelerator_backend: tl.constexpr,
 ):
-    """Single-CTA GPU<->CPU ``HostMailbox`` doorbell caching indirect pointers into VRAM."""
+    """Single-CTA tiled GPU<->CPU ``HostMailbox`` doorbell caching pointers into VRAM."""
     if tl.load(state_ptr + _ST_STATUS) != 0:
         gdc_launch_dependents(use_pdl)
         return
@@ -409,22 +507,9 @@ def slot_cache_mailbox_doorbell_kernel(
         gdc_launch_dependents(use_pdl)
         return
 
-    ioffs = tl.arange(0, max_items)
-    in_slice = ioffs < count
-    plan_idx = tl.cast(slice_start, tl.int64) + ioffs.to(tl.int64)
-
-    any_fetch = 0
-    fi = tl.full((max_items,), -1, dtype=tl.int32)
-    if has_fetch:
-        fi = tl.load(fetch_items_ptr + plan_idx, mask=in_slice, other=-1)
-        any_fetch = tl.max((in_slice & (fi >= 0)).to(tl.int32), axis=0)
-
-    any_evict = 0
-    ei = tl.full((max_items,), -1, dtype=tl.int32)
-    if has_evict:
-        ei = tl.load(evict_items_ptr + plan_idx, mask=in_slice, other=-1)
-        any_evict = tl.max((in_slice & (ei >= 0)).to(tl.int32), axis=0)
-
+    any_fetch, any_evict = _scan_doorbell_active(
+        fetch_items_ptr, evict_items_ptr, slice_start, count, tile, has_fetch, has_evict
+    )
     if (any_fetch == 0) & (any_evict == 0):
         tl.store(state_ptr + _ST_ACTIVE, tl.cast(0, tl.int64))
         gdc_launch_dependents(use_pdl)
@@ -441,9 +526,7 @@ def slot_cache_mailbox_doorbell_kernel(
         free_ptr = (slot_u8 + _OFF_FREE_GEN).to(tl.pointer_type(tl.int64))
         ok_free = tl.atomic_poll(free_ptr, gen, sem="acquire", scope="sys", timeout_ns=timeout_ns)
         if not ok_free:
-            tl.atomic_store(state_ptr + _ST_STATUS, seq, sem="release", scope="gpu")
-            tl.store(state_ptr + _ST_ACTIVE, tl.cast(0, tl.int64))
-            gdc_launch_dependents(use_pdl)
+            _latch_doorbell_fault(state_ptr, seq, use_pdl)
             return
 
     nf_hdr = tl.where(any_fetch != 0, count, 0).to(tl.int32)
@@ -457,35 +540,25 @@ def slot_cache_mailbox_doorbell_kernel(
     )
     tl.store((slot_u8 + _OFF_TAG).to(tl.pointer_type(tl.int32)), tag, cache_modifier=".cs")
     tl.store((slot_u8 + _OFF_FLAGS).to(tl.pointer_type(tl.int32)), flags, cache_modifier=".cs")
-    _store_promoted_mask(
+
+    _write_doorbell_payload(
         slot_u8,
+        fetch_items_ptr,
+        evict_items_ptr,
         slots_ptr,
-        fi,
-        ioffs,
-        in_slice,
-        plan_idx,
+        slice_start,
+        count,
         slot_start,
         prom_limit,
+        off_evict_items,
+        off_promoted_flags,
         any_fetch,
-        max_items,
+        any_evict,
+        tile,
         has_fetch,
+        has_evict,
         has_slots,
     )
-
-    if has_fetch and (any_fetch != 0):
-        tl.store(
-            (slot_u8 + _OFF_FETCH_ITEMS).to(tl.pointer_type(tl.int32)) + ioffs,
-            fi,
-            mask=in_slice,
-            cache_modifier=".cs",
-        )
-    if has_evict and (any_evict != 0):
-        tl.store(
-            (slot_u8 + off_evict_items).to(tl.pointer_type(tl.int32)) + ioffs,
-            ei,
-            mask=in_slice,
-            cache_modifier=".cs",
-        )
 
     wait_global_stores(accelerator_backend)
     tl.debug_barrier()
@@ -495,45 +568,64 @@ def slot_cache_mailbox_doorbell_kernel(
 
     ok_ack = tl.atomic_poll(ack_ptr, seq, sem="acquire", scope="sys", timeout_ns=timeout_ns)
     if not ok_ack:
-        tl.atomic_store(state_ptr + _ST_STATUS, seq, sem="release", scope="gpu")
-        tl.store(state_ptr + _ST_ACTIVE, tl.cast(0, tl.int64))
-        gdc_launch_dependents(use_pdl)
+        _latch_doorbell_fault(state_ptr, seq, use_pdl)
         return
 
     status = tl.load((slot_u8 + _OFF_STATUS).to(tl.pointer_type(tl.int32)), cache_modifier=".cs")
     if status != 0:
-        tl.atomic_store(state_ptr + _ST_STATUS, seq, sem="release", scope="gpu")
-        tl.store(state_ptr + _ST_ACTIVE, tl.cast(0, tl.int64))
-        gdc_launch_dependents(use_pdl)
+        _latch_doorbell_fault(state_ptr, seq, use_pdl)
         return
 
-    # Cache returned per-slab GPU pointers from mapped host slot into local VRAM scratch.
-    zero_i64 = tl.zeros((max_items,), dtype=tl.int64)
-    src_hdr_i64 = (slot_u8 + off_src_ptrs).to(tl.pointer_type(tl.int64))
-    dst_hdr_i64 = (slot_u8 + off_dst_ptrs).to(tl.pointer_type(tl.int64))
-    for s in tl.static_range(n_slabs):
-        slab_off = s * max_items
-        if has_fetch:
-            if any_fetch != 0:
-                sp = tl.load(
-                    src_hdr_i64 + slab_off + ioffs, mask=in_slice, other=0, cache_modifier=".cs"
-                )
-                tl.store(scratch_ptrs_ptr + slab_off + ioffs, sp, mask=in_slice)
-            else:
-                tl.store(scratch_ptrs_ptr + slab_off + ioffs, zero_i64, mask=in_slice)
-        if has_evict:
-            dst_row_off = (max_slabs + s) * max_items
-            if any_evict != 0:
-                dp = tl.load(
-                    dst_hdr_i64 + slab_off + ioffs, mask=in_slice, other=0, cache_modifier=".cs"
-                )
-                tl.store(scratch_ptrs_ptr + dst_row_off + ioffs, dp, mask=in_slice)
-            else:
-                tl.store(scratch_ptrs_ptr + dst_row_off + ioffs, zero_i64, mask=in_slice)
+    _cache_doorbell_ptrs(
+        slot_u8,
+        scratch_ptrs_ptr,
+        count,
+        off_src_ptrs,
+        off_dst_ptrs,
+        any_fetch,
+        any_evict,
+        n_slabs,
+        max_items,
+        max_slabs,
+        tile,
+        has_fetch,
+        has_evict,
+    )
 
     tl.store(state_ptr + _ST_SEQ, seq)
     tl.store(state_ptr + _ST_ACTIVE, seq)
     gdc_launch_dependents(use_pdl)
+
+
+@triton.jit
+def _signal_mailbox_done(
+    ring_ptr_ptr,
+    state_ptr,
+    active_seq,
+    num_blocks,
+    num_ring_slots,
+    slot_stride_bytes,
+    accelerator_backend: tl.constexpr,
+):
+    """Flush global stores and publish ``done_seq`` from the last arriving CTA."""
+    wait_global_stores(accelerator_backend)
+    tl.debug_barrier()
+    is_last = tl.cast(1, tl.int32)
+    if num_blocks > 1:
+        # System-scope acq_rel on local GPU VRAM arrive counter guarantees every CTA's prior
+        # PCIe D2H writes are flushed to host visibility before the last CTA rings done_seq.
+        done = tl.atomic_add(
+            state_ptr + _ST_ARRIVE, tl.cast(1, tl.int64), sem="acq_rel", scope="sys"
+        )
+        is_last = (done == (num_blocks - 1)).to(tl.int32)
+        if is_last != 0:
+            tl.atomic_xchg(state_ptr + _ST_ARRIVE, tl.cast(0, tl.int64), sem="relaxed", scope="gpu")
+    if is_last != 0:
+        s_idx = (active_seq - 1) % num_ring_slots
+        ring_base = tl.load(ring_ptr_ptr).to(tl.uint64)
+        slot_u8 = tl.cast(ring_base, tl.pointer_type(tl.uint8)) + s_idx * slot_stride_bytes
+        done_ptr = (slot_u8 + _OFF_DONE_SEQ).to(tl.pointer_type(tl.int64))
+        tl.atomic_store(done_ptr, active_seq, sem="release", scope="sys")
 
 
 @triton.jit
@@ -581,10 +673,10 @@ def slot_cache_exchange_slabs_u32_kernel(
     num_blocks,
     num_ring_slots,
     slot_stride_bytes,
+    max_items,
+    max_slabs,
     n_slabs: tl.constexpr,
     slab_flags: tl.constexpr,
-    max_items: tl.constexpr,
-    max_slabs: tl.constexpr,
     has_fetch: tl.constexpr,
     has_evict: tl.constexpr,
     has_put: tl.constexpr,
@@ -641,9 +733,8 @@ def slot_cache_exchange_slabs_u32_kernel(
                 active_seq,
                 max_items,
                 max_slabs,
-                (slab_flags & 1) != 0,
-                (slab_flags & 2) != 0,
-                (slab_flags & 4) != 0,
+                slab_flags,
+                0,
                 has_fetch,
                 has_evict,
                 has_put,
@@ -676,9 +767,8 @@ def slot_cache_exchange_slabs_u32_kernel(
                 active_seq,
                 max_items,
                 max_slabs,
-                (slab_flags & 8) != 0,
-                (slab_flags & 16) != 0,
-                (slab_flags & 32) != 0,
+                slab_flags,
+                3,
                 has_fetch,
                 has_evict,
                 has_put,
@@ -711,9 +801,8 @@ def slot_cache_exchange_slabs_u32_kernel(
                 active_seq,
                 max_items,
                 max_slabs,
-                (slab_flags & 64) != 0,
-                (slab_flags & 128) != 0,
-                (slab_flags & 256) != 0,
+                slab_flags,
+                6,
                 has_fetch,
                 has_evict,
                 has_put,
@@ -724,29 +813,15 @@ def slot_cache_exchange_slabs_u32_kernel(
         work_id += num_progs
 
     if signal_done and (active_seq != 0):
-        wait_global_stores(accelerator_backend)
-        tl.debug_barrier()
-        if num_blocks == 1:
-            s_idx = (active_seq - 1) % num_ring_slots
-            ring_base = tl.load(ring_ptr_ptr).to(tl.uint64)
-            slot_u8 = tl.cast(ring_base, tl.pointer_type(tl.uint8)) + s_idx * slot_stride_bytes
-            done_ptr = (slot_u8 + _OFF_DONE_SEQ).to(tl.pointer_type(tl.int64))
-            tl.atomic_store(done_ptr, active_seq, sem="release", scope="sys")
-        else:
-            # System-scope acq_rel on local GPU VRAM arrive counter guarantees every CTA's prior
-            # PCIe D2H writes are flushed to host visibility before the last CTA rings done_seq.
-            done = tl.atomic_add(
-                state_ptr + _ST_ARRIVE, tl.cast(1, tl.int64), sem="acq_rel", scope="sys"
-            )
-            if done == num_blocks - 1:
-                tl.atomic_xchg(
-                    state_ptr + _ST_ARRIVE, tl.cast(0, tl.int64), sem="relaxed", scope="gpu"
-                )
-                s_idx = (active_seq - 1) % num_ring_slots
-                ring_base = tl.load(ring_ptr_ptr).to(tl.uint64)
-                slot_u8 = tl.cast(ring_base, tl.pointer_type(tl.uint8)) + s_idx * slot_stride_bytes
-                done_ptr = (slot_u8 + _OFF_DONE_SEQ).to(tl.pointer_type(tl.int64))
-                tl.atomic_store(done_ptr, active_seq, sem="release", scope="sys")
+        _signal_mailbox_done(
+            ring_ptr_ptr,
+            state_ptr,
+            active_seq,
+            num_blocks,
+            num_ring_slots,
+            slot_stride_bytes,
+            accelerator_backend,
+        )
 
 
 __all__ = [

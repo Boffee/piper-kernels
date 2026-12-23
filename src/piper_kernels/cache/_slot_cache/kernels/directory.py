@@ -11,6 +11,8 @@ import triton.language as tl
 from piper_kernels._triton.primitives import gdc_launch_dependents, gdc_wait
 
 from ..contracts import EWMA_META_LEN, EWMA_RENORM_THRESH, EWMA_SAMPLE_K
+from ._plan_outputs import pad_i32_neg_one as _pad_neg_one
+from ._plan_outputs import write_out_slots_subrange as _write_out_slots_subrange
 
 _META_LEN = tl.constexpr(EWMA_META_LEN)
 _RENORM_THRESH = tl.constexpr(EWMA_RENORM_THRESH)
@@ -277,43 +279,6 @@ def _clear_scratch_range(
 
 
 @triton.jit
-def _pad_neg_one(ptr, start, end, block: tl.constexpr):
-    """Fill ``ptr[start:end]`` with ``-1`` (no-op when ``start >= end``)."""
-    offs = tl.arange(0, block)
-    neg_one = tl.full((block,), -1, dtype=tl.int32)
-    p_base = start
-    while p_base < end:
-        p_idx = p_base + offs
-        tl.store(ptr + p_idx, neg_one, mask=p_idx < end)
-        p_base += block
-
-
-@triton.jit
-def _write_out_slots_subrange(
-    ids_ptr,
-    item_to_slot_ptr,
-    out_slots_ptr,
-    num_ids,
-    item_offset,
-    item_count,
-    block: tl.constexpr,
-    cm: tl.constexpr = "",
-):
-    """Map local ``ids_ptr[0..num_ids)`` within ``[0, item_count)`` to ``item_to_slot``."""
-    offs = tl.arange(0, block)
-    q_base = 0
-    while q_base < num_ids:
-        q_idx = q_base + offs
-        in_q = q_idx < num_ids
-        raw_e = tl.load(ids_ptr + q_idx, mask=in_q, other=-1).to(tl.int64)
-        valid = in_q & (raw_e >= 0) & (raw_e < item_count)
-        global_e = tl.where(valid, raw_e + item_offset, 0).to(tl.int32)
-        slot = tl.load(item_to_slot_ptr + global_e, mask=valid, other=-1, cache_modifier=cm)
-        tl.store(out_slots_ptr + q_idx, tl.where(valid, slot, -1), mask=in_q)
-        q_base += block
-
-
-@triton.jit
 def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA fetch planner kernel
     requested_ids_ptr,
     item_to_slot_ptr,
@@ -338,6 +303,7 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
     num_scratch,
     slot_base,
     max_promote,
+    max_ops,
     max_plan,
     decay,
     hysteresis,
@@ -370,8 +336,10 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
         tl.store(out_num_misses_ptr, 0)
         return
 
-    can_promote = 1 if (promote and (num_resident > 0) and (max_promote > 0)) else 0
-    can_scratch = 1 if num_scratch > 0 else 0
+    can_promote = (
+        1 if (promote and (num_resident > 0) and (max_promote > 0) and (max_ops > 0)) else 0
+    )
+    can_scratch = 1 if ((num_scratch > 0) and (max_ops > 0)) else 0
     q_offs = tl.arange(0, block_q)
 
     # 2. Vectorized scoring, speculative out_slots, active pinning, and unique miss compaction.
@@ -472,7 +440,7 @@ def slot_cache_directory_plan_fetch_kernel(  # noqa: C901 - fused host-less EWMA
     total_copies = 0
     promotes_done = 0
     m_i = 0
-    while (m_i < num_misses) & ((can_promote != 0) | (can_scratch != 0)):
+    while (m_i < num_misses) & (total_copies < max_ops) & ((can_promote != 0) | (can_scratch != 0)):
         if pre_sorted:
             best_e = tl.load(miss_buf_ptr + m_i, cache_modifier=cm)
         else:
