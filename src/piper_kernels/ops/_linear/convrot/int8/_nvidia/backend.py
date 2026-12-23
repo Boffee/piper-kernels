@@ -36,6 +36,9 @@ if TYPE_CHECKING:
 
 # Offline/meta SM-count fallback when no live CUDA device SM count is supplied.
 _DEFAULT_NUM_SMS = 128
+# Unfused 128x128 Triton uses 2x the CTAs of fused 128x128 (= 128x256 paired) Gluon SwiGLU;
+# once fused CTAs reach half the GPU's SMs, unfused Triton spills past 1 wave and loses to fusion.
+_SWIGLU_MIN_SM_FILL_DENOM = 2
 
 
 def _select_gemm_tile(
@@ -52,6 +55,8 @@ def _select_gemm_tile(
     sms = num_sms if (num_sms is not None and num_sms > 0) else _DEFAULT_NUM_SMS
 
     def _tile_ctas(t: NvidiaGemmConfig) -> int:
+        # Paired SwiGLU passes out_features = 2*I and launches fused tiles at block_n // 2,
+        # so cdiv(2*I, block_n) == cdiv(I, block_n // 2) is the exact fused CTA count too.
         return ((rows + t.block_m - 1) // t.block_m) * ((out_features + t.block_n - 1) // t.block_n)
 
     def _wave_cost(t: NvidiaGemmConfig) -> float:
@@ -61,9 +66,7 @@ def _select_gemm_tile(
         swiglu_tiles = [t for t in tiles if t.kernel in arch.gemm.swiglu_kernels]
         if swiglu_tiles:
             best_gluon = min(swiglu_tiles, key=_wave_cost)
-            # Dual-accumulator Gluon SwiGLU eliminates the [M, 2*I] workspace and standalone
-            # activation pass; it beats unfused Triton once it fills at least half the GPU's SMs.
-            if _tile_ctas(best_gluon) * 2 >= sms:
+            if _tile_ctas(best_gluon) * _SWIGLU_MIN_SM_FILL_DENOM >= sms:
                 return best_gluon
     return min(tiles, key=_wave_cost)
 

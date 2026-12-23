@@ -92,8 +92,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "5d642a71",
-        "src_hash": "54ea8e6ae1f0",
+        "git": "d4e80ce3",
+        "src_hash": "aefbe69c7008",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -146,11 +146,11 @@
       "bs256_maxnreg": 128,
       "tiles": [
         {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4},
-        {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 4, "cta_cost": 1.23},
-        {"block_m": 32, "block_n": 64, "warps_m": 2, "warps_n": 4, "cta_cost": 2.21},
-        {"block_m": 64, "block_n": 64, "warps_m": 4, "warps_n": 4, "cta_cost": 2.96},
-        {"block_m": 128, "block_n": 64, "warps_m": 4, "warps_n": 4, "cta_cost": 4.23},
-        {"block_m": 256, "block_n": 64, "warps_m": 4, "warps_n": 4, "cta_cost": 7.01}
+        {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 4, "cta_cost": 1.22},
+        {"block_m": 32, "block_n": 64, "warps_m": 2, "warps_n": 4, "cta_cost": 2.2},
+        {"block_m": 64, "block_n": 64, "warps_m": 4, "warps_n": 4, "cta_cost": 2.95},
+        {"block_m": 128, "block_n": 64, "warps_m": 4, "warps_n": 4, "cta_cost": 4.19},
+        {"block_m": 256, "block_n": 64, "warps_m": 4, "warps_n": 4, "cta_cost": 6.98}
       ],
       "l2_small_weight_max_rows": null
     },
