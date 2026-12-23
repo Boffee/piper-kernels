@@ -33,6 +33,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: replaced NVIDIA `ConvRotInt8Tensor` W8A8 GEMM's 24-rule 2-D
+  `(max_rows, max_out_features)` lookup table and post-hoc tier smoother with a compact zero-spill
+  7-tile palette (`gemm.tiles` with inline autotuned `cta_cost`) paired with a pure wave-occupancy
+  selector (`waves * tile.cta_cost`, scaling with live GPU SM count while keeping fused dual-accumulator
+  Gluon SwiGLU active whenever its grid fills at least half the GPU's SMs), and re-autotuned
+  `sm120` on RTX 5090 in a single ~15 s exact-wave cold-L2 CUDA Graph sweep (`1.11×` faster geomean
+  across 46 core shapes, up to `2.38×` on narrow `N=256` and `1.76×` on `N=2048`, while preserving
+  `gluon_tma` SwiGLU fusion and `lm_head` throughput).
 - `piper_kernels.ops`: replaced NVIDIA `ConvRotTrellisTensor` W8A8 GEMM's per-regime Split-K rule
   table (`M=9..256`) with a compact zero-spill 6-tile palette (`gemm.tiles` with inline autotuned
   `cta_cost`) paired with a pure wave-occupancy tile and Split-K selector (single `256 KiB` floor,

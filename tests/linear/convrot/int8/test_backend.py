@@ -11,6 +11,7 @@ from _accelerators import (
     convrot_int8_w8a8_available,
     exact_sm120_available,
     forbid_device_probes,
+    mock_cuda_target,
     mock_triton_driver,
     sm80_plus_available,
 )
@@ -18,7 +19,8 @@ from _triton_inspection import capture_triton_launch_metadata, capture_triton_la
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels import _residual
+from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops import Activation, linear_projections
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import ops as int8_ops
@@ -125,7 +127,7 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
 
 @pytest.mark.parametrize(
     ("architecture", "rows", "block_m"),
-    [("sm120", None, 128), ("sm120", 512, 64), ("sm89", None, 256), ("sm86", 256, 64)],
+    [("sm120", None, 128), ("sm120", 512, 64), ("sm89", None, 128), ("sm86", 256, 32)],
 )
 def test_nvidia_planner_needs_no_device_properties_with_explicit_target(
     monkeypatch, architecture, rows, block_m
@@ -138,6 +140,131 @@ def test_nvidia_planner_needs_no_device_properties_with_explicit_target(
     )
     assert plan.gemm_block_m == block_m
     properties.assert_not_called()
+
+
+def test_linear_backend_default_plan_passes_live_sm_count_when_target_is_none(monkeypatch):
+    """Live callers with target=None must forward device_sm_count instead of falling back to 128."""
+    recorded_sms: list[int | None] = []
+    real_vendor = nvidia_backend_mod.BACKEND
+
+    class _SpyVendor:
+        def __getattr__(self, name):
+            return getattr(real_vendor, name)
+
+        def select_execution_plan(
+            self,
+            target,
+            *,
+            in_features,
+            rows=None,
+            out_features=None,
+            num_sms=None,
+            swiglu=False,
+        ):
+            recorded_sms.append(num_sms)
+            return real_vendor.select_execution_plan(
+                target,
+                in_features=in_features,
+                rows=rows,
+                out_features=out_features,
+                num_sms=num_sms,
+                swiglu=swiglu,
+            )
+
+    spy_backend = int8_dispatch.LinearBackend(_SpyVendor())  # type: ignore[arg-type]
+    synthetic_dev = torch.device("cuda", 126)
+    mock_cuda_target(monkeypatch, (12, 0))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(multi_processor_count=170),
+    )
+
+    weight = SimpleNamespace(
+        shape=(2560, 256),
+        device=synthetic_dev,
+        dtype=torch.int8,
+        ndim=2,
+        is_contiguous=lambda: True,
+        data_ptr=lambda: 0,
+        stride=lambda d=None: (256, 1) if d is None else (256, 1)[d],
+    )
+    plan_live = spy_backend.default_execution_plan(weight, rows=1024, paired=True)  # type: ignore[arg-type]
+    assert plan_live.gemm_kernel == "gluon_tma"
+    assert spy_backend.supports_prepared_swiglu(weight, weight, torch.bfloat16, rows=1024)  # type: ignore[arg-type]
+    assert recorded_sms == [170, 170]
+
+    # Explicit target must bypass device_sm_count so offline planning stays device-independent.
+    plan_explicit = spy_backend.default_execution_plan(
+        weight,  # type: ignore[arg-type]
+        target=AcceleratorTarget("cuda", "sm120"),
+        rows=1024,
+        paired=True,
+    )
+    assert plan_explicit.gemm_kernel == "triton"
+    assert recorded_sms == [170, 170, None]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80 or newer")
+def test_gpu_linear_backend_entry_points_pass_live_sm_count_when_target_is_none():
+    """All live LinearBackend entry points forward device_sm_count when target is None."""
+    recorded_sms: list[int | None] = []
+    real_vendor = nvidia_backend_mod.BACKEND
+
+    class _SpyVendor:
+        def __getattr__(self, name):
+            return getattr(real_vendor, name)
+
+        def select_execution_plan(
+            self,
+            target,
+            *,
+            in_features,
+            rows=None,
+            out_features=None,
+            num_sms=None,
+            swiglu=False,
+        ):
+            recorded_sms.append(num_sms)
+            return real_vendor.select_execution_plan(
+                target,
+                in_features=in_features,
+                rows=rows,
+                out_features=out_features,
+                num_sms=num_sms,
+                swiglu=swiglu,
+            )
+
+    spy_backend = int8_dispatch.LinearBackend(_SpyVendor())  # type: ignore[arg-type]
+    expected_sms = device_sm_count(torch.device("cuda"))
+    assert expected_sms > 0
+    rows, n, k = 32, 64, 128
+    x = torch.randn((rows, k), device="cuda", dtype=torch.bfloat16)
+    q = torch.randint(-127, 128, (rows, k), device="cuda", dtype=torch.int8)
+    s = torch.rand(rows, device="cuda") * 0.01
+    w = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
+    ws = torch.rand(n, device="cuda") * 0.01
+    residual = _residual.ResidualAdd(
+        torch.zeros((rows, n), device="cuda", dtype=torch.bfloat16),
+        torch.ones((1, n), device="cuda", dtype=torch.bfloat16),
+        torch.zeros(rows, device="cuda", dtype=torch.int64),
+        False,
+    )
+
+    spy_backend.linear(x, w, ws, None, 64)
+    spy_backend.linear_prepared(q, s, w, ws, None, torch.bfloat16)
+    spy_backend.linear_prepared_multi(q, s, [w, w], [ws, ws], [None, None], torch.bfloat16)
+    spy_backend.supports_prepared_swiglu(w, w, torch.bfloat16, rows=rows)
+    spy_backend.linear_prepared_swiglu(q, s, w, ws, None, (w, ws, None), torch.bfloat16)
+    spy_backend.linear_prepared_residual(q, s, w, ws, None, residual)
+    assert recorded_sms == [expected_sms] * 7
+
+    explicit = AcceleratorTarget.from_device(q.device)
+    recorded_sms.clear()
+    spy_backend.linear_prepared(q, s, w, ws, None, torch.bfloat16, target=explicit)
+    assert recorded_sms == [None]
 
 
 @pytest.mark.parametrize("specialize_m", [False, True])
@@ -194,13 +321,13 @@ def test_gpu_triton_tail_scheduling_and_bias_rounding(specialize_m, explicit_bia
 @pytest.mark.parametrize(
     ("architecture", "rows", "n", "expected_kernel", "expected_tile", "expected_group_m"),
     [
-        ("sm80", 8192, 96, "triton", None, 16),
+        ("sm80", 8192, 96, "triton", None, 0),
         ("sm120", 64, 1000, "triton", None, 0),
-        ("sm89", 8192, 96, "triton", None, 8),
+        ("sm89", 8192, 256, "triton", (128, 128, 8), 8),
         ("sm89", 256, 1000, "triton", None, 0),
         ("sm89", 4, 1000, "triton", None, 0),
         ("sm89", 4096, 2000, "gluon_async_copy", (128, 256, 8), 16),
-        ("sm89", 4096, 8192, "gluon_async_copy", (256, 128, 8), 16),
+        ("sm89", 4096, 8192, "gluon_async_copy", (128, 256, 8), 16),
     ],
 )
 def test_nvidia_planner_selects_expected_grouping_and_gluon_schedules(
@@ -433,12 +560,23 @@ def test_backend_owns_plans_and_forwards_preparation_and_projection_buffers(
         )
     )
     assert ops.paired is True
-    expected_gemm_plan = backend.default_execution_plan(weight, target=target, rows=rows)
+    expected_gemm_plan = backend.default_execution_plan(
+        weight, target=target, rows=rows, paired=True
+    )
     assert launch_call.kwargs == {
         "logical_dtype": torch.float32,
         "execution_plan": expected_gemm_plan,
         "target": target,
     }
+    # Verify paired=True doubles out_features when selecting NVIDIA tiles (1024x1024 -> 1024x2048).
+    pair_w = torch.empty((1024, 256), device="meta", dtype=torch.int8)
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    single_plan = nvidia.default_execution_plan(pair_w, target=sm120, rows=1024, paired=False)
+    paired_plan = nvidia.default_execution_plan(pair_w, target=sm120, rows=1024, paired=True)
+    assert (single_plan.gemm_block_m, single_plan.gemm_block_n) != (
+        paired_plan.gemm_block_m,
+        paired_plan.gemm_block_n,
+    )
 
 
 def test_backend_prepared_swiglu_falls_back_when_kernels_decline() -> None:
@@ -526,6 +664,22 @@ def test_nvidia_supports_prepared_swiglu_covers_sm8x_and_sm120_alignment() -> No
     assert nvidia.supports_prepared_swiglu(
         large_weight, large_weight, torch.float16, rows=1029, target=sm121
     )
+    # Wave-tail cliff shapes on 170-SM / 128-SM GPUs must stay on fused SwiGLU, not drop to Triton.
+    for cliff_rows, cliff_inter in ((1024, 8192), (2048, 4096), (4096, 2048)):
+        cliff_w = torch.empty((cliff_inter, aligned_k), device="meta", dtype=torch.int8)
+        for sms in (84, 128, 170):
+            plan = nvidia_backend_mod.BACKEND.select_execution_plan(
+                sm120,
+                in_features=aligned_k,
+                rows=cliff_rows,
+                out_features=2 * cliff_inter,
+                num_sms=sms,
+                swiglu=True,
+            )
+            assert plan.gemm_kernel == "gluon_tma"
+            assert nvidia.supports_prepared_swiglu(
+                cliff_w, cliff_w, torch.bfloat16, execution_plan=plan, target=sm120
+            )
     assert not nvidia.supports_prepared_swiglu(
         small_weight, small_weight, torch.bfloat16, rows=160, target=sm89
     )

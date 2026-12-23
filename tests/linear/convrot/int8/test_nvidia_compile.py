@@ -529,11 +529,13 @@ def test_nvidia_paired_projection_compiles_to_matrix_instructions(
     assert "mma.sync" in compiled.asm["ptx"]
 
 
-# Auto-cover every unique sm80/sm86 baseline GEMM schedule (including (8192, 8192) wide Gluon).
+# Auto-cover every unique sm80/sm86 baseline GEMM tile (including (8192, 8192) wide Gluon).
 _SM80_TUNING = nvidia_tuning.ARCH_TUNINGS["sm80"]
 _SM8X_SHAPES = select_covering_cases(
-    [(r, n) for n in (128, 1024, 8192) for r in (1, 128, 8192)],
-    lambda s: nvidia_tuning.match_gemm_config(_SM80_TUNING, rows=s[0], out_features=s[1]),
+    [(r, n) for n in (64, 256, 1024, 4096, 8192) for r in (16, 64, 128, 256, 512, 1024, 8192)],
+    lambda s: nvidia_backend.BACKEND.select_execution_plan(
+        AcceleratorTarget("cuda", "sm80"), in_features=5376, rows=s[0], out_features=s[1]
+    ),
 )
 
 
@@ -558,15 +560,26 @@ _SM8X_SCHEDULE_COMPILE_CASES = [
 ]
 
 
-def test_sm8x_schedule_compile_matrix_covers_all_sm80_rules() -> None:
-    """Guard that _SM8X_SCHEDULE_COMPILE_CASES hits every unique sm80/sm86 GEMM rule."""
-    expected = {r.cfg for r in _SM80_TUNING.gemm.rules}
+def test_sm8x_schedule_compile_matrix_covers_all_sm80_tiles() -> None:
+    """Guard that _SM8X_SCHEDULE_COMPILE_CASES hits every unique sm80/sm86 GEMM tile."""
+    expected = {(t.kernel, t.block_m, t.block_n) for t in _SM80_TUNING.gemm.tiles}
     covered = {
-        nvidia_tuning.match_gemm_config(_SM80_TUNING, rows=r, out_features=n)
+        (p.gemm_kernel, p.gemm_block_m, p.gemm_block_n)
         for r, n in _SM8X_SHAPES
+        for p in (
+            nvidia_backend.BACKEND.select_execution_plan(
+                AcceleratorTarget("cuda", "sm80"), in_features=5376, rows=r, out_features=n
+            ),
+        )
     }
     assert expected <= covered
-    assert _SM8X_SHAPES[-1] == (8192, 8192)
+    last_plan = nvidia_backend.BACKEND.select_execution_plan(
+        AcceleratorTarget("cuda", "sm80"),
+        in_features=5376,
+        rows=_SM8X_SHAPES[-1][0],
+        out_features=_SM8X_SHAPES[-1][1],
+    )
+    assert last_plan.gemm_kernel == "gluon_async_copy"
 
 
 @pytest.mark.parametrize(
@@ -577,10 +590,6 @@ def test_sm8x_schedules_compile_within_consumer_shared_memory(
 ) -> None:
     plan = nvidia_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("cuda", "sm80"), in_features=5376, rows=rows, out_features=out_features
-    )
-    nvidia_tuning.validate_gemm_config(
-        nvidia_tuning.match_gemm_config(_SM80_TUNING, rows=rows, out_features=out_features),
-        arch="sm80",
     )
     compiled = _compile_plan_matmul(
         plan,
@@ -632,12 +641,12 @@ def test_sm120_tma_plain_and_paired_kernels_compile_without_spills(
     _assert_gemm_zero_spills(120, src, {"num_warps": 8}, require_tma=True)
 
 
-def _build_autotuned_nvidia_gemm_rule_cases() -> list[object]:
-    """Cover every unique sm89/sm120 production GEMM rule at tail pressure + 1 aligned per kind."""
+def _build_autotuned_nvidia_gemm_tile_cases() -> list[object]:
+    """Cover every unique sm89/sm120 production GEMM tile at tail pressure + 1 aligned per kind."""
     params: list[object] = []
     for arch, key in ((89, "sm89"), (120, "sm120")):
         seen: set[str] = set()
-        for cfg in dict.fromkeys(r.cfg for r in nvidia_tuning.ARCH_TUNINGS[key].gemm.rules):
+        for cfg in dict.fromkeys(nvidia_tuning.ARCH_TUNINGS[key].gemm.tiles):
             modes = [False, True] if cfg.kernel not in seen else [False]
             seen.add(cfg.kernel)
             tags = ("-specm" if cfg.specialize_m else "") + (
@@ -654,12 +663,12 @@ def _build_autotuned_nvidia_gemm_rule_cases() -> list[object]:
 
 
 @pytest.mark.parametrize(
-    ("architecture", "arch_key", "cfg", "aligned_nk"), _build_autotuned_nvidia_gemm_rule_cases()
+    ("architecture", "arch_key", "cfg", "aligned_nk"), _build_autotuned_nvidia_gemm_tile_cases()
 )
-def test_autotuned_nvidia_production_gemm_rules_compile_without_spills(
+def test_autotuned_nvidia_production_gemm_tiles_compile_without_spills(
     architecture: int, arch_key: str, cfg: nvidia_tuning.NvidiaGemmConfig, aligned_nk: bool
 ) -> None:
-    """Verify every autotuned sm89/sm120 production GEMM rule compiles with zero spill stores."""
+    """Verify every autotuned sm89/sm120 production GEMM tile compiles with zero spill stores."""
     source, options = _gemm_source_from_cfg(
         cfg,
         output="*bf16",

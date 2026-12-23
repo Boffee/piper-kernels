@@ -19,6 +19,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import Activation, linear_projections
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
+from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning
 from piper_kernels.ops._linear.convrot.int8.reference import linear, linear_prepared
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot import dispatch as convrot_backend
@@ -608,7 +609,7 @@ def test_sm120_tma_gemm_compiles_once_across_row_counts() -> None:
     torch.manual_seed(701)
     w, s = _rand_int8_weight(1024, 512)
     with capture_triton_launch_metadata() as records:
-        for rows in (2304, 2305, 4096, 8192, 8193):
+        for rows in (3200, 3201, 4096, 7937, 8192):
             plan = _default_plan(w, target=_SM120, rows=rows)
             assert plan.gemm_kernel == "gluon_tma"
             _exec(_rand_i8((rows, 512)), _rand_scales(rows), w, s, None, _BF16, plan)
@@ -621,7 +622,7 @@ def test_sm120_tma_gemm_compiles_once_across_row_counts() -> None:
 @pytest.mark.parametrize("case", ["aligned", "offset", "k_tail", "non_contiguous", "second_weight"])
 def test_sm120_tma_gemm_falls_back_for_unaligned_operands(case: str) -> None:
     torch.manual_seed(702)
-    rows, n, k = 2304, 1024, 520 if case == "k_tail" else 512
+    rows, n, k = 3200, 1024, 520 if case == "k_tail" else 512
     val = _rand_i8((rows, k), offset=8 if case == "offset" else 0)
     w = _rand_i8((n, k + 16))[:, :k] if case == "non_contiguous" else _rand_i8((n, k))
     sec = (
@@ -651,7 +652,7 @@ def test_sm120_tma_gemm_falls_back_for_unaligned_operands(case: str) -> None:
 @_sm120
 def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay() -> None:
     torch.manual_seed(703)
-    rows, k, n = 2304, 512, 1024
+    rows, k, n = 3200, 512, 1024
     val, rs, w, s, b, sec = _rand_prepared(
         (rows,), k, n, paired=True, bias_dtypes=(_BF16, None), scale_mult=0.02
     )
@@ -723,7 +724,7 @@ def test_sm8x_schedules_match_base_schedule_with_tails(
 
 @_mma_v2
 @pytest.mark.parametrize(("k", "n"), [(256, 1024), (256, 2048), (512, 96), (8192, 1024)])
-def test_sm8x_layer_compiles_at_most_three_gemms_across_row_counts(k: int, n: int) -> None:
+def test_sm8x_layer_compiles_within_palette_across_row_counts(k: int, n: int) -> None:
     torch.manual_seed(k + n)
     w, s = _rand_int8_weight(n, k)
     tiles = set()
@@ -739,23 +740,23 @@ def test_sm8x_layer_compiles_at_most_three_gemms_across_row_counts(k: int, n: in
         launched.get("int8_async_copy_gemm_nvidia_kernel", ())
     )
     splitk = len(launched.get("int8_gemm_splitk_kernel", ()))
-    assert len(tiles) == 3
-    assert unsplit <= 3
+    assert len(tiles) <= len(nvidia_tuning.ARCH_TUNINGS["sm89"].gemm.tiles)
+    assert unsplit <= len(tiles)
     assert len(launched.get("int8_splitk_reduce_kernel", ())) == 0
     if k < 8192:
-        assert unsplit == 3
+        assert unsplit == len(tiles)
         assert splitk == 0
     else:
         assert splitk <= 1
-        assert unsplit + splitk <= 4
+        assert unsplit + splitk <= len(tiles) + 1
 
 
 @_mma_v2
 @pytest.mark.parametrize(("n", "group_m"), [(1000, 0), (1000, 16), (2000, 0)])
 def test_sm8x_gluon_gemm_matches_base_schedule_with_any_grouping(n: int, group_m: int) -> None:
     torch.manual_seed(n + group_m)
-    val, rs, w, s, b, _ = _rand_prepared((1537,), 512, n, bias_dtypes=(_BF16, None))
-    plan = replace(_default_plan(w, target=_SM89, rows=1537), gemm_group_m=group_m)
+    val, rs, w, s, b, _ = _rand_prepared((3969,), 512, n, bias_dtypes=(_BF16, None))
+    plan = replace(_default_plan(w, target=_SM89, rows=3969), gemm_group_m=group_m)
     assert plan.gemm_kernel == "gluon_async_copy"
     assert torch.equal(
         _exec(val, rs, w, s, b, _BF16, plan), _exec(val, rs, w, s, b, _BF16, _baseline_plan(512))
@@ -768,14 +769,14 @@ def test_sm8x_gluon_gemm_falls_back_for_unaligned_operands(offset: int, k: int) 
     torch.manual_seed(417)
     w, s = _rand_int8_weight(1000, k)
     args = (
-        _rand_i8((1600, k), offset=offset),
-        _rand_scales(1600),
+        _rand_i8((2304, k), offset=offset),
+        _rand_scales(2304),
         w,
         s,
         _rand_bias(1000, _BF16),
         _BF16,
     )
-    plan = _default_plan(w, target=_SM89, rows=1600)
+    plan = _default_plan(w, target=_SM89, rows=2304)
     with capture_triton_launches() as launched:
         actual = _exec(*args, plan)
     assert plan.gemm_kernel == "gluon_async_copy"
@@ -842,7 +843,9 @@ def test_sm8x_async_copy_swiglu_matches_paired_reference(
         (rows,), features, width, paired=True, bias_dtypes=bias_dtypes, scale_2d=False
     )
     assert sec is not None
-    plan = replace(_default_plan(w0, target=_SM89, rows=rows), gemm_group_m=group_m)
+    plan = replace(
+        _default_plan(w0, target=_SM89, rows=rows, paired=True, swiglu=True), gemm_group_m=group_m
+    )
     assert plan.gemm_kernel == "gluon_async_copy"
     assert _supports_swiglu(w0, sec[0], dtype, execution_plan=plan, target=_SM89)
     expected = _paired_swiglu_expected(q, s, w0, s0, b0, sec, dtype, plan, _SM89)
@@ -865,7 +868,7 @@ def test_sm8x_async_copy_swiglu_dispatches_and_falls_back() -> None:
     for rows, features, width in ((1537, 256, 1000), (1024, 256, 2560)):
         q, s, w0, s0, _, sec = _rand_prepared((rows,), features, width, paired=True, scale_2d=False)
         assert sec is not None
-        plan = _default_plan(w0, target=_SM89, rows=rows)
+        plan = _default_plan(w0, target=_SM89, rows=rows, paired=True, swiglu=True)
         assert plan.gemm_kernel == "gluon_async_copy"
         with capture_triton_launches() as launched:
             actual = _swiglu(q, s, w0, s0, None, sec, _BF16, execution_plan=plan, target=_SM89)
@@ -892,7 +895,7 @@ def test_sm8x_async_copy_swiglu_dispatches_and_falls_back() -> None:
     )
     assert sec is not None
     w1, s1, b1 = sec
-    plan = _default_plan(w0, target=_SM89, rows=rows)
+    plan = _default_plan(w0, target=_SM89, rows=rows, paired=True, swiglu=True)
 
     def assert_fallback(
         in_t: torch.Tensor, wa: torch.Tensor, wb: torch.Tensor, out_dt: torch.dtype

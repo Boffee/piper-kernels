@@ -96,18 +96,17 @@ class GemmConfigLike(Protocol):
     def group_m(self) -> int: ...
 
 
-def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
+def build_gemm_spill_probe[CfgT: GemmConfigLike](
     dev: torch.device,
     target: AcceleratorTarget,
     *,
     make_backend_for_cfg: Callable[[CfgT], Int8LinearBackend],
     spill_probe_shapes: Callable[[CfgT], tuple[Sequence[tuple[int, int, int]], bool]],
-    workloads_for_shape: Callable[[ShapeT], Sequence[tuple[int, int, int]]],
-    runner_seed_base: int = 100,
+    num_sms: int | None = None,
     spill_seed_base: int = 700,
-) -> StageHarness[ShapeT, CfgT]:
-    """Build a shared GPU GEMM harness parameterized by vendor backend, probes, and workloads."""
-    num_sms = device_sm_count(dev)
+) -> Callable[[object, CfgT], int]:
+    """Build a shared zero-spill probe (including Split-K) for ConvRot INT8 GEMM configs."""
+    resolved_sms = device_sm_count(dev) if num_sms is None else num_sms
 
     @cache
     def resolve_plan(cfg: CfgT, in_features: int) -> LinearExecutionPlan:
@@ -130,13 +129,13 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
             plan = resolve_plan(cfg, k)
             for ops in (fix.operands, fix.bias_operands):
                 probes.append(
-                    lambda f=fix, o=ops, p=plan: be.launch_prepared_linear(
+                    lambda f=fix, o=ops, p=plan, b=be: b.launch_prepared_linear(
                         o, logical_dtype=f.dtype, execution_plan=p, target=target
                     )
                 )
         return probes
 
-    def spills(_shape: ShapeT, cfg: CfgT) -> int:
+    def spills(_shape: object, cfg: CfgT) -> int:
         be = make_backend_for_cfg(cfg)
         mnks, check_splitk = spill_probe_shapes(cfg)
         probes = _launch_probes(be, cfg, mnks)
@@ -145,7 +144,7 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
             and cfg.block_m <= 16
             and cfg.group_m == 0
             and select_int8_split_k(
-                num_sms,
+                resolved_sms,
                 rows=1,
                 out_features=512,
                 in_features=16384,
@@ -158,6 +157,33 @@ def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
         ):
             probes.extend(_launch_probes(be, cfg, ((1, 512, 16384),)))
         return all_launched_spills(target, probes)
+
+    return spills
+
+
+def build_gemm_harness[ShapeT, CfgT: GemmConfigLike](
+    dev: torch.device,
+    target: AcceleratorTarget,
+    *,
+    make_backend_for_cfg: Callable[[CfgT], Int8LinearBackend],
+    spill_probe_shapes: Callable[[CfgT], tuple[Sequence[tuple[int, int, int]], bool]],
+    workloads_for_shape: Callable[[ShapeT], Sequence[tuple[int, int, int]]],
+    runner_seed_base: int = 100,
+    spill_seed_base: int = 700,
+) -> StageHarness[ShapeT, CfgT]:
+    """Build a shared GPU GEMM harness parameterized by vendor backend, probes, and workloads."""
+
+    @cache
+    def resolve_plan(cfg: CfgT, in_features: int) -> LinearExecutionPlan:
+        return make_backend_for_cfg(cfg).select_execution_plan(target, in_features=in_features)
+
+    spills: Callable[[ShapeT, CfgT], int] = build_gemm_spill_probe(
+        dev,
+        target,
+        make_backend_for_cfg=make_backend_for_cfg,
+        spill_probe_shapes=spill_probe_shapes,
+        spill_seed_base=spill_seed_base,
+    )
 
     def runners(shape: ShapeT) -> list[Callable[[CfgT], torch.Tensor]]:
         out: list[Callable[[CfgT], torch.Tensor]] = []
@@ -287,6 +313,7 @@ __all__ = [
     "GemmConfigLike",
     "PreparedLinearFixture",
     "build_gemm_harness",
+    "build_gemm_spill_probe",
     "build_multi_gemm_harness",
     "make_prepared_fixture",
 ]

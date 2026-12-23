@@ -1715,7 +1715,9 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     assert events[-1] == "eager:3:7:median"
 
     for stage, exp_cold in (
+        (nv_linear_stages.GEMM, False),
         (nv_linear_stages.GEMV, False),
+        (nv_int8_linear_stages.GEMM, False),
         (nv_int8_linear_stages.GEMV, False),
         (nv_moe_stages.TRELLIS_GEMV, True),
         (nv_moe_stages.INT8_GEMV, True),

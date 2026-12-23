@@ -143,67 +143,7 @@ def test_amd_gemm_spill_probes_cover_specializations(
 
 
 def test_convrot_int8_linear_rule_compression() -> None:
-    """Verify ConvRot INT8 autotune 2-D NVIDIA smoothing and AMD rule compression."""
-    nv_small = nv_int8_stages.nv_tuning.NvidiaGemmConfig(
-        "triton", 32, 64, 128, 8, 4, 0, True, False
-    )
-    nv_med = nv_int8_stages.nv_tuning.NvidiaGemmConfig("triton", 64, 64, 128, 4, 3, 0, True, False)
-    nv_tma = nv_int8_stages.nv_tuning.NvidiaGemmConfig(
-        "gluon_tma", 128, 256, 64, 8, 3, 16, False, True
-    )
-    nv_report = engine.StageReport(
-        name="convrot_int8_linear.gemm",
-        results=(
-            engine.ShapeResult((16, 64), nv_small, 1.0, 0, nv_small, 1.0, 1),
-            engine.ShapeResult((1024, 64), nv_med, 1.0, 0, nv_med, 1.0, 1),
-            # Tier 4096 matches catch-all None identically -> deduplicated automatically.
-            engine.ShapeResult((16, 4096), nv_small, 1.0, 0, nv_small, 1.0, 1),
-            engine.ShapeResult((1024, 4096), nv_tma, 1.0, 0, nv_tma, 1.0, 1),
-            engine.ShapeResult((16, None), nv_small, 1.0, 0, nv_small, 1.0, 1),
-            engine.ShapeResult((1024, None), nv_tma, 1.0, 0, nv_tma, 1.0, 1),
-        ),
-        prep_s=0.0,
-        coarse_s=0.0,
-        fine_s=0.0,
-    )
-    nv_rules = nv_int8_stages.build_nvidia_gemm_rules(nv_report)
-    assert nv_rules == (
-        nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=16, max_out_features=64, cfg=nv_small),
-        nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=None, max_out_features=64, cfg=nv_med),
-        nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=16, max_out_features=None, cfg=nv_small),
-        nv_int8_stages.nv_tuning.NvidiaGemmRule(cfg=nv_tma),
-    )
-
-    # Smoothing repairs isolated non-monotonic block_m dips, Gluon wave cliffs, and A->B->A ties.
-    nv_triton_128 = nv_int8_stages.nv_tuning.NvidiaGemmConfig(
-        "triton", 128, 128, 64, 4, 3, 0, True, False
-    )
-    nv_tma_g0 = nv_int8_stages.nv_tuning.NvidiaGemmConfig(
-        "gluon_tma", 128, 256, 64, 8, 3, 0, False, True
-    )
-    noisy_report = engine.StageReport(
-        name="convrot_int8_linear.gemm",
-        results=(
-            engine.ShapeResult((64, 4096), nv_small, 1.0, 0, nv_small, 1.0, 1),
-            engine.ShapeResult((128, 4096), nv_med, 1.0, 0, nv_med, 1.0, 1),
-            engine.ShapeResult((256, 4096), nv_small, 1.0, 0, nv_small, 1.0, 1),
-            engine.ShapeResult((512, 4096), nv_med, 1.0, 0, nv_med, 1.0, 1),
-            engine.ShapeResult((1024, 4096), nv_tma, 1.0, 0, nv_tma, 1.0, 1),
-            engine.ShapeResult((2048, 4096), nv_tma_g0, 1.0, 0, nv_tma_g0, 1.0, 1),
-            engine.ShapeResult((4096, 4096), nv_triton_128, 1.0, 0, nv_triton_128, 1.0, 1),
-            engine.ShapeResult((8192, 4096), nv_tma, 1.0, 0, nv_tma, 1.0, 1),
-        ),
-        prep_s=0.0,
-        coarse_s=0.0,
-        fine_s=0.0,
-    )
-    smoothed = nv_int8_stages.build_nvidia_gemm_rules(noisy_report)
-    assert smoothed == (
-        nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=64, max_out_features=4096, cfg=nv_small),
-        nv_int8_stages.nv_tuning.NvidiaGemmRule(max_rows=512, max_out_features=4096, cfg=nv_med),
-        nv_int8_stages.nv_tuning.NvidiaGemmRule(cfg=nv_tma),
-    )
-
+    """Verify ConvRot INT8 autotune AMD rule compression."""
     amd_s = amd_int8_stages.amd_tuning.AmdGemmConfig(16, 64, 256, 4, 2, 0)
     amd_wide = amd_int8_stages.amd_tuning.AmdGemmConfig(128, 128, 128, 8, 2, 8)
     amd_base = amd_int8_stages.amd_tuning.AmdGemmConfig(128, 256, 64, 8, 2, 8)
@@ -335,72 +275,95 @@ def test_default_int8_parity() -> None:
     assert not engine.default_int8_parity(many_lsb, many_lsb_out)
 
 
-def test_convrot_int8_sm8x_tier_smoothing_caps_distinct_configs() -> None:
-    """Verify SM8x dynamic-M smoothing caps configs, preserves steady, and tunes N<=128."""
-    sm89 = AcceleratorTarget("cuda", "sm89")
+def test_nvidia_convrot_int8_gemm_tile_palette_roundtrip() -> None:
+    """Verify NVIDIA ConvRot INT8 GEMM single-stage tile palette + cta_cost normalization."""
+    nv_t = nv_int8_stages.nv_tuning
+    prod_cfg = nv_int8_stages.GEMM.prod_cfg
+    assert prod_cfg is not None
+    # Area ratios relative to (16, 32): 1, 2, 4, 8, 16, 32, 64.
+    sample_ms = (1.0, 0.835, 0.5375, 0.3725, 0.29375, 0.2409375, 0.213125)
+    expected_costs = (1.0, 1.67, 2.15, 2.98, 4.7, 7.71, 13.64)
+    for arch_name in ("sm80", "sm89", "sm120"):
+        target = AcceleratorTarget("cuda", arch_name)
+        desc = engine.describe_stage_space(nv_int8_stages.GEMM, target)
+        assert "Production coverage: 7/7" in desc
+        base = nv_t.ARCH_TUNINGS[arch_name]
+        shapes = nv_int8_stages.GEMM.resolve_shapes(target)
+        assert shapes[-1] == ("gluon_tma" if target.supports_tma else "gluon_async_copy", 128, 256)
+        results = tuple(
+            engine.ShapeResult(sh, prod_cfg(base, sh), ms, 0, prod_cfg(base, sh), ms, 1)
+            for sh, ms in zip(shapes, sample_ms, strict=True)
+        )
+        patch = engine.build_stage_patch(
+            nv_int8_stages.GEMM,
+            engine.StageReport(nv_int8_stages.GEMM.stage_id, results, 0.0, 0.0, 0.0),
+        )
+        engine.validate_stage_patch(nv_int8_stages.GEMM, target, patch)
+        assert patch == {
+            "tiles": tuple(
+                engine.replace(t, cta_cost=cost)
+                for t, cost in zip(base.gemm.tiles, expected_costs, strict=True)
+            )
+        }
+
+
+def test_nvidia_convrot_int8_gemm_exact_wave_runner_and_spill_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _prepare_nv_gemm runs exact-wave saturated weights and probes all kernel paths."""
     sm120 = AcceleratorTarget("cuda", "sm120")
-    sm89_desc = engine.describe_stage_space(nv_int8_stages.GEMM, sm89)
-    assert "Production coverage: 44/44" in sm89_desc
-    assert "NvidiaGemmConfig[gluon_tma] (active on 0/44 shapes)" in sm89_desc
-    assert {n for _, n in nv_int8_stages.GEMM.resolve_shapes(sm89)} == {128, 1024, 4096, None}
-    assert {n for _, n in nv_int8_stages.GEMM.resolve_shapes(sm120)} == {64, 1024, 4096, None}
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    cpu = torch.device("cpu")
 
-    cfg_cls = nv_int8_stages.nv_tuning.NvidiaGemmConfig
-    c_16_a = cfg_cls("triton", 16, 64, 128, 4, 4, 0, False, True)
-    c_16_b = cfg_cls("triton", 16, 32, 128, 4, 4, 0, False, True)
-    c_32 = cfg_cls("triton", 32, 32, 128, 2, 3, 0, False, True)
-    c_64_a = cfg_cls("triton", 64, 64, 128, 4, 4, 0, False, True)
-    c_64_b = cfg_cls("triton", 64, 128, 128, 4, 3, 0, False, True)
-    c_128_triton = cfg_cls("triton", 128, 64, 128, 4, 3, 16, False, True)
-    c_gluon_256 = cfg_cls("gluon_async_copy", 256, 128, 64, 8, 3, 16, False, True)
-    c_gluon_128 = cfg_cls("gluon_async_copy", 128, 256, 64, 8, 3, 16, False, True)
-
-    sm89_report = engine.StageReport(
-        name="convrot_int8_linear.gemm (cuda:sm89)",
-        results=(
-            # Narrow tier is directly 128 on non-TMA targets (no remap hack).
-            engine.ShapeResult((16, 128), c_16_a, 1.0, 0, c_16_a, 1.0, 1),
-            engine.ShapeResult((8192, 128), c_128_triton, 1.0, 0, c_128_triton, 1.0, 1),
-            # Tier 4096: steady cfgs[-1] (bm=128, group_m=16) is preserved over M=2048 bm=256,
-            # and row-weighted capping drops low-work bm=32 rather than demoting M=512..1024.
-            engine.ShapeResult((16, 4096), c_16_b, 1.0, 0, c_16_a, 1.0, 1),
-            engine.ShapeResult((32, 4096), c_16_b, 1.0, 0, c_16_a, 1.0, 1),
-            engine.ShapeResult((64, 4096), c_32, 1.0, 0, c_64_a, 1.0, 1),
-            engine.ShapeResult((128, 4096), c_32, 1.0, 0, c_64_a, 1.0, 1),
-            engine.ShapeResult((256, 4096), c_64_a, 1.0, 0, c_64_a, 1.0, 1),
-            engine.ShapeResult((512, 4096), c_128_triton, 1.0, 0, c_gluon_128, 1.0, 1),
-            engine.ShapeResult((1024, 4096), c_128_triton, 1.0, 0, c_gluon_128, 1.0, 1),
-            engine.ShapeResult((2048, 4096), c_gluon_256, 1.0, 0, c_gluon_128, 1.0, 1),
-            engine.ShapeResult((8192, 4096), c_gluon_128, 1.0, 0, c_gluon_128, 1.0, 1),
-            # Catch-all tier caps same-block_m sub-variants deterministically.
-            engine.ShapeResult((16, None), c_16_a, 1.0, 0, c_16_a, 1.0, 1),
-            engine.ShapeResult((32, None), c_16_b, 1.0, 0, c_16_a, 1.0, 1),
-            engine.ShapeResult((64, None), c_64_a, 1.0, 0, c_64_a, 1.0, 1),
-            engine.ShapeResult((128, None), c_64_b, 1.0, 0, c_64_a, 1.0, 1),
-            engine.ShapeResult((256, None), c_64_a, 1.0, 0, c_64_a, 1.0, 1),
-            engine.ShapeResult((1024, None), c_gluon_128, 1.0, 0, c_gluon_128, 1.0, 1),
-            engine.ShapeResult((8192, None), c_gluon_128, 1.0, 0, c_gluon_128, 1.0, 1),
-        ),
-        prep_s=0.0,
-        coarse_s=0.0,
-        fine_s=0.0,
+    launched: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
+    monkeypatch.setattr(
+        engine,
+        "triton_spills",
+        make_fake_triton_spills(expected_include_amd_sgpr=False),
     )
-    rules = nv_int8_stages.build_nvidia_gemm_rules(sm89_report)
-    narrow_rules = [r for r in rules if r.max_out_features == 128]
-    assert len(narrow_rules) == 2
-    assert narrow_rules[-1].cfg == c_128_triton
 
-    tier_4096 = [r for r in rules if r.max_out_features == 4096]
-    assert len(tier_4096) <= 3
-    assert [r.cfg.block_m for r in tier_4096] == sorted(r.cfg.block_m for r in tier_4096)
-    assert tier_4096[-1].cfg == c_gluon_128
-    assert all(r.cfg != c_32 for r in tier_4096)
+    def _fake_launch(_self, operands, *, logical_dtype, execution_plan, target=None):
+        del logical_dtype, target
+        launched.append(
+            (
+                execution_plan.gemm_kernel,
+                tuple(operands.input_qdata.shape),
+                tuple(operands.weight_qdata.shape),
+            )
+        )
 
-    catch_all = [r for r in rules if r.max_out_features is None]
-    assert len({r.cfg for r in catch_all}) <= 3
-    assert [r.cfg.block_m for r in catch_all] == sorted(r.cfg.block_m for r in catch_all)
-    assert catch_all[0].cfg == c_16_a
-    assert catch_all[-1].cfg == c_gluon_128
+    monkeypatch.setattr(
+        nv_int8_stages.nv_backend.NvidiaBackend, "launch_prepared_linear", _fake_launch
+    )
+    monkeypatch.setattr(nv_int8_stages, "device_sm_count", lambda _dev: 32)
+
+    h120 = nv_int8_stages.GEMM.prepare(cpu, sm120)
+    assert h120.spills is not None
+    # Runner executes the exact-wave (512 x 256*num_sms x 2048) matrix.
+    tr_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm120"].gemm.tiles[0]
+    tma_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm120"].gemm.tiles[-1]
+    launched.clear()
+    h120.runners(("triton", 16, 32))[0](tr_cfg)
+    assert launched
+    assert all(k == "triton" and x == (512, 2048) and w == (8192, 2048) for k, x, w in launched)
+
+    # Spill probes cover Triton aligned/tail + Split-K (for block_m<=16, group_m=0) and TMA.
+    launched.clear()
+    assert h120.spills(("triton", 16, 32), tr_cfg) == 0
+    assert any(x == (1, 16384) for _, x, _ in launched)
+    launched.clear()
+    assert h120.spills(("gluon_tma", 128, 256), tma_cfg) == 0
+    assert launched
+    assert all(k == "gluon_tma" for k, _, _ in launched)
+
+    # SM89 wide tile probes gluon_async_copy.
+    h89 = nv_int8_stages.GEMM.prepare(cpu, sm89)
+    assert h89.spills is not None
+    async_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm89"].gemm.tiles[-1]
+    launched.clear()
+    assert h89.spills(("gluon_async_copy", 128, 256), async_cfg) == 0
+    assert launched
+    assert all(k == "gluon_async_copy" for k, _, _ in launched)
 
 
 def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(

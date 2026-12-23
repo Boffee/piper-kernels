@@ -270,14 +270,19 @@ class LinearBackend:
         *,
         target: AcceleratorTarget | None = None,
         rows: int | None = None,
+        paired: bool = False,
+        swiglu: bool = False,
     ) -> LinearExecutionPlan:
         """Resolve production tuning, accepting an explicit target for offline tuning."""
+        live_sms = device_sm_count(weight_qdata.device) or None if target is None else None
         target = AcceleratorTarget.from_device(weight_qdata.device) if target is None else target
         return self.vendor.select_execution_plan(
             target,
             in_features=weight_qdata.shape[1],
             rows=rows,
-            out_features=weight_qdata.shape[0],
+            out_features=weight_qdata.shape[0] * (2 if paired else 1),
+            num_sms=live_sms,
+            swiglu=swiglu,
         )
 
     def prepare_input_with_plan(
@@ -426,7 +431,6 @@ class LinearBackend:
         k = weight_qdata.shape[1]
         if original_shape[-1] != k:
             raise ValueError(f"linear input has {original_shape[-1]} features, expected {k}")
-        target = AcceleratorTarget.from_device(input.device) if target is None else target
         plan = (
             execution_plan
             if execution_plan is not None
@@ -436,6 +440,7 @@ class LinearBackend:
                 rows=math.prod(original_shape[:-1]),
             )
         )
+        target = AcceleratorTarget.from_device(input.device) if target is None else target
         input_qdata, row_scales = self.prepare_input_with_plan(
             input,
             k,
@@ -499,10 +504,13 @@ class LinearBackend:
         target: AcceleratorTarget | None = None,
     ) -> torch.Tensor:
         """Apply one weight to an input prepared by the matching operator."""
-        target = AcceleratorTarget.from_device(input_qdata.device) if target is None else target
         plan = self.default_execution_plan(
-            weight_qdata, target=target, rows=math.prod(input_qdata.shape[:-1])
+            weight_qdata,
+            target=target,
+            rows=math.prod(input_qdata.shape[:-1]),
+            paired=second_projection is not None,
         )
+        target = AcceleratorTarget.from_device(input_qdata.device) if target is None else target
         return self.execute_prepared_linear(
             input_qdata,
             input_scale,
@@ -580,7 +588,7 @@ class LinearBackend:
                         weight_scales[idx],
                         biases[idx],
                         logical_dtype,
-                        target=resolved_target,
+                        target=target,
                     )
         return [out for out in results if out is not None]
 
@@ -629,14 +637,20 @@ class LinearBackend:
         target: AcceleratorTarget | None = None,
     ) -> bool:
         """Return whether paired INT8 inputs can fuse SwiGLU into the projection."""
-        target = AcceleratorTarget.from_device(weight_qdata.device) if target is None else target
         if execution_plan is None:
             try:
-                plan = self.default_execution_plan(weight_qdata, target=target, rows=rows)
+                plan = self.default_execution_plan(
+                    weight_qdata,
+                    target=target,
+                    rows=rows,
+                    paired=True,
+                    swiglu=logical_dtype.is_floating_point and logical_dtype.itemsize == 2,
+                )
             except ValueError:
                 return False
         else:
             plan = execution_plan
+        target = AcceleratorTarget.from_device(weight_qdata.device) if target is None else target
         return self.vendor.supports_prepared_swiglu(
             weight_qdata,
             second_weight,
@@ -683,12 +697,18 @@ class LinearBackend:
         )
         if not m or not n:
             return result
-        target = AcceleratorTarget.from_device(input_qdata.device) if target is None else target
         plan = (
             execution_plan
             if execution_plan is not None
-            else self.default_execution_plan(weight_qdata, target=target, rows=m)
+            else self.default_execution_plan(
+                weight_qdata,
+                target=target,
+                rows=m,
+                paired=True,
+                swiglu=logical_dtype.is_floating_point and logical_dtype.itemsize == 2,
+            )
         )
+        target = AcceleratorTarget.from_device(input_qdata.device) if target is None else target
         if self.vendor.try_launch_prepared_swiglu(
             SwigluOperands(
                 input_qdata=input_qdata.reshape(m, k),
@@ -761,8 +781,8 @@ class LinearBackend:
         leading_shape = input_qdata.shape[:-1]
         m = math.prod(leading_shape)
         n, k = weight_qdata.shape
-        target = AcceleratorTarget.from_device(input_qdata.device) if target is None else target
         plan = self.default_execution_plan(weight_qdata, target=target, rows=m)
+        target = AcceleratorTarget.from_device(input_qdata.device) if target is None else target
         output = residual_add.output.view(-1, n)[row_offset : row_offset + m]
         if not m or not n:
             return output.view(*leading_shape, n)
