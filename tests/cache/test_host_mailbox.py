@@ -199,6 +199,16 @@ class _MailboxHostFixture:
         total = sp.max_slabs * sp.max_items
         src_arr = (ctypes.c_uint64 * total).from_address(addr + sp.off_src_ptrs)
         dst_arr = (ctypes.c_uint64 * total).from_address(addr + sp.off_dst_ptrs)
+        if self.mode == "pinned" and num_slabs > 0:
+            n_store0 = int(self.host_store[0].shape[0])
+            overlap = {i for i in f_ids if 0 <= i < n_store0} & {
+                i for i in e_ids if 0 <= i < n_store0
+            }
+            if overlap:
+                raise AssertionError(
+                    f"pinned HostMailbox swap cannot alias fetch and evict host items: "
+                    f"{sorted(overlap)[:8]}"
+                )
         for s in range(num_slabs):
             sb = self._slab_bytes[s]
             n_store, off = int(self.host_store[s].shape[0]), s * sp.max_items
@@ -1233,8 +1243,10 @@ def test_gpu_exchange_promoted_flags_auto_chunk_and_2048_single_chunk() -> None:
             assert fix.seen_promoted_flags[chunk_i] == exp_bits[lo:hi]
 
     # 2. Full 2048-item single-chunk swap (8x256 doorbell tiles) + partial count + 0-miss fast path.
+    # Use disjoint host item IDs for fetch (0..2047) and evict (4095..2048): direct-mapped pinned
+    # mode executes D2H evicts and H2D fetches concurrently across parallel CTAs.
     n_items, sb = 2048, 64
-    host_init = _rand_bytes((n_items, sb), gen, hi=250)
+    host_init = _rand_bytes((2 * n_items, sb), gen, hi=250)
     dev_act = _rand_bytes((n_items, sb), gen, _DEV, hi=250)
     dev_ref, host_ref = dev_act.clone(), host_init.clone()
     # Distinct destination slots: even indices -> 0..1023 (resident), odd -> 1024..2047 (scratch).
@@ -1242,7 +1254,7 @@ def test_gpu_exchange_promoted_flags_auto_chunk_and_2048_single_chunk() -> None:
     plan2048 = ExchangePlan(
         num_ops=_int32([n_items]),
         fetch_items=_arange_i32(n_items),
-        evict_items=_arange_i32(n_items).flip(0),
+        evict_items=_arange_i32(n_items, 2 * n_items).flip(0),
         dst_slots=_int32(slots_distinct),
         num_resident=1024,
     )
