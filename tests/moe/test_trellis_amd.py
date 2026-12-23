@@ -99,6 +99,10 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
         (384, 2, 4, 256, 256, 256, 4.5, _FP16, "gelu_tanh", None),
         (512, 2, 4, 256, 256, 128, 4.5, _BF16, "swiglu", None),
         (1024, 2, 4, 256, 256, 256, 4.5, _BF16, "swiglu", None),
+        # Deep K >= 2048 (odd n_blks, num_stages=1/2, k_chunks=1/2) exercises 2-segment K-stagger.
+        (32, 2, 4, 2304, 2048, 256, 4.0, _BF16, "swiglu", None),
+        (64, 2, 4, 2176, 2048, 128, 4.0, _BF16, "swiglu", None),
+        (64, 2, 4, 4096, 2048, 256, 4.0, _BF16, "swiglu", None),
     )
     for idx, (rows, top_k, num_slots, hidden, inter, bs, bpw, dtype, act, bound) in enumerate(
         cases

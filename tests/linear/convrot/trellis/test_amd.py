@@ -801,3 +801,64 @@ def test_gpu_rdna4_gluon_w8a8_compile_and_hip_graph() -> None:
         4096,
         seed_base=1840,
     )
+
+
+@rdna4_mark
+def test_gpu_rdna4_gluon_w8a8_k_stagger_bit_exact() -> None:
+    """Verify bit-exact parity across all RDNA4 K-stagger bucket tiers, block sizes, and Split-K."""
+    # Covers k_shift=0 (<8*step), 8/16/32-bucket (K=2048..8448), odd n_blks, num_stages=1/2
+    # (M=16/64/256/512), k_chunks=1/2/4 (512x128 uses bk=64), Split-K (M=16, N=4096 -> sk=2,
+    # bps=9/17 -> 8/16 buckets), uniform 2-D, and variable-row across bs=64/128/256.
+    cases: tuple[tuple[int, int, int, int, bool, int], ...] = (
+        (16, 1031, 1024, 256, False, 1901),
+        (64, 1031, 2304, 256, False, 1902),
+        (64, 1024, 2304, 256, True, 1903),
+        (16, 4096, 4352, 256, False, 1904),
+        (256, 517, 4352, 256, True, 1905),
+        (16, 4096, 8448, 256, False, 1906),
+        (64, 1024, 8192, 256, True, 1907),
+        (512, 4096, 2048, 256, False, 1908),
+        (512, 4096, 2304, 256, True, 1909),
+        (64, 517, 2176, 128, False, 1910),
+        (256, 1031, 2176, 128, False, 1911),
+        (64, 517, 4224, 128, True, 1912),
+        (64, 517, 2048, 64, False, 1913),
+        (256, 1031, 2048, 64, True, 1914),
+        (64, 517, 4160, 64, True, 1915),
+    )
+    for rows, out_f, in_f, bs, uniform_2d, seed in cases:
+        gs = 256 if bs == 256 else 64
+        if uniform_2d:
+            w = make_weight(
+                out_f,
+                in_f,
+                block_size=bs,
+                group_size=gs,
+                dtype=_BF16,
+                device="cuda",
+                bytes_per_block=bs // 2,
+                uniform_2d=True,
+                seed=seed,
+            )
+        else:
+            w = make_weight(
+                out_f,
+                in_f,
+                block_size=bs,
+                group_size=gs,
+                dtype=_BF16,
+                device="cuda",
+                row_widths=variable_row_widths(out_f, bs),
+                seed=seed,
+            )
+        dec = _decode_int8(w)
+        torch.manual_seed(seed + 100)
+        x = torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.1
+        bias = torch.randn(out_f, dtype=_BF16, device="cuda") * 0.05
+        actual, launched = record_triton_launches(
+            lambda x=x, w=w, b=bias: linear(prepare_input(x, w), w, b)
+        )
+        assert _K_GEMM in launched, f"expected {_K_GEMM} for {(rows, out_f, in_f, bs)}: {launched}"
+        assert torch.equal(actual, F.linear(x, dec, bias)), (
+            f"bit-exact mismatch for {(rows, out_f, in_f, bs, uniform_2d)}"
+        )

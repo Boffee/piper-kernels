@@ -40,6 +40,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights` / `piper_kernels.ops`: added zero-division golden-ratio top-bit K-block
+  staggering (`8`/`16`/`32` buckets at `K >= 2048`/`4096`/`8192`) to the shared AMD RDNA4
+  (`gfx1200`/`gfx1201`) Gluon LDS W8A8 WMMA tile kernel (`gemm_w8a8_tile_matmul`) serving both
+  dense `ConvRotTrellisTensor` GEMM and Trellis MoE prefill, spreading concurrent CTAs across
+  RDNA4's 4096-B GDDR6 channel interleave cycle with bit-exact parity, 0 VGPR/SGPR spills across
+  all dense and MoE specializations (also folding duplicate `d1_1d` and dead loop-carried `b_sc`
+  state and removing the `4.5-bpw` autotune workaround in `scripts/autotune/trellis_linear/amd.py`).
+  Measured on RX 9070 XT (`gfx1201`): `1.20×–1.57×` faster dense `4.0-bpw`/`6.0-bpw` GEMM,
+  `1.63×` faster Split-K `4.0-bpw` (`1.21×` variable-row), `1.14×` geomean on `bs=128`,
+  `1.10×–1.21×` faster end-to-end `4.0-bpw` MoE FFN (`1.06×–1.08×` at `6.0-bpw`), and `+23%` on
+  wide `N=16384, K=8192` (`408 GB/s`).
 - `piper_kernels.cache` (**breaking pre-1.0**): removed duplicate `SlotDirectory.storage_specs`
   (use top-level `slot_directory_storage_specs`) and simplified `cache_exchange_slabs_` to
   require `plan: ExchangePlan` (dropping duplicate raw `num_ops`/`fetch_items`/`evict_items`/
