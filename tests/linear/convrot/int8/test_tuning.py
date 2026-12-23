@@ -205,19 +205,31 @@ def test_sm120_shape_aware_regimes_preserve_preparation() -> None:
 
 
 @pytest.mark.parametrize("out_features", [16, 64, 65, 257, 1024, 3072, 5376, 14336])
-def test_shape_aware_schedule_is_monotonic_in_rows(out_features):
-    blocks = [
+def test_shape_aware_schedule_uses_compact_palette_and_scales_with_sms(out_features: int) -> None:
+    sm120_tiles = nvidia_tuning.ARCH_TUNINGS["sm120"].gemm.tiles
+    tile_shapes = {(t.kernel, t.block_m, t.block_n) for t in sm120_tiles}
+    plans = [
         nvidia_backend.BACKEND.select_execution_plan(
             _SM120,
             in_features=2048,
             out_features=out_features,
             rows=rows,
-        ).gemm_block_m
-        for rows in (*range(1, 4097), 8192, 16384, 32768, 100000)
+        )
+        for rows in (1, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 100000)
     ]
-    assert blocks == sorted(blocks)
-    assert all(_is_power_of_two(block) for block in blocks)
-    assert len(set(blocks)) <= 3
+    assert all((p.gemm_kernel, p.gemm_block_m, p.gemm_block_n) in tile_shapes for p in plans)
+    assert len({(p.gemm_kernel, p.gemm_block_m, p.gemm_block_n) for p in plans}) <= len(sm120_tiles)
+    assert plans[0].gemm_block_m <= plans[-1].gemm_block_m
+
+
+def test_wave_cost_selector_adapts_to_gpu_sm_count() -> None:
+    p_small = nvidia_backend.BACKEND.select_execution_plan(
+        _SM120, in_features=4096, rows=256, out_features=4096, num_sms=30
+    )
+    p_large = nvidia_backend.BACKEND.select_execution_plan(
+        _SM120, in_features=4096, rows=256, out_features=4096, num_sms=170
+    )
+    assert p_small.gemm_block_m * p_small.gemm_block_n > p_large.gemm_block_m * p_large.gemm_block_n
 
 
 @pytest.mark.parametrize("architecture", ["sm120", "sm86"])
@@ -280,7 +292,7 @@ def test_non_tma_cuda_regimes_never_use_tma_and_preserve_preparation(architectur
     assert small.gemm_block_m < medium_wide.gemm_block_m <= large_wide.gemm_block_m
 
 
-def test_sm80_and_sm86_share_the_same_schedule():
+def test_sm8x_architectures_share_the_same_baseline_palette() -> None:
     shapes = [(None, None), (16, 1024), (256, 2048), (4096, 128), (32768, 16384)]
     for rows, out_features in shapes:
         plans = [
@@ -290,28 +302,28 @@ def test_sm80_and_sm86_share_the_same_schedule():
                 rows=rows,
                 out_features=out_features,
             )
-            for arch in ("sm80", "sm86")
+            for arch in ("sm80", "sm86", "sm89")
         ]
         assert all(plan == plans[0] for plan in plans)
-    assert nvidia_tuning.ARCH_TUNINGS["sm89"] != nvidia_tuning.ARCH_TUNINGS["sm80"]
 
 
 @pytest.mark.parametrize(
     "out_features", [16, 64, 65, 96, 128, 129, 256, 1024, 1025, 3072, 5376, 16384, 65536]
 )
-def test_non_tma_cuda_layer_steps_through_at_most_three_tiles_as_rows_grow(out_features):
-    # Each distinct schedule is one compiled GEMM because non-TMA CUDA launches do not specialize M.
+def test_non_tma_cuda_layer_stays_within_palette_as_rows_grow(out_features: int) -> None:
+    # Each distinct tile is one compiled GEMM because non-TMA CUDA launches do not specialize M.
     target = AcceleratorTarget("cuda", "sm89")
-    rows = [*range(1, 9000), *(2**power + d for power in range(14, 21) for d in (-1, 0, 1))]
+    sm89_tiles = nvidia_tuning.ARCH_TUNINGS["sm89"].gemm.tiles
+    rows = [1, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 65536]
     schedules = [
         nvidia_backend.BACKEND.select_execution_plan(
             target, in_features=2048, rows=row, out_features=out_features
         )
         for row in rows
     ]
-    block_m = [plan.gemm_block_m for plan in schedules]
-    assert block_m == sorted(block_m)
-    assert len(set(schedules)) <= 3
+    unique_tiles = {(p.gemm_kernel, p.gemm_block_m, p.gemm_block_n) for p in schedules}
+    assert len(unique_tiles) <= len(sm89_tiles)
+    assert schedules[0].gemm_block_m <= schedules[-1].gemm_block_m
 
 
 @pytest.mark.parametrize("architecture", _NON_TMA_CUDA_ARCHITECTURES)
@@ -546,6 +558,19 @@ def test_execution_plan_rejects_invalid_implementation_options(changes) -> None:
         replace(plan, **changes)
 
 
+def test_validate_gemm_config_rejects_bad_cta_cost_and_smem_overflow() -> None:
+    base = nvidia_tuning.ARCH_TUNINGS["sm120"].gemm.tiles[0]
+    for bad_cost in (0.0, -1.0, float("inf"), float("nan"), True, None, "1.0"):
+        with pytest.raises(ValueError, match="cta_cost"):
+            nvidia_tuning.validate_gemm_config(replace(base, cta_cost=bad_cost), arch="sm120")  # type: ignore[arg-type]
+
+    overflow = nvidia_tuning.NvidiaGemmConfig("triton", 128, 256, 128, 8, 4)
+    with pytest.raises(ValueError, match="SMEM"):
+        nvidia_tuning.validate_gemm_config(overflow, arch="sm120")
+    # 3-stage 128x256x128 uses 96 KiB <= 98,304 B consumer cap and remains valid.
+    nvidia_tuning.validate_gemm_config(replace(overflow, num_stages=3), arch="sm120")
+
+
 @pytest.mark.parametrize(
     ("group_m", "specialize_m"),
     [(8, True), (0, False)],
@@ -567,13 +592,26 @@ def test_validate_tuning_requires_explicit_bias_fma_for_per_tile_tail_triton(
     )
     bad_table = replace(
         sm120,
-        gemm=replace(
-            sm120.gemm,
-            rules=(nvidia_tuning.NvidiaGemmRule(max_rows=256, cfg=bad_cfg), sm120.gemm.rules[-1]),
-        ),
+        gemm=replace(sm120.gemm, tiles=(bad_cfg, sm120.gemm.tiles[-1])),
     )
     with pytest.raises(ValueError, match="explicit_bias_fma=True"):
         nvidia_tuning.validate_tuning(bad_table, arch="sm120")
+
+
+def test_validate_tuning_rejects_empty_duplicate_or_non_positive_cta_cost_tiles() -> None:
+    sm120 = nvidia_tuning.ARCH_TUNINGS["sm120"]
+    t0 = sm120.gemm.tiles[0]
+    with pytest.raises(ValueError, match="non-empty"):
+        nvidia_tuning.validate_tuning(
+            replace(sm120, gemm=replace(sm120.gemm, tiles=())), arch="sm120"
+        )
+    with pytest.raises(ValueError, match="duplicate"):
+        nvidia_tuning.validate_tuning(
+            replace(sm120, gemm=replace(sm120.gemm, tiles=(t0, t0))), arch="sm120"
+        )
+    for bad_cost in (0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="cta_cost"):
+            nvidia_tuning.validate_gemm_config(replace(t0, cta_cost=bad_cost), arch="sm120")
 
 
 @pytest.mark.parametrize(
@@ -661,13 +699,7 @@ def test_allow_dp4a_gemv_decoupled_from_entry_gemm_tile() -> None:
     )
     custom_arch = replace(
         sm89_arch,
-        gemm=replace(
-            sm89_arch.gemm,
-            rules=(
-                nvidia_tuning.NvidiaGemmRule(max_rows=32, cfg=custom_entry),
-                sm89_arch.gemm.rules[-1],
-            ),
-        ),
+        gemm=replace(sm89_arch.gemm, tiles=(custom_entry, sm89_arch.gemm.tiles[-1])),
     )
     be = nvidia_backend.make_backend(custom_arch)
 

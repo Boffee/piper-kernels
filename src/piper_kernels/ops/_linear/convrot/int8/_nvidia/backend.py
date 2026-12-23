@@ -28,12 +28,44 @@ from .tuning import (
     NvidiaArchTuning,
     NvidiaGemmConfig,
     NvidiaGemvTuning,
-    match_gemm_config,
     resolve_arch_tuning,
 )
 
 if TYPE_CHECKING:
     import torch
+
+# Offline/meta SM-count fallback when no live CUDA device SM count is supplied.
+_DEFAULT_NUM_SMS = 128
+
+
+def _select_gemm_tile(
+    arch: NvidiaArchTuning,
+    *,
+    rows: int | None,
+    out_features: int | None,
+    num_sms: int | None,
+    swiglu: bool = False,
+) -> NvidiaGemmConfig:
+    tiles = arch.gemm.tiles
+    if not rows or not out_features:
+        return tiles[-1]
+    sms = num_sms if (num_sms is not None and num_sms > 0) else _DEFAULT_NUM_SMS
+
+    def _tile_ctas(t: NvidiaGemmConfig) -> int:
+        return ((rows + t.block_m - 1) // t.block_m) * ((out_features + t.block_n - 1) // t.block_n)
+
+    def _wave_cost(t: NvidiaGemmConfig) -> float:
+        return ((_tile_ctas(t) + sms - 1) // sms) * t.cta_cost
+
+    if swiglu:
+        swiglu_tiles = [t for t in tiles if t.kernel in arch.gemm.swiglu_kernels]
+        if swiglu_tiles:
+            best_gluon = min(swiglu_tiles, key=_wave_cost)
+            # Dual-accumulator Gluon SwiGLU eliminates the [M, 2*I] workspace and standalone
+            # activation pass; it beats unfused Triton once it fills at least half the GPU's SMs.
+            if _tile_ctas(best_gluon) * 2 >= sms:
+                return best_gluon
+    return min(tiles, key=_wave_cost)
 
 
 def _is_fp16_or_bf16(dtype: torch.dtype) -> bool:
@@ -119,17 +151,21 @@ class NvidiaBackend:
         in_features: int,
         rows: int | None = None,
         out_features: int | None = None,
+        num_sms: int | None = None,
+        swiglu: bool = False,
     ) -> LinearExecutionPlan:
         """Select preparation and a concrete GEMM schedule, then build one execution plan."""
         arch = self._resolve_arch(target)
         if arch is None:
             raise ValueError(f"ConvRot INT8 execution has no optimized tuning for {target}")
-        cfg = match_gemm_config(arch, rows=rows, out_features=out_features)
+        cfg = _select_gemm_tile(
+            arch, rows=rows, out_features=out_features, num_sms=num_sms, swiglu=swiglu
+        )
         allow_gemv = (
             arch.gemv.max_rows > 0
-            and bool(rows)
+            and rows is not None
+            and 0 < rows <= arch.gemv.max_rows
             and bool(out_features)
-            and cfg == match_gemm_config(arch, rows=1, out_features=out_features)
         )
         return _gemm_config_to_plan(in_features, cfg, allow_dp4a_gemv=allow_gemv)
 

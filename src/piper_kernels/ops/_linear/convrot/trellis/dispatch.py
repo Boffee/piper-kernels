@@ -251,7 +251,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
             chunk_bias,
             logical_dtype,
             out=output[:, start:end],
-            target=resolved_target,
+            target=target,
         )
     return output.reshape(*leading_shape, out_features)
 
@@ -271,7 +271,7 @@ def linear_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     backend: TrellisLinearBackend | None = None,
 ) -> torch.Tensor:
     """Execute ConvRot Trellis W8A8 linear on an already prepared INT8 input."""
-    resolved_target, int8_backend = _require_int8_backend(input_qdata, target)
+    _resolved_target, int8_backend = _require_int8_backend(input_qdata, target)
     return _linear_w8a8_prepared(
         input_qdata,
         input_scale,
@@ -283,7 +283,7 @@ def linear_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
         block_size,
         logical_dtype,
         int8_backend=int8_backend,
-        target=resolved_target,
+        target=target,
         backend=backend,
     )
 
@@ -326,7 +326,7 @@ def _linear_w8a8(
         block_size,
         input.dtype,
         int8_backend=int8_backend,
-        target=resolved_target,
+        target=target,
     ).reshape(*leading_shape, out_features)
 
 
@@ -341,7 +341,7 @@ def linear(
     group_size: int,
 ) -> torch.Tensor:
     """Execute ConvRot Trellis W8A8 linear via fused kernels or chunked scratch decode."""
-    target, int8_backend = _require_int8_backend(input, None)
+    _target, int8_backend = _require_int8_backend(input, None)
     return _linear_w8a8(
         input,
         bitstreams,
@@ -352,7 +352,7 @@ def linear(
         block_size,
         group_size,
         int8_backend=int8_backend,
-        target=target,
+        target=None,
     )
 
 
@@ -604,7 +604,7 @@ def linear_prepared_multi(
                     block_size,
                     logical_dtype,
                     int8_backend=int8_backend,
-                    target=resolved_target,
+                    target=target,
                 )
 
     return [out for out in results if out is not None]

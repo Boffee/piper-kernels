@@ -30,7 +30,7 @@ def _choices(values: tuple[int, ...]) -> str:
 
 @dataclass(frozen=True, slots=True)
 class NvidiaGemmConfig:
-    """Static leaf knobs for one NVIDIA ConvRot INT8 GEMM regime."""
+    """Static tile leaf in the NVIDIA ConvRot INT8 GEMM palette."""
 
     kernel: str
     block_m: int
@@ -41,22 +41,14 @@ class NvidiaGemmConfig:
     group_m: int = 0
     specialize_m: bool = True
     explicit_bias_fma: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaGemmRule:
-    """First-match workload rule for NVIDIA ConvRot INT8 GEMM."""
-
-    cfg: NvidiaGemmConfig
-    max_rows: int | None = None
-    max_out_features: int | None = None
+    cta_cost: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaGemmTuning:
-    """Per-GPU GEMM rule table, alignment fallback, and native-epilogue capabilities."""
+    """Per-GPU GEMM tile palette, alignment fallback, and native-epilogue capabilities."""
 
-    rules: tuple[NvidiaGemmRule, ...]
+    tiles: tuple[NvidiaGemmConfig, ...]
     fallback: NvidiaGemmConfig
     residual_kernels: tuple[str, ...] = ()
     swiglu_kernels: tuple[str, ...] = ()
@@ -135,6 +127,12 @@ def validate_gemm_config(cfg: NvidiaGemmConfig, *, arch: str | None = None) -> N
     for name in ("specialize_m", "explicit_bias_fma"):
         if not isinstance(getattr(cfg, name), bool):
             raise ValueError(f"ConvRot {name} must be boolean")
+    if (
+        not isinstance(cfg.cta_cost, (int, float))
+        or isinstance(cfg.cta_cost, bool)
+        or not (0.0 < cfg.cta_cost < float("inf"))
+    ):
+        raise ValueError(f"ConvRot GEMM cta_cost must be finite and positive, got {cfg.cta_cost!r}")
     if cfg.kernel == "gluon_tma":
         if (cfg.block_m, cfg.block_n, cfg.block_k, cfg.num_warps, cfg.num_stages) != (
             128,
@@ -159,6 +157,15 @@ def validate_gemm_config(cfg: NvidiaGemmConfig, *, arch: str | None = None) -> N
             )
         return
     _validate_triton_gemm_config(cfg)
+    smem_cap = (
+        AcceleratorTarget("cuda", arch).max_shared_mem_bytes if arch is not None else 98_304
+    ) or 98_304
+    smem_bytes = (cfg.block_m + cfg.block_n) * cfg.block_k * max(1, cfg.num_stages - 1)
+    if smem_bytes > smem_cap:
+        raise ValueError(
+            f"{label}: Triton GEMM {cfg.block_m}x{cfg.block_n}x{cfg.block_k} "
+            f"stages={cfg.num_stages} requires {smem_bytes} B SMEM > {smem_cap} B cap"
+        )
 
 
 def _validate_multi_gemm(mg: NvidiaMultiGemmTuning, *, label: str) -> None:
@@ -186,8 +193,8 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     _validate_multi_gemm(tuning.multi_gemm, label=label)
 
     gm = tuning.gemm
-    if not gm.rules:
-        raise ValueError(f"{label}: gemm.rules must be non-empty")
+    if not gm.tiles:
+        raise ValueError(f"{label}: gemm.tiles must be non-empty")
     if gm.fallback.kernel != "triton":
         raise ValueError(f"{label}: gemm.fallback must be a triton config, got {gm.fallback}")
     validate_gemm_config(gm.fallback, arch=arch)
@@ -200,24 +207,22 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
             and not AcceleratorTarget("cuda", arch).supports_tma
         ):
             raise ValueError(f"{label}: gluon_tma epilogue requires TMA hardware")
-    for rule in gm.rules:
-        if (rule.max_rows is not None and rule.max_rows <= 0) or (
-            rule.max_out_features is not None and rule.max_out_features <= 0
-        ):
-            raise ValueError(f"{label}: invalid NvidiaGemmRule bounds {rule}")
-        validate_gemm_config(rule.cfg, arch=arch)
+    seen_shapes: set[tuple[str, int, int]] = set()
+    for tile in gm.tiles:
+        validate_gemm_config(tile, arch=arch)
+        shape = (tile.kernel, tile.block_m, tile.block_n)
+        if shape in seen_shapes:
+            raise ValueError(f"{label}: duplicate gemm.tiles shape {shape}: {tile}")
+        seen_shapes.add(shape)
         if (
-            rule.cfg.kernel == "triton"
-            and (rule.cfg.group_m > 0 or not rule.cfg.specialize_m)
-            and not rule.cfg.explicit_bias_fma
+            tile.kernel == "triton"
+            and (tile.group_m > 0 or not tile.specialize_m)
+            and not tile.explicit_bias_fma
         ):
             raise ValueError(
-                f"{label}: Triton per-tile-tail rules (group_m > 0 or specialize_m=False) "
-                f"require explicit_bias_fma=True for single-rounding bias parity: {rule.cfg}"
+                f"{label}: Triton per-tile-tail tiles (group_m > 0 or specialize_m=False) "
+                f"require explicit_bias_fma=True for single-rounding bias parity: {tile}"
             )
-    last = gm.rules[-1]
-    if last.max_rows is not None or last.max_out_features is not None:
-        raise ValueError(f"{label}: gemm.rules must end with an unconditional catch-all rule")
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
@@ -228,23 +233,6 @@ ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PAT
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     """Resolve the per-GPU NVIDIA tuning table for ``target``, or ``None`` if unsupported."""
     return target.resolve_tuning(ARCH_TUNINGS)
-
-
-def match_gemm_config(
-    arch: NvidiaArchTuning,
-    *,
-    rows: int | None = None,
-    out_features: int | None = None,
-) -> NvidiaGemmConfig:
-    """Match the first NVIDIA ConvRot INT8 GEMM config for ``(rows, out_features)``."""
-    if not rows or not out_features:
-        return arch.gemm.rules[-1].cfg
-    for rule in arch.gemm.rules:
-        if (rule.max_rows is None or rows <= rule.max_rows) and (
-            rule.max_out_features is None or out_features <= rule.max_out_features
-        ):
-            return rule.cfg
-    return arch.gemm.rules[-1].cfg
 
 
 __all__ = [
@@ -262,11 +250,9 @@ __all__ = [
     "VENDOR_STAGES",
     "NvidiaArchTuning",
     "NvidiaGemmConfig",
-    "NvidiaGemmRule",
     "NvidiaGemmTuning",
     "NvidiaGemvTuning",
     "NvidiaMultiGemmTuning",
-    "match_gemm_config",
     "resolve_arch_tuning",
     "validate_gemm_config",
     "validate_tuning",
