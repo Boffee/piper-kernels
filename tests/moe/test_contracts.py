@@ -1356,31 +1356,6 @@ def test_nvidia_trellis_schedule_policies() -> None:
                 ) == exp_fd
                 assert (fused_dn.has_full, fused_dn.tail_mode, fused_dn.maxnreg) == exp_fd
 
-            for avg_m in (16, 32, 64, 128):
-                g_plan = nv_be.plan_trellis_gluon_prefill(
-                    moe_contracts.TrellisGluonPrefillInputs(
-                        target=target,
-                        chunk_rows=avg_m,
-                        top_k=1,
-                        num_slots=1,
-                        active_slots_hint=0,
-                        fallback_block_m=16,
-                        hidden_size=512,
-                        intermediate_size=512,
-                        gate_up_out=1024,
-                        up_block_size=bs,
-                        down_block_size=bs,
-                    )
-                )
-                assert g_plan is not None
-                assert g_plan.up_plan is not None
-                exp_mr = (
-                    (128 if (bs == 256 or avg_m in (16, 64)) else None)
-                    if is_sm12x
-                    else (128 if (arch == 89 and bs == 256) else None)
-                )
-                assert _bound_spec(g_plan.up_plan.launch).maxnreg == exp_mr
-
             for act_fn in ("swiglu", "gelu_tanh"):
                 for rows in (1, 2):
                     dp = _plan_decode(target, rows, bs, act_fn)
@@ -1406,6 +1381,118 @@ def test_nvidia_trellis_schedule_policies() -> None:
                     rpw,
                     None,
                 )
+
+
+def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
+    """Verify NVIDIA MoE Trellis Gluon wave-occupancy tile selection and fallback contracts."""
+    nv_be = nv_backend.BACKEND
+    sm120_t = AcceleratorTarget("cuda", "sm120")
+    sm120_arch = nv_tuning.ARCH_TUNINGS["sm120"]
+
+    def _plan(
+        *, target: AcceleratorTarget = sm120_t, backend: Any = nv_be, **kw: Any
+    ) -> moe_contracts.TrellisGluonPrefillPlan:
+        base: dict[str, Any] = {
+            "target": target,
+            "chunk_rows": 128,
+            "top_k": 2,
+            "num_slots": 8,
+            "active_slots_hint": 0,
+            "fallback_block_m": 16,
+            "hidden_size": 4096,
+            "intermediate_size": 2048,
+            "gate_up_out": 4096,
+            "up_block_size": 256,
+            "down_block_size": 256,
+            "num_sms": 170,
+        }
+        plan = backend.plan_trellis_gluon_prefill(
+            moe_contracts.TrellisGluonPrefillInputs(**{**base, **kw})
+        )
+        assert plan is not None
+        return plan
+
+    def _shapes(plan: moe_contracts.TrellisGluonPrefillPlan) -> tuple[Any, ...]:
+        up = None if plan.up_plan is None else (plan.up_plan.block_m, plan.up_plan.block_n)
+        dn = None if plan.down_plan is None else (plan.down_plan.block_m, plan.down_plan.block_n)
+        return (plan.bucket_block_m, up, dn)
+
+    qwen_kw: dict[str, Any] = {
+        "chunk_rows": 384,
+        "top_k": 9,
+        "num_slots": 257,
+        "hidden_size": 2048,
+        "intermediate_size": 512,
+        "gate_up_out": 1024,
+    }
+    for arch in (80, 86, 89, 120, 121):
+        t = AcceleratorTarget("cuda", f"sm{arch}")
+        for bs in (64, 128, 256):
+            # bs256_maxnreg applies only to sm12x + bs=256; skewed M=384 steps up to bm=32;
+            # high avg_m selects (128, 64); > MAX_AVG_M and single-proj fallback pin cleanly.
+            qwen = _plan(target=t, up_block_size=bs, down_block_size=bs, **qwen_kw)
+            assert qwen.bucket_block_m == 32
+            assert qwen.up_plan is not None
+            assert isinstance(qwen.up_plan.launch, partial)
+            assert qwen.up_plan.launch.keywords["spec"].maxnreg == (
+                128 if (arch in (120, 121) and bs == 256) else None
+            )
+            high = _plan(
+                target=t,
+                chunk_rows=1024,
+                hidden_size=1024,
+                intermediate_size=1024,
+                gate_up_out=2048,
+                up_block_size=bs,
+                down_block_size=bs,
+                num_sms=0,
+            )
+            assert _shapes(high) == (128, (128, 64), (128, 64))
+            assert _shapes(
+                _plan(
+                    target=t,
+                    chunk_rows=moe_contracts.TRELLIS_GLUON_W8A8_MAX_AVG_M + 1,
+                    top_k=1,
+                    num_slots=1,
+                    up_block_size=bs,
+                    down_block_size=bs,
+                )
+            ) == (16, None, None)
+            assert _shapes(_plan(target=t, up_block_size=bs, down_block_size=32, **qwen_kw)) == (
+                16,
+                (16, 32),
+                None,
+            )
+            assert _shapes(_plan(target=t, up_block_size=32, down_block_size=bs, **qwen_kw)) == (
+                16,
+                None,
+                (16, 32),
+            )
+
+    # Live SM scaling, default num_sms=0 -> 128, per-proj block_n asymmetry, and active_slots_hint.
+    assert _shapes(_plan(num_sms=48)) == (64, (64, 64), (64, 64))
+    assert _shapes(_plan(num_sms=170)) == (32, (32, 32), (32, 32))
+    assert _shapes(_plan(num_sms=0)) == _shapes(_plan(num_sms=128))
+    assert _shapes(_plan(intermediate_size=14336, gate_up_out=28672)) == (64, (64, 64), (64, 32))
+    hint_kw = {**qwen_kw, "chunk_rows": 128}
+    assert _plan(active_slots_hint=0, **hint_kw).bucket_block_m == 16
+    assert _plan(active_slots_hint=16, **hint_kw).bucket_block_m == 64
+
+    # Custom palettes missing fallback_block_m or empty degrade cleanly.
+    no_fb_be = nv_backend.make_backend(
+        replace(
+            sm120_arch,
+            trellis_gluon=replace(
+                sm120_arch.trellis_gluon,
+                tiles=tuple(t for t in sm120_arch.trellis_gluon.tiles if t.block_m != 16),
+            ),
+        )
+    )
+    assert _shapes(_plan(backend=no_fb_be, down_block_size=32)) == (16, None, None)
+    empty_be = nv_backend.make_backend(
+        replace(sm120_arch, trellis_gluon=replace(sm120_arch.trellis_gluon, tiles=()))
+    )
+    assert _shapes(_plan(backend=empty_be)) == (16, None, None)
 
 
 def test_prefill_chunk_balance_and_rdna4_schedules() -> None:

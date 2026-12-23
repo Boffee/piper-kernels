@@ -29,11 +29,13 @@
       ]
     },
     "trellis_gluon": {
-      "rules": [
-        {"max_avg_m": 16, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4}},
-        {"max_avg_m": 32, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 2}},
-        {"max_avg_m": 64, "cfg": {"block_m": 64, "block_n": 64, "warps_m": 4, "warps_n": 2}},
-        {"cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "warps_n": 4}}
+      "tiles": [
+        {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4},
+        {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 2, "cta_cost": 1.2},
+        {"block_m": 32, "block_n": 64, "warps_m": 2, "warps_n": 4, "cta_cost": 2.4},
+        {"block_m": 64, "block_n": 32, "warps_m": 2, "warps_n": 4, "cta_cost": 1.9},
+        {"block_m": 64, "block_n": 64, "warps_m": 4, "warps_n": 4, "cta_cost": 3.24},
+        {"block_m": 128, "block_n": 64, "warps_m": 4, "warps_n": 4, "cta_cost": 5.54}
       ]
     },
     "epilogue": {"weighted_reduce_prefill_warps": 4, "activate_prefill_narrow_warps": 4},
@@ -62,18 +64,6 @@
         {"batched": false, "block_size": 64, "cfg": {"num_warps": 1, "rows_per_warp": 4}},
         {"batched": true, "is_down": true, "cfg": {"num_warps": 4, "rows_per_warp": 4}},
         {"cfg": {"num_warps": 4, "rows_per_warp": 2}}
-      ]
-    },
-    "trellis_gluon": {
-      "rules": [
-        {"is_bs256": true, "max_avg_m": 16, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4, "maxnreg": 128}},
-        {"is_bs256": true, "max_avg_m": 32, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 2, "maxnreg": 128}},
-        {"is_bs256": true, "max_avg_m": 64, "cfg": {"block_m": 64, "block_n": 64, "warps_m": 4, "warps_n": 2, "maxnreg": 128}},
-        {"is_bs256": true, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "warps_n": 4, "maxnreg": 128}},
-        {"is_bs256": false, "max_avg_m": 16, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4}},
-        {"is_bs256": false, "max_avg_m": 32, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 2}},
-        {"is_bs256": false, "max_avg_m": 64, "cfg": {"block_m": 64, "block_n": 64, "warps_m": 4, "warps_n": 2}},
-        {"cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "warps_n": 4}}
       ]
     }
   },
@@ -120,9 +110,10 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
-        "src_hash": "eaa3251f154f",
-        "zero_spill": true
+        "git": "6c75339a",
+        "src_hash": "99671a89b047",
+        "zero_spill": true,
+        "cuda_graph": true
       },
       "epilogue": {
         "source": "autotuned",
@@ -190,14 +181,14 @@
       ]
     },
     "trellis_gluon": {
-      "rules": [
-        {"max_avg_m": 16, "cfg": {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4, "maxnreg": 128}},
-        {"is_bs256": true, "max_avg_m": 32, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 2, "maxnreg": 128}},
-        {"is_bs256": false, "max_avg_m": 32, "cfg": {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 2}},
-        {"is_bs256": true, "max_avg_m": 64, "cfg": {"block_m": 64, "block_n": 64, "warps_m": 4, "warps_n": 2, "maxnreg": 128}},
-        {"is_bs256": false, "max_avg_m": 64, "cfg": {"block_m": 64, "block_n": 32, "warps_m": 2, "warps_n": 2, "maxnreg": 128}},
-        {"is_bs256": true, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 4, "warps_n": 4, "maxnreg": 128}},
-        {"is_bs256": false, "cfg": {"block_m": 128, "block_n": 64, "warps_m": 1, "warps_n": 4}}
+      "bs256_maxnreg": 128,
+      "tiles": [
+        {"block_m": 16, "block_n": 32, "warps_m": 1, "warps_n": 4},
+        {"block_m": 32, "block_n": 32, "warps_m": 2, "warps_n": 2, "cta_cost": 1.19},
+        {"block_m": 32, "block_n": 64, "warps_m": 2, "warps_n": 4, "cta_cost": 2.4},
+        {"block_m": 64, "block_n": 32, "warps_m": 4, "warps_n": 2, "cta_cost": 1.78},
+        {"block_m": 64, "block_n": 64, "warps_m": 2, "warps_n": 4, "cta_cost": 3.24},
+        {"block_m": 128, "block_n": 64, "warps_m": 4, "warps_n": 4, "cta_cost": 5.5}
       ]
     }
   },

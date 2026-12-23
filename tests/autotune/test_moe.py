@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cache, partial
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -373,6 +374,11 @@ def test_all_moe_spill_probes_match_dispatched_kernels(
     monkeypatch.setattr(moe_harness, "make_moe_fixture", cached_make)
     monkeypatch.setattr(nv_moe_stages, "make_moe_fixture", cached_make)
     monkeypatch.setattr(amd_moe_stages, "make_moe_fixture", cached_make)
+    monkeypatch.setattr(
+        nv_moe_stages,
+        "ColdWeightRing",
+        lambda *_a, **_kw: SimpleNamespace(views=lambda t, **_kw: (t,)),
+    )
 
     targets = (
         AcceleratorTarget("cuda", "sm80"),
@@ -419,6 +425,24 @@ def test_all_moe_spill_probes_match_dispatched_kernels(
 
         monkeypatch.setattr(engine, "triton_spills", _capture_spills)
         monkeypatch.setattr(moe_harness.moe_dispatch, "run_moe_ffn", _capture_run)
+        monkeypatch.setattr(
+            nv_moe_stages.nv_backend,
+            "launch_trellis_gluon",
+            lambda ops, *, spec, _calls=active_calls: _calls.append(
+                (
+                    frozenset({"moe_trellis_w8a8_gemm_nvidia_kernel"}),
+                    {
+                        "kind": "trellis_gluon",
+                        "bs": spec.block_size,
+                        "block_k": spec.block_k,
+                        "maxnreg": spec.maxnreg,
+                        "gather_free": ops.gather_free,
+                        "has_row_offsets": ops.weight.row_offsets is not None,
+                        "out_dtype": ops.output.dtype,
+                    },
+                )
+            ),
+        )
 
         for stage_defn in stages:
             harness = stage_defn.prepare(cpu, target)
@@ -440,6 +464,34 @@ def test_all_moe_spill_probes_match_dispatched_kernels(
                             expected = meta["down_kernel"] if is_down else meta["up_kernel"]
                             assert expected in dispatched
                             assert expected.startswith("moe_trellis_dp4a_w8a8_")
+                    if stage_defn is nv_moe_stages.TRELLIS_GLUON:
+                        exp_mr = nv_moe_stages.nv_tuning.ARCH_TUNINGS[
+                            target.architecture
+                        ].trellis_gluon.bs256_maxnreg
+                        probed_modes = {
+                            (
+                                meta["bs"],
+                                meta["block_k"],
+                                meta["maxnreg"],
+                                meta["has_row_offsets"],
+                                meta["gather_free"],
+                                meta["out_dtype"],
+                            )
+                            for _, _, meta in probe_records
+                        }
+                        assert probed_modes == {
+                            (
+                                bs,
+                                128 if bs in (128, 256) else 64,
+                                exp_mr if bs == 256 else None,
+                                hro,
+                                gf,
+                                torch.bfloat16 if gf else torch.float32,
+                            )
+                            for bs in (256, 128, 64)
+                            for hro in (True, False)
+                            for gf in (False, True)
+                        }
                     # Verify INT8 GEMV probes both unbatched and batched specializations.
                     if stage_defn in (nv_moe_stages.INT8_GEMV, amd_moe_stages.INT8_GEMV):
                         batched_modes = {
@@ -562,6 +614,11 @@ def test_moe_autotune_stages_distinguish_all_candidates(
     monkeypatch.setattr(moe_harness, "make_moe_fixture", cached_make)
     monkeypatch.setattr(nv_moe_stages, "make_moe_fixture", cached_make)
     monkeypatch.setattr(amd_moe_stages, "make_moe_fixture", cached_make)
+    monkeypatch.setattr(
+        nv_moe_stages,
+        "ColdWeightRing",
+        lambda *_a, **_kw: SimpleNamespace(views=lambda t, **_kw: (t,)),
+    )
     targets = (
         AcceleratorTarget("cuda", "sm80"),
         AcceleratorTarget("cuda", "sm86"),
@@ -587,6 +644,11 @@ def test_moe_autotune_stages_distinguish_all_candidates(
             return ops.out if ops.out is not None else torch.empty_like(ops.input)
 
         monkeypatch.setattr(moe_harness.moe_dispatch, "run_moe_ffn", _capture_run)
+        monkeypatch.setattr(
+            nv_moe_stages.nv_backend,
+            "launch_trellis_gluon",
+            lambda _ops, *, spec, _out=captured: _out.append(("trellis_gluon", spec)),
+        )
 
         for stage_defn in engine.select_stages(["moe"], target=target):
             assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
@@ -798,7 +860,7 @@ def test_build_amd_trellis_gemv_rules_round_trip_and_denoise() -> None:
 
 
 def test_build_nvidia_trellis_rules_lossless_roundtrip_and_pruning() -> None:
-    """Verify NVIDIA MoE Trellis GEMV and Gluon rule builders prune losslessly with zero leaks."""
+    """Verify NVIDIA MoE Trellis GEMV rule builder and Gluon tile-palette builder."""
     nv_t = nv_moe_stages.nv_tuning
     sm80 = AcceleratorTarget("cuda", "sm80")
     sm120 = AcceleratorTarget("cuda", "sm120")
@@ -839,64 +901,65 @@ def test_build_nvidia_trellis_rules_lossless_roundtrip_and_pruning() -> None:
                         base.trellis_gemv, batched=batched, is_down=is_down, block_size=bs
                     )
 
-    # 2. NVIDIA Trellis Gluon: distinct winners, uniform collapse, sm80 wildcard parity, and
-    #    bucket_block_m isolation (is_bs256=False configs never leak into block_size=256).
-    c16_t = nv_t.NvidiaTrellisGluonConfig(16, 32, 1, 4, maxnreg=128)
-    c32_t = nv_t.NvidiaTrellisGluonConfig(32, 32, 2, 2, maxnreg=128)
-    c64_t = nv_t.NvidiaTrellisGluonConfig(64, 64, 4, 2, maxnreg=128)
-    c32_f = nv_t.NvidiaTrellisGluonConfig(32, 32, 2, 2)
-    c64_f = nv_t.NvidiaTrellisGluonConfig(64, 32, 2, 2, maxnreg=128)
-    c128_f = nv_t.NvidiaTrellisGluonConfig(128, 64, 1, 4)
-
-    def _pick_asymmetric_gluon(_base: object, shape: tuple[bool, int]) -> Any:
-        is_bs256, avg_m = shape
-        if is_bs256:
-            return {16: c16_t, 32: c32_t, 64: c64_t, 128: c64_t}[avg_m]
-        return {16: c16_t, 32: c32_f, 64: c64_f, 128: c128_f}[avg_m]
-
-    rebuilt_asym, asym_rules = assert_stage_roundtrip(
-        nv_moe_stages.TRELLIS_GLUON, sm120, _pick_asymmetric_gluon
-    )
-    # avg_m=16 agrees across bs=256/128 -> shared wildcard rule; bs=256 has no block_m=128 rule,
-    # so bucket_block_m=128 on bs=256 must return None (never leak bs=128's c128_f).
-    assert asym_rules[0] == nv_t.NvidiaTrellisGluonRule(is_bs256=None, max_avg_m=16, cfg=c16_t)
-    assert (
-        nv_t.match_trellis_gluon_config(
-            rebuilt_asym.trellis_gluon, avg_m=128, block_size=256, bucket_block_m=128
+    # 2. NVIDIA Trellis Gluon: single-stage 6-tile palette + cta_cost normalization.
+    gluon_prod = nv_moe_stages.TRELLIS_GLUON.prod_cfg
+    assert gluon_prod is not None
+    sample_ms = (1.0, 1.2, 1.2, 1.9, 1.62, 2.77)
+    expected_costs = (1.0, 1.2, 2.4, 1.9, 3.24, 5.54)
+    for target in (sm80, AcceleratorTarget("cuda", "sm89"), sm120):
+        desc = engine.describe_stage_space(nv_moe_stages.TRELLIS_GLUON, target)
+        assert "Production coverage: 6/6" in desc
+        base = nv_t.ARCH_TUNINGS[target.architecture]
+        shapes = nv_moe_stages.TRELLIS_GLUON.resolve_shapes(target)
+        assert tuple(shapes) == ((16, 32), (32, 32), (32, 64), (64, 32), (64, 64), (128, 64))
+        results = tuple(
+            engine.ShapeResult(sh, gluon_prod(base, sh), ms, 0, gluon_prod(base, sh), ms, 1)
+            for sh, ms in zip(shapes, sample_ms, strict=True)
         )
-        is None
-    )
-    assert (
-        nv_t.match_trellis_gluon_config(
-            rebuilt_asym.trellis_gluon, avg_m=128, block_size=128, bucket_block_m=128
+        patch = engine.build_stage_patch(
+            nv_moe_stages.TRELLIS_GLUON,
+            engine.StageReport(nv_moe_stages.TRELLIS_GLUON.stage_id, results, 0.0, 0.0, 0.0),
         )
-        == c128_f
-    )
-
-    _, uni_gluon_rules = assert_stage_roundtrip(
-        nv_moe_stages.TRELLIS_GLUON, sm120, lambda _b, _s: c16_t
-    )
-    assert uni_gluon_rules == (nv_t.NvidiaTrellisGluonRule(cfg=c16_t),)
-
-    gluon_prod_cfg = nv_moe_stages.TRELLIS_GLUON.prod_cfg
-    assert gluon_prod_cfg is not None
-    _, sm80_gluon_rules = assert_stage_roundtrip(nv_moe_stages.TRELLIS_GLUON, sm80, gluon_prod_cfg)
-    assert sm80_gluon_rules == nv_t.ARCH_TUNINGS["sm80"].trellis_gluon.rules
-    rebuilt_sm120_g, sm120_gluon_rules = assert_stage_roundtrip(
-        nv_moe_stages.TRELLIS_GLUON, sm120, gluon_prod_cfg
-    )
-    assert len(sm120_gluon_rules) == 7
-    base_sm120 = nv_t.ARCH_TUNINGS["sm120"]
-    for bs in (128, 256):
-        for avg_m in (1, 16, 24, 32, 48, 64, 96, 128, 512):
-            assert nv_t.match_trellis_gluon_config(
-                rebuilt_sm120_g.trellis_gluon, avg_m=avg_m, block_size=bs
-            ) == nv_t.match_trellis_gluon_config(
-                base_sm120.trellis_gluon, avg_m=avg_m, block_size=bs
+        engine.validate_stage_patch(nv_moe_stages.TRELLIS_GLUON, target, patch)
+        assert patch == {
+            "tiles": tuple(
+                engine.replace(t, cta_cost=cost)
+                for t, cost in zip(base.trellis_gluon.tiles, expected_costs, strict=True)
             )
-        for bucket_bm in (16, 32, 64, 128):
-            assert nv_t.match_trellis_gluon_config(
-                rebuilt_sm120_g.trellis_gluon, avg_m=64, block_size=bs, bucket_block_m=bucket_bm
-            ) == nv_t.match_trellis_gluon_config(
-                base_sm120.trellis_gluon, avg_m=64, block_size=bs, bucket_block_m=bucket_bm
+        }
+
+
+def test_nvidia_moe_trellis_gluon_exact_wave_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify TRELLIS_GLUON benchmarks exact-wave geometry and rotates ColdWeightRing views."""
+    calls: list[tuple[tuple[int, ...], tuple[int, ...], int, bool, int, int | None, int]] = []
+    monkeypatch.setattr(nv_moe_stages, "device_sm_count", lambda _dev: 170)
+    monkeypatch.setattr(
+        nv_moe_stages,
+        "ColdWeightRing",
+        lambda *_a, **_kw: SimpleNamespace(views=lambda t, **_kw: (t, t.clone())),
+    )
+    monkeypatch.setattr(
+        nv_moe_stages.nv_backend,
+        "launch_trellis_gluon",
+        lambda ops, *, spec: calls.append(
+            (
+                tuple(ops.x_q.shape),
+                tuple(ops.output.shape),
+                ops.buckets.max_tiles,
+                ops.weight.row_offsets is not None,
+                spec.block_k,
+                spec.maxnreg,
+                ops.weight.qdata.data_ptr(),
             )
+        ),
+    )
+    monkeypatch.setattr(engine, "is_benchmarking", lambda: True)
+    harness = nv_moe_stages.TRELLIS_GLUON.prepare(
+        torch.device("cpu"), AcceleratorTarget("cuda", "sm120")
+    )
+    runners = harness.runners((32, 64))
+    assert not callable(runners)
+    assert len(runners) == 1
+    runners[0](nv_moe_stages.nv_tuning.NvidiaTrellisGluonTileConfig(32, 64, 2, 4))
+    assert [c[:-1] for c in calls] == [((128, 2048), (128, 64 * 170), 4, True, 128, 128)] * 2
+    assert len({c[-1] for c in calls}) == 2

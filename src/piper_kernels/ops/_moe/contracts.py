@@ -678,6 +678,7 @@ class TrellisGluonPrefillInputs:
     down_block_size: int
     up_eligible: bool = True
     down_eligible: bool = True
+    num_sms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -877,6 +878,27 @@ def resolve_quantized_moe_regime(
     )
 
 
+def is_trellis_gluon_proj_eligible(inp: TrellisGluonPrefillInputs, *, is_down: bool) -> bool:
+    """Return whether one MoE projection meets Gluon W8A8 block-size and index bounds."""
+    num_pairs = inp.chunk_rows * inp.top_k
+    out_f, in_f, bs, eligible = (
+        (inp.hidden_size, inp.intermediate_size, inp.down_block_size, inp.down_eligible)
+        if is_down
+        else (inp.gate_up_out, inp.hidden_size, inp.up_block_size, inp.up_eligible)
+    )
+    if (
+        not eligible
+        or bs not in TRELLIS_GLUON_BLOCK_SIZES
+        or min(out_f, in_f, inp.num_slots, inp.chunk_rows, inp.top_k) <= 0
+        or in_f % bs != 0
+        or num_pairs * in_f >= 2**31
+        or num_pairs * out_f >= 2**31
+    ):
+        return False
+    _, max_stored = stored_bytes_bounds(bs)
+    return out_f * max_stored < 2**31 and out_f * (in_f // bs) * max_stored < 2**33
+
+
 def plan_paired_trellis_gluon_specs[SpecT: _GluonLaunchSpec](
     inp: TrellisGluonPrefillInputs,
     resolve_spec: Callable[[int, int, int | None], SpecT | None],
@@ -886,32 +908,18 @@ def plan_paired_trellis_gluon_specs[SpecT: _GluonLaunchSpec](
     avg_m = cdiv(num_pairs, max(1, effective_active_slots(inp.num_slots, inp.active_slots_hint)))
 
     def _select(
-        is_down: bool, *, eligible: bool, bucket_block_m: int | None = None
+        is_down: bool, *, eligible: bool = True, bucket_block_m: int | None = None
     ) -> SpecT | None:
-        out_f, in_f, bs = (
-            (inp.hidden_size, inp.intermediate_size, inp.down_block_size)
-            if is_down
-            else (inp.gate_up_out, inp.hidden_size, inp.up_block_size)
-        )
-        if (
-            not eligible
-            or bs not in TRELLIS_GLUON_BLOCK_SIZES
-            or min(out_f, in_f, inp.num_slots, inp.chunk_rows, inp.top_k) <= 0
-            or in_f % bs != 0
-            or num_pairs * in_f >= 2**31
-            or num_pairs * out_f >= 2**31
-        ):
+        if not eligible or not is_trellis_gluon_proj_eligible(inp, is_down=is_down):
             return None
-        _, max_stored = stored_bytes_bounds(bs)
-        if out_f * max_stored >= 2**31 or out_f * (in_f // bs) * max_stored >= 2**33:
-            return None
+        bs = inp.down_block_size if is_down else inp.up_block_size
         return resolve_spec(avg_m, bs, bucket_block_m)
 
-    up_spec = _select(False, eligible=inp.up_eligible)
-    dn_spec = _select(True, eligible=inp.down_eligible)
+    up_spec = _select(False)
+    dn_spec = _select(True)
     if up_spec is not None and dn_spec is not None:
         if up_spec.block_m != dn_spec.block_m:
-            dn_spec = _select(True, eligible=inp.down_eligible, bucket_block_m=up_spec.block_m)
+            dn_spec = _select(True, bucket_block_m=up_spec.block_m)
         if dn_spec is not None:
             return up_spec.block_m, up_spec, dn_spec
     fb = inp.fallback_block_m
@@ -1034,6 +1042,7 @@ __all__ = [
     "cdiv",
     "effective_active_slots",
     "expected_bucket_tiles",
+    "is_trellis_gluon_proj_eligible",
     "max_bucket_tiles",
     "max_prefill_pairs",
     "moe_2d_tile_grid",

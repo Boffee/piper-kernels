@@ -2,33 +2,40 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
+
 import torch
 
 from piper_kernels._input_activations import InputActivation
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._moe._nvidia import backend as nv_backend
 from piper_kernels.ops._moe._nvidia import tuning as nv_tuning
 from piper_kernels.ops._moe._tuning import Int8PrefillConfig
+from piper_kernels.ops._moe.contracts import TrellisGluonLaunchFn, TrellisGluonPrefillInputs
 
 from ..engine import (
     CandidateFamily,
+    ColdWeightRing,
     Guard,
     Refine,
     StageDefinition,
     StageHarness,
     StageReport,
     VendorPlugin,
-    bound_sort_key,
+    all_launched_spills,
     build_shaped_workload_harness,
+    normalize_tile_cta_costs,
     prune_subsumed_rules,
     register_stage,
+    run_cold_weight_ring,
 )
 from ._harness import (
     INT8_PREFILL_BLOCK_M_GUARD,
     MoEWorkloadSpec,
     make_moe_field_prepare,
     make_moe_fixture,
-    make_trellis_gluon_prepare,
+    make_trellis_gluon_operands,
     register_epilogue_stage,
     register_int8_prefill_stage,
     register_trellis_scratch_stage,
@@ -104,11 +111,20 @@ _NV_TRELLIS_GEMV_SHAPES: tuple[_NvTrellisGemvShape, ...] = tuple(
     for bs in (256, 128, 64)
 )
 
-type _NvTrellisGluonShape = tuple[bool, int]
-
-_NV_TRELLIS_GLUON_SHAPES: tuple[_NvTrellisGluonShape, ...] = tuple(
-    (is_bs256, avg_m) for is_bs256 in (True, False) for avg_m in (16, 32, 64, 128)
+# Canonical Gluon SMEM W8A8 MoE prefill tile geometries; wave-cost selector picks at runtime.
+_NV_TRELLIS_GLUON_SHAPES: tuple[tuple[int, int], ...] = (
+    (16, 32),
+    (32, 32),
+    (32, 64),
+    (64, 32),
+    (64, 64),
+    (128, 64),
 )
+_GLUON_CALIB_SLOTS = 4
+_GLUON_CALIB_K = 2048
+_GLUON_CALIB_BLOCK_SIZE = 256
+_GLUON_SPILL_BLOCK_SIZES = (256, 128, 64)
+_GLUON_SPILL_DIMS = (64, 2, 512, 1024)  # (block_m, num_slots, out_features, in_features)
 
 _NV_PDL_WORKLOADS: tuple[MoEWorkloadSpec, ...] = (
     MoEWorkloadSpec(
@@ -362,151 +378,158 @@ TRELLIS_GEMV = register_stage(
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA Trellis Gluon W8A8 grouped GEMM prefill (writable -> trellis_gluon.rules)
+# NVIDIA Trellis Gluon W8A8 grouped GEMM tile palette (writable -> trellis_gluon.tiles)
 # ---------------------------------------------------------------------------
 
 
-def build_nvidia_trellis_gluon_rules(
-    report: StageReport[_NvTrellisGluonShape, nv_tuning.NvidiaTrellisGluonConfig],
-) -> tuple[nv_tuning.NvidiaTrellisGluonRule, ...]:
-    """Losslessly compress winning ``(is_bs256, avg_m)`` Gluon prefill configs into rules."""
-    if not report.results:
-        raise ValueError("build_nvidia_trellis_gluon_rules received empty results")
-    by_shape = {r.shape: r.winner for r in report.results}
-    avg_ms = sorted({avg_m for _, avg_m in by_shape})
-    max_m_by_bs = {
-        bs: max(avg_m for is_bs256, avg_m in by_shape if is_bs256 is bs)
-        for bs in (True, False)
-        if any(is_bs256 is bs for is_bs256, _ in by_shape)
-    }
-    raw: list[nv_tuning.NvidiaTrellisGluonRule] = []
-    for avg_m in avg_ms:
-        t_cfg = by_shape.get((True, avg_m))
-        f_cfg = by_shape.get((False, avg_m))
-        t_bound = None if avg_m == max_m_by_bs.get(True) else avg_m
-        f_bound = None if avg_m == max_m_by_bs.get(False) else avg_m
-        if t_cfg is not None and f_cfg is not None and t_cfg == f_cfg and t_bound == f_bound:
-            raw.append(nv_tuning.NvidiaTrellisGluonRule(max_avg_m=t_bound, cfg=t_cfg))
-        else:
-            if t_cfg is not None:
-                raw.append(
-                    nv_tuning.NvidiaTrellisGluonRule(is_bs256=True, max_avg_m=t_bound, cfg=t_cfg)
-                )
-            if f_cfg is not None:
-                raw.append(
-                    nv_tuning.NvidiaTrellisGluonRule(is_bs256=False, max_avg_m=f_bound, cfg=f_cfg)
-                )
-    raw.sort(
-        key=lambda r: (
-            bound_sort_key(r.max_avg_m),
-            0 if r.is_bs256 is True else (1 if r.is_bs256 is False else 2),
-        )
-    )
-    return tuple(
-        prune_subsumed_rules(
-            raw,
-            exact=lambda r: (r.is_bs256,),
-            bounds=lambda r: (r.max_avg_m,),
-            cfg=lambda r: r.cfg,
-        )
-    )
-
-
-def _nv_trellis_gluon_candidate_rule(
-    shape: _NvTrellisGluonShape,
-    cfg: nv_tuning.NvidiaTrellisGluonConfig,
-) -> nv_tuning.NvidiaTrellisGluonRule:
-    is_bs256, avg_m = shape
-    return nv_tuning.NvidiaTrellisGluonRule(
-        is_bs256=is_bs256, max_avg_m=None if avg_m == 128 else avg_m, cfg=cfg
-    )
-
-
 def _nv_trellis_gluon_prod(
-    arch: nv_tuning.NvidiaArchTuning, shape: _NvTrellisGluonShape
-) -> nv_tuning.NvidiaTrellisGluonConfig:
-    is_bs256, avg_m = shape
-    cfg = nv_tuning.match_trellis_gluon_config(
-        arch.trellis_gluon, avg_m=avg_m, block_size=256 if is_bs256 else 128
-    )
-    assert cfg is not None
-    return cfg
+    arch: nv_tuning.NvidiaArchTuning, shape: tuple[int, int]
+) -> nv_tuning.NvidiaTrellisGluonTileConfig:
+    for tile in arch.trellis_gluon.tiles:
+        if (tile.block_m, tile.block_n) == shape:
+            return replace(tile, cta_cost=1.0)
+    raise ValueError(f"NVIDIA trellis_gluon.tiles is missing canonical shape {shape}")
 
 
-def _nv_trellis_gluon_workloads(shape: _NvTrellisGluonShape) -> tuple[MoEWorkloadSpec, ...]:
-    is_bs256, avg_m = shape
-    bs = 256 if is_bs256 else 128
-    rows = avg_m * 4
-    return (
-        MoEWorkloadSpec(
-            rows=rows,
-            num_slots=8,
-            hidden_size=2048,
-            intermediate_size=1024,
-            top_k=2,
-            weight_kind="convrot_trellis",
-            block_size=bs,
-        ),
-        MoEWorkloadSpec(
-            rows=rows,
-            num_slots=8,
-            hidden_size=4096,
-            intermediate_size=2048,
-            top_k=2,
-            weight_kind="convrot_trellis",
-            block_size=bs,
-        ),
+def _build_nv_trellis_gluon_tiles_patch(
+    report: StageReport[tuple[int, int], nv_tuning.NvidiaTrellisGluonTileConfig],
+) -> dict[str, tuple[nv_tuning.NvidiaTrellisGluonTileConfig, ...]]:
+    """Attach normalized per-CTA relative costs measured on exact-wave MoE workloads."""
+    # Every shape runs E=4 exact full tiles (rows=4*block_m, N=64*num_sms, K=2048, bs=256),
+    # so per-CTA time scales directly with winner_ms * block_n with zero wave-tail bias.
+    return normalize_tile_cta_costs(
+        report,
+        work_scale=lambda tile: float(tile.block_n),
+        label="_build_nv_trellis_gluon_tiles_patch",
     )
+
+
+def _prepare_nv_trellis_gluon(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[tuple[int, int], nv_tuning.NvidiaTrellisGluonTileConfig]:
+    prod = _NV.resolve_prod(target)
+    num_sms = max(1, device_sm_count(dev))
+    # Derive exact-wave output width directly from the widest palette tile (no wave-tail bias).
+    n_wide = max(bn for _, bn in _NV_TRELLIS_GLUON_SHAPES) * num_sms
+
+    def _launch_for(cfg: nv_tuning.NvidiaTrellisGluonTileConfig, bs: int) -> TrellisGluonLaunchFn:
+        be = _NV.make_backend(
+            replace(prod, trellis_gluon=replace(prod.trellis_gluon, tiles=(cfg,)))
+        )
+        plan = be.plan_trellis_gluon_prefill(
+            TrellisGluonPrefillInputs(
+                target=target,
+                chunk_rows=cfg.block_m,
+                top_k=1,
+                num_slots=1,
+                active_slots_hint=0,
+                fallback_block_m=cfg.block_m,
+                hidden_size=bs,
+                intermediate_size=bs,
+                gate_up_out=bs,
+                up_block_size=bs,
+                down_block_size=bs,
+            )
+        )
+        assert plan is not None
+        assert plan.up_plan is not None
+        return plan.up_plan.launch
+
+    spill_bm, spill_slots, spill_out, spill_in = _GLUON_SPILL_DIMS
+    spill_ops = {
+        (bs, hro): make_trellis_gluon_operands(
+            dev,
+            block_m=spill_bm,
+            num_slots=spill_slots,
+            out_features=spill_out,
+            in_features=spill_in,
+            block_size=bs,
+            has_row_offsets=hro,
+        )
+        for bs in _GLUON_SPILL_BLOCK_SIZES
+        for hro in (True, False)
+    }
+    spill_out_fp32 = torch.empty_like(next(iter(spill_ops.values())).output, dtype=torch.float32)
+
+    def spills(_shape: tuple[int, int], cfg: nv_tuning.NvidiaTrellisGluonTileConfig) -> int:
+        probes: list[Callable[[], object]] = []
+        for bs in _GLUON_SPILL_BLOCK_SIZES:
+            launch = _launch_for(cfg, bs)
+            for hro in (True, False):
+                base_ops = spill_ops[(bs, hro)]
+                # Match runtime dtypes: up_proj (gather_free=True, bf16) and down_proj
+                # (gather_free=False, fp32).
+                for gf in (False, True):
+                    ops = replace(
+                        base_ops,
+                        gather_free=gf,
+                        output=base_ops.output if gf else spill_out_fp32,
+                    )
+                    probes.append(lambda o=ops, fn=launch: fn(o))
+        return all_launched_spills(target, probes)
+
+    ring = ColdWeightRing(dev, dtype=torch.uint8)
+
+    def runners(
+        shape: tuple[int, int],
+    ) -> list[Callable[[nv_tuning.NvidiaTrellisGluonTileConfig], torch.Tensor]]:
+        bm, _bn = shape
+        sat_ops = make_trellis_gluon_operands(
+            dev,
+            block_m=bm,
+            num_slots=_GLUON_CALIB_SLOTS,
+            out_features=n_wide,
+            in_features=_GLUON_CALIB_K,
+            block_size=_GLUON_CALIB_BLOCK_SIZE,
+            has_row_offsets=True,
+        )
+        views = ring.views(sat_ops.weight.qdata)
+
+        def _run(cfg: nv_tuning.NvidiaTrellisGluonTileConfig) -> torch.Tensor:
+            launch = _launch_for(cfg, _GLUON_CALIB_BLOCK_SIZE)
+
+            def _step(w: torch.Tensor) -> torch.Tensor:
+                ops = replace(sat_ops, weight=replace(sat_ops.weight, qdata=w))
+                launch(ops)
+                return ops.output
+
+            return run_cold_weight_ring(views, _step)
+
+        return [_run]
+
+    return StageHarness(runners=runners, spills=spills)
 
 
 TRELLIS_GLUON = register_stage(
-    StageDefinition[_NvTrellisGluonShape, nv_tuning.NvidiaTrellisGluonConfig](
+    StageDefinition[tuple[int, int], nv_tuning.NvidiaTrellisGluonTileConfig](
         stage_id="moe.trellis_gluon",
         backends=("cuda",),
         description=(
-            "Tune NVIDIA Trellis Gluon W8A8 grouped GEMM tiles and maxnreg across "
-            "bs=256/128 and avg_m=16..128."
+            "Tune NVIDIA MoE trellis_gluon.tiles warp layouts and cta_cost under cold-L2 CUDA "
+            "Graphs."
         ),
         tuning=nv_tuning,
-        rules_field="trellis_gluon",
+        patch_field="trellis_gluon",
         shapes=_NV_TRELLIS_GLUON_SHAPES,
         space=(
             CandidateFamily(
-                nv_tuning.NvidiaTrellisGluonConfig,
+                nv_tuning.NvidiaTrellisGluonTileConfig,
+                name="NvidiaTrellisGluonTileConfig",
                 axes={
-                    "block_m": (16, 32, 64, 128),
-                    "block_n": (32, 64, 128),
+                    "block_m": lambda _t, s: (s[0],),
+                    "block_n": lambda _t, s: (s[1],),
                     ("warps_m", "warps_n"): ((1, 4), (2, 2), (2, 4), (4, 2), (4, 4)),
-                    "maxnreg": (None, 128),
                 },
-                where=(
-                    Guard(
-                        "block_m <= avg_m (avoid over-padded M-tiles)",
-                        lambda _t, s, c: c.block_m <= s[1],
-                    ),
-                    Guard(
-                        "MMA warp grid fits tile (block_m >= 16*warps_m, block_n >= 8*warps_n)",
-                        lambda _t, _s, c: (
-                            c.block_m >= 16 * c.warps_m and c.block_n >= 8 * c.warps_n
-                        ),
-                    ),
-                ),
             ),
         ),
-        spill_key=lambda s, c: (s[0], c),
+        spill_key=lambda _s, c: (c.block_m, c.block_n, c.warps_m, c.warps_n),
         prod_cfg=_nv_trellis_gluon_prod,
-        build_rules=build_nvidia_trellis_gluon_rules,
-        candidate_rule=_nv_trellis_gluon_candidate_rule,
-        prepare=make_trellis_gluon_prepare(
-            _NV,
-            build_probe_rules=lambda shape, cfg: (
-                nv_tuning.NvidiaTrellisGluonRule(is_bs256=shape[0], cfg=cfg),
-                nv_tuning.NvidiaTrellisGluonRule(is_bs256=not shape[0], cfg=cfg),
-            ),
-            workloads_for_shape=_nv_trellis_gluon_workloads,
-            spill_avg_m=32,
-            seed_spill=760,
-        ),
+        build_patch=_build_nv_trellis_gluon_tiles_patch,
+        candidate_patch=lambda _s, c: {"tiles": (c,)},
+        prepare=_prepare_nv_trellis_gluon,
+        coarse_anchor_only=False,
+        use_cuda_graph=True,
+        cold_l2=False,
     )
 )
 
@@ -575,5 +598,4 @@ __all__ = [
     "TRELLIS_SCRATCH_BYTES",
     "USE_PDL",
     "build_nvidia_trellis_gemv_rules",
-    "build_nvidia_trellis_gluon_rules",
 ]

@@ -1127,25 +1127,60 @@ def test_offline_nvidia_sm12x_trellis_w8a8_decode_fast_paths(
 
 
 @pytest.mark.parametrize(
-    "case",
+    ("arch", "rows", "bs", "dim", "dtype", "has_row_offsets"),
     [
-        (80, 32, 64, 256, _BF16),
-        (89, 512, 256, 512, _BF16),
-        (120, 16, 256, 512, _BF16),
-        (120, 32, 64, 256, _BF16),
-        (120, 128, 128, 256, _FP16),
-        (120, 128, 256, 512, _BF16),
-        (120, 256, 128, 256, _FP32),
-        (120, 256, 256, 512, _BF16),
-        (120, 512, 256, 512, _BF16),
+        (80, 32, 64, 256, _BF16, True),
+        (80, 1024, 128, 1024, _BF16, False),
+        (89, 512, 256, 512, _BF16, True),
+        (89, 1024, 256, 1024, _BF16, True),
+        (89, 1024, 64, 1024, _BF16, False),
+        (120, 16, 256, 512, _BF16, True),
+        (120, 32, 64, 256, _BF16, True),
+        (120, 128, 128, 256, _FP16, True),
+        (120, 128, 256, 512, _BF16, True),
+        (120, 256, 128, 256, _FP32, True),
+        (120, 256, 256, 512, _BF16, True),
+        (120, 512, 256, 512, _BF16, True),
+        (120, 1024, 64, 1024, _BF16, False),
+        (120, 1024, 128, 1024, _BF16, False),
+        (120, 1024, 256, 1024, _BF16, True),
     ],
 )
 def test_offline_nvidia_sm12x_trellis_w8a8_prefill_fast_paths(
-    case: tuple[int, int, int, int, torch.dtype],
+    arch: int, rows: int, bs: int, dim: int, dtype: torch.dtype, has_row_offsets: bool
 ) -> None:
-    arch, rows, bs, dim, dtype = case
+    gt = cuda_target(arch)
+    if rows == 1024:
+        plan = nv_backend.BACKEND.plan_trellis_gluon_prefill(
+            moe_contracts.TrellisGluonPrefillInputs(
+                AcceleratorTarget.from_compiler_target(gt),
+                rows,
+                2,
+                8,
+                0,
+                16,
+                dim,
+                dim,
+                2 * dim,
+                bs,
+                bs,
+            )
+        )
+        assert plan is not None
+        assert plan.up_plan is not None
+        assert plan.down_plan is not None
+        assert (plan.up_plan.block_m, plan.up_plan.block_n) == (128, 64)
+        assert (plan.down_plan.block_m, plan.down_plan.block_n) == (128, 64)
     compiled = _trellis(
-        cuda_target(arch), rows, 2, slots=8, shape=(dim, dim), bs=bs, dtype=dtype, fns={_K_NV_GEMM}
+        gt,
+        rows,
+        2,
+        slots=8,
+        shape=(dim, dim),
+        bs=bs,
+        dtype=dtype,
+        has_row_offsets=has_row_offsets,
+        fns={_K_NV_GEMM},
     )
     _assert_keys(
         compiled,
