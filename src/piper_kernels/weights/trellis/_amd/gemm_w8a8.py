@@ -21,6 +21,14 @@ from .isa import (
     gluon_unpack_decode_v2_8w_vec_mb,
 )
 
+# RDNA4 GDDR6 K-block stagger parameters: 256-element steps (128 B at 4-bpw) across 2^3..2^5
+# buckets cover RDNA4's 4096-B 16-channel cycle using Knuth's 32-bit golden-ratio top-bit hash.
+_STAGGER_STEP_ELEMENTS = gl.constexpr(256)
+_STAGGER_HASH_BITS = gl.constexpr(32)
+_STAGGER_HASH_MULT = gl.constexpr(0x9E3779B1)
+_STAGGER_MIN_BUCKET_BITS = gl.constexpr(3)
+_STAGGER_MAX_BUCKET_BITS = gl.constexpr(5)
+
 
 @gluon.constexpr_function
 def _wmma_warp_bases(warps_m: int, num_warps: int) -> list[list[int]]:
@@ -102,7 +110,9 @@ def _stage_step(
     dst_b_u32,
     acc,
     a_off,
+    a_k_off,
     bsc_off,
+    bsc_k_off,
     chunk_base,
     fixed_idx,
     step_1d,
@@ -113,7 +123,7 @@ def _stage_step(
     d1_2d,
     mb_x4,
     zero_b,
-    b_sc,
+    zero_b_1d,
     update_mb,
     a_dot_layout: gl.constexpr,
     b_dot_layout: gl.constexpr,
@@ -125,28 +135,24 @@ def _stage_step(
     evict_b: gl.constexpr,
     use_pair_8w: gl.constexpr,
     extra_barrier: gl.constexpr,
-    advance_ptrs: gl.constexpr,
 ):
     """Execute one pipelined barrier -> load -> interleaved WMMA/decode -> LDS store step."""
     gl.barrier()
+    b_sc = zero_b_1d
     if update_mb:
-        b_sc = _load_evict(b_scale_ptr + bsc_off, evict_b)
-        if advance_ptrs:
-            bsc_off += 1
+        b_sc = _load_evict(b_scale_ptr + (bsc_off + bsc_k_off), evict_b)
+        bsc_k_off += 1
 
     if k_chunks == 1:
         w_src = _load_evict(bs_load_ptr + fixed_idx, evict_b)
-        if advance_ptrs:
-            fixed_idx += step_1d[:, None]
+        fixed_idx += step_1d[:, None]
     else:
         bs_idx = gl.where(is_in_chunk, chunk_base[:, None] + lane_k_2d, wrap_base[:, None])
         w_src = _load_evict(bs_load_ptr + bs_idx, evict_b)
-        if advance_ptrs:
-            chunk_base += step_1d
+        chunk_base += step_1d
 
-    a_val = gl.load(a_ptr + a_off)
-    if advance_ptrs:
-        a_off += block_k
+    a_val = gl.load(a_ptr + (a_off + a_k_off))
+    a_k_off += block_k
 
     # Overlap decode with WMMA by running slice 0 first, then decoding before slices 1..3.
     acc = _wmma_k_slice_range(src_a, src_b, acc, a_dot_layout, b_dot_layout, 0, k_step, k_step)
@@ -169,7 +175,7 @@ def _stage_step(
         gl.barrier()
     dst_a.store(a_val)
     dst_b_u32.store(packed)
-    return acc, b_sc, mb_x4, a_off, bsc_off, chunk_base, fixed_idx
+    return acc, mb_x4, a_k_off, bsc_k_off, chunk_base, fixed_idx
 
 
 @gluon.jit
@@ -190,7 +196,8 @@ def _w8a8_k_loop(
     out_features,
     bpr_u32,
     blk_start_u32,
-    total_chunks,
+    n_blks_u32,
+    k_shift_u32,
     block_n: gl.constexpr,
     block_k: gl.constexpr,
     block_size: gl.constexpr,
@@ -227,10 +234,15 @@ def _w8a8_k_loop(
     k_chunk_shift: gl.constexpr = 0 if k_chunks == 1 else (1 if k_chunks == 2 else 2)
     units_per_blk = row_w >> unit_shift
     step_1d = units_per_blk >> k_chunk_shift
-    chunk_base = row_units * bpr_u32 + blk_start_u32 * units_per_blk
-    d1_1d = (row_w << 3) // (block_size // 2)
+    chunk_base = row_units * bpr_u32 + (blk_start_u32 + k_shift_u32) * units_per_blk
+    # Each K-chunk covers 16*unit_bytes weights (block_k=128 -> 8B units; block_k=64 -> 4B units),
+    # so units-per-chunk equals 2*code_bits = 16*row_w/block_size (bits per 2-weight pair).
+    d1_1d = step_1d
     zero_b = gl.zeros([block_n, 16], gl.uint32, layout=b_load_layout)
-    bsc_off = rn_b_safe.to(gl.uint32) * bpr_u32 + blk_start_u32
+    zero_b_1d = gl.zeros(
+        [block_n], b_scale_ptr.dtype.element_ty, layout=gl.SliceLayout(1, b_load_layout)
+    )
+    bsc_off = rn_b_safe.to(gl.uint32) * bpr_u32
     lane_k_2d = lane_k[None, :]
 
     if use_pair_8w:
@@ -273,112 +285,139 @@ def _w8a8_k_loop(
         meta = (half_base_bytes + ((sbit >> 5) << 2)) | ((sbit & 31) << 8) | (d1_1d[:, None] << 16)
 
     is_in_chunk = lane_k_2d < step_1d[:, None]
+
+    # Traverse [blk_start + k_shift, blk_end) then [blk_start, blk_start + k_shift) using scalar
+    # K offsets so a_ptr/b_scale_ptr stay invariant 64-bit saddr bases (global_load_b128 saddr
+    # mode) with zero inner-loop branching and zero extra 2-D VGPR live ranges.
+    a_k_off = (blk_start_u32 + k_shift_u32) * block_size
+    bsc_k_off = blk_start_u32 + k_shift_u32
     fixed_idx = (
         chunk_base[:, None] + gl.where(is_in_chunk, lane_k_2d, 0) if k_chunks == 1 else zero_b
     )
+    # With num_stages=2 and k_chunks=2, total_chunks is always even so segment 0 drains stage 1
+    # after a barrier; stage 0 is already free when segment 1 starts (zero inter-segment barrier).
+    need_seg_barrier: gl.constexpr = not (num_stages == 2 and k_chunks == 2)
+    num_segs = gl.where(k_shift_u32 > 0, 2, 1)
+    for seg in range(num_segs):
+        seg_blks = gl.where(seg == 0, n_blks_u32 - k_shift_u32, k_shift_u32)
+        total_chunks = seg_blks * k_chunks
 
-    # Prologue (chunk 0 -> stage 0)
-    b_sc = _load_evict(b_scale_ptr + bsc_off, evict_b)
-    bsc_off += 1
-    if k_chunks == 1:
-        w_src = _load_evict(bs_load_ptr + fixed_idx, evict_b)
-        fixed_idx += step_1d[:, None]
-    else:
-        bs_idx = gl.where(
-            is_in_chunk, chunk_base[:, None] + lane_k_2d, (chunk_base + step_1d)[:, None]
-        )
-        w_src = _load_evict(bs_load_ptr + bs_idx, evict_b)
-        chunk_base += step_1d
-    a_val = gl.load(a_ptr + a_off)
-    a_off += block_k
-
-    mb_x4 = gluon_mb_x4_vec(b_sc)[:, None] + zero_b
-    packed = _decode_b_tile(
-        w_src,
-        meta,
-        d1_2d,
-        mb_x4,
-        block_n=block_n,
-        b_u32_cols=b_u32_cols,
-        use_pair_8w=use_pair_8w,
-    )
-    smem_a0.store(a_val)
-    smem_b0_u32.store(packed)
-
-    if num_stages == 2:
-        for _ in range((total_chunks - 1) // 2):
-            # Odd chunk: WMMA(stage 0), load+decode -> stage 1
-            acc, b_sc, mb_x4, a_off, bsc_off, chunk_base, fixed_idx = _stage_step(
-                a_ptr, bs_load_ptr, b_scale_ptr, smem_a0, smem_b0, smem_a1, smem_b1_u32,
-                acc, a_off, bsc_off, chunk_base, fixed_idx, step_1d, lane_k_2d, is_in_chunk,
-                chunk_base - step_1d, meta, d1_2d, mb_x4, zero_b, b_sc, k_chunks == 1,
-                a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
-                block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
-                evict_b=evict_b, use_pair_8w=use_pair_8w,
-                extra_barrier=False, advance_ptrs=True,
-            )  # fmt: skip
-            # Even chunk: WMMA(stage 1), load+decode -> stage 0
-            acc, b_sc, mb_x4, a_off, bsc_off, chunk_base, fixed_idx = _stage_step(
-                a_ptr, bs_load_ptr, b_scale_ptr, smem_a1, smem_b1, smem_a0, smem_b0_u32,
-                acc, a_off, bsc_off, chunk_base, fixed_idx, step_1d, lane_k_2d, is_in_chunk,
-                chunk_base + step_1d, meta, d1_2d, mb_x4, zero_b, b_sc, True,
-                a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
-                block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
-                evict_b=evict_b, use_pair_8w=use_pair_8w,
-                extra_barrier=False, advance_ptrs=True,
-            )  # fmt: skip
-
-        if (k_chunks == 2) or ((total_chunks & 1) == 0):
-            acc, b_sc, mb_x4, a_off, bsc_off, chunk_base, fixed_idx = _stage_step(
-                a_ptr, bs_load_ptr, b_scale_ptr, smem_a0, smem_b0, smem_a1, smem_b1_u32,
-                acc, a_off, bsc_off, chunk_base, fixed_idx, step_1d, lane_k_2d, is_in_chunk,
-                chunk_base - step_1d, meta, d1_2d, mb_x4, zero_b, b_sc, k_chunks == 1,
-                a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
-                block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
-                evict_b=evict_b, use_pair_8w=use_pair_8w,
-                extra_barrier=False, advance_ptrs=False,
-            )  # fmt: skip
-            gl.barrier()
-            acc = _wmma_k_slice_range(
-                smem_a1, smem_b1, acc, a_dot_layout, b_dot_layout, 0, block_k, k_step
-            )
+        # Prologue (chunk 0 -> stage 0); loads/decode run before any inter-segment barrier so
+        # segment 1 DRAM traffic overlaps with segment 0's final WMMA.
+        b_sc = _load_evict(b_scale_ptr + (bsc_off + bsc_k_off), evict_b)
+        bsc_k_off += 1
+        if k_chunks == 1:
+            w_src = _load_evict(bs_load_ptr + fixed_idx, evict_b)
+            fixed_idx += step_1d[:, None]
         else:
+            bs_idx = gl.where(
+                is_in_chunk, chunk_base[:, None] + lane_k_2d, (chunk_base + step_1d)[:, None]
+            )
+            w_src = _load_evict(bs_load_ptr + bs_idx, evict_b)
+            chunk_base += step_1d
+        a_val = gl.load(a_ptr + (a_off + a_k_off))
+        a_k_off += block_k
+
+        mb_x4 = gluon_mb_x4_vec(b_sc)[:, None] + zero_b
+        packed = _decode_b_tile(
+            w_src,
+            meta,
+            d1_2d,
+            mb_x4,
+            block_n=block_n,
+            b_u32_cols=b_u32_cols,
+            use_pair_8w=use_pair_8w,
+        )
+        if need_seg_barrier:
+            gl.barrier()
+        smem_a0.store(a_val)
+        smem_b0_u32.store(packed)
+
+        if num_stages == 2:
+            for _ in range((total_chunks - 1) // 2):
+                # Odd chunk: WMMA(stage 0), load+decode -> stage 1
+                acc, mb_x4, a_k_off, bsc_k_off, chunk_base, fixed_idx = _stage_step(
+                    a_ptr, bs_load_ptr, b_scale_ptr, smem_a0, smem_b0, smem_a1, smem_b1_u32,
+                    acc, a_off, a_k_off, bsc_off, bsc_k_off, chunk_base, fixed_idx, step_1d,
+                    lane_k_2d, is_in_chunk, chunk_base - step_1d, meta, d1_2d, mb_x4, zero_b,
+                    zero_b_1d, k_chunks == 1,
+                    a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
+                    block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
+                    evict_b=evict_b, use_pair_8w=use_pair_8w, extra_barrier=False,
+                )  # fmt: skip
+                # Even chunk: WMMA(stage 1), load+decode -> stage 0
+                acc, mb_x4, a_k_off, bsc_k_off, chunk_base, fixed_idx = _stage_step(
+                    a_ptr, bs_load_ptr, b_scale_ptr, smem_a1, smem_b1, smem_a0, smem_b0_u32,
+                    acc, a_off, a_k_off, bsc_off, bsc_k_off, chunk_base, fixed_idx, step_1d,
+                    lane_k_2d, is_in_chunk, chunk_base + step_1d, meta, d1_2d, mb_x4, zero_b,
+                    zero_b_1d, True,
+                    a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
+                    block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
+                    evict_b=evict_b, use_pair_8w=use_pair_8w, extra_barrier=False,
+                )  # fmt: skip
+
+            if (k_chunks == 2) or ((total_chunks & 1) == 0):
+                acc, mb_x4, a_k_off, bsc_k_off, chunk_base, fixed_idx = _stage_step(
+                    a_ptr, bs_load_ptr, b_scale_ptr, smem_a0, smem_b0, smem_a1, smem_b1_u32,
+                    acc, a_off, a_k_off, bsc_off, bsc_k_off, chunk_base, fixed_idx, step_1d,
+                    lane_k_2d, is_in_chunk, chunk_base - step_1d, meta, d1_2d, mb_x4, zero_b,
+                    zero_b_1d, k_chunks == 1,
+                    a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
+                    block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
+                    evict_b=evict_b, use_pair_8w=use_pair_8w, extra_barrier=False,
+                )  # fmt: skip
+                gl.barrier()
+                acc = _wmma_k_slice_range(
+                    smem_a1, smem_b1, acc, a_dot_layout, b_dot_layout, 0, block_k, k_step
+                )
+            else:
+                gl.barrier()
+                acc = _wmma_k_slice_range(
+                    smem_a0, smem_b0, acc, a_dot_layout, b_dot_layout, 0, block_k, k_step
+                )
+        else:
+            sub = 1 if k_chunks > 1 else 0
+            for _ in range(1, total_chunks):
+                wrap_c = (
+                    chunk_base
+                    if k_chunks == 1
+                    else gl.where(
+                        sub == (k_chunks - 1),
+                        chunk_base - step_1d * (k_chunks - 1),
+                        chunk_base + step_1d,
+                    )
+                )
+                acc, mb_x4, a_k_off, bsc_k_off, chunk_base, fixed_idx = _stage_step(
+                    a_ptr, bs_load_ptr, b_scale_ptr, smem_a0, smem_b0, smem_a0, smem_b0_u32,
+                    acc, a_off, a_k_off, bsc_off, bsc_k_off, chunk_base, fixed_idx, step_1d,
+                    lane_k_2d, is_in_chunk, wrap_c, meta, d1_2d, mb_x4, zero_b, zero_b_1d,
+                    k_chunks == 1 or sub == 0,
+                    a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
+                    block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
+                    evict_b=evict_b, use_pair_8w=use_pair_8w, extra_barrier=True,
+                )  # fmt: skip
+                if k_chunks == 2:
+                    sub ^= 1
+                elif k_chunks > 2:
+                    sub += 1
+                    if sub == k_chunks:
+                        sub = 0
+
             gl.barrier()
             acc = _wmma_k_slice_range(
                 smem_a0, smem_b0, acc, a_dot_layout, b_dot_layout, 0, block_k, k_step
             )
-    else:
-        sub = 1 if k_chunks > 1 else 0
-        for _ in range(1, total_chunks):
-            wrap_c = (
-                chunk_base
-                if k_chunks == 1
-                else gl.where(
-                    sub == (k_chunks - 1),
-                    chunk_base - step_1d * (k_chunks - 1),
-                    chunk_base + step_1d,
-                )
-            )
-            acc, b_sc, mb_x4, a_off, bsc_off, chunk_base, fixed_idx = _stage_step(
-                a_ptr, bs_load_ptr, b_scale_ptr, smem_a0, smem_b0, smem_a0, smem_b0_u32,
-                acc, a_off, bsc_off, chunk_base, fixed_idx, step_1d, lane_k_2d, is_in_chunk,
-                wrap_c, meta, d1_2d, mb_x4, zero_b, b_sc, k_chunks == 1 or sub == 0,
-                a_dot_layout=a_dot_layout, b_dot_layout=b_dot_layout, block_n=block_n,
-                block_k=block_k, b_u32_cols=b_u32_cols, k_step=k_step, k_chunks=k_chunks,
-                evict_b=evict_b, use_pair_8w=use_pair_8w,
-                extra_barrier=True, advance_ptrs=True,
-            )  # fmt: skip
-            if k_chunks == 2:
-                sub ^= 1
-            elif k_chunks > 2:
-                sub += 1
-                if sub == k_chunks:
-                    sub = 0
 
-        gl.barrier()
-        acc = _wmma_k_slice_range(
-            smem_a0, smem_b0, acc, a_dot_layout, b_dot_layout, 0, block_k, k_step
-        )
+        if seg + 1 < num_segs:
+            # Algebraically n_blks_u32 on seg==0; keeping seg_blks in the expression prevents LLVM
+            # LICM from hoisting (n_blks_u32 * step_1d) out of for seg (+4 live VGPRs across K).
+            rewind_blks = seg_blks + k_shift_u32
+            a_k_off -= rewind_blks * block_size
+            bsc_k_off -= rewind_blks
+            if k_chunks == 1:
+                fixed_idx -= (rewind_blks * step_1d)[:, None]
+            else:
+                chunk_base -= (rewind_blks << k_chunk_shift) * step_1d
     return acc
 
 
@@ -578,6 +617,7 @@ def gemm_w8a8_tile_matmul(
     gl.static_assert((block_m > 0) & ((block_m & (block_m - 1)) == 0))
     gl.static_assert((block_n > 0) & ((block_n & (block_n - 1)) == 0))
     gl.static_assert((block_k == 64) | (block_k == 128))
+    gl.static_assert(block_size <= _STAGGER_STEP_ELEMENTS)
     k_chunks: gl.constexpr = block_size // block_k
     gl.static_assert((k_chunks == 1) | (k_chunks == 2) | (k_chunks == 4))
     gl.static_assert((num_stages == 1) | ((num_stages == 2) & (k_chunks <= 2)))
@@ -636,11 +676,21 @@ def gemm_w8a8_tile_matmul(
         rm_a_safe = m_start + gl.minimum(offs_m_a, tile_len - 1)
     bpr_u32 = blocks_per_row.to(gl.uint32)
     blk_start_u32 = gl.full((), blk_start, gl.uint32)
-    a_off = (
-        rm_a_safe.to(gl.uint32)[:, None] * (bpr_u32 * block_size)
-        + rk_a.to(gl.uint32)[None, :]
-        + blk_start_u32 * block_size
-    )
+    n_blks = gl.maximum(blk_end - blk_start, 0)
+    n_blks_u32 = n_blks.to(gl.uint32)
+    # Golden-ratio top-bit hash spreads CTAs across RDNA4's 4096-B GDDR6 channel cycle with zero
+    # division (power-of-2 bucket count <= n_blks) and no linear resonance while keeping A in L2.
+    stagger_step: gl.constexpr = _STAGGER_STEP_ELEMENTS // block_size
+    stagger_id = ((pid_n + pid_k) if is_splitk else pid_n).to(gl.uint32)
+    stagger_hash = stagger_id * _STAGGER_HASH_MULT
+    k_shift_u32 = gl.full((), 0, gl.uint32)
+    for bits in gl.static_range(_STAGGER_MIN_BUCKET_BITS, _STAGGER_MAX_BUCKET_BITS + 1):
+        k_shift_u32 = gl.where(
+            n_blks >= (1 << bits) * stagger_step,
+            (stagger_hash >> (_STAGGER_HASH_BITS - bits)) * stagger_step,
+            k_shift_u32,
+        )
+    a_off = rm_a_safe.to(gl.uint32)[:, None] * (bpr_u32 * block_size) + rk_a.to(gl.uint32)[None, :]
 
     acc = gl.full([block_m, block_n], accumulator_seed, gl.int32, layout=wmma_layout)
     if blk_start < blk_end:
@@ -661,7 +711,8 @@ def gemm_w8a8_tile_matmul(
             out_features,
             bpr_u32,
             blk_start_u32,
-            (blk_end - blk_start) * k_chunks,
+            n_blks_u32,
+            k_shift_u32,
             block_n=block_n,
             block_k=block_k,
             block_size=block_size,

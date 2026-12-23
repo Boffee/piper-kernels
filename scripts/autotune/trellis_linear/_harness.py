@@ -41,6 +41,9 @@ class PreparedLinearFixture:
     block_size: int
 
 
+_DEFAULT_CODE_BITS = 4.0
+
+
 def make_prepared_fixture(
     dev: torch.device,
     *,
@@ -48,13 +51,12 @@ def make_prepared_fixture(
     out_features: int,
     in_features: int,
     block_size: int,
-    code_bits: float = 4.0,
     dtype: torch.dtype = torch.bfloat16,
     seed: int = 101,
 ) -> PreparedLinearFixture:
     """Allocate deterministic prepared INT8 activations and 4-bpw Trellis weights on ``dev``."""
     blocks_per_row = in_features // block_size
-    bytes_per_block = TrellisLayout.from_code_bits(block_size, code_bits).bytes_per_block
+    bytes_per_block = TrellisLayout.from_code_bits(block_size, _DEFAULT_CODE_BITS).bytes_per_block
     gen = torch.Generator(device=dev).manual_seed(seed)
 
     input_qdata = torch.randint(

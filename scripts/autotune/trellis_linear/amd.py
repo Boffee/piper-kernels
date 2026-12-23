@@ -30,6 +30,7 @@ from ..engine import (
     all_launched_spills,
     bound_sort_key,
     compress_rules,
+    normalize_tile_cta_costs,
     prune_subsumed_rules,
     register_stage,
     triton_spills,
@@ -60,6 +61,11 @@ _AMD_GEMM_TILE_SHAPES: tuple[tuple[int, int], ...] = (
     (256, 64),
     (512, 128),
 )
+_GEMM_CALIB_WAVES = 4
+_GEMM_CALIB_K = 4096
+_GEMM_CALIB_BLOCK_SIZE = 256
+_GEMM_SPILL_DIMS = (64, 1024, 2048)  # (rows, out_features, in_features)
+_GEMM_SPILL_BLOCK_SIZES = (256, 128, 64)
 
 type _AmdGemvShape = tuple[int, int, int | None, int | None]
 
@@ -109,20 +115,13 @@ def _build_amd_gemm_tiles_patch(
     report: StageReport[tuple[int, int], amd_tuning.AmdGemmTileConfig],
 ) -> dict[str, tuple[amd_tuning.AmdGemmTileConfig, ...]]:
     """Attach normalized per-CTA relative costs measured on exact-wave wide-N workloads."""
-    if not report.results:
-        raise ValueError("_build_amd_gemm_tiles_patch received empty results")
-    # Every shape runs the same exact-wave unsplit (N=4*128*num_sms, K=4096, bs=256) matrix with
-    # M=block_m (m_tiles=1, n_tiles=N/block_n), so per-CTA time scales with winner_ms * block_n.
-    raw = [res.winner_ms * res.winner.block_n for res in report.results]
-    base = raw[0]
-    if not (0.0 < base < float("inf")):
-        raise ValueError(f"_build_amd_gemm_tiles_patch got non-finite/non-positive base {base}")
-    return {
-        "tiles": tuple(
-            replace(res.winner, cta_cost=max(0.01, round(cost / base, 2)))
-            for res, cost in zip(report.results, raw, strict=True)
-        )
-    }
+    # Every shape runs M=block_m (m_tiles=1) on the same wide-N matrix, so per-CTA time scales
+    # directly with winner_ms * block_n with zero wave-tail bias.
+    return normalize_tile_cta_costs(
+        report,
+        work_scale=lambda t: t.block_n,
+        label="_build_amd_gemm_tiles_patch",
+    )
 
 
 def _prepare_amd_gemm(
@@ -130,21 +129,25 @@ def _prepare_amd_gemm(
 ) -> StageHarness[tuple[int, int], amd_tuning.AmdGemmTileConfig]:
     prod = _AMD.resolve_prod(target)
     num_sms = max(1, device_sm_count(dev))
-    # 4 * 128 * num_sms gives exact integer waves and split_k=1 for every block_n in {32, 64, 128}
-    # and num_warps in {4, 8, 16, 32}, avoiding wave-tail bias in cta_cost measurements.
-    n_wide = 4 * 128 * num_sms
+    # Derive exact-wave output width directly from the widest palette tile (no wave-tail bias).
+    n_wide = _GEMM_CALIB_WAVES * max(bn for _, bn in _AMD_GEMM_TILE_SHAPES) * num_sms
 
     @cache
     def make_be(cfg: amd_tuning.AmdGemmTileConfig) -> amd_backend.AmdBackend:
         return amd_backend.make_backend(replace(prod, gemm=replace(prod.gemm, tiles=(cfg,))))
 
+    spill_rows, spill_out, spill_in = _GEMM_SPILL_DIMS
     spill_fixtures: dict[int, PreparedLinearFixture] = {
         bs: make_prepared_fixture(
-            dev, rows=64, out_features=1024, in_features=2048, block_size=bs, seed=710 + bs
+            dev,
+            rows=spill_rows,
+            out_features=spill_out,
+            in_features=spill_in,
+            block_size=bs,
         )
-        for bs in (256, 128, 64)
+        for bs in _GEMM_SPILL_BLOCK_SIZES
     }
-    spill_bias = torch.zeros(1024, device=dev, dtype=torch.bfloat16)
+    spill_bias = torch.zeros(spill_out, device=dev, dtype=torch.bfloat16)
 
     def spills(_shape: tuple[int, int], cfg: amd_tuning.AmdGemmTileConfig) -> int:
         probes: list[Callable[[], object]] = []
@@ -187,22 +190,18 @@ def _prepare_amd_gemm(
                             )
         return all_launched_spills(target, probes)
 
-    ring = ColdWeightRing(dev, dtype=torch.uint8, seed=199)
+    ring = ColdWeightRing(dev, dtype=torch.uint8)
 
     def runners(
         shape: tuple[int, int],
     ) -> list[Callable[[amd_tuning.AmdGemmTileConfig], torch.Tensor]]:
         bm, _bn = shape
-        # 4.5-bpw (144 B/block, 2304 B/row at K=4096) avoids RDNA4's 1024 B GDDR6 channel-aliasing
-        # stride on uniform 4.0-bpw (2048 B/row) so cta_cost reflects true tile throughput.
         fix = make_prepared_fixture(
             dev,
             rows=bm,
             out_features=n_wide,
-            in_features=4096,
-            block_size=256,
-            code_bits=4.5,
-            seed=250,
+            in_features=_GEMM_CALIB_K,
+            block_size=_GEMM_CALIB_BLOCK_SIZE,
         )
         inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
         return [
@@ -211,7 +210,7 @@ def _prepare_amd_gemm(
                 fix,
                 inp,
                 label="AMD GEMM",
-                bitstream_ring=ring.views(fix.bitstreams, max_slots=16),
+                bitstream_ring=ring.views(fix.bitstreams),
             )
         ]
 

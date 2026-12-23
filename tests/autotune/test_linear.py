@@ -94,8 +94,8 @@ def test_harness_prod_cfg_override_and_nv_gemv_sm_baseline(
 def test_amd_gemm_exact_wave_runner_and_spill_probes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify AMD GEMM runs exact-wave 4.5-bpw unsplit N and probes all spill specializations."""
-    seen_fixtures: list[tuple[int, int, float]] = []
+    """Verify AMD GEMM runs exact-wave unsplit N and probes all spill specializations."""
+    seen_fixtures: list[tuple[int, int]] = []
 
     def _fake_fixture(
         dev: torch.device,
@@ -104,10 +104,9 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
         out_features: int,
         in_features: int,
         block_size: int,
-        code_bits: float = 4.0,
         **_kwargs: object,
     ) -> SimpleNamespace:
-        seen_fixtures.append((rows, out_features, code_bits))
+        seen_fixtures.append((rows, out_features))
         bpr = in_features // block_size
         return SimpleNamespace(
             input_qdata=torch.zeros((rows, in_features), dtype=torch.int8, device=dev),
@@ -173,7 +172,7 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
     h_1201 = amd_linear_stages.GEMM.prepare(cpu, AcceleratorTarget("hip", "gfx1201"))
     seen_fixtures.clear()
     h_1201.runners((64, 64))
-    assert seen_fixtures == [(64, 4 * 128 * 32, 4.5)]
+    assert seen_fixtures == [(64, 4 * 128 * 32)]
     assert len(seen_specs) == 1
     assert (seen_specs[0].block_m, seen_specs[0].block_n, seen_specs[0].split_k) == (64, 64, 1)
 
