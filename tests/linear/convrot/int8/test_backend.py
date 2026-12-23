@@ -664,8 +664,20 @@ def test_nvidia_supports_prepared_swiglu_covers_sm8x_and_sm120_alignment() -> No
     assert nvidia.supports_prepared_swiglu(
         large_weight, large_weight, torch.float16, rows=1029, target=sm121
     )
-    # Wave-tail cliff shapes on 170-SM / 128-SM GPUs must stay on fused SwiGLU, not drop to Triton.
-    for cliff_rows, cliff_inter in ((1024, 8192), (2048, 4096), (4096, 2048)):
+    # Fused SwiGLU launches at block_n // 2 (exact CTA count = cdiv(2*I, block_n)); shapes
+    # filling >= half the GPU's SMs stay on fused gluon_tma (where unfused 128x128 Triton spills
+    # past 1 wave), while low-occupancy shapes stay on 1-wave Triton.
+    for cliff_rows, cliff_inter in (
+        (128, 14336),
+        (256, 5632),
+        (256, 8192),
+        (384, 4096),
+        (512, 4096),
+        (1024, 2048),
+        (1024, 8192),
+        (2048, 4096),
+        (4096, 2048),
+    ):
         cliff_w = torch.empty((cliff_inter, aligned_k), device="meta", dtype=torch.int8)
         for sms in (84, 128, 170):
             plan = nvidia_backend_mod.BACKEND.select_execution_plan(
@@ -680,6 +692,15 @@ def test_nvidia_supports_prepared_swiglu_covers_sm8x_and_sm120_alignment() -> No
             assert nvidia.supports_prepared_swiglu(
                 cliff_w, cliff_w, torch.bfloat16, execution_plan=plan, target=sm120
             )
+    low_occ_plan = nvidia_backend_mod.BACKEND.select_execution_plan(
+        sm120,
+        in_features=aligned_k,
+        rows=256,
+        out_features=2 * 4096,
+        num_sms=170,
+        swiglu=True,
+    )
+    assert low_occ_plan.gemm_kernel == "triton"
     assert not nvidia.supports_prepared_swiglu(
         small_weight, small_weight, torch.bfloat16, rows=160, target=sm89
     )

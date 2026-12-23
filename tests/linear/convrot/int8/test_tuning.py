@@ -224,7 +224,7 @@ def test_shape_aware_schedule_uses_compact_palette_and_scales_with_sms(out_featu
 
 def test_wave_cost_selector_adapts_to_gpu_sm_count() -> None:
     p_small = nvidia_backend.BACKEND.select_execution_plan(
-        _SM120, in_features=4096, rows=256, out_features=4096, num_sms=30
+        _SM120, in_features=4096, rows=256, out_features=4096, num_sms=32
     )
     p_large = nvidia_backend.BACKEND.select_execution_plan(
         _SM120, in_features=4096, rows=256, out_features=4096, num_sms=170

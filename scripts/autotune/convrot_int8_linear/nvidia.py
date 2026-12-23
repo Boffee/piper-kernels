@@ -24,6 +24,7 @@ from ..engine import (
     StageReport,
     VendorPlugin,
     all_launched_spills,
+    normalize_tile_cta_costs,
     register_stage,
     run_cold_weight_ring,
 )
@@ -59,11 +60,19 @@ _NVIDIA_TRITON_TILE_SHAPES: tuple[tuple[str, int, int], ...] = (
     ("triton", 64, 128),
     ("triton", 128, 128),
 )
+_GEMM_WIDE_TILE_SHAPE: tuple[int, int] = (128, 256)
+_GEMM_CALIB_M_WAVES = 4
+_GEMM_CALIB_K = 2048
+_SPILL_GLUON_M = 256
+_SPILL_MIN_TRITON_M = 32
+_SPILL_ALIGNED_NK = (512, 256)
+_SPILL_TAIL_NK = (513, 272)
+_SPILL_SEED_BASE = 700
 
 
 def _nvidia_gemm_tile_shapes(target: AcceleratorTarget) -> tuple[tuple[str, int, int], ...]:
     wide_kernel = "gluon_tma" if target.supports_tma else "gluon_async_copy"
-    return (*_NVIDIA_TRITON_TILE_SHAPES, (wide_kernel, 128, 256))
+    return (*_NVIDIA_TRITON_TILE_SHAPES, (wide_kernel, *_GEMM_WIDE_TILE_SHAPE))
 
 
 def _match_nv_gemm_tile_prod(
@@ -79,31 +88,30 @@ def _build_nv_gemm_tiles_patch(
     report: StageReport[tuple[str, int, int], nv_tuning.NvidiaGemmConfig],
 ) -> dict[str, tuple[nv_tuning.NvidiaGemmConfig, ...]]:
     """Attach normalized per-CTA relative costs measured on exact-wave saturated workloads."""
-    if not report.results:
-        raise ValueError("_build_nv_gemm_tiles_patch received empty results")
-    # Every shape runs the same exact-wave (M=512, N=256*num_sms, K=2048) matrix, so per-CTA
-    # time scales with winner_ms * block_m * block_n with zero wave-tail bias.
-    raw = [res.winner_ms * res.winner.block_m * res.winner.block_n for res in report.results]
-    base = raw[0]
-    if not (0.0 < base < float("inf")):
-        raise ValueError(f"_build_nv_gemm_tiles_patch received invalid base cost {base}")
-    return {
-        "tiles": tuple(
-            replace(res.winner, cta_cost=max(0.01, round(cost / base, 2)))
-            for res, cost in zip(report.results, raw, strict=True)
-        )
-    }
+    # Every shape runs the same exact-wave matrix, so per-CTA time scales with block_m * block_n.
+    return normalize_tile_cta_costs(
+        report,
+        work_scale=lambda t: t.block_m * t.block_n,
+        label="_build_nv_gemm_tiles_patch",
+    )
 
 
 def _nvidia_spill_shapes(
     cfg: nv_tuning.NvidiaGemmConfig,
 ) -> tuple[Sequence[tuple[int, int, int]], bool]:
     if cfg.kernel == "gluon_tma":
-        return ((256, 512, 256),), False
+        return ((_SPILL_GLUON_M, *_SPILL_ALIGNED_NK),), False
     if cfg.kernel == "gluon_async_copy":
-        return ((256, 512, 256), (256, 512, 272)), False
-    m_vals = (cfg.block_m, cfg.block_m + 1) if cfg.specialize_m else (max(32, cfg.block_m),)
-    shapes = tuple((m, n, k) for m in m_vals for n, k in ((512, 256), (513, 272)))
+        return (
+            (_SPILL_GLUON_M, *_SPILL_ALIGNED_NK),
+            (_SPILL_GLUON_M, _SPILL_ALIGNED_NK[0], _SPILL_TAIL_NK[1]),
+        ), False
+    m_vals = (
+        (cfg.block_m, cfg.block_m + 1)
+        if cfg.specialize_m
+        else (max(_SPILL_MIN_TRITON_M, cfg.block_m),)
+    )
+    shapes = tuple((m, n, k) for m in m_vals for n, k in (_SPILL_ALIGNED_NK, _SPILL_TAIL_NK))
     return shapes, True
 
 
@@ -112,9 +120,10 @@ def _prepare_nv_gemm(
 ) -> StageHarness[tuple[str, int, int], nv_tuning.NvidiaGemmConfig]:
     prod = _resolve_no_gemv(target)
     num_sms = max(1, device_sm_count(dev))
-    # M=512, N=256*num_sms gives exact integer waves for all bm <= 128, bn <= 256 on any SM count,
-    # while K=2048 keeps each weight <= 85 MiB so ColdWeightRing rotates >=3 cold views in 256 MiB.
-    m_sat, n_sat, k_sat = 512, 256 * num_sms, 2048
+    # Derive exact-wave calibration dims directly from the widest palette tiles (no wave-tail bias).
+    tile_shapes = _nvidia_gemm_tile_shapes(target)
+    m_sat = _GEMM_CALIB_M_WAVES * max(bm for _, bm, _ in tile_shapes)
+    n_sat = max(bn for _, _, bn in tile_shapes) * num_sms
 
     @cache
     def make_be(cfg: nv_tuning.NvidiaGemmConfig) -> nv_backend.NvidiaBackend:
@@ -126,21 +135,19 @@ def _prepare_nv_gemm(
         make_backend_for_cfg=make_be,
         spill_probe_shapes=_nvidia_spill_shapes,
         num_sms=num_sms,
-        spill_seed_base=700,
+        spill_seed_base=_SPILL_SEED_BASE,
     )
 
-    ring = ColdWeightRing(dev, dtype=torch.int8, seed=199)
-    sat_fix = make_prepared_fixture(
-        dev, rows=m_sat, out_features=n_sat, in_features=k_sat, seed=250
-    )
-    sat_views = ring.views(sat_fix.operands.weight_qdata, max_slots=16)
+    ring = ColdWeightRing(dev, dtype=torch.int8)
+    sat_fix = make_prepared_fixture(dev, rows=m_sat, out_features=n_sat, in_features=_GEMM_CALIB_K)
+    sat_views = ring.views(sat_fix.operands.weight_qdata)
 
     def runners(
         _shape: tuple[str, int, int],
     ) -> list[Callable[[nv_tuning.NvidiaGemmConfig], torch.Tensor]]:
         def _run(cfg: nv_tuning.NvidiaGemmConfig) -> torch.Tensor:
             be = make_be(cfg)
-            plan = be.select_execution_plan(target, in_features=k_sat)
+            plan = be.select_execution_plan(target, in_features=_GEMM_CALIB_K)
 
             def _step(w: torch.Tensor) -> torch.Tensor:
                 ops = replace(sat_fix.operands, weight_qdata=w, second_weight=w)

@@ -1765,3 +1765,33 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     )
     assert hip_events
     assert all(e.startswith("hip:") for e in hip_events)
+
+
+def test_normalize_tile_cta_costs_normalizes_floors_and_rejects_invalid() -> None:
+    """Verify normalize_tile_cta_costs scales relative to tile 0, clamps tiny costs, and rejects."""
+
+    @dataclass(frozen=True, slots=True)
+    class _Tile:
+        bn: int
+        cta_cost: float = 1.0
+
+    results = (
+        engine.ShapeResult((16, 32), _Tile(32), 1.0, 0, _Tile(32), 1.0, 1),
+        engine.ShapeResult((32, 64), _Tile(64), 1.25, 0, _Tile(64), 1.25, 1),
+        engine.ShapeResult((64, 32), _Tile(32), 0.001, 0, _Tile(32), 0.001, 1),
+    )
+    patch = engine.normalize_tile_cta_costs(
+        engine.StageReport("test.tiles", results, 0.0, 0.0, 0.0),
+        work_scale=lambda t: t.bn,
+    )
+    assert patch == {"tiles": (_Tile(32, 1.0), _Tile(64, 2.5), _Tile(32, 0.01))}
+
+    with pytest.raises(ValueError, match="empty results"):
+        engine.normalize_tile_cta_costs(
+            engine.StageReport("test.tiles", (), 0.0, 0.0, 0.0), work_scale=lambda t: t.bn
+        )
+    bad_base = (engine.ShapeResult((16, 32), _Tile(32), 0.0, 0, _Tile(32), 0.0, 1),)
+    with pytest.raises(ValueError, match="invalid base cost"):
+        engine.normalize_tile_cta_costs(
+            engine.StageReport("test.tiles", bad_base, 0.0, 0.0, 0.0), work_scale=lambda t: t.bn
+        )

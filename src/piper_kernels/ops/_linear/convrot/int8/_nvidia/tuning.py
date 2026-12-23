@@ -21,6 +21,13 @@ GEMM_NUM_STAGES_VALUES = (1, 2, 3, 4)
 GEMM_GROUP_M_VALUES = (0, 8, 16)
 GEMM_KERNEL_VALUES: tuple[str, ...] = ("triton", "gluon_async_copy", "gluon_tma")
 ASYNC_COPY_VALID_TILES = ((128, 128), (256, 128), (128, 256))
+_TMA_TILE_SPEC = (128, 256, 64, 8, 3)  # (block_m, block_n, block_k, num_warps, num_stages)
+_ASYNC_COPY_BLOCK_K = 64
+_ASYNC_COPY_WARP_TILE = 64
+_ASYNC_COPY_STAGES = (3, 4)
+_DEFAULT_OPTIN_SMEM_BYTES = 98_304
+_MULTI_GEMM_BLOCK_M_VALUES = (16, 32)
+_GEMV_MAX_ROWS_LIMIT = 4
 
 
 def _choices(values: tuple[int, ...]) -> str:
@@ -134,22 +141,18 @@ def validate_gemm_config(cfg: NvidiaGemmConfig, *, arch: str | None = None) -> N
     ):
         raise ValueError(f"ConvRot GEMM cta_cost must be finite and positive, got {cfg.cta_cost!r}")
     if cfg.kernel == "gluon_tma":
-        if (cfg.block_m, cfg.block_n, cfg.block_k, cfg.num_warps, cfg.num_stages) != (
-            128,
-            256,
-            64,
-            8,
-            3,
-        ):
+        if (cfg.block_m, cfg.block_n, cfg.block_k, cfg.num_warps, cfg.num_stages) != _TMA_TILE_SPEC:
             raise ValueError("ConvRot TMA GEMM requires 128x256x64/8-warps with 3 stages")
         return
     if cfg.kernel == "gluon_async_copy":
-        expected_warps = (cfg.block_m // 64) * (cfg.block_n // 64)
+        expected_warps = (cfg.block_m // _ASYNC_COPY_WARP_TILE) * (
+            cfg.block_n // _ASYNC_COPY_WARP_TILE
+        )
         if (
             (cfg.block_m, cfg.block_n) not in ASYNC_COPY_VALID_TILES
-            or cfg.block_k != 64
+            or cfg.block_k != _ASYNC_COPY_BLOCK_K
             or cfg.num_warps != expected_warps
-            or cfg.num_stages not in (3, 4)
+            or cfg.num_stages not in _ASYNC_COPY_STAGES
         ):
             raise ValueError(
                 "ConvRot async-copy GEMM requires 128x128x64/4-warps, "
@@ -158,8 +161,8 @@ def validate_gemm_config(cfg: NvidiaGemmConfig, *, arch: str | None = None) -> N
         return
     _validate_triton_gemm_config(cfg)
     smem_cap = (
-        AcceleratorTarget("cuda", arch).max_shared_mem_bytes if arch is not None else 98_304
-    ) or 98_304
+        AcceleratorTarget("cuda", arch).max_shared_mem_bytes if arch is not None else None
+    ) or _DEFAULT_OPTIN_SMEM_BYTES
     smem_bytes = (cfg.block_m + cfg.block_n) * cfg.block_k * max(1, cfg.num_stages - 1)
     if smem_bytes > smem_cap:
         raise ValueError(
@@ -170,7 +173,7 @@ def validate_gemm_config(cfg: NvidiaGemmConfig, *, arch: str | None = None) -> N
 
 def _validate_multi_gemm(mg: NvidiaMultiGemmTuning, *, label: str) -> None:
     if (
-        mg.block_m not in (16, 32)
+        mg.block_m not in _MULTI_GEMM_BLOCK_M_VALUES
         or mg.block_n not in GEMM_BLOCK_N_VALUES
         or mg.block_k not in GEMM_BLOCK_K_VALUES
         or mg.num_warps not in GEMM_NUM_WARPS_VALUES
@@ -188,7 +191,11 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
         raise ValueError(f"{label}: use_pdl must be a bool, got {tuning.use_pdl!r}")
     if arch is not None and tuning.use_pdl and not AcceleratorTarget("cuda", arch).supports_pdl:
         raise ValueError(f"{label}: use_pdl=True requires hardware PDL support")
-    if not 0 <= gv.max_rows <= 4 or gv.min_out_features <= 0 or gv.min_weight_bytes < 0:
+    if (
+        not 0 <= gv.max_rows <= _GEMV_MAX_ROWS_LIMIT
+        or gv.min_out_features <= 0
+        or gv.min_weight_bytes < 0
+    ):
         raise ValueError(f"{label}: invalid NvidiaGemvTuning {gv}")
     _validate_multi_gemm(tuning.multi_gemm, label=label)
 

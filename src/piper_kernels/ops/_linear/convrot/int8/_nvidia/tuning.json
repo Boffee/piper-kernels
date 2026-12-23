@@ -108,8 +108,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "b37df5d2",
-        "src_hash": "fe3f4b58e402",
+        "git": "d0c3c99a",
+        "src_hash": "f04b91959816",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -157,8 +157,8 @@
         {"kernel": "triton", "block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 4, "cta_cost": 1.67},
         {"kernel": "triton", "block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 3, "cta_cost": 2.13},
         {"kernel": "triton", "block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 4, "cta_cost": 3.01},
-        {"kernel": "triton", "block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 3, "cta_cost": 4.67},
-        {"kernel": "triton", "block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 3, "group_m": 16, "explicit_bias_fma": true, "cta_cost": 7.78},
+        {"kernel": "triton", "block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 3, "cta_cost": 4.68},
+        {"kernel": "triton", "block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 3, "group_m": 16, "explicit_bias_fma": true, "cta_cost": 7.85},
         {
           "kernel": "gluon_tma",
           "block_m": 128,
@@ -169,7 +169,7 @@
           "group_m": 16,
           "specialize_m": false,
           "explicit_bias_fma": true,
-          "cta_cost": 14.23
+          "cta_cost": 14.22
         }
       ]
     }

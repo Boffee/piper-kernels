@@ -1357,6 +1357,34 @@ def discover_plugins() -> tuple[StageDefinition[Any, Any], ...]:
     return tuple(_REGISTRY)
 
 
+_CTA_COST_PRECISION = 2
+_CTA_COST_FLOOR = 0.01
+
+
+def normalize_tile_cta_costs[ShapeT, TileT](
+    report: StageReport[ShapeT, TileT],
+    *,
+    work_scale: Callable[[TileT], float],
+    label: str = "normalize_tile_cta_costs",
+) -> dict[str, tuple[TileT, ...]]:
+    """Build a ``{"tiles": ...}`` patch with ``cta_cost`` normalized to the first tile."""
+    if not report.results:
+        raise ValueError(f"{label} received empty results")
+    raw = [res.winner_ms * work_scale(res.winner) for res in report.results]
+    base = raw[0]
+    if not (0.0 < base < float("inf")):
+        raise ValueError(f"{label} received invalid base cost {base}")
+    return {
+        "tiles": tuple(
+            replace(
+                res.winner,  # type: ignore[type-var]
+                cta_cost=max(_CTA_COST_FLOOR, round(cost / base, _CTA_COST_PRECISION)),
+            )
+            for res, cost in zip(report.results, raw, strict=True)
+        )
+    }
+
+
 def match_stage_selectors(
     stages: Sequence[StageDefinition[Any, Any]],
     selectors: Sequence[str],
@@ -1417,6 +1445,7 @@ __all__ = [
     "leaf_coverage_summary",
     "make_candidate_validator",
     "match_stage_selectors",
+    "normalize_tile_cta_costs",
     "pdl_toggle_space",
     "prune_identical_tiers",
     "prune_subsumed_rules",
