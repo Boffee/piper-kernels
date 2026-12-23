@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
 ### Fixed
 
 - `piper_kernels.attention`: fixed an NVIDIA SM120/SM121 (`sm120`/`sm121`) Programmatic Dependent
@@ -3257,7 +3259,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/Boffee/piper-kernels/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/Boffee/piper-kernels/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc11...v0.10.0
 [0.10.0rc11]: https://github.com/Boffee/piper-kernels/compare/v0.10.0rc10...v0.10.0rc11
