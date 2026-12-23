@@ -271,7 +271,6 @@ class LinearBackend:
         target: AcceleratorTarget | None = None,
         rows: int | None = None,
         paired: bool = False,
-        swiglu: bool = False,
     ) -> LinearExecutionPlan:
         """Resolve production tuning, accepting an explicit target for offline tuning."""
         live_sms = device_sm_count(weight_qdata.device) or None if target is None else None
@@ -282,7 +281,6 @@ class LinearBackend:
             rows=rows,
             out_features=weight_qdata.shape[0] * (2 if paired else 1),
             num_sms=live_sms,
-            swiglu=swiglu,
         )
 
     def prepare_input_with_plan(
@@ -644,7 +642,6 @@ class LinearBackend:
                     target=target,
                     rows=rows,
                     paired=True,
-                    swiglu=logical_dtype.is_floating_point and logical_dtype.itemsize == 2,
                 )
             except ValueError:
                 return False
@@ -705,7 +702,6 @@ class LinearBackend:
                 target=target,
                 rows=m,
                 paired=True,
-                swiglu=logical_dtype.is_floating_point and logical_dtype.itemsize == 2,
             )
         )
         target = AcceleratorTarget.from_device(input_qdata.device) if target is None else target

@@ -136,10 +136,9 @@ class AmdBackend:
         rows: int | None = None,
         out_features: int | None = None,
         num_sms: int | None = None,
-        swiglu: bool = False,
     ) -> LinearExecutionPlan:
         """Select preparation by input width and GEMM tiling by operand shape."""
-        del num_sms, swiglu
+        del num_sms
         arch = self._resolve_arch(target)
         if arch is None:
             raise ValueError(f"ConvRot INT8 execution has no optimized tuning for {target}")

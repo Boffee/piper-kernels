@@ -113,7 +113,7 @@ def test_prepared_swiglu_matches_paired_reference(shape, dtype, bias_dtypes) -> 
     ]
     implementation = require_linear_backend(qdata)
     expected_fused = dtype in (torch.float16, torch.bfloat16) and (
-        ((exact_sm120_available() or sm8x_available()) and rows >= 1_024 and features % 16 == 0)
+        ((exact_sm120_available() or sm8x_available()) and features % 16 == 0)
         or (exact_gfx1201_available() and rows > 64 and features % 64 == 0 and width % 128 == 0)
     )
     assert (
@@ -235,9 +235,10 @@ def test_prepared_swiglu_validates_outputs_handles_3d_and_empty() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
+@pytest.mark.parametrize("rows", [16, 1_024])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_prepared_swiglu_preserves_projection_rounding(dtype: torch.dtype) -> None:
-    rows, features, width = 1_024, 256, 2_560
+def test_prepared_swiglu_preserves_projection_rounding(rows: int, dtype: torch.dtype) -> None:
+    features, width = 256, 2_560
     qdata = torch.ones((rows, features), device="cuda", dtype=torch.int8)
     scale = torch.ones(rows, device="cuda")
     weights = [torch.ones((width, features), device="cuda", dtype=torch.int8) for _ in range(2)]

@@ -159,7 +159,6 @@ def test_linear_backend_default_plan_passes_live_sm_count_when_target_is_none(mo
             rows=None,
             out_features=None,
             num_sms=None,
-            swiglu=False,
         ):
             recorded_sms.append(num_sms)
             return real_vendor.select_execution_plan(
@@ -168,7 +167,6 @@ def test_linear_backend_default_plan_passes_live_sm_count_when_target_is_none(mo
                 rows=rows,
                 out_features=out_features,
                 num_sms=num_sms,
-                swiglu=swiglu,
             )
 
     spy_backend = int8_dispatch.LinearBackend(_SpyVendor())  # type: ignore[arg-type]
@@ -225,7 +223,6 @@ def test_gpu_linear_backend_entry_points_pass_live_sm_count_when_target_is_none(
             rows=None,
             out_features=None,
             num_sms=None,
-            swiglu=False,
         ):
             recorded_sms.append(num_sms)
             return real_vendor.select_execution_plan(
@@ -234,7 +231,6 @@ def test_gpu_linear_backend_entry_points_pass_live_sm_count_when_target_is_none(
                 rows=rows,
                 out_features=out_features,
                 num_sms=num_sms,
-                swiglu=swiglu,
             )
 
     spy_backend = int8_dispatch.LinearBackend(_SpyVendor())  # type: ignore[arg-type]
@@ -664,7 +660,17 @@ def test_nvidia_supports_prepared_swiglu_covers_sm8x_and_sm120_alignment() -> No
     assert nvidia.supports_prepared_swiglu(
         large_weight, large_weight, torch.float16, rows=1029, target=sm121
     )
-    # Wave-tail cliff shapes on 170-SM / 128-SM GPUs must stay on fused SwiGLU, not drop to Triton.
+    # Small/medium aligned shapes now fuse SwiGLU across all palette tiles on SM80-SM121.
+    assert nvidia.supports_prepared_swiglu(
+        small_weight, small_weight, torch.bfloat16, rows=160, target=sm89
+    )
+    assert nvidia.supports_prepared_swiglu(
+        small_weight, small_weight, torch.bfloat16, rows=160, target=sm120
+    )
+    assert nvidia.supports_prepared_swiglu(
+        medium_weight, medium_weight, torch.bfloat16, rows=16, target=sm89
+    )
+    # Wave-tail shapes stay on fused SwiGLU across all SM counts via Triton or Gluon tiles.
     for cliff_rows, cliff_inter in ((1024, 8192), (2048, 4096), (4096, 2048)):
         cliff_w = torch.empty((cliff_inter, aligned_k), device="meta", dtype=torch.int8)
         for sms in (84, 128, 170):
@@ -674,18 +680,11 @@ def test_nvidia_supports_prepared_swiglu_covers_sm8x_and_sm120_alignment() -> No
                 rows=cliff_rows,
                 out_features=2 * cliff_inter,
                 num_sms=sms,
-                swiglu=True,
             )
-            assert plan.gemm_kernel == "gluon_tma"
+            assert plan.gemm_kernel in ("triton", "gluon_tma")
             assert nvidia.supports_prepared_swiglu(
                 cliff_w, cliff_w, torch.bfloat16, execution_plan=plan, target=sm120
             )
-    assert not nvidia.supports_prepared_swiglu(
-        small_weight, small_weight, torch.bfloat16, rows=160, target=sm89
-    )
-    assert not nvidia.supports_prepared_swiglu(
-        small_weight, small_weight, torch.bfloat16, rows=160, target=sm120
-    )
     assert not nvidia.supports_prepared_swiglu(
         large_weight, large_weight, torch.bfloat16, rows=1029, target=sm90
     )
@@ -695,9 +694,6 @@ def test_nvidia_supports_prepared_swiglu_covers_sm8x_and_sm120_alignment() -> No
         torch.bfloat16,
         rows=1029,
         target=AcceleratorTarget("cuda", "sm87"),
-    )
-    assert not nvidia.supports_prepared_swiglu(
-        medium_weight, medium_weight, torch.bfloat16, rows=16, target=sm89
     )
     assert not nvidia.supports_prepared_swiglu(
         unaligned_weight, unaligned_weight, torch.bfloat16, rows=4096, target=sm89
@@ -717,6 +713,111 @@ def test_nvidia_supports_prepared_swiglu_covers_sm8x_and_sm120_alignment() -> No
         execution_plan=async_plan,
         target=sm120,
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80 or newer")
+def test_gpu_nvidia_swiglu_dispatches_descriptor_plain_and_gluon_kernels() -> None:
+    torch.manual_seed(77)
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    for rows, width, expected_tile, expected_kernel in (
+        (16, 256, (16, 32), "int8_swiglu_gemm_nvidia_kernel"),
+        (64, 2560, (64, 64), "int8_swiglu_gemm_nvidia_kernel"),
+        (256, 2560, (128, 128), "int8_async_copy_swiglu_gemm_nvidia_kernel"),
+        (1537, 1000, (128, 256), "int8_async_copy_swiglu_gemm_nvidia_kernel"),
+    ):
+        q = torch.randint(-127, 128, (rows, 256), device="cuda", dtype=torch.int8)
+        s = torch.rand(rows, device="cuda") * 0.02
+        w0 = torch.randint(-127, 128, (width, 256), device="cuda", dtype=torch.int8)
+        w1 = torch.randint(-127, 128, (width, 256), device="cuda", dtype=torch.int8)
+        s0 = torch.rand(width, device="cuda") * 0.02
+        s1 = torch.rand(width, device="cuda") * 0.02
+        plan = nvidia.default_execution_plan(w0, target=sm89, rows=rows, paired=True)
+        assert (plan.gemm_block_m, plan.gemm_block_n) == expected_tile
+        with capture_triton_launches() as launched:
+            actual = nvidia.linear_prepared_swiglu(
+                q, s, w0, s0, None, (w1, s1, None), torch.bfloat16, target=sm89
+            )
+        assert launched == [expected_kernel]
+        paired = nvidia.linear_prepared(
+            q, s, w0, s0, None, torch.bfloat16, second_projection=(w1, s1, None), target=sm89
+        )
+        up_p, gate_p = paired.chunk(2, dim=-1)
+        expected = (up_p.float() * torch.nn.functional.silu(gate_p.float())).to(torch.bfloat16)
+        torch.testing.assert_close(
+            actual,
+            expected,
+            rtol=2 * torch.finfo(torch.bfloat16).eps,
+            atol=torch.finfo(torch.bfloat16).smallest_normal,
+        )
+
+    if exact_sm120_available():
+        sm120 = AcceleratorTarget("cuda", "sm120")
+        for rows, width, expected_tile, expected_kernel in (
+            (16, 256, (16, 32), "int8_descriptor_swiglu_gemm_nvidia_kernel"),
+            (128, 2560, (64, 128), "int8_descriptor_swiglu_gemm_nvidia_kernel"),
+            (256, 2560, (128, 128), "int8_descriptor_swiglu_gemm_nvidia_kernel"),
+            (1024, 4096, (128, 256), "int8_tma_swiglu_gemm_nvidia_kernel"),
+        ):
+            q = torch.randint(-127, 128, (rows, 256), device="cuda", dtype=torch.int8)
+            s = torch.rand(rows, device="cuda") * 0.02
+            w0 = torch.randint(-127, 128, (width, 256), device="cuda", dtype=torch.int8)
+            w1 = torch.randint(-127, 128, (width, 256), device="cuda", dtype=torch.int8)
+            s0 = torch.rand(width, device="cuda") * 0.02
+            s1 = torch.rand(width, device="cuda") * 0.02
+            plan = nvidia.default_execution_plan(w0, target=sm120, rows=rows, paired=True)
+            assert (plan.gemm_block_m, plan.gemm_block_n) == expected_tile
+            with capture_triton_launches() as launched:
+                actual = nvidia.linear_prepared_swiglu(
+                    q, s, w0, s0, None, (w1, s1, None), torch.bfloat16, target=sm120
+                )
+            assert launched == [expected_kernel]
+            paired = nvidia.linear_prepared(
+                q, s, w0, s0, None, torch.bfloat16, second_projection=(w1, s1, None), target=sm120
+            )
+            up_p, gate_p = paired.chunk(2, dim=-1)
+            expected = (up_p.float() * torch.nn.functional.silu(gate_p.float())).to(torch.bfloat16)
+            torch.testing.assert_close(
+                actual,
+                expected,
+                rtol=2 * torch.finfo(torch.bfloat16).eps,
+                atol=torch.finfo(torch.bfloat16).smallest_normal,
+            )
+
+        # Regression: contiguous size-1-row views with non-16B stride(0) (e.g. shape=(1, 16),
+        # stride=(24, 1)) must not fail TensorDescriptor stride alignment checks.
+        q1 = torch.randint(-127, 128, (4, 24), device="cuda", dtype=torch.int8)[:1, :16]
+        w1_a = torch.randint(-127, 128, (4, 24), device="cuda", dtype=torch.int8)[:1, :16]
+        w1_b = torch.randint(-127, 128, (4, 24), device="cuda", dtype=torch.int8)[:1, :16]
+        assert q1.is_contiguous()
+        assert q1.stride(0) == 24
+        assert w1_a.is_contiguous()
+        assert w1_a.stride(0) == 24
+        s1_in = torch.rand(1, device="cuda") * 0.02
+        s1_w = torch.rand(1, device="cuda") * 0.02
+        with capture_triton_launches() as launched:
+            actual_1r = nvidia.linear_prepared_swiglu(
+                q1, s1_in, w1_a, s1_w, None, (w1_b, s1_w, None), torch.bfloat16, target=sm120
+            )
+        assert launched == ["int8_descriptor_swiglu_gemm_nvidia_kernel"]
+        paired_1r = nvidia.linear_prepared(
+            q1,
+            s1_in,
+            w1_a,
+            s1_w,
+            None,
+            torch.bfloat16,
+            second_projection=(w1_b, s1_w, None),
+            target=sm120,
+        )
+        up_1r, gate_1r = paired_1r.chunk(2, dim=-1)
+        exp_1r = (up_1r.float() * torch.nn.functional.silu(gate_1r.float())).to(torch.bfloat16)
+        torch.testing.assert_close(
+            actual_1r,
+            exp_1r,
+            rtol=2 * torch.finfo(torch.bfloat16).eps,
+            atol=torch.finfo(torch.bfloat16).smallest_normal,
+        )
 
 
 def test_amd_supports_prepared_swiglu_enforces_rdna4_row_and_srd_bounds() -> None:

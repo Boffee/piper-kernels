@@ -415,6 +415,7 @@ def test_nvidia_convrot_int8_gemm_exact_wave_runner_and_spill_probes(
     cpu = torch.device("cpu")
 
     launched: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
+    swiglu_launched: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
     monkeypatch.setattr(
         engine,
         "triton_spills",
@@ -431,8 +432,24 @@ def test_nvidia_convrot_int8_gemm_exact_wave_runner_and_spill_probes(
             )
         )
 
+    def _fake_swiglu_launch(_self, operands, *, execution_plan, target):
+        del target
+        swiglu_launched.append(
+            (
+                execution_plan.gemm_kernel,
+                tuple(operands.input_qdata.shape),
+                tuple(operands.weight_qdata.shape),
+            )
+        )
+        return True
+
     monkeypatch.setattr(
         nv_int8_stages.nv_backend.NvidiaBackend, "launch_prepared_linear", _fake_launch
+    )
+    monkeypatch.setattr(
+        nv_int8_stages.nv_backend.NvidiaBackend,
+        "try_launch_prepared_swiglu",
+        _fake_swiglu_launch,
     )
     monkeypatch.setattr(nv_int8_stages, "device_sm_count", lambda _dev: 32)
 
@@ -446,23 +463,32 @@ def test_nvidia_convrot_int8_gemm_exact_wave_runner_and_spill_probes(
     assert launched
     assert all(k == "triton" and x == (512, 2048) and w == (8192, 2048) for k, x, w in launched)
 
-    # Spill probes cover Triton aligned/tail + Split-K (for block_m<=16, group_m=0) and TMA.
+    # Spill probes cover Triton aligned/tail + Split-K + fused SwiGLU and TMA.
     launched.clear()
+    swiglu_launched.clear()
     assert h120.spills(("triton", 16, 32), tr_cfg) == 0
     assert any(x == (1, 16384) for _, x, _ in launched)
+    assert swiglu_launched
+    assert all(k == "triton" for k, _, _ in swiglu_launched)
     launched.clear()
+    swiglu_launched.clear()
     assert h120.spills(("gluon_tma", 128, 256), tma_cfg) == 0
     assert launched
     assert all(k == "gluon_tma" for k, _, _ in launched)
+    assert swiglu_launched
+    assert all(k == "gluon_tma" for k, _, _ in swiglu_launched)
 
     # SM89 wide tile probes gluon_async_copy.
     h89 = nv_int8_stages.GEMM.prepare(cpu, sm89)
     assert h89.spills is not None
     async_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm89"].gemm.tiles[-1]
     launched.clear()
+    swiglu_launched.clear()
     assert h89.spills(("gluon_async_copy", 128, 256), async_cfg) == 0
     assert launched
     assert all(k == "gluon_async_copy" for k, _, _ in launched)
+    assert swiglu_launched
+    assert all(k == "gluon_async_copy" for k, _, _ in swiglu_launched)
 
 
 def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(

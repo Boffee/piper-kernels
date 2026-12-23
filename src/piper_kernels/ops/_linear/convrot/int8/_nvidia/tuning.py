@@ -235,6 +235,11 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
+def target_supports_tma(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` supports TMA descriptor kernels."""
+    return target.supports_tma
+
+
 __all__ = [
     "ARCH_TUNINGS",
     "ASYNC_COPY_VALID_TILES",
@@ -254,6 +259,7 @@ __all__ = [
     "NvidiaGemvTuning",
     "NvidiaMultiGemmTuning",
     "resolve_arch_tuning",
+    "target_supports_tma",
     "validate_gemm_config",
     "validate_tuning",
 ]

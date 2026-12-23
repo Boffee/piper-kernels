@@ -33,6 +33,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: added zero-spill fused 16-bit SwiGLU Triton kernels for NVIDIA
+  `ConvRotInt8Tensor` linear/FFN across every tile in the `gemm.tiles` palette
+  (`int8_descriptor_swiglu_gemm_nvidia_kernel` using host-side TMA descriptors on SM120/SM121
+  and `int8_swiglu_gemm_nvidia_kernel` using contiguous-K loads on SM80–SM89), eliminating the
+  unfused Triton fallback and removing the SwiGLU special-case heuristic from `_select_gemm_tile`
+  (single pure wave-occupancy selector across plain GEMM and fused SwiGLU; `1.10×` faster cold-L2
+  geomean across 26 RTX 5090 FFN shapes and up to `1.53×` on medium-batch SwiGLU while halving
+  `ffn()` intermediate workspace for all batch sizes).
 - `piper_kernels.ops`: replaced AMD RDNA4 (`gfx1200`/`gfx1201`) `ConvRotTrellisTensor` W8A8 GEMM's
   14-rule table and per-rule `block_k`/`evict_b`/`group_m`/Split-K fields with a compact
   zero-spill 8-tile palette (`gemm.tiles` with inline autotuned `cta_cost`), mechanical `block_k`

@@ -8,11 +8,13 @@ from functools import cache
 
 import torch
 
+from piper_kernels._input_activations import Activation
 from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import launch as nv_launch
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nv_tuning
+from piper_kernels.ops._linear.convrot.int8.contracts import SwigluOperands
 
 from ..engine import (
     CandidateFamily,
@@ -120,7 +122,7 @@ def _prepare_nv_gemm(
     def make_be(cfg: nv_tuning.NvidiaGemmConfig) -> nv_backend.NvidiaBackend:
         return nv_backend.make_backend(replace(prod, gemm=replace(prod.gemm, tiles=(cfg,))))
 
-    spills = build_gemm_spill_probe(
+    gemm_spills = build_gemm_spill_probe(
         dev,
         target,
         make_backend_for_cfg=make_be,
@@ -128,6 +130,46 @@ def _prepare_nv_gemm(
         num_sms=num_sms,
         spill_seed_base=700,
     )
+    swiglu_fix = make_prepared_fixture(dev, rows=128, out_features=512, in_features=256, seed=790)
+    swiglu_tail_fix = make_prepared_fixture(
+        dev, rows=129, out_features=513, in_features=272, dtype=torch.float16, seed=791
+    )
+    swiglu_fp32_bias = torch.randn((513,), device=dev, dtype=torch.float32) * 0.1
+    clamped_swiglu = Activation.swiglu(gate_bound=7.0, up_bound=7.0, gate_alpha=1.702, up_bias=1.0)
+
+    def spills(shape: tuple[str, int, int], cfg: nv_tuning.NvidiaGemmConfig) -> int:
+        base_spills = gemm_spills(shape, cfg)
+        if base_spills > 0:
+            return base_spills
+        be = make_be(cfg)
+        probes: list[Callable[[], object]] = []
+        for fix, second_bias in (
+            (swiglu_fix, swiglu_fix.bias_operands.bias),
+            (swiglu_tail_fix, swiglu_fp32_bias),
+        ):
+            plan = be.select_execution_plan(target, in_features=fix.operands.weight_qdata.shape[1])
+            for src_ops, sb, act in (
+                (fix.operands, None, None),
+                (fix.bias_operands, second_bias, clamped_swiglu),
+            ):
+                s_ops = SwigluOperands(
+                    input_qdata=src_ops.input_qdata,
+                    input_scale=src_ops.input_scale,
+                    weight_qdata=src_ops.weight_qdata,
+                    weight_scale=src_ops.weight_scale,
+                    bias=src_ops.bias,
+                    output=src_ops.output,
+                    second_weight=src_ops.weight_qdata,
+                    second_scale=src_ops.weight_scale,
+                    second_bias=sb,
+                    activation=act,
+                )
+                probes.append(
+                    lambda o=s_ops, p=plan, b=be: b.try_launch_prepared_swiglu(
+                        o, execution_plan=p, target=target
+                    )
+                )
+        return all_launched_spills(target, probes)
 
     ring = ColdWeightRing(dev, dtype=torch.int8, seed=199)
     sat_fix = make_prepared_fixture(

@@ -29,6 +29,7 @@ from .tuning import (
     NvidiaGemmConfig,
     NvidiaGemvTuning,
     resolve_arch_tuning,
+    target_supports_tma,
 )
 
 if TYPE_CHECKING:
@@ -44,27 +45,16 @@ def _select_gemm_tile(
     rows: int | None,
     out_features: int | None,
     num_sms: int | None,
-    swiglu: bool = False,
 ) -> NvidiaGemmConfig:
     tiles = arch.gemm.tiles
     if not rows or not out_features:
         return tiles[-1]
     sms = num_sms if (num_sms is not None and num_sms > 0) else _DEFAULT_NUM_SMS
 
-    def _tile_ctas(t: NvidiaGemmConfig) -> int:
-        return ((rows + t.block_m - 1) // t.block_m) * ((out_features + t.block_n - 1) // t.block_n)
-
     def _wave_cost(t: NvidiaGemmConfig) -> float:
-        return ((_tile_ctas(t) + sms - 1) // sms) * t.cta_cost
+        ctas = ((rows + t.block_m - 1) // t.block_m) * ((out_features + t.block_n - 1) // t.block_n)
+        return ((ctas + sms - 1) // sms) * t.cta_cost
 
-    if swiglu:
-        swiglu_tiles = [t for t in tiles if t.kernel in arch.gemm.swiglu_kernels]
-        if swiglu_tiles:
-            best_gluon = min(swiglu_tiles, key=_wave_cost)
-            # Dual-accumulator Gluon SwiGLU eliminates the [M, 2*I] workspace and standalone
-            # activation pass; it beats unfused Triton once it fills at least half the GPU's SMs.
-            if _tile_ctas(best_gluon) * 2 >= sms:
-                return best_gluon
     return min(tiles, key=_wave_cost)
 
 
@@ -152,15 +142,12 @@ class NvidiaBackend:
         rows: int | None = None,
         out_features: int | None = None,
         num_sms: int | None = None,
-        swiglu: bool = False,
     ) -> LinearExecutionPlan:
         """Select preparation and a concrete GEMM schedule, then build one execution plan."""
         arch = self._resolve_arch(target)
         if arch is None:
             raise ValueError(f"ConvRot INT8 execution has no optimized tuning for {target}")
-        cfg = _select_gemm_tile(
-            arch, rows=rows, out_features=out_features, num_sms=num_sms, swiglu=swiglu
-        )
+        cfg = _select_gemm_tile(arch, rows=rows, out_features=out_features, num_sms=num_sms)
         allow_gemv = (
             arch.gemv.max_rows > 0
             and rows is not None
@@ -264,7 +251,7 @@ class NvidiaBackend:
         execution_plan: LinearExecutionPlan,
         target: AcceleratorTarget,
     ) -> bool:
-        """Return whether paired INT8 projections can fuse SwiGLU via Gluon TMA or async copy."""
+        """Return whether paired INT8 projections can fuse 16-bit SwiGLU on ``target``."""
         del rows
         return self.supports_swiglu_epilogue(
             target, execution_plan, logical_dtype
@@ -277,7 +264,7 @@ class NvidiaBackend:
         execution_plan: LinearExecutionPlan,
         target: AcceleratorTarget,
     ) -> bool:
-        """Launch the dual-accumulator Gluon SwiGLU GEMM when supported; else False."""
+        """Launch a dual-accumulator fused 16-bit SwiGLU GEMM when supported; else False."""
         if not self.supports_swiglu_epilogue(target, execution_plan, operands.output.dtype):
             return False
         if not launch.operands_aligned(
@@ -287,8 +274,15 @@ class NvidiaBackend:
         spec = _plan_to_launch(execution_plan)
         if execution_plan.gemm_kernel == "gluon_tma":
             launch.launch_gluon_tma_swiglu_gemm(operands, spec)
-        else:
+        elif execution_plan.gemm_kernel == "gluon_async_copy":
             launch.launch_gluon_async_copy_swiglu_gemm(operands, spec)
+        elif target_supports_tma(target):
+            launch.launch_descriptor_swiglu_gemm(operands, spec)
+        elif spec.block_m >= 128:
+            # Non-TMA 128-row Triton tiles route to async-copy dual-accumulator 128x64 (0 spills).
+            launch.launch_gluon_async_copy_swiglu_gemm(operands, spec)
+        else:
+            launch.launch_triton_swiglu_gemm(operands, spec)
         return True
 
     def try_launch_prepared_residual(

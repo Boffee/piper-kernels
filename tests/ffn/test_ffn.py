@@ -171,13 +171,16 @@ def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
 
 
-def _fused_swiglu_kernel() -> str | None:
+def _fused_swiglu_kernels() -> tuple[str, ...] | None:
     if exact_gfx1201_available():
-        return "int8_paired_gemm_amd_kernel"
+        return ("int8_paired_gemm_amd_kernel",)
     if sm12x_available():
-        return "int8_tma_swiglu_gemm_nvidia_kernel"
+        return (
+            "int8_tma_swiglu_gemm_nvidia_kernel",
+            "int8_descriptor_swiglu_gemm_nvidia_kernel",
+        )
     if sm8x_available():
-        return "int8_async_copy_swiglu_gemm_nvidia_kernel"
+        return ("int8_async_copy_swiglu_gemm_nvidia_kernel", "int8_swiglu_gemm_nvidia_kernel")
     return None
 
 
@@ -1371,9 +1374,9 @@ def test_gpu_convrot_int8_ffn_prepared_input_eager_compiled_and_launch_count(
 
 
 @_int8_gpu
-@pytest.mark.parametrize("dtype", [_BF16, torch.float16])
+@pytest.mark.parametrize("dtype", [_BF16, torch.float16, torch.float32])
 @pytest.mark.parametrize("up_first", [False, True])
-def test_gpu_convrot_int8_ffn_parameterized_swiglu_unfused_and_linear_projections(
+def test_gpu_convrot_int8_ffn_parameterized_swiglu_small_batch_and_linear_projections(
     dtype: torch.dtype, up_first: bool
 ) -> None:
     torch.manual_seed(1710 + int(up_first) + (0 if dtype is _BF16 else 100))
@@ -1401,9 +1404,10 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_unfused_and_linear_projection
             )
             out = ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, residual=res, activation=act)
             dref = _ref_int8_down(proj, dn, dn_b, act)
-            torch.testing.assert_close(
-                out, (res.float() + dref.float()).to(dtype), rtol=tol, atol=tol
-            )
+            if dtype is torch.float32:
+                torch.testing.assert_close(out, res + dref, rtol=tol, atol=tol)
+            else:
+                assert _rel_l2(out, (res.float() + dref.float()).to(dtype)) < 1e-2
             lp = linear_projections(proj, [(dn, dn_b)], activation=act)[0]
             torch.testing.assert_close(lp, dref, rtol=tol, atol=tol)
 
@@ -1420,7 +1424,7 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
     gu_b = torch.randn(5120, device="cuda", dtype=dtype) * 0.2
     dn_b = torch.randn(256, device="cuda", dtype=dtype) * 0.2
     x = torch.randn(1029, 256, device="cuda", dtype=dtype) * 3.0
-    exp_k = _fused_swiglu_kernel()
+    exp_ks = _fused_swiglu_kernels()
     cfgs = (
         (7.0, 7.0, 1.702, 1.0),
         (8.0, 5.0, 1.5, 0.5),
@@ -1438,8 +1442,8 @@ def test_gpu_convrot_int8_ffn_parameterized_swiglu_fused_epilogue(
                 out = ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act)
             if idx == 0:
                 first_out = out
-            if exp_k is not None:
-                assert any(exp_k in name for name in launched), launched
+            if exp_ks is not None:
+                assert any(any(k in name for k in exp_ks) for name in launched), launched
             ref = _reference_ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act)
             assert _rel_l2(out, ref) < 1e-2
 
@@ -1638,7 +1642,7 @@ def test_gpu_convrot_int8_ffn_fused_swiglu_chunks_and_bounds_workspace(up_first:
         torch.randn(256, device="cuda", dtype=_BF16) * 0.05,
     )
     act = Activation.swiglu(up_first=up_first)
-    exp_k = _fused_swiglu_kernel()
+    exp_ks = _fused_swiglu_kernels()
 
     with torch.inference_mode():
         _ = ffn(x, gu, dn, gate_up_bias=gu_b, down_bias=dn_b, activation=act, chunk_rows=cr)
@@ -1655,6 +1659,6 @@ def test_gpu_convrot_int8_ffn_fused_swiglu_chunks_and_bounds_workspace(up_first:
 
     assert _rel_l2(actual, exp) < 1e-2
     assert len(_prep_launches(launched)) == 4
-    if exp_k is not None:
-        assert sum(exp_k in name for name in launched) == 2
+    if exp_ks is not None:
+        assert sum(any(k in name for k in exp_ks) for name in launched) == 2
         assert peak < 11 * 1024 * 1024

@@ -542,8 +542,8 @@ def test_supports_nvidia_epilogues_cover_16bit_schedules(dtype, architecture, ke
     assert nvidia_backend.BACKEND.supports_swiglu_epilogue(target, plan, dtype) is (
         is_16bit
         and (
-            (has_tma and kernel in ("gluon_tma", "gluon_async_copy"))
-            or (is_non_tma_cuda and kernel == "gluon_async_copy")
+            (has_tma and kernel in ("triton", "gluon_tma", "gluon_async_copy"))
+            or (is_non_tma_cuda and kernel in ("triton", "gluon_async_copy"))
         )
     )
 

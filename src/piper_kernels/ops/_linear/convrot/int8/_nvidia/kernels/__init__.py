@@ -31,6 +31,10 @@ from .gemv import (
     int8_dp4a_multi_gemv_nvidia_kernel,
 )
 from .residual import int8_dynamic_m_residual_gemm_nvidia_kernel
+from .swiglu import (
+    int8_descriptor_swiglu_gemm_nvidia_kernel,
+    int8_swiglu_gemm_nvidia_kernel,
+)
 
 __all__ = [
     "ASYNC_COPY_SWIGLU_BLOCK_N",
@@ -52,9 +56,11 @@ __all__ = [
     "int8_async_copy_gemm_nvidia_kernel",
     "int8_async_copy_residual_gemm_nvidia_kernel",
     "int8_async_copy_swiglu_gemm_nvidia_kernel",
+    "int8_descriptor_swiglu_gemm_nvidia_kernel",
     "int8_dp4a_gemv_nvidia_kernel",
     "int8_dp4a_multi_gemv_nvidia_kernel",
     "int8_dynamic_m_residual_gemm_nvidia_kernel",
+    "int8_swiglu_gemm_nvidia_kernel",
     "int8_tma_gemm_nvidia_kernel",
     "int8_tma_residual_gemm_nvidia_kernel",
     "int8_tma_swiglu_gemm_nvidia_kernel",

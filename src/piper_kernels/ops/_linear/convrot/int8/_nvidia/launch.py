@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import torch
 import triton
+from triton.tools.tensor_descriptor import TensorDescriptor
 
 from piper_kernels._input_activations import DEFAULT_SWIGLU_ACTIVATION
 from piper_kernels._triton._nvidia.tma import build_matrix_descriptor
@@ -42,13 +43,33 @@ from .kernels import (
     int8_async_copy_gemm_nvidia_kernel,
     int8_async_copy_residual_gemm_nvidia_kernel,
     int8_async_copy_swiglu_gemm_nvidia_kernel,
+    int8_descriptor_swiglu_gemm_nvidia_kernel,
     int8_dp4a_gemv_nvidia_kernel,
     int8_dp4a_multi_gemv_nvidia_kernel,
     int8_dynamic_m_residual_gemm_nvidia_kernel,
+    int8_swiglu_gemm_nvidia_kernel,
     int8_tma_gemm_nvidia_kernel,
     int8_tma_residual_gemm_nvidia_kernel,
     int8_tma_swiglu_gemm_nvidia_kernel,
 )
+
+
+def _swiglu_epilogue_args(
+    operands: SwigluOperands,
+) -> tuple[torch.Tensor, torch.Tensor, float, float, float, float, bool, bool, bool, bool]:
+    act = DEFAULT_SWIGLU_ACTIVATION if operands.activation is None else operands.activation
+    return (
+        operands.bias if operands.bias is not None else operands.output,
+        operands.second_bias if operands.second_bias is not None else operands.output,
+        act._gate_bound_value,
+        act._up_bound_value,
+        act._gate_alpha_value,
+        act._up_bias_value,
+        operands.bias is not None,
+        operands.second_bias is not None,
+        act._is_clamped,
+        act._has_affine,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,15 +263,18 @@ def launch_gluon_async_copy_residual_gemm(
 
 def launch_gluon_async_copy_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunch) -> None:
     """Launch one dual-accumulator async-copy Gluon GEMM with fused 16-bit SwiGLU."""
-    act = DEFAULT_SWIGLU_ACTIVATION if operands.activation is None else operands.activation
+    up_bias_ptr, gate_bias_ptr, gb, ub, ga, ubias, has_up, has_gate, clamped, affine = (
+        _swiglu_epilogue_args(operands)
+    )
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     wide_n = spec.block_n == 256
     block_n = ASYNC_COPY_SWIGLU_WIDE_BLOCK_N if wide_n else ASYNC_COPY_SWIGLU_BLOCK_N
     warps_m = ASYNC_COPY_SWIGLU_WIDE_WARPS_M if wide_n else ASYNC_COPY_SWIGLU_WARPS_M
     warps_n = ASYNC_COPY_SWIGLU_WIDE_WARPS_N if wide_n else ASYNC_COPY_WARPS_N
+    block_k = 64
     # 128x128 dual-accumulator SwiGLU uses 72 KiB at 3 stages (fits SM86/SM89 99 KiB SMEM).
-    stages = min(spec.num_stages, 3) if wide_n else spec.num_stages
+    stages = min(max(spec.num_stages, 3), 3 if wide_n else 4)
     grid = (triton.cdiv(m, spec.block_m) * triton.cdiv(n, block_n),)
     with device_context(operands.input_qdata.device):
         int8_async_copy_swiglu_gemm_nvidia_kernel[grid](
@@ -260,30 +284,136 @@ def launch_gluon_async_copy_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGe
             operands.output,
             operands.input_scale,
             operands.weight_scale,
-            operands.bias if operands.bias is not None else operands.output,
+            up_bias_ptr,
             operands.second_scale,
-            operands.second_bias if operands.second_bias is not None else operands.output,
+            gate_bias_ptr,
             m,
             n,
             k,
             operands.output.stride(0),
-            act._gate_bound_value,
-            act._up_bound_value,
-            act._gate_alpha_value,
-            act._up_bias_value,
+            gb,
+            ub,
+            ga,
+            ubias,
             spec.block_m,
-            spec.block_k,
+            block_k,
             stages,
             spec.group_m,
-            operands.bias is not None,
-            operands.second_bias is not None,
-            k % spec.block_k == 0,
-            act._is_clamped,
-            act._has_affine,
+            has_up,
+            has_gate,
+            k % block_k == 0,
+            clamped,
+            affine,
             block_n,
             warps_m,
             warps_n,
             num_warps=ASYNC_COPY_SWIGLU_NUM_WARPS,
+        )
+
+
+def launch_descriptor_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunch) -> None:
+    """Launch one host-side TMA descriptor Triton GEMM with fused 16-bit SwiGLU."""
+    up_bias_ptr, gate_bias_ptr, gb, ub, ga, ubias, has_up, has_gate, clamped, affine = (
+        _swiglu_epilogue_args(operands)
+    )
+    m, k = operands.input_qdata.shape
+    n = operands.weight_qdata.shape[0]
+    block_m = spec.block_m
+    block_n = min(max(16, spec.block_n // 2), 64)
+    # Cap block_k=64 on 64x64+ tiles so dual-weight TMA SMEM stays at 24-32 KiB (2 CTAs/SM).
+    block_k = min(spec.block_k, 64) if block_m >= 64 and block_n >= 64 else spec.block_k
+    num_warps = max(spec.num_warps, 4)
+    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+    with device_context(operands.input_qdata.device):
+        # Pass explicit contiguous strides [k, 1]: PyTorch keeps non-16B stride(0) on 1-row views.
+        input_desc = TensorDescriptor(operands.input_qdata, [m, k], [k, 1], [block_m, block_k])
+        up_weight_desc = TensorDescriptor(operands.weight_qdata, [n, k], [k, 1], [block_n, block_k])
+        gate_weight_desc = TensorDescriptor(
+            operands.second_weight, [n, k], [k, 1], [block_n, block_k]
+        )
+        int8_descriptor_swiglu_gemm_nvidia_kernel[grid](
+            input_desc,
+            up_weight_desc,
+            gate_weight_desc,
+            operands.output,
+            operands.input_scale,
+            operands.weight_scale,
+            up_bias_ptr,
+            operands.second_scale,
+            gate_bias_ptr,
+            m,
+            n,
+            k,
+            operands.output.stride(0),
+            gb,
+            ub,
+            ga,
+            ubias,
+            block_m=block_m,
+            block_n=block_n,
+            block_k=block_k,
+            group_m=spec.group_m,
+            has_up_bias=has_up,
+            has_gate_bias=has_gate,
+            is_clamped=clamped,
+            has_affine=affine,
+            num_warps=num_warps,
+            num_stages=spec.num_stages,
+        )
+
+
+def launch_triton_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunch) -> None:
+    """Launch one non-TMA fused 16-bit SwiGLU GEMM across SM80-SM89 sub-128M Triton tiles."""
+    up_bias_ptr, gate_bias_ptr, gb, ub, ga, ubias, has_up, has_gate, clamped, affine = (
+        _swiglu_epilogue_args(operands)
+    )
+    m, k = operands.input_qdata.shape
+    n = operands.weight_qdata.shape[0]
+    block_m = spec.block_m
+    if block_m >= 64:
+        # 64x32x64/8-warps/3-stages is the widest 64-row plain Triton SwiGLU tile with 0 B
+        # register spills across SM80/SM86/SM89 (aligned and unaligned).
+        block_n = 32
+        block_k = min(spec.block_k, 64)
+        num_warps = 8
+        num_stages = min(spec.num_stages, 3)
+    else:
+        # Cap block_n=32 so any valid custom sub-64M plan stays 0-spill on SM80-SM89.
+        block_n = min(max(16, spec.block_n // 2), 32)
+        block_k = spec.block_k
+        num_warps = max(spec.num_warps, 4)
+        num_stages = spec.num_stages
+    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+    with device_context(operands.input_qdata.device):
+        int8_swiglu_gemm_nvidia_kernel[grid](
+            operands.input_qdata,
+            operands.weight_qdata,
+            operands.second_weight,
+            operands.output,
+            operands.input_scale,
+            operands.weight_scale,
+            up_bias_ptr,
+            operands.second_scale,
+            gate_bias_ptr,
+            m,
+            n,
+            k,
+            operands.output.stride(0),
+            gb,
+            ub,
+            ga,
+            ubias,
+            block_m=block_m,
+            block_n=block_n,
+            block_k=block_k,
+            group_m=spec.group_m,
+            has_up_bias=has_up,
+            has_gate_bias=has_gate,
+            aligned_nk=n % block_n == 0 and k % block_k == 0,
+            is_clamped=clamped,
+            has_affine=affine,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
 
 
@@ -371,7 +501,9 @@ def launch_gluon_tma_residual_gemm(operands: ResidualOperands, spec: NvidiaGemmL
 
 def launch_gluon_tma_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunch) -> None:
     """Launch one dual-accumulator SM120 TMA GEMM with fused BF16/FP16 SwiGLU."""
-    act = DEFAULT_SWIGLU_ACTIVATION if operands.activation is None else operands.activation
+    up_bias_ptr, gate_bias_ptr, gb, ub, ga, ubias, has_up, has_gate, clamped, affine = (
+        _swiglu_epilogue_args(operands)
+    )
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     stages, full_groups, tail_refills = _compute_tma_k_schedule(k)
@@ -387,24 +519,24 @@ def launch_gluon_tma_swiglu_gemm(operands: SwigluOperands, spec: NvidiaGemmLaunc
             operands.output,
             operands.input_scale,
             operands.weight_scale,
-            operands.bias if operands.bias is not None else operands.output,
+            up_bias_ptr,
             operands.second_scale,
-            operands.second_bias if operands.second_bias is not None else operands.output,
+            gate_bias_ptr,
             m,
             n,
             operands.output.stride(0),
             full_groups,
-            act._gate_bound_value,
-            act._up_bound_value,
-            act._gate_alpha_value,
-            act._up_bias_value,
+            gb,
+            ub,
+            ga,
+            ubias,
             stages,
             tail_refills,
             spec.group_m,
-            operands.bias is not None,
-            operands.second_bias is not None,
-            act._is_clamped,
-            act._has_affine,
+            has_up,
+            has_gate,
+            clamped,
+            affine,
             num_warps=TMA_NUM_WARPS,
         )
 
@@ -472,6 +604,7 @@ def launch_dp4a_multi_gemv(operands: MultiGemmOperands, *, use_pdl: bool = False
 __all__ = [
     "NvidiaGemmLaunch",
     "dp4a_operands_aligned",
+    "launch_descriptor_swiglu_gemm",
     "launch_dp4a_gemv",
     "launch_dp4a_multi_gemv",
     "launch_gluon_async_copy_gemm",
@@ -482,5 +615,6 @@ __all__ = [
     "launch_gluon_tma_swiglu_gemm",
     "launch_triton_gemm",
     "launch_triton_residual_gemm",
+    "launch_triton_swiglu_gemm",
     "operands_aligned",
 ]

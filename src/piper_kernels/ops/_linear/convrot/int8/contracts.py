@@ -162,7 +162,6 @@ class Int8LinearBackend(Protocol):
         rows: int | None = None,
         out_features: int | None = None,
         num_sms: int | None = None,
-        swiglu: bool = False,
     ) -> LinearExecutionPlan: ...
 
     def launch_prepared_linear(

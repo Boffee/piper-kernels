@@ -843,10 +843,8 @@ def test_sm8x_async_copy_swiglu_matches_paired_reference(
         (rows,), features, width, paired=True, bias_dtypes=bias_dtypes, scale_2d=False
     )
     assert sec is not None
-    plan = replace(
-        _default_plan(w0, target=_SM89, rows=rows, paired=True, swiglu=True), gemm_group_m=group_m
-    )
-    assert plan.gemm_kernel == "gluon_async_copy"
+    plan = replace(_default_plan(w0, target=_SM89, rows=rows, paired=True), gemm_group_m=group_m)
+    assert plan.gemm_block_m == 128
     assert _supports_swiglu(w0, sec[0], dtype, execution_plan=plan, target=_SM89)
     expected = _paired_swiglu_expected(q, s, w0, s0, b0, sec, dtype, plan, _SM89)
     actual = _swiglu(q, s, w0, s0, b0, sec, dtype, execution_plan=plan, target=_SM89)
@@ -865,11 +863,15 @@ def test_sm8x_async_copy_swiglu_matches_paired_reference(
 def test_sm8x_async_copy_swiglu_dispatches_and_falls_back() -> None:
     k_name = "int8_async_copy_swiglu_gemm_nvidia_kernel"
     torch.manual_seed(903)
-    for rows, features, width in ((1537, 256, 1000), (1024, 256, 2560)):
+    for rows, features, width, expected_plan_kernel in (
+        (1024, 256, 2560, "triton"),
+        (1537, 256, 1000, "gluon_async_copy"),
+    ):
         q, s, w0, s0, _, sec = _rand_prepared((rows,), features, width, paired=True, scale_2d=False)
         assert sec is not None
-        plan = _default_plan(w0, target=_SM89, rows=rows, paired=True, swiglu=True)
-        assert plan.gemm_kernel == "gluon_async_copy"
+        plan = _default_plan(w0, target=_SM89, rows=rows, paired=True)
+        assert plan.gemm_kernel == expected_plan_kernel
+        assert plan.gemm_block_m == 128
         with capture_triton_launches() as launched:
             actual = _swiglu(q, s, w0, s0, None, sec, _BF16, execution_plan=plan, target=_SM89)
         assert k_name in launched
@@ -895,7 +897,7 @@ def test_sm8x_async_copy_swiglu_dispatches_and_falls_back() -> None:
     )
     assert sec is not None
     w1, s1, b1 = sec
-    plan = _default_plan(w0, target=_SM89, rows=rows, paired=True, swiglu=True)
+    plan = _default_plan(w0, target=_SM89, rows=rows, paired=True)
 
     def assert_fallback(
         in_t: torch.Tensor, wa: torch.Tensor, wb: torch.Tensor, out_dt: torch.dtype

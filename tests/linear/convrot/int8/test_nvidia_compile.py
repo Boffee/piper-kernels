@@ -764,6 +764,111 @@ def test_sm120_tma_swiglu_compiles_without_spills(
     _assert_gemm_zero_spills(120, src, {"num_warps": 8}, require_tma=True)
 
 
+@pytest.mark.parametrize(
+    ("architecture", "bm", "bn", "bk", "nw", "ns", "gm", "out_ty", "param"),
+    [
+        pytest.param(120, 16, 16, 128, 4, 4, 0, "*bf16", False, id="sm120-16x16-bf16"),
+        pytest.param(120, 16, 32, 128, 4, 4, 0, "*fp16", True, id="sm120-16x32-fp16-param"),
+        pytest.param(120, 32, 32, 128, 4, 3, 0, "*bf16", True, id="sm120-32x32-bf16-param"),
+        pytest.param(120, 64, 32, 128, 4, 4, 0, "*fp16", True, id="sm120-64x32-fp16-param"),
+        pytest.param(120, 64, 64, 64, 4, 3, 0, "*bf16", True, id="sm120-64x64-bf16-param"),
+        pytest.param(120, 128, 64, 64, 4, 3, 16, "*bf16", True, id="sm120-128x64-bf16-param"),
+        pytest.param(120, 128, 64, 64, 4, 3, 16, "*fp16", True, id="sm120-128x64-fp16-param"),
+        pytest.param(121, 16, 32, 128, 4, 4, 0, "*bf16", True, id="sm121-16x32-bf16-param"),
+        pytest.param(121, 128, 64, 64, 4, 3, 16, "*bf16", True, id="sm121-128x64-bf16-param"),
+    ],
+)
+def test_sm12x_descriptor_swiglu_compiles_without_spills(
+    architecture: int,
+    bm: int,
+    bn: int,
+    bk: int,
+    nw: int,
+    ns: int,
+    gm: int,
+    out_ty: str,
+    param: bool,
+) -> None:
+    sig = {
+        "input_desc": f"tensordesc<i8[{bm},{bk}]>",
+        "up_weight_desc": f"tensordesc<i8[{bn},{bk}]>",
+        "gate_weight_desc": f"tensordesc<i8[{bn},{bk}]>",
+        "output_ptr": out_ty,
+        **_fill("input_scale_ptr up_scale_ptr gate_scale_ptr", "*fp32"),
+        "up_bias_ptr": out_ty,
+        "gate_bias_ptr": "*fp32",
+        **_fill("m n k output_row_stride", "i32"),
+        **_SWIGLU_SCALARS,
+    }
+    src = ASTSource(
+        nv_kernels.int8_descriptor_swiglu_gemm_nvidia_kernel,
+        sig,
+        constexprs={
+            "block_m": bm,
+            "block_n": bn,
+            "block_k": bk,
+            "group_m": gm,
+            "has_up_bias": True,
+            "has_gate_bias": True,
+            "is_clamped": param,
+            "has_affine": param,
+        },
+    )
+    _assert_gemm_zero_spills(
+        architecture, src, {"num_warps": nw, "num_stages": ns}, require_tma=True
+    )
+
+
+@pytest.mark.parametrize(
+    ("architecture", "bm", "bn", "bk", "nw", "ns", "out_ty", "aligned_nk"),
+    [
+        pytest.param(80, 16, 16, 128, 4, 4, "*bf16", False, id="sm80-16x16-unaligned"),
+        pytest.param(86, 16, 32, 128, 4, 4, "*bf16", True, id="sm86-16x32-aligned"),
+        pytest.param(89, 16, 32, 128, 4, 4, "*fp16", False, id="sm89-16x32-unaligned"),
+        pytest.param(80, 32, 32, 128, 8, 4, "*fp16", True, id="sm80-32x32-aligned"),
+        pytest.param(89, 32, 32, 128, 8, 4, "*bf16", False, id="sm89-32x32-unaligned"),
+        pytest.param(80, 64, 32, 64, 8, 3, "*bf16", False, id="sm80-64x32-unaligned"),
+        pytest.param(86, 64, 32, 64, 8, 3, "*fp16", False, id="sm86-64x32-unaligned"),
+        pytest.param(89, 64, 32, 64, 8, 3, "*bf16", True, id="sm89-64x32-aligned"),
+    ],
+)
+def test_plain_swiglu_compiles_without_spills(
+    architecture: int,
+    bm: int,
+    bn: int,
+    bk: int,
+    nw: int,
+    ns: int,
+    out_ty: str,
+    aligned_nk: bool,
+) -> None:
+    sig = {
+        **_fill("input_ptr up_weight_ptr gate_weight_ptr", "*i8"),
+        "output_ptr": out_ty,
+        **_fill("input_scale_ptr up_scale_ptr gate_scale_ptr", "*fp32"),
+        "up_bias_ptr": out_ty,
+        "gate_bias_ptr": "*fp32",
+        **_fill("m n k output_row_stride", "i32"),
+        **_SWIGLU_SCALARS,
+    }
+    src = ASTSource(
+        nv_kernels.int8_swiglu_gemm_nvidia_kernel,
+        sig,
+        constexprs={
+            "block_m": bm,
+            "block_n": bn,
+            "block_k": bk,
+            "group_m": 0,
+            "has_up_bias": True,
+            "has_gate_bias": True,
+            "aligned_nk": aligned_nk,
+            "is_clamped": True,
+            "has_affine": True,
+        },
+    )
+    _assert_gemm_zero_spills(architecture, src, {"num_warps": nw, "num_stages": ns})
+
+
 _SWIGLU_TILE = (
     nv_kernels.ASYNC_COPY_SWIGLU_BLOCK_N,
     nv_kernels.ASYNC_COPY_SWIGLU_WARPS_M,
