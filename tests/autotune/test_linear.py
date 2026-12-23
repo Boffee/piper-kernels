@@ -512,3 +512,140 @@ def test_nvidia_trellis_gemv_rules_lossless_roundtrip_and_pruning() -> None:
                         ) == nv_t.match_gemv_config(
                             base, block_size=bs, rows=rows, out_features=out_f, num_sms=num_sms
                         )
+
+
+def test_nvidia_trellis_gemm_tile_palette_roundtrip() -> None:
+    """Verify NVIDIA Trellis GEMM single-stage tile palette + cta_cost normalization."""
+    nv_t = nv_linear_stages.nv_tuning
+    prod_cfg = nv_linear_stages.GEMM.prod_cfg
+    assert prod_cfg is not None
+    assert nv_linear_stages.GEMM.build_patch is not None
+    sample_ms = (1.0, 1.22, 1.12, 1.505, 2.125, 3.555)
+    expected_costs = (1.0, 1.22, 2.24, 3.01, 4.25, 7.11)
+    for arch_name in ("sm80", "sm89", "sm120"):
+        target = AcceleratorTarget("cuda", arch_name)
+        base = nv_t.ARCH_TUNINGS[arch_name]
+        results = tuple(
+            engine.ShapeResult(sh, prod_cfg(base, sh), ms, 0, prod_cfg(base, sh), ms, 1)
+            for sh, ms in zip(nv_linear_stages.GEMM.resolve_shapes(target), sample_ms, strict=True)
+        )
+        patch = engine.build_stage_patch(
+            nv_linear_stages.GEMM,
+            engine.StageReport(nv_linear_stages.GEMM.stage_id, results, 0.0, 0.0, 0.0),
+        )
+        engine.validate_stage_patch(nv_linear_stages.GEMM, target, patch)
+        assert patch == {
+            "tiles": tuple(
+                engine.replace(t, cta_cost=cost)
+                for t, cost in zip(base.gemm.tiles, expected_costs, strict=True)
+            )
+        }
+
+
+def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GEMM runs exact-wave unsplit N and probes all spill specializations."""
+    seen_out_features: list[int] = []
+
+    def _fake_fixture(
+        dev: torch.device,
+        *,
+        rows: int,
+        out_features: int,
+        in_features: int,
+        block_size: int,
+        **_kwargs: object,
+    ) -> SimpleNamespace:
+        seen_out_features.append(out_features)
+        bpr = in_features // block_size
+        return SimpleNamespace(
+            input_qdata=torch.zeros((rows, in_features), dtype=torch.int8, device=dev),
+            input_scale=torch.ones(rows, dtype=torch.float32, device=dev),
+            bitstreams=torch.zeros(out_features * bpr * 64, dtype=torch.uint8, device=dev),
+            block_scales=torch.zeros((out_features, bpr), dtype=torch.uint8, device=dev),
+            scale=torch.ones(out_features, dtype=torch.float32, device=dev),
+            row_offsets=torch.zeros(out_features + 1, dtype=torch.int32, device=dev),
+            output=torch.zeros((rows, out_features), dtype=torch.bfloat16, device=dev),
+            block_size=block_size,
+        )
+
+    launched: list[tuple[int, int, int | None, bool, bool]] = []
+
+    def _fake_launch_gemm(
+        _q: object,
+        _qs: object,
+        _bs: object,
+        _bsc: object,
+        _sc: object,
+        row_offsets: object,
+        bias: object,
+        _out: object,
+        *,
+        spec: object,
+    ) -> None:
+        launched.append(
+            (
+                spec.block_k,  # type: ignore[attr-defined]
+                spec.split_k,  # type: ignore[attr-defined]
+                spec.maxnreg,  # type: ignore[attr-defined]
+                row_offsets is not None,
+                bias is not None,
+            )
+        )
+
+    probed: list[tuple[str, bool, int]] = []
+    seen_specs: list[Any] = []
+
+    def _fake_runner(make_be: Any, _fix: Any, inp: Any, **_kwargs: object) -> Any:
+        tile = nv_linear_stages.nv_tuning.NvidiaGemmTileConfig(32, 64, 2, 4)
+        plan = make_be(tile).plan_prepared(inp)
+        assert plan.kernel is not None
+        seen_specs.append(plan.kernel.config)
+        return lambda _cfg: torch.zeros(1)
+
+    monkeypatch.setattr(nv_linear_stages, "device_sm_count", lambda _dev: 170)
+    monkeypatch.setattr(nv_linear_stages, "make_prepared_fixture", _fake_fixture)
+    monkeypatch.setattr(nv_linear_stages.nv_launch, "launch_gemm", _fake_launch_gemm)
+    monkeypatch.setattr(
+        nv_linear_stages,
+        "ColdWeightRing",
+        lambda *_a, **_kw: SimpleNamespace(views=lambda *_a, **_kw: ()),
+    )
+    monkeypatch.setattr(nv_linear_stages, "make_cached_plan_runner", _fake_runner)
+    monkeypatch.setattr(
+        engine,
+        "triton_spills",
+        make_fake_triton_spills(expected_include_amd_sgpr=False, log=probed),
+    )
+
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    harness = nv_linear_stages.GEMM.prepare(torch.device("cpu"), sm120)
+    seen_out_features.clear()
+    harness.runners((32, 64))
+    assert seen_out_features == [4 * 64 * 170]
+    assert len(seen_specs) == 1
+    assert (seen_specs[0].block_m, seen_specs[0].block_n, seen_specs[0].split_k) == (32, 64, 1)
+
+    assert harness.spills is not None
+    unsplit_cfg = nv_linear_stages.nv_tuning.NvidiaGemmTileConfig(256, 64, 4, 4)
+    harness.spills((256, 64), unsplit_cfg)
+    assert len(launched) == 12  # 3 block_sizes x 1 split_k x 2 row_offsets x 2 bias
+    assert {(bk, sk, mr) for bk, sk, mr, _, _ in launched} == {
+        (128, 1, 128),
+        (128, 1, None),
+        (64, 1, None),
+    }
+    assert {(has_roff, has_bias) for _, _, _, has_roff, has_bias in launched} == {
+        (False, False),
+        (False, True),
+        (True, False),
+        (True, True),
+    }
+
+    launched.clear()
+    splitk_cfg = nv_linear_stages.nv_tuning.NvidiaGemmTileConfig(32, 32, 2, 4)
+    harness.spills((32, 32), splitk_cfg)
+    assert len(launched) == 24  # 3 block_sizes x 2 split_ks x 2 row_offsets x 2 bias
+    assert {sk for _, sk, _, _, _ in launched} == {1, 2}
+    assert [sgpr for _, sgpr, _ in probed] == [False, False]

@@ -633,19 +633,20 @@ def test_trellis_excludes_ineligible_configs(
 _SM12X_GLUON_CASES = (
     ("sm120-m9-bs256-splitk", 120, 9, 4096, 4096, 256, _BF16, None, True),
     ("sm120-m16-bs64-unsplit-fp16", 120, 16, 128, 256, 64, _FP16, _FP16, False),
+    ("sm120-m32-bs256-narrow-splitk", 120, 32, 256, 4096, 256, _BF16, _BF16, True),
     ("sm120-m32-bs256-splitk-fp32bias", 120, 32, 4096, 14336, 256, _BF16, _FP32, True),
     ("sm120-m24-bs128-unsplit-fp32", 120, 24, 128, 384, 128, _FP32, _FP32, False),
     ("sm120-m48-bs64-unsplit-fp16", 120, 48, 256, 768, 64, _FP16, None, False),
     ("sm120-m64-bs256-splitk", 120, 64, 5120, 14336, 256, _BF16, _BF16, True),
     ("sm120-m96-bs256-splitk", 120, 96, 4096, 14336, 256, _BF16, _FP32, True),
     ("sm120-m128-bs128-unsplit", 120, 128, 14336, 4096, 128, _FP16, None, False),
-    ("sm120-m256-bs64-unsplit", 120, 256, 14336, 4096, 64, _BF16, None, False),
-    ("sm120-m256-bs128-unsplit", 120, 256, 14336, 4096, 128, _FP16, None, False),
-    ("sm120-m256-bs256-unsplit", 120, 256, 14336, 4096, 256, _FP16, None, False),
+    ("sm120-m256-bs64-unsplit", 120, 256, 16384, 4096, 64, _BF16, None, False),
+    ("sm120-m256-bs128-unsplit", 120, 256, 16384, 4096, 128, _FP16, None, False),
+    ("sm120-m256-bs256-unsplit", 120, 256, 16384, 4096, 256, _FP16, None, False),
     ("sm80-m64-bs256-splitk-canary", 80, 64, 5120, 14336, 256, _BF16, _BF16, True),
-    ("sm80-m256-bs256-unsplit-canary", 80, 256, 14336, 4096, 256, _BF16, _BF16, False),
+    ("sm80-m256-bs256-unsplit-canary", 80, 256, 16384, 4096, 256, _BF16, _BF16, False),
     ("sm86-m64-bs256-splitk-canary", 86, 64, 5120, 14336, 256, _BF16, _BF16, True),
-    ("sm89-m128-bs128-splitk-canary", 89, 128, 14336, 4096, 128, _BF16, None, True),
+    ("sm89-m128-bs128-splitk-canary", 89, 128, 4096, 4096, 128, _BF16, None, True),
     ("sm120-m256-bs256-splitk-tall-tile", 120, 256, 2048, 16384, 256, _BF16, _BF16, True),
     ("sm121-m64-bs256-splitk-canary", 121, 64, 5120, 14336, 256, _BF16, _BF16, True),
 )
@@ -1050,6 +1051,8 @@ _UNIFORM_LINEAR_CASES = (
     ("m1-splitk-uniform", 1, 64, 65536, 256, 1),
     ("m4-tiled-bpr78-uniform", 4, 6656, 19968, 256, 1),
     ("m32-gemm-uniform", 32, 4096, 2048, 256, 1),
+    ("m64-gemm-splitk-uniform", 64, 1024, 4096, 256, 1),
+    ("m256-bs128-gemm-unsplit-uniform", 256, 8192, 4096, 128, 1),
     ("m16-bs32-decode-uniform", 16, 128, 256, 32, 1),
     ("m4-multi3-uniform", 4, 2048, 2048, 256, 3),
 )
@@ -1065,7 +1068,7 @@ _UNIFORM_LINEAR_CASES = (
         ),
         *(
             _target_param(80, *_UNIFORM_LINEAR_CASES[idx][1:], cid=_UNIFORM_LINEAR_CASES[idx][0])
-            for idx in (0, 5, 7)
+            for idx in (0, 5, 6, 7, 9)
         ),
     ],
 )

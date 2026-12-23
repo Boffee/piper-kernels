@@ -31,20 +31,25 @@ from .launch import (
     launch_gemv_multi,
 )
 from .tuning import (
+    GEMM_SPLITK_MAX_BLOCK_M,
     NvidiaArchTuning,
+    NvidiaGemmTileConfig,
     gemm_max_rows,
     match_gemv_config,
     resolve_arch_tuning,
 )
 
-# Fixed NVIDIA kernel ABI and mechanical Split-K safety thresholds (shared across SM80..SM121).
+# Fixed NVIDIA kernel ABI and mechanical Split-K safety bounds (shared across SM80..SM121).
 _GEMV_BLOCK_K = 128
 _GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES = 512 * 1024
 _GEMV_SPLITK_CTA_MULT = 16
 _GEMV_SPLITK_MIN_K_TILES = 16
 _GEMV_SPLITK_MIN_TILES_PER_SPLIT = 4
+_GEMM_SPLITK_TARGET_WARPS_PER_SM = 16
+_GEMM_SPLITK_MAX = 8
+_GEMM_SPLITK_MAX_PART_BYTES = 16 * 1024 * 1024
 _GEMM_MIN_K_PER_SPLIT = 1024
-_GEMM_HIGH_TILE_SPLITK_MIN_WEIGHT_BYTES = 4 * 1024 * 1024
+_GEMM_SPLITK_MIN_WEIGHT_BYTES = 256 * 1024
 
 
 def _chunk_uses_gluon_tma(rows: int, chunk_rows: int, *, min_row_tile_product: int) -> bool:
@@ -188,6 +193,46 @@ def _gemv_aligned(inp: LinearPlanInputs, spec: NvidiaGemvLaunch) -> bool:
     )
 
 
+def _gemm_tile_split_k(
+    tile: NvidiaGemmTileConfig,
+    inp: LinearPlanInputs,
+    *,
+    blocks_per_row: int,
+    weight_bytes: int,
+    padded_rows: int,
+    output_tiles: int,
+    ctas_per_sm: int,
+) -> int:
+    """Compute power-of-2 Split-K from SM warp occupancy, L2 partial budget, and int32 bounds."""
+    if tile.block_m > GEMM_SPLITK_MAX_BLOCK_M or inp.num_sms <= 0:
+        return 1
+    max_sk_i32 = 1 + max(
+        0,
+        (2**31 - 1 - padded_rows * inp.out_features) // max(1, inp.rows * inp.out_features),
+    )
+    max_sk = min(
+        _GEMM_SPLITK_MAX,
+        _GEMM_SPLITK_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4),
+        max_sk_i32,
+    )
+    if max_sk <= 1:
+        return 1
+    min_blocks_per_split = max(2, (_GEMM_MIN_K_PER_SPLIT + inp.block_size - 1) // inp.block_size)
+    raw_sk = select_split_k(
+        inp.num_sms,
+        output_tiles=output_tiles,
+        k_tiles=blocks_per_row,
+        weight_bytes=weight_bytes,
+        min_weight_bytes=_GEMM_SPLITK_MIN_WEIGHT_BYTES,
+        max_split_k=max_sk,
+        cta_multiplier=ctas_per_sm,
+        min_k_tiles=min_blocks_per_split * 2,
+        min_tiles_per_split=min_blocks_per_split,
+        round_up=False,
+    )
+    return 1 << (raw_sk.bit_length() - 1)
+
+
 def _select_gemm_launch(
     arch: NvidiaArchTuning,
     inp: LinearPlanInputs,
@@ -207,8 +252,6 @@ def _select_gemm_launch(
     ):
         return None
 
-    block_k = 128 if inp.block_size in (128, 256) else 64
-    regime = next(r.cfg for r in gm.rules if inp.rows <= r.max_rows)
     blocks_per_row = inp.in_features // inp.block_size
     if not _stream_bounds_ok(inp, blocks_per_row, check_min=True):
         return None
@@ -217,51 +260,46 @@ def _select_gemm_launch(
         if inp.stream_bytes is not None
         else inp.out_features * blocks_per_row * (inp.block_size // 2)
     )
-    padded_rows = ((inp.rows + regime.block_m - 1) // regime.block_m) * regime.block_m
-    if padded_rows * inp.in_features >= 2**31 or padded_rows * inp.out_features >= 2**31:
-        return None
+    max_bm = max(16, 1 << (inp.rows - 1).bit_length())
+    candidates = [t for t in gm.tiles if t.block_m <= max_bm]
+    if not candidates:
+        min_bm = min(t.block_m for t in gm.tiles)
+        candidates = [t for t in gm.tiles if t.block_m == min_bm]
 
-    output_tiles = ((inp.out_features + regime.block_n - 1) // regime.block_n) * (
-        (inp.rows + regime.block_m - 1) // regime.block_m
-    )
-    max_sk_i32 = 1 + max(
-        0,
-        (2**31 - 1 - padded_rows * inp.out_features) // max(1, inp.rows * inp.out_features),
-    )
-    max_sk_l2 = min(
-        regime.max_split_k,
-        regime.max_part_bytes // max(1, inp.rows * inp.out_features * 4),
-        max_sk_i32,
-    )
-    min_blocks_per_split = max(2, (_GEMM_MIN_K_PER_SPLIT + inp.block_size - 1) // inp.block_size)
-    min_weight_bytes = (
-        TRELLIS_SPLITK_MIN_WEIGHT_BYTES
-        if output_tiles <= max(1, inp.num_sms)
-        else _GEMM_HIGH_TILE_SPLITK_MIN_WEIGHT_BYTES
-    )
-    raw_sk = (
-        select_split_k(
-            inp.num_sms,
-            output_tiles=output_tiles,
-            k_tiles=blocks_per_row,
+    sms = max(1, inp.num_sms)
+    best: tuple[float, NvidiaGemmTileConfig, int] | None = None
+    for tile in candidates:
+        m_tiles = (inp.rows + tile.block_m - 1) // tile.block_m
+        padded_rows = m_tiles * tile.block_m
+        if padded_rows * inp.in_features >= 2**31 or padded_rows * inp.out_features >= 2**31:
+            continue
+        output_tiles = m_tiles * ((inp.out_features + tile.block_n - 1) // tile.block_n)
+        ctas_per_sm = max(1, _GEMM_SPLITK_TARGET_WARPS_PER_SM // tile.num_warps)
+        split_k = _gemm_tile_split_k(
+            tile,
+            inp,
+            blocks_per_row=blocks_per_row,
             weight_bytes=weight_bytes,
-            min_weight_bytes=min_weight_bytes,
-            max_split_k=max_sk_l2,
-            cta_multiplier=regime.cta_mult,
-            min_k_tiles=min_blocks_per_split * 2,
-            min_tiles_per_split=min_blocks_per_split,
-            round_up=False,
+            padded_rows=padded_rows,
+            output_tiles=output_tiles,
+            ctas_per_sm=ctas_per_sm,
         )
-        if max_sk_l2 > 1
-        else 1
-    )
+        wave_cap = sms * ctas_per_sm
+        waves = (output_tiles * split_k + wave_cap - 1) // wave_cap
+        cost = waves * ctas_per_sm * tile.cta_cost / split_k
+        if best is None or cost < best[0]:
+            best = (cost, tile, split_k)
+
+    if best is None:
+        return None
+    _, chosen, split_k = best
     return NvidiaGemmLaunch(
-        block_m=regime.block_m,
-        block_n=regime.block_n,
-        block_k=block_k,
-        warps_m=regime.warps_m,
-        warps_n=regime.warps_n,
-        split_k=1 << (raw_sk.bit_length() - 1),
+        block_m=chosen.block_m,
+        block_n=chosen.block_n,
+        block_k=128 if inp.block_size in (128, 256) else 64,
+        warps_m=chosen.warps_m,
+        warps_n=chosen.warps_n,
+        split_k=split_k,
         maxnreg=gm.bs256_maxnreg if inp.block_size == 256 else None,
     )
 
