@@ -15,24 +15,19 @@ from piper_kernels._tuning_io import load_arch_tunings
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaGemmRegimeConfig:
-    """Static leaf knobs for one NVIDIA SMEM W8A8 ``mma_v2`` GEMM batch regime."""
+class NvidiaGemmTileConfig:
+    """Static tile leaf in the NVIDIA SMEM W8A8 ``mma_v2`` GEMM palette."""
 
     block_m: int
     block_n: int
     warps_m: int
     warps_n: int
-    cta_mult: int
-    max_split_k: int
-    max_part_bytes: int
+    cta_cost: float = 1.0
 
-
-@dataclass(frozen=True, slots=True)
-class NvidiaGemmRule:
-    """First-match batch-size regime rule for NVIDIA SMEM W8A8 ``mma_v2`` GEMM."""
-
-    max_rows: int
-    cfg: NvidiaGemmRegimeConfig
+    @property
+    def num_warps(self) -> int:
+        """Total warps per CTA."""
+        return self.warps_m * self.warps_n
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,9 +61,9 @@ class NvidiaGemvTuning:
 
 @dataclass(frozen=True, slots=True)
 class NvidiaGemmTuning:
-    """Per-GPU parameters and regime rule table for NVIDIA SMEM W8A8 ``mma_v2`` GEMM."""
+    """Per-GPU parameters and tile palette for NVIDIA SMEM W8A8 ``mma_v2`` GEMM."""
 
-    rules: tuple[NvidiaGemmRule, ...]
+    tiles: tuple[NvidiaGemmTileConfig, ...]
     max_rows: int = 256
     l2_small_weight_max_rows: int | None = None
     l2_small_weight_bytes: int = 32 * 1024 * 1024
@@ -97,6 +92,8 @@ class NvidiaArchTuning:
 _VALID_GEMV_BLOCK_SIZES = (64, 128, 256)
 _MAX_GEMM_BLOCK_K = 128
 _DEFAULT_OPTIN_SMEM_BYTES = 98_304
+# block_m=256 spills 4 B on bs=128 uniform Split-K and already has (128, 64) to split M for free.
+GEMM_SPLITK_MAX_BLOCK_M = 128
 
 
 def _is_power_of_2(n: int) -> bool:
@@ -162,35 +159,32 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
             gm.l2_small_weight_max_rows is not None
             and not gv.max_rows < gm.l2_small_weight_max_rows <= gm.max_rows
         )
-        or not gm.rules
+        or not gm.tiles
     ):
-        raise ValueError(f"{label}: invalid gemm bounds or empty rules: {gm}")
+        raise ValueError(f"{label}: invalid gemm bounds or empty tiles: {gm}")
     _check_maxnreg(gm.bs256_maxnreg, label=label, field_name="gemm.bs256_maxnreg")
     smem_cap = (
         AcceleratorTarget("cuda", arch).max_shared_mem_bytes if arch is not None else None
     ) or _DEFAULT_OPTIN_SMEM_BYTES
-    prev_max_rows = 0
-    for rule in gm.rules:
-        cfg = rule.cfg
-        smem_bytes = 2 * (cfg.block_m + cfg.block_n) * _MAX_GEMM_BLOCK_K
+    seen_shapes: set[tuple[int, int]] = set()
+    for tile in gm.tiles:
+        smem_bytes = 2 * (tile.block_m + tile.block_n) * _MAX_GEMM_BLOCK_K
+        shape = (tile.block_m, tile.block_n)
         if (
-            rule.max_rows <= prev_max_rows
-            or not _is_power_of_2(cfg.block_m)
-            or not _is_power_of_2(cfg.block_n)
-            or not _is_power_of_2(cfg.warps_m)
-            or not _is_power_of_2(cfg.warps_n)
-            or cfg.warps_m * cfg.warps_n > 32
-            or cfg.block_m < 16 * cfg.warps_m
-            or cfg.block_n < max(16, 8 * cfg.warps_n)
+            shape in seen_shapes
+            or not _is_power_of_2(tile.block_m)
+            or not _is_power_of_2(tile.block_n)
+            or not _is_power_of_2(tile.warps_m)
+            or not _is_power_of_2(tile.warps_n)
+            or tile.num_warps > 32
+            or tile.block_m < 16 * tile.warps_m
+            or tile.block_n < max(16, 8 * tile.warps_n)
             or smem_bytes > smem_cap
-            or cfg.cta_mult <= 0
-            or cfg.max_split_k <= 0
-            or cfg.max_part_bytes <= 0
+            or isinstance(tile.cta_cost, bool)
+            or not (0.0 < tile.cta_cost < float("inf"))
         ):
-            raise ValueError(f"{label}: invalid NvidiaGemmRule {rule}")
-        prev_max_rows = rule.max_rows
-    if gm.rules[-1].max_rows < gm.max_rows:
-        raise ValueError(f"{label}: gemm.rules must cover up to gemm.max_rows={gm.max_rows}")
+            raise ValueError(f"{label}: invalid NvidiaGemmTileConfig {tile}")
+        seen_shapes.add(shape)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
@@ -242,11 +236,11 @@ def gemm_max_rows(
 
 __all__ = [
     "ARCH_TUNINGS",
+    "GEMM_SPLITK_MAX_BLOCK_M",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "NvidiaArchTuning",
-    "NvidiaGemmRegimeConfig",
-    "NvidiaGemmRule",
+    "NvidiaGemmTileConfig",
     "NvidiaGemmTuning",
     "NvidiaGemvConfig",
     "NvidiaGemvRule",

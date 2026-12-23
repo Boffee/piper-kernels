@@ -55,12 +55,8 @@ def trellis_w8a8_gemm_nvidia_kernel(
     """Decode uniform or variable-row Trellis v4 blocks via ``shfl.sync`` and run ``mma_v2``."""
     num_pid_m = (m + block_m - 1) // block_m
     num_pid_n = (n + block_n - 1) // block_n
-    if is_splitk:
-        pid_k = gl.program_id(0)
-        pid = gl.program_id(1)
-    else:
-        pid_k = 0
-        pid = gl.program_id(0)
+    pid = gl.program_id(0)
+    pid_k = gl.program_id(1) if is_splitk else 0
     num_pid_in_group = _GROUP_M * num_pid_n
     group_id = pid // num_pid_in_group
     first_pid_m = group_id * _GROUP_M

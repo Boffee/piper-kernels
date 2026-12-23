@@ -570,13 +570,21 @@ _SM80_GEMM_CASES = (
     ("m192-4096x4096-bs256-multi-mtile", 192, 4096, 4096, 256, 144, False, _BF16, False),
     ("m256-bs256-w2-multi-mtile-splitk", 256, 2048, 4096, 256, 192, False, _FP16, True),
     ("m16-1024x4352-splitk-empty-tails", 16, 1024, 4352, 256, 144, False, _BF16, True),
-    ("m64-14336x4096-splitk", 64, 14336, 4096, 256, 144, False, _BF16, True),
+    ("m32-2048x4096-bs256-splitk", 32, 2048, 4096, 256, 144, False, _BF16, True),
+    ("m32-4096x4096-bs256", 32, 4096, 4096, 256, 144, False, _BF16, False),
+    ("m64-2048x4096-splitk", 64, 2048, 4096, 256, 144, False, _BF16, True),
+    ("m48-2048x4096-bs256", 48, 2048, 4096, 256, 192, False, _BF16, False),
     ("m96-2048x8448-splitk", 96, 2048, 8448, 256, 144, False, _BF16, True),
+    ("m128-512x4096-bs256-splitk", 128, 512, 4096, 256, 144, False, _BF16, True),
     ("m128-4096x4096-bs64-splitk", 128, 4096, 4096, 64, 40, False, _BF16, True),
+    ("m256-512x4096-bs256-splitk", 256, 512, 4096, 256, 144, False, _BF16, True),
+    ("m256-12288x2048-bs256", 256, 12288, 2048, 256, 192, False, _BF16, False),
+    ("m256-16384x2048-bs256", 256, 16384, 2048, 256, 192, False, _BF16, False),
     ("m9-oddn-bs64-var-bf16", 9, 77, 192, 64, None, True, _BF16, False),
     ("m16-oddn-bs128-var-fp16", 16, 65, 512, 128, None, True, _FP16, False),
     ("m32-oddn-bs256-var-bf16", 32, 129, 768, 256, None, True, _BF16, False),
-    ("m64-14336x4096-bs256-var-splitk", 64, 14336, 4096, 256, None, True, _BF16, True),
+    ("m64-256x4096-bs256-var-splitk", 64, 256, 4096, 256, None, True, _BF16, True),
+    ("m64-2048x4096-bs256-var-splitk", 64, 2048, 4096, 256, None, True, _BF16, True),
     ("m128-4096x4096-bs128-var-splitk", 128, 4096, 4096, 128, None, True, _FP16, True),
     ("m256-2048x4096-bs256-var-splitk", 256, 2048, 4096, 256, None, True, _BF16, True),
 )
@@ -680,7 +688,15 @@ def test_gpu_sm120_gluon_w8a8_compile_and_cuda_graph() -> None:
     w_dyn = _gpu_weight(2048, 8448, bpb=144, seed=940)
     w_dyn_i8, bias_dyn = _decode_int8(w_dyn), torch.randn(2048, dtype=_BF16, device="cuda")
     _assert_dynamic_compile_single_graph(
-        w_dyn, w_dyn_i8, bias_dyn, (3, 4, 5, 8, 9, 16, 32, 64, 96, 128, 192, 256), in_f=8448
+        w_dyn, w_dyn_i8, bias_dyn, (3, 4, 5, 8, 9, 16, 32, 48, 64, 96, 128, 192, 256), in_f=8448
+    )
+    w_tiny = _gpu_weight(256, 2048, var=True, seed=942)
+    _assert_dynamic_compile_single_graph(
+        w_tiny,
+        _decode_int8(w_tiny),
+        torch.randn(256, dtype=_BF16, device="cuda"),
+        (16, 48, 64, 128, 256),
+        in_f=2048,
     )
     w_var = _gpu_weight(2048, 8448, var=True, seed=945)
     for var_rows, (w_g, w_g_i8) in enumerate(((w_dyn, w_dyn_i8), (w_var, _decode_int8(w_var)))):

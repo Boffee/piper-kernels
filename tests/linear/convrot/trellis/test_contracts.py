@@ -471,14 +471,17 @@ def test_trellis_swiglu_ffn_compiles_with_trellis_linear_ops() -> None:
         torch.compiler.reset()
 
 
-def _assert_gemm_contract(sched: Any, rows: int, out_f: int, bs: int) -> None:
+def _assert_gemm_contract(sched: Any, arch: Any, rows: int, out_f: int, bs: int) -> None:
     assert sched is not None
     assert min(sched.block_m, sched.block_n, sched.warps_m, sched.warps_n) > 0
+    assert (sched.block_m, sched.block_n) in {(t.block_m, t.block_n) for t in arch.gemm.tiles}
     assert sched.block_k in (64, 128)
     assert (bs % sched.block_k, bs // sched.block_k in (1, 2)) == (0, True)
     assert sched.num_warps == sched.warps_m * sched.warps_n
     assert _is_pow2(sched.split_k)
-    assert sched.split_k * rows * out_f * 4 <= 32 * 1024 * 1024
+    assert 1 <= sched.split_k <= 8
+    assert sched.split_k == 1 or sched.block_m <= nvidia_tuning.GEMM_SPLITK_MAX_BLOCK_M
+    assert sched.split_k == 1 or sched.split_k * rows * out_f * 4 <= 16 * 1024 * 1024
     padded = ((rows + sched.block_m - 1) // sched.block_m) * sched.block_m
     assert ((sched.split_k - 1) * rows + padded) * out_f < 2**31
 
@@ -578,7 +581,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             if r > nvidia_tuning.gemm_max_rows(arch, out_features=n, in_features=k):
                 assert s is None
                 continue
-            _assert_gemm_contract(s, r, n, bs)
+            _assert_gemm_contract(s, arch, r, n, bs)
             assert s.maxnreg == (128 if (cc in (120, 121) and bs == 256) else None)
 
         for r, n, k, bs, sb in (
@@ -589,7 +592,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             (16, 4096, 4608, 192, None),
             (16, 4096, 4480, 320, None),
             (16, 4096, 4096, 32, None),
-            (129, 8, 8_388_608, 256, None),
+            (129, 8, 16_777_216, 256, None),
             (16, 64, 512, 256, 4),
         ):
             assert _gm(accel, 170, r, n, k, bs, sb) is None
@@ -598,6 +601,27 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
         other = AcceleratorTarget("cuda", unsup)
         assert _gv(other, 68, 2, 4096, 4096, 256) is None
         assert _gm(other, 68, 16, 4096, 4096, 256) is None
+
+    # sm120 GEMM selects from its 6-tile palette by wave occupancy + Split-K floor.
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    narrow_256 = _gm(sm120, 170, 256, 256, 2048, 256)
+    med_256 = _gm(sm120, 170, 256, 2048, 4096, 256)
+    wide_256 = _gm(sm120, 170, 256, 248320, 2048, 256)
+    assert narrow_256 is not None
+    assert med_256 is not None
+    assert wide_256 is not None
+    assert (narrow_256.block_m, narrow_256.block_n) == (32, 32)
+    assert narrow_256.split_k > 1
+    assert (med_256.block_m, med_256.block_n, med_256.split_k) == (128, 64, 2)
+    assert (wide_256.block_m, wide_256.block_n, wide_256.split_k) == (256, 64, 1)
+    assert _gm(sm120, 170, 256, 4096, 4096, 256) != _gm(sm120, 32, 256, 4096, 4096, 256)
+    # Narrow/under-subscribed GEMM unlocks Split-K at >= 256 KiB and stays unsplit below it.
+    tiny_sk = _gm(sm120, 170, 48, 256, 2048, 256, 256 * 1024)
+    tiny_sk_below = _gm(sm120, 170, 48, 256, 2048, 256, 256 * 1024 - 4)
+    assert tiny_sk is not None
+    assert tiny_sk_below is not None
+    assert tiny_sk.split_k > 1
+    assert tiny_sk_below.split_k == 1
 
 
 def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
@@ -635,12 +659,10 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
         return replace(sm120_arch, gemv=replace(sm120_arch.gemv, rules=rules))
 
     def _with_gemm(base: Any, **kw: Any) -> Any:
-        r0 = base.gemm.rules[0]
+        t0 = base.gemm.tiles[0]
         return replace(
             base,
-            gemm=replace(
-                base.gemm, rules=(replace(r0, cfg=replace(r0.cfg, **kw)), *base.gemm.rules[1:])
-            ),
+            gemm=replace(base.gemm, tiles=(replace(t0, **kw), *base.gemm.tiles[1:])),
         )
 
     def _with_scratch(base: Any, **kw: Any) -> Any:
@@ -661,17 +683,33 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
         ("sm120", _with_gemv((replace(g0, cfg=bad_gv_cfg), glast)), r"NvidiaGemvRule|catch-all"),
         ("sm120", _with_gemv((replace(g0, block_size=32), glast)), r"NvidiaGemvRule|catch-all"),
         ("sm120", _with_gemv((g0,)), r"NvidiaGemvRule|catch-all"),
-        ("sm120", _with_gemm(sm120_arch, block_m=16, warps_m=2, warps_n=2), "NvidiaGemmRule"),
+        ("sm120", _with_gemm(sm120_arch, block_m=16, warps_m=2, warps_n=2), "NvidiaGemmTileConfig"),
         (
             "sm120",
             _with_gemm(sm120_arch, block_m=16, block_n=16, warps_m=1, warps_n=4),
-            "NvidiaGemmRule",
+            "NvidiaGemmTileConfig",
         ),
         (
             "sm120",
             _with_gemm(sm120_arch, block_m=256, block_n=256, warps_m=4, warps_n=4),
-            "NvidiaGemmRule",
+            "NvidiaGemmTileConfig",
         ),
+        (
+            "sm120",
+            replace(
+                sm120_arch,
+                gemm=replace(sm120_arch.gemm, tiles=(sm120_arch.gemm.tiles[0],) * 2),
+            ),
+            "NvidiaGemmTileConfig",
+        ),
+        (
+            "sm120",
+            replace(sm120_arch, gemm=replace(sm120_arch.gemm, tiles=())),
+            "invalid gemm bounds",
+        ),
+        ("sm120", _with_gemm(sm120_arch, cta_cost=0.0), "NvidiaGemmTileConfig"),
+        ("sm120", _with_gemm(sm120_arch, cta_cost=float("nan")), "NvidiaGemmTileConfig"),
+        ("sm120", _with_gemm(sm120_arch, cta_cost=True), "NvidiaGemmTileConfig"),
         (
             "sm120",
             _with_scratch(sm120_arch, tma_large_weight_decoded_bytes=128 * 1024 * 1024),

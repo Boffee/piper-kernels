@@ -32,10 +32,8 @@ from ..engine import (
     bound_sort_key,
     compiled_spills,
     compress_crossover_threshold,
-    compress_rules,
     prune_subsumed_rules,
     register_stage,
-    resolve_tuning_arch,
 )
 from ._harness import (
     PreparedLinearFixture,
@@ -52,14 +50,16 @@ _NV = VendorPlugin(
     make_backend=nv_backend.make_backend,
 )
 
-# Representative LLM GEMM projections: square, wide-N gate+up, wide-K down, and bs=128 large.
-_NVIDIA_GEMM_WORKLOADS: tuple[tuple[int, int, int], ...] = (
-    (4096, 4096, 256),
-    (12288, 4096, 256),
-    (4096, 12288, 256),
-    (8192, 8192, 128),
+# Canonical SMEM W8A8 GEMM tile geometries; the wave-cost selector picks among them at runtime.
+_NVIDIA_GEMM_ROW_TIERS: tuple[int, ...] = (16, 32, 64, 128, 256)
+_NVIDIA_GEMM_TILE_SHAPES: tuple[tuple[int, int], ...] = (
+    (16, 32),
+    (32, 32),
+    (32, 64),
+    (64, 64),
+    (128, 64),
+    (256, 64),
 )
-_NVIDIA_GEMM_SHAPES: tuple[int, ...] = (16, 32, 64, 128, 256)
 
 # Decode GEMV rule buckets: (block_size, rows, max_n_per_sm) covering all 3 block sizes,
 # batch regimes 1..8, and tiny/low/mid/high-N output parallelism tiers (None = catch-all).
@@ -73,70 +73,54 @@ _NVIDIA_GEMV_SHAPES: tuple[tuple[int, int, int | None], ...] = tuple(
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA SMEM W8A8 mma_v2 GEMM (writable -> gemm.rules)
+# NVIDIA SMEM W8A8 mma_v2 GEMM tile palette (writable -> gemm.tiles)
 # ---------------------------------------------------------------------------
 
 
-def _match_nv_gemm_prod(
-    arch: nv_tuning.NvidiaArchTuning, rows: int
-) -> nv_tuning.NvidiaGemmRegimeConfig:
-    return next(r.cfg for r in arch.gemm.rules if rows <= r.max_rows)
+def _match_nv_gemm_tile_prod(
+    arch: nv_tuning.NvidiaArchTuning, shape: tuple[int, int]
+) -> nv_tuning.NvidiaGemmTileConfig:
+    bm, bn = shape
+    for tile in arch.gemm.tiles:
+        if (tile.block_m, tile.block_n) == (bm, bn):
+            return replace(tile, cta_cost=1.0)
+    raise ValueError(f"NVIDIA gemm.tiles is missing canonical shape {(bm, bn)}")
 
 
-def build_nvidia_gemm_rules(
-    report: StageReport[int, nv_tuning.NvidiaGemmRegimeConfig],
-) -> tuple[nv_tuning.NvidiaGemmRule, ...]:
-    """Compress winning batch-regime GEMM configs into monotonic ``NvidiaGemmRule`` rows."""
-    rows = compress_rules(report.results, exact_key=lambda _s: 0, range_key=lambda s: s)
-    max_rows = max(r.shape for r in report.results)
-    return tuple(
-        nv_tuning.NvidiaGemmRule(max_rows=max_rows if bound is None else bound, cfg=cfg)
-        for _, bound, cfg in rows
-    )
-
-
-@cache
-def _validate_nv_gemm_rule_cached(
-    arch_name: str,
-    max_rows: int,
-    cfg: nv_tuning.NvidiaGemmRegimeConfig,
-) -> str | None:
-    base = nv_tuning.ARCH_TUNINGS[arch_name]
-    rule = nv_tuning.NvidiaGemmRule(max_rows=max_rows, cfg=cfg)
-    try:
-        nv_tuning.validate_tuning(
-            replace(base, gemm=replace(base.gemm, rules=(rule,))),
-            arch=arch_name,
+def _build_nv_gemm_tiles_patch(
+    report: StageReport[tuple[int, int], nv_tuning.NvidiaGemmTileConfig],
+) -> dict[str, tuple[nv_tuning.NvidiaGemmTileConfig, ...]]:
+    """Attach normalized per-CTA relative costs measured on exact-wave wide-N workloads."""
+    if not report.results:
+        raise ValueError("_build_nv_gemm_tiles_patch received empty results")
+    # Every shape runs the same exact-wave unsplit (N=4*64*num_sms, K=4096, bs=256) matrix with
+    # M=block_m (m_tiles=1, n_tiles=N/block_n), so per-CTA time scales with winner_ms * block_n.
+    raw = [res.winner_ms * res.winner.block_n for res in report.results]
+    base = raw[0]
+    if not (0.0 < base < float("inf")):
+        raise ValueError(f"_build_nv_gemm_tiles_patch received non-finite/non-positive base {base}")
+    return {
+        "tiles": tuple(
+            replace(res.winner, cta_cost=max(0.01, round(cost / base, 2)))
+            for res, cost in zip(report.results, raw, strict=True)
         )
-    except ValueError as exc:
-        return str(exc)
-    return None
-
-
-def _validate_nv_gemm_cand(
-    target: AcceleratorTarget,
-    rows: int,
-    cfg: nv_tuning.NvidiaGemmRegimeConfig,
-) -> None:
-    base = _NV.resolve_prod(target)
-    arch_name = resolve_tuning_arch(nv_tuning, target)
-    err = _validate_nv_gemm_rule_cached(arch_name, max(rows, base.gemm.max_rows), cfg)
-    if err is not None:
-        raise ValueError(err)
+    }
 
 
 def _prepare_nv_gemm(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[int, nv_tuning.NvidiaGemmRegimeConfig]:
+) -> StageHarness[tuple[int, int], nv_tuning.NvidiaGemmTileConfig]:
     prod = _NV.resolve_prod(target)
     num_sms = max(1, device_sm_count(dev))
-    # Force all batch regimes up to gemm.max_rows onto the GEMM kernel during sweeping.
-    make_be = _NV.rules_backend(
-        target,
-        "gemm",
-        lambda cfg: nv_tuning.NvidiaGemmRule(max_rows=prod.gemm.max_rows, cfg=cfg),
-        stage_overrides={"l2_small_weight_max_rows": None},
-    )
+    # 4 * 64 * num_sms gives exact integer waves (1/2/4) and split_k=1 for every num_warps in
+    # {4, 8, 16} and block_n in {32, 64}, avoiding wave-tail bias in cta_cost measurements.
+    n_wide = 4 * 64 * num_sms
+
+    @cache
+    def make_be(cfg: nv_tuning.NvidiaGemmTileConfig) -> nv_backend.NvidiaBackend:
+        return nv_backend.make_backend(
+            replace(prod, gemm=replace(prod.gemm, tiles=(cfg,), l2_small_weight_max_rows=None))
+        )
 
     spill_fixtures: dict[int, PreparedLinearFixture] = {
         bs: make_prepared_fixture(
@@ -146,12 +130,13 @@ def _prepare_nv_gemm(
     }
     spill_bias = torch.zeros(1024, device=dev, dtype=torch.bfloat16)
 
-    def spills(_rows: int, cfg: nv_tuning.NvidiaGemmRegimeConfig) -> int:
+    def spills(_shape: tuple[int, int], cfg: nv_tuning.NvidiaGemmTileConfig) -> int:
         probes: list[Callable[[], object]] = []
-        split_ks = (1, 2) if cfg.max_split_k > 1 else (1,)
+        split_ks = (1, 2) if cfg.block_m <= nv_tuning.GEMM_SPLITK_MAX_BLOCK_M else (1,)
         for bs, fix in spill_fixtures.items():
             maxnreg = prod.gemm.bs256_maxnreg if bs == 256 else None
             block_k = 128 if bs in (128, 256) else 64
+            uniform_bs = fix.bitstreams.view(fix.block_scales.shape[0], -1)
             for sk in split_ks:
                 spec = nv_launch.NvidiaGemmLaunch(
                     block_m=cfg.block_m,
@@ -162,78 +147,79 @@ def _prepare_nv_gemm(
                     split_k=sk,
                     maxnreg=maxnreg,
                 )
-                for b in (None, spill_bias):
-                    probes.append(
-                        lambda f=fix, bias_arg=b, s=spec: nv_launch.launch_gemm(
-                            f.input_qdata,
-                            f.input_scale,
-                            f.bitstreams,
-                            f.block_scales,
-                            f.scale,
-                            f.row_offsets,
-                            bias_arg,
-                            f.output,
-                            spec=s,
+                for bs_arg, roff_arg in ((fix.bitstreams, fix.row_offsets), (uniform_bs, None)):
+                    for b in (None, spill_bias):
+                        probes.append(
+                            lambda f=fix, bs_t=bs_arg, roff=roff_arg, bias_arg=b, s=spec: (
+                                nv_launch.launch_gemm(
+                                    f.input_qdata,
+                                    f.input_scale,
+                                    bs_t,
+                                    f.block_scales,
+                                    f.scale,
+                                    roff,
+                                    bias_arg,
+                                    f.output,
+                                    spec=s,
+                                )
+                            )
                         )
-                    )
         return all_launched_spills(target, probes)
 
-    def runners(rows: int) -> list[Callable[[nv_tuning.NvidiaGemmRegimeConfig], torch.Tensor]]:
-        out: list[Callable[[nv_tuning.NvidiaGemmRegimeConfig], torch.Tensor]] = []
-        for n, k, bs in _NVIDIA_GEMM_WORKLOADS:
-            fix = make_prepared_fixture(
-                dev,
-                rows=rows,
-                out_features=n,
-                in_features=k,
-                block_size=bs,
-                seed=100 + rows + n + k + bs,
+    ring = ColdWeightRing(dev, dtype=torch.uint8, seed=199)
+
+    def runners(
+        shape: tuple[int, int],
+    ) -> list[Callable[[nv_tuning.NvidiaGemmTileConfig], torch.Tensor]]:
+        bm, _bn = shape
+        fix = make_prepared_fixture(
+            dev, rows=bm, out_features=n_wide, in_features=4096, block_size=256, seed=250
+        )
+        inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
+        return [
+            make_cached_plan_runner(
+                make_be,
+                fix,
+                inp,
+                label="NVIDIA GEMM",
+                bitstream_ring=ring.views(fix.bitstreams, max_slots=32),
             )
-            inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
-            out.append(make_cached_plan_runner(make_be, fix, inp, label="NVIDIA GEMM"))
-        return out
+        ]
 
     return StageHarness(runners=runners, spills=spills)
 
 
 GEMM = register_stage(
-    StageDefinition[int, nv_tuning.NvidiaGemmRegimeConfig](
+    StageDefinition[tuple[int, int], nv_tuning.NvidiaGemmTileConfig](
         stage_id="trellis_linear.gemm",
         backends=("cuda",),
         description=(
-            "Tune NVIDIA gemm.rules across M=16..256 and 4 LLM shapes with bs=256/128/64 spills."
+            "Tune NVIDIA gemm.tiles warp layout and per-CTA costs under cold-L2 CUDA Graphs."
         ),
         tuning=nv_tuning,
-        rules_field="gemm",
-        shapes=_NVIDIA_GEMM_SHAPES,
+        patch_field="gemm",
+        shapes=_NVIDIA_GEMM_TILE_SHAPES,
         space=(
             CandidateFamily(
-                nv_tuning.NvidiaGemmRegimeConfig,
+                nv_tuning.NvidiaGemmTileConfig,
+                name="NvidiaGemmTileConfig",
                 axes={
-                    "block_m": (16, 32, 64, 128, 256),
-                    "block_n": (32, 64, 128, 256),
-                    "warps_m": (1, 2, 4, 8),
-                    "warps_n": (1, 2, 4),
-                    "cta_mult": Refine((1, 2, 3, 4, 8), coarse=4),
-                    "max_split_k": Refine((1, 2, 4, 8), coarse=4),
-                    "max_part_bytes": Refine(
-                        (16 * 1024 * 1024, 32 * 1024 * 1024),
-                        coarse=16 * 1024 * 1024,
-                    ),
+                    "block_m": lambda _t, s: (s[0],),
+                    "block_n": lambda _t, s: (s[1],),
+                    # warps_m in {1,2,4} x warps_n=4 spans 4..16 warps with <=16 rows/warp.
+                    "warps_m": (1, 2, 4),
+                    "warps_n": (4,),
                 },
-                where=(
-                    Guard(
-                        "block_m <= rows (avoid zero-padded dummy M-tiles)",
-                        lambda _t, m, c: c.block_m <= m,
-                    ),
-                ),
             ),
         ),
-        spill_key=lambda _m, c: (c.block_m, c.block_n, c.warps_m, c.warps_n, c.max_split_k > 1),
-        prod_cfg=_match_nv_gemm_prod,
-        build_rules=build_nvidia_gemm_rules,
-        validate_candidate=_validate_nv_gemm_cand,
+        spill_key=lambda _s, c: (c.block_m, c.block_n, c.warps_m, c.warps_n),
+        prod_cfg=_match_nv_gemm_tile_prod,
+        build_patch=_build_nv_gemm_tiles_patch,
+        candidate_patch=lambda _s, c: {"tiles": (c,)},
         prepare=_prepare_nv_gemm,
+        coarse_anchor_only=False,
+        use_cuda_graph=True,
+        cold_l2=False,
     )
 )
 
@@ -736,7 +722,7 @@ GEMM_L2_CROSSOVER = register_stage(
         ),
         tuning=nv_tuning,
         patch_field="gemm",
-        shapes=_NVIDIA_GEMM_SHAPES,
+        shapes=_NVIDIA_GEMM_ROW_TIERS,
         space=(
             FixedCandidate(True, reason="fused SMEM W8A8 GEMM"),
             FixedCandidate(False, reason="chunked scratch-decode + ConvRot INT8 fallback"),
@@ -800,6 +786,5 @@ __all__ = [
     "GEMV",
     "SCRATCH",
     "USE_PDL",
-    "build_nvidia_gemm_rules",
     "build_nvidia_gemv_rules",
 ]

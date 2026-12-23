@@ -33,6 +33,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: replaced NVIDIA `ConvRotTrellisTensor` W8A8 GEMM's per-regime Split-K rule
+  table (`M=9..256`) with a compact zero-spill 6-tile palette (`gemm.tiles` with inline autotuned
+  `cta_cost`) paired with a pure wave-occupancy tile and Split-K selector (single `256 KiB` floor,
+  zero hardcoded roofline constants), ordered Split-K GEMM launches as `(tiles, split_k)` so
+  `tiles > 65535` stays within CUDA grid limits, and re-autotuned `sm120` in one 10 s pass on
+  RTX 5090 under cold-L2 CUDA Graphs with 0 B spills across variable-row and uniform weights
+  (fixing `#674`: `1.21×–1.58×` faster `out_proj`, `1.03×–1.33×` faster `QKV`, and `1.72×–4.00×`
+  faster narrow-`N` while preserving `lm_head` and decode GEMV throughput).
 - `piper_kernels.attention`: replaced `sparse_indexer_topk`'s parallel radix histogram and
   single-tile 8-bit paths in place with portable LDS-atomic Gluon kernels
   (`sparse_indexer_radix_hist_kernel` with hoisted pre-loop barrier and 1-tile/2-half

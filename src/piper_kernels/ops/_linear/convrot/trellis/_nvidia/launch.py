@@ -267,7 +267,7 @@ def launch_gemm(
     n, blocks_per_row = block_scales.shape
     tiles = triton.cdiv(m, spec.block_m) * triton.cdiv(n, spec.block_n)
     is_splitk = spec.split_k > 1
-    grid: tuple[int, ...] = (spec.split_k, tiles) if is_splitk else (tiles,)
+    grid: tuple[int, ...] = (tiles, spec.split_k) if is_splitk else (tiles,)
     constexprs = _gemm_constexprs(
         spec,
         block_size=in_features // blocks_per_row,
