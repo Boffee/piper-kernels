@@ -63,13 +63,48 @@ def test_nvidia_arch_tuning_invariants_and_rejections() -> None:
     with pytest.raises(ValueError, match="catch-all"):
         nv_tuning.validate_tuning(no_catchall_gemv, arch="sm120")
 
-    # Reject missing is_bs256 catch-all in trellis_gluon.
-    no_catchall_gluon = replace(
-        sm120,
-        trellis_gluon=nv_tuning.NvidiaTrellisGluonTuning(rules=(sm120.trellis_gluon.rules[0],)),
-    )
-    with pytest.raises(ValueError, match="catch-all"):
-        nv_tuning.validate_tuning(no_catchall_gluon, arch="sm120")
+    # Reject invalid trellis_gluon tile palettes, duplicate shapes, bad cta_cost,
+    # non-int shapes, and warp-grid mismatches.
+    with pytest.raises(ValueError, match="non-empty"):
+        nv_tuning.validate_tuning(
+            replace(sm120, trellis_gluon=nv_tuning.NvidiaTrellisGluonTuning(tiles=())),
+            arch="sm120",
+        )
+    t0 = sm120.trellis_gluon.tiles[0]
+    with pytest.raises(ValueError, match="NvidiaTrellisGluonTileConfig"):
+        nv_tuning.validate_tuning(
+            replace(sm120, trellis_gluon=nv_tuning.NvidiaTrellisGluonTuning(tiles=(t0, t0))),
+            arch="sm120",
+        )
+    for bad_cost in (0.0, -1.0, float("inf"), float("nan"), True, None, "1.0"):
+        with pytest.raises(ValueError, match="NvidiaTrellisGluonTileConfig"):
+            nv_tuning.validate_tuning(
+                replace(
+                    sm120,
+                    trellis_gluon=nv_tuning.NvidiaTrellisGluonTuning(
+                        tiles=(replace(t0, cta_cost=bad_cost),)  # type: ignore[arg-type]
+                    ),
+                ),
+                arch="sm120",
+            )
+    for bad_tile in (
+        nv_tuning.NvidiaTrellisGluonTileConfig(16, 32, 2, 2),
+        nv_tuning.NvidiaTrellisGluonTileConfig("16", 32, 1, 4),  # type: ignore[arg-type]
+        nv_tuning.NvidiaTrellisGluonTileConfig(16, True, 1, 4),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(ValueError, match="NvidiaTrellisGluonTileConfig"):
+            nv_tuning.validate_tuning(
+                replace(
+                    sm120,
+                    trellis_gluon=nv_tuning.NvidiaTrellisGluonTuning(tiles=(bad_tile,)),
+                ),
+                arch="sm120",
+            )
+    with pytest.raises(ValueError, match="bs256_maxnreg"):
+        nv_tuning.validate_tuning(
+            replace(sm120, trellis_gluon=replace(sm120.trellis_gluon, bs256_maxnreg=99)),
+            arch="sm120",
+        )
 
     # Reject invalid epilogue warps and Trellis prefill scratch budgets.
     bad_ep = replace(sm120, epilogue=replace(sm120.epilogue, weighted_reduce_prefill_warps=8))

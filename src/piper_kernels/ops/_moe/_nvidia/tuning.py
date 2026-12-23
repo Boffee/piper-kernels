@@ -30,6 +30,9 @@ _VALID_MAXNREG = (64, 80, 96, 128, 168)
 _VALID_GLUON_BLOCK_M = (16, 32, 64, 128)
 _VALID_GLUON_BLOCK_N = (32, 64, 128)
 _VALID_GLUON_WARP_GRID = frozenset({(1, 4), (2, 2), (2, 4), (4, 2), (4, 4)})
+# NVIDIA mma.sync.aligned.m16n8k32 per-warp tile atom bounds.
+_MMA_ATOM_M = 16
+_MMA_ATOM_N = 8
 
 
 def _is_exact_int(value: object) -> bool:
@@ -81,30 +84,22 @@ class NvidiaTrellisGemvTuning:
 
 
 @dataclass(frozen=True, slots=True)
-class NvidiaTrellisGluonConfig:
-    """NVIDIA Gluon SMEM W8A8 ``mma_v2`` grouped MoE prefill leaf config."""
+class NvidiaTrellisGluonTileConfig:
+    """Static tile leaf in the NVIDIA Gluon SMEM W8A8 ``mma_v2`` MoE prefill palette."""
 
     block_m: int
     block_n: int
     warps_m: int
     warps_n: int
-    maxnreg: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaTrellisGluonRule:
-    """First-match ``(is_bs256, max_avg_m)`` rule for NVIDIA Gluon W8A8 MoE prefill."""
-
-    cfg: NvidiaTrellisGluonConfig
-    is_bs256: bool | None = None
-    max_avg_m: int | None = None
+    cta_cost: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaTrellisGluonTuning:
-    """Rule table for NVIDIA Gluon SMEM W8A8 ``mma_v2`` grouped MoE prefill."""
+    """Tile palette for NVIDIA Gluon SMEM W8A8 ``mma_v2`` grouped MoE prefill."""
 
-    rules: tuple[NvidiaTrellisGluonRule, ...]
+    tiles: tuple[NvidiaTrellisGluonTileConfig, ...]
+    bs256_maxnreg: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,43 +173,32 @@ def _validate_trellis_gemv(tg: NvidiaTrellisGemvTuning, *, label: str) -> None:
 
 
 def _validate_trellis_gluon(gl: NvidiaTrellisGluonTuning, *, label: str) -> None:
-    if not isinstance(gl.rules, tuple) or not gl.rules:
-        raise ValueError(f"{label}: trellis_gluon.rules must be a non-empty tuple")
-    for rule in gl.rules:
-        if (rule.is_bs256 is not None and not _is_exact_bool(rule.is_bs256)) or (
-            rule.max_avg_m is not None
-            and (not _is_exact_int(rule.max_avg_m) or rule.max_avg_m <= 0)
-        ):
-            raise ValueError(f"{label}: invalid NvidiaTrellisGluonRule: {rule}")
-        cfg = rule.cfg
+    if not isinstance(gl.tiles, tuple) or not gl.tiles:
+        raise ValueError(f"{label}: trellis_gluon.tiles must be a non-empty tuple")
+    if gl.bs256_maxnreg is not None and (
+        not _is_exact_int(gl.bs256_maxnreg) or gl.bs256_maxnreg not in _VALID_MAXNREG
+    ):
+        raise ValueError(f"{label}: invalid trellis_gluon.bs256_maxnreg={gl.bs256_maxnreg!r}")
+    seen_shapes: set[tuple[int, int]] = set()
+    for tile in gl.tiles:
+        shape = (tile.block_m, tile.block_n)
         if (
-            not _is_exact_int(cfg.block_m)
-            or cfg.block_m not in _VALID_GLUON_BLOCK_M
-            or not _is_exact_int(cfg.block_n)
-            or cfg.block_n not in _VALID_GLUON_BLOCK_N
-            or not _is_exact_int(cfg.warps_m)
-            or not _is_exact_int(cfg.warps_n)
-            or (cfg.warps_m, cfg.warps_n) not in _VALID_GLUON_WARP_GRID
-            or cfg.block_m < 16 * cfg.warps_m
-            or cfg.block_n < 8 * cfg.warps_n
-            or (
-                cfg.maxnreg is not None
-                and (not _is_exact_int(cfg.maxnreg) or cfg.maxnreg not in _VALID_MAXNREG)
-            )
+            shape in seen_shapes
+            or not _is_exact_int(tile.block_m)
+            or tile.block_m not in _VALID_GLUON_BLOCK_M
+            or not _is_exact_int(tile.block_n)
+            or tile.block_n not in _VALID_GLUON_BLOCK_N
+            or not _is_exact_int(tile.warps_m)
+            or not _is_exact_int(tile.warps_n)
+            or (tile.warps_m, tile.warps_n) not in _VALID_GLUON_WARP_GRID
+            or tile.block_m < _MMA_ATOM_M * tile.warps_m
+            or tile.block_n < _MMA_ATOM_N * tile.warps_n
+            or not isinstance(tile.cta_cost, (int, float))
+            or isinstance(tile.cta_cost, bool)
+            or not (0.0 < tile.cta_cost < float("inf"))
         ):
-            raise ValueError(f"{label}: invalid NvidiaTrellisGluonConfig: {cfg}")
-    last = gl.rules[-1]
-    if last.max_avg_m is not None:
-        raise ValueError(
-            f"{label}: trellis_gluon.rules must end with an unconditional avg_m catch-all"
-        )
-    for is_bs256 in (False, True):
-        if not any(
-            (r.is_bs256 is None or r.is_bs256 is is_bs256) and r.max_avg_m is None for r in gl.rules
-        ):
-            raise ValueError(
-                f"{label}: trellis_gluon.rules missing catch-all for is_bs256={is_bs256}"
-            )
+            raise ValueError(f"{label}: invalid NvidiaTrellisGluonTileConfig: {tile}")
+        seen_shapes.add(shape)
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
@@ -261,30 +245,6 @@ def match_trellis_gemv_config(
     return tuning.rules[-1].cfg
 
 
-def match_trellis_gluon_config(
-    tuning: NvidiaTrellisGluonTuning,
-    *,
-    avg_m: int,
-    block_size: int,
-    bucket_block_m: int | None = None,
-) -> NvidiaTrellisGluonConfig | None:
-    """Match the NVIDIA Gluon SMEM W8A8 MoE prefill tile config for ``(avg_m, block_size)``."""
-    is_bs256 = block_size == 256
-    if bucket_block_m is not None:
-        for rule in tuning.rules:
-            if (rule.is_bs256 is None or rule.is_bs256 is is_bs256) and (
-                rule.cfg.block_m == bucket_block_m
-            ):
-                return rule.cfg
-        return None
-    for rule in tuning.rules:
-        if (rule.is_bs256 is None or rule.is_bs256 is is_bs256) and (
-            rule.max_avg_m is None or avg_m <= rule.max_avg_m
-        ):
-            return rule.cfg
-    return tuning.rules[-1].cfg
-
-
 __all__ = [
     "ARCH_TUNINGS",
     "TUNING_DATA_PATH",
@@ -298,12 +258,10 @@ __all__ = [
     "NvidiaTrellisGemvConfig",
     "NvidiaTrellisGemvRule",
     "NvidiaTrellisGemvTuning",
-    "NvidiaTrellisGluonConfig",
-    "NvidiaTrellisGluonRule",
+    "NvidiaTrellisGluonTileConfig",
     "NvidiaTrellisGluonTuning",
     "match_int8_prefill_config",
     "match_trellis_gemv_config",
-    "match_trellis_gluon_config",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

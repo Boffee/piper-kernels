@@ -33,11 +33,12 @@ from ..contracts import (
     TrellisDecodePlan,
     TrellisGluonPrefillInputs,
     TrellisGluonPrefillPlan,
+    TrellisGluonProjPlan,
     TrellisMoEPlan,
     TrellisMoEPlanInputs,
     cdiv,
-    plan_paired_trellis_gluon_prefill,
-    plan_paired_trellis_gluon_specs,
+    effective_active_slots,
+    is_trellis_gluon_proj_eligible,
     resolve_quantized_moe_regime,
 )
 from .kernels import FUSED_DOWN_ROWS_PER_WARP, FUSED_DOWN_WARPS_K, FUSED_UP_SWIGLU_WARPS
@@ -57,14 +58,18 @@ from .launch import (
 )
 from .tuning import (
     NvidiaArchTuning,
+    NvidiaTrellisGluonTileConfig,
     match_trellis_gemv_config,
-    match_trellis_gluon_config,
     resolve_arch_tuning,
 )
 
 _W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
 _W8A8_GEMV_BLOCK_K = 128
+_GLUON_BLOCK_K_BY_BS: dict[int, int] = {64: 64, 128: 128, 256: 128}
+_GLUON_MAXNREG_BLOCK_SIZE = 256
 _DEFAULT_EPILOGUE = EpiloguePlan(4, 4)
+# Offline/meta SM-count fallback when no live CUDA device SM count is supplied.
+_DEFAULT_NUM_SMS = 128
 
 type _NvDecodeSpecs = tuple[
     bool,
@@ -280,29 +285,72 @@ def _resolve_trellis_decode_specs(
     return batched, up_spec, dn_spec, fused_up, fused_dn
 
 
-def _resolve_trellis_gluon_launch(
-    arch: NvidiaArchTuning,
-    *,
-    avg_m: int,
-    block_size: int,
-    bucket_block_m: int | None = None,
-) -> NvidiaTrellisGluonLaunch | None:
-    if avg_m > TRELLIS_GLUON_W8A8_MAX_AVG_M:
-        return None
-    cfg = match_trellis_gluon_config(
-        arch.trellis_gluon, avg_m=avg_m, block_size=block_size, bucket_block_m=bucket_block_m
-    )
-    if cfg is None:
-        return None
-    return NvidiaTrellisGluonLaunch(
-        cfg.block_m,
-        cfg.block_n,
-        128 if block_size in (128, 256) else 64,
-        cfg.warps_m,
-        cfg.warps_n,
-        block_size,
-        cfg.maxnreg,
-    )
+def _expected_skewed_m_tiles(num_pairs: int, active_slots: int, block_m: int) -> int:
+    """Mean active M-tiles across skewed experts: exact quotient plus half-tile overshoot."""
+    return max(active_slots, cdiv(num_pairs, block_m) + active_slots // 2)
+
+
+def _plan_trellis_gluon_specs(
+    arch: NvidiaArchTuning, inp: TrellisGluonPrefillInputs
+) -> tuple[int, NvidiaTrellisGluonLaunch | None, NvidiaTrellisGluonLaunch | None]:
+    """Select paired up/down Gluon tiles sharing ``bucket_block_m`` by wave occupancy."""
+    num_pairs = inp.chunk_rows * inp.top_k
+    eff_slots = max(1, effective_active_slots(inp.num_slots, inp.active_slots_hint))
+    up_ok = is_trellis_gluon_proj_eligible(inp, is_down=False)
+    dn_ok = is_trellis_gluon_proj_eligible(inp, is_down=True)
+    gl = arch.trellis_gluon
+    if (
+        cdiv(num_pairs, eff_slots) > TRELLIS_GLUON_W8A8_MAX_AVG_M
+        or not (up_ok or dn_ok)
+        or not gl.tiles
+    ):
+        return inp.fallback_block_m, None, None
+
+    sms = inp.num_sms if inp.num_sms > 0 else _DEFAULT_NUM_SMS
+    active_slots = max(1, min(num_pairs, eff_slots))
+
+    def _best(bm: int, out_f: int) -> tuple[float, NvidiaTrellisGluonTileConfig] | None:
+        m_tiles = _expected_skewed_m_tiles(num_pairs, active_slots, bm)
+        return min(
+            (
+                (cdiv(m_tiles * cdiv(out_f, t.block_n), sms) * t.cta_cost, t)
+                for t in gl.tiles
+                if t.block_m == bm
+            ),
+            key=lambda pair: pair[0],
+            default=None,
+        )
+
+    def _launch(
+        tile: NvidiaTrellisGluonTileConfig | None, bs: int
+    ) -> NvidiaTrellisGluonLaunch | None:
+        if tile is None:
+            return None
+        return NvidiaTrellisGluonLaunch(
+            tile.block_m,
+            tile.block_n,
+            _GLUON_BLOCK_K_BY_BS[bs],
+            tile.warps_m,
+            tile.warps_n,
+            bs,
+            gl.bs256_maxnreg if bs == _GLUON_MAXNREG_BLOCK_SIZE else None,
+        )
+
+    if up_ok and dn_ok:
+        pairs = [
+            (u[0] + d[0], bm, u[1], d[1])
+            for bm in dict.fromkeys(t.block_m for t in gl.tiles)
+            if (u := _best(bm, inp.gate_up_out)) is not None
+            and (d := _best(bm, inp.hidden_size)) is not None
+        ]
+        if not pairs:
+            return inp.fallback_block_m, None, None
+        _, bm, up_t, dn_t = min(pairs, key=lambda p: p[0])
+    else:
+        bm = inp.fallback_block_m
+        up_t = None if (not up_ok or (u := _best(bm, inp.gate_up_out)) is None) else u[1]
+        dn_t = None if (not dn_ok or (d := _best(bm, inp.hidden_size)) is None) else d[1]
+    return bm, _launch(up_t, inp.up_block_size), _launch(dn_t, inp.down_block_size)
 
 
 class NvidiaMoEBackend:
@@ -441,12 +489,19 @@ class NvidiaMoEBackend:
         arch = self._resolve_arch(inp.target)
         if arch is None:
             return None
-        return plan_paired_trellis_gluon_prefill(
-            inp,
-            lambda avg_m, bs, bm: _resolve_trellis_gluon_launch(
-                arch, avg_m=avg_m, block_size=bs, bucket_block_m=bm
+        bucket_bm, up_spec, dn_spec = _plan_trellis_gluon_specs(arch, inp)
+        return TrellisGluonPrefillPlan(
+            bucket_block_m=bucket_bm,
+            up_plan=None
+            if up_spec is None
+            else TrellisGluonProjPlan(
+                up_spec.block_m, up_spec.block_n, partial(launch_trellis_gluon, spec=up_spec)
             ),
-            lambda spec: partial(launch_trellis_gluon, spec=spec),
+            down_plan=None
+            if dn_spec is None
+            else TrellisGluonProjPlan(
+                dn_spec.block_m, dn_spec.block_n, partial(launch_trellis_gluon, spec=dn_spec)
+            ),
         )
 
     def plan_trellis_decode_compile(self, inp: MoECompileInputs) -> tuple[MoECompileCandidate, ...]:
@@ -483,11 +538,8 @@ class NvidiaMoEBackend:
         if arch is None:
             return ()
         fb = self.plan_int8_prefill(inp.to_int8_prefill_inputs(chunk_rows)).block_m
-        _, up_spec, dn_spec = plan_paired_trellis_gluon_specs(
-            inp.to_trellis_gluon_inputs(chunk_rows, fallback_block_m=fb),
-            lambda avg_m, bs, bm: _resolve_trellis_gluon_launch(
-                arch, avg_m=avg_m, block_size=bs, bucket_block_m=bm
-            ),
+        _, up_spec, dn_spec = _plan_trellis_gluon_specs(
+            arch, inp.to_trellis_gluon_inputs(chunk_rows, fallback_block_m=fb)
         )
         return tuple(
             MoECompileCandidate(

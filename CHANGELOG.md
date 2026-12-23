@@ -33,6 +33,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: replaced NVIDIA MoE `trellis_gluon` `(is_bs256, max_avg_m)` rule tables
+  with a compact zero-spill 6-tile palette (`trellis_gluon.tiles` with inline autotuned `cta_cost`
+  and `bs256_maxnreg`) paired with a pure expected-tile wave-occupancy selector scaling with live
+  GPU SM count and selecting per-projection `block_n` under a shared `bucket_block_m`; fixes
+  the `sm120` `M=384` `bm=16` cliff on Zipf-routed `E=257, k=9` MoE (`+7–13%` faster at `M=384`,
+  removing a hidden `bs=128`/`bs=64` uniform-weight register spill in `128x64`), and re-autotuned
+  `sm120` under exact-wave cold-L2 CUDA Graphs with 0 B spills across `bs=64/128/256`,
+  variable-row/uniform, and gather-free/gathered specializations.
 - `piper_kernels.ops`: replaced AMD RDNA4 (`gfx1200`/`gfx1201`) `ConvRotTrellisTensor` W8A8 GEMM's
   14-rule table and per-rule `block_k`/`evict_b`/`group_m`/Split-K fields with a compact
   zero-spill 8-tile palette (`gemm.tiles` with inline autotuned `cta_cost`), mechanical `block_k`

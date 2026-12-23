@@ -509,6 +509,7 @@ def _run_int8_prefill_chunk(
                     and _is_trellis_qdata_u32_aligned(w.gate_up_qdata)
                 ),
                 down_eligible=_is_trellis_qdata_u32_aligned(w.down_qdata),
+                num_sms=device_sm_count(device),
             )
         )
         if gluon_plan is not None:

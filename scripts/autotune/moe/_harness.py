@@ -17,7 +17,14 @@ from piper_kernels.ops._moe._tuning import (
     Int8PrefillRule,
     match_int8_prefill_config,
 )
-from piper_kernels.ops._moe.contracts import MoEBackend, MoEOperands, MoEWeightOperands
+from piper_kernels.ops._moe.contracts import (
+    MoEBackend,
+    MoEOperands,
+    MoEWeightOperands,
+    PrefillBucketOperands,
+    TrellisGluonOperands,
+    TrellisProjOperands,
+)
 from piper_kernels.weights.trellis import TrellisLayout
 
 from ..engine import (
@@ -189,12 +196,13 @@ def _make_trellis_projection_tensors(
     block_size: int,
     dtype: torch.dtype,
     gen: torch.Generator,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None]:
+    has_row_offsets: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     del dtype
     blocks_per_row = in_features // block_size
     bytes_per_block = TrellisLayout.from_code_bits(block_size, 4.0).bytes_per_block
     bytes_per_row = blocks_per_row * bytes_per_block
-    bitstreams_3d = torch.randint(
+    bitstreams = torch.randint(
         0,
         256,
         (num_slots, out_features, bytes_per_row),
@@ -202,6 +210,18 @@ def _make_trellis_projection_tensors(
         device=dev,
         dtype=torch.uint8,
     )
+    row_offsets: torch.Tensor | None = None
+    slot_offsets: torch.Tensor | None = None
+    if has_row_offsets:
+        slot_bytes = out_features * bytes_per_row
+        bitstreams = bitstreams.reshape(-1)
+        row_offsets = (
+            (torch.arange(out_features + 1, device=dev, dtype=torch.int32) * bytes_per_row)
+            .unsqueeze(0)
+            .expand(num_slots, -1)
+            .contiguous()
+        )
+        slot_offsets = torch.arange(num_slots + 1, device=dev, dtype=torch.int64) * slot_bytes
     block_scales = torch.randint(
         1,
         64,
@@ -215,7 +235,55 @@ def _make_trellis_projection_tensors(
         * 0.002
         + 0.0003
     ) / max(1.0, (in_features / 256.0) ** 0.5)
-    return bitstreams_3d, block_scales, scale, None, None
+    return bitstreams, block_scales, scale, row_offsets, slot_offsets
+
+
+def make_trellis_gluon_operands(
+    dev: torch.device,
+    *,
+    block_m: int,
+    num_slots: int,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    has_row_offsets: bool,
+    seed: int = 101,
+) -> TrellisGluonOperands:
+    """Allocate single-projection exact-tile ``TrellisGluonOperands`` on ``dev``."""
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    rows = num_slots * block_m
+    qdata, bscale, rscale, roff, soff = _make_trellis_projection_tensors(
+        dev,
+        num_slots=num_slots,
+        out_features=out_features,
+        in_features=in_features,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+        gen=gen,
+        has_row_offsets=has_row_offsets,
+    )
+    slots = torch.arange(num_slots, device=dev, dtype=torch.int32)
+    pair_ids = torch.arange(rows, device=dev, dtype=torch.int32)
+    return TrellisGluonOperands(
+        x_q=torch.randint(
+            -127, 128, (rows, in_features), generator=gen, device=dev, dtype=torch.int8
+        ),
+        x_scale=torch.rand((rows,), generator=gen, device=dev, dtype=torch.float32) * 0.01 + 0.001,
+        weight=TrellisProjOperands(qdata, bscale, rscale, roff, soff, block_size),
+        buckets=PrefillBucketOperands(
+            tile_slots=slots,
+            tile_m_start=slots * block_m,
+            tile_m_len=torch.full((num_slots,), block_m, device=dev, dtype=torch.int32),
+            compact_to_pair=pair_ids,
+            pair_to_compact=pair_ids,
+            max_tiles=num_slots,
+            slot_counts=torch.full((num_slots,), block_m, device=dev, dtype=torch.int32),
+        ),
+        output=torch.empty((rows, out_features), device=dev, dtype=torch.bfloat16),
+        accumulator_seed=0,
+        top_k=1,
+        gather_free=False,
+    )
 
 
 def make_moe_fixture(
@@ -499,6 +567,7 @@ __all__ = [
     "build_int8_prefill_rules",
     "make_moe_field_prepare",
     "make_moe_fixture",
+    "make_trellis_gluon_operands",
     "make_trellis_gluon_prepare",
     "register_epilogue_stage",
     "register_int8_prefill_stage",
