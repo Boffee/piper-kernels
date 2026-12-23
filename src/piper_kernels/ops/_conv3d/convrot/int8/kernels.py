@@ -44,6 +44,7 @@ def conv3d_int8_prepare_channelwise_kernel(
     group_size: tl.constexpr,
     input_scale,
     block_m: tl.constexpr,
+    block_c: tl.constexpr,
     has_group_norm_silu: tl.constexpr = False,
     affine_weight_ptr=None,
     affine_bias_ptr=None,
@@ -57,7 +58,7 @@ def conv3d_int8_prepare_channelwise_kernel(
 ):
     """Fuse NCTHW-to-NTHWC conversion, optional GroupNorm+SiLU, rotation, and quantization."""
     token_offsets = tl.program_id(0) * block_m + tl.arange(0, block_m)
-    channel_offsets = tl.arange(0, channels)
+    channel_offsets = tl.program_id(1) * block_c + tl.arange(0, block_c)
     batch = token_offsets // token_volume
     position = token_offsets % token_volume
     frame = position // (input_height * input_width)
@@ -82,13 +83,13 @@ def conv3d_int8_prepare_channelwise_kernel(
         affine_bias = tl.load(affine_bias_ptr + channel_offsets * affine_bias_stride)
         values = (values - mean) * rstd * affine_weight[None, :] + affine_bias[None, :]
         values = values * tl.sigmoid(values)
-    values = tl.reshape(values, (block_m * channels,))
+    values = tl.reshape(values, (block_m * block_c,))
     values = rotate_hadamard_groups(
         values,
-        block_m * channels,
+        block_m * block_c,
         group_size,
     )
-    values = tl.reshape(values, (block_m, channels))
+    values = tl.reshape(values, (block_m, block_c))
     values = values * (group_size**-0.5)
     quantized = quantize_int8(values, tl.load(input_scale))
     tl.store(
@@ -283,7 +284,6 @@ def conv3d_int8_kernel(
     padding_top: tl.constexpr,
     padding_left: tl.constexpr,
     spatial_reflection: tl.constexpr,
-    use_weight_descriptor: tl.constexpr,
     residual_stride_batch,
     residual_stride_channel,
     residual_stride_frame,
@@ -293,11 +293,9 @@ def conv3d_int8_kernel(
     accumulator_seed: tl.constexpr,
 ):
     """Apply 3x3x3 ConvRot with explicit padding and one INT32 reduction."""
-    # Split full-VGPR 128x256 residual tiles into two 128x128 accumulators sharing the
-    # activation gather so FP32 output + FP32 residual epilogue fits within 256 VGPRs/lane.
-    split_n: tl.constexpr = tl.constexpr(
-        has_residual and (not use_weight_descriptor) and (block_m >= 128) and (block_n >= 256)
-    )
+    # Split large residual tiles (>=128x128) into two block_m x (block_n // 2) accumulators
+    # sharing the activation gather so FP32 output + FP32 residual epilogue stays zero-spill.
+    split_n: tl.constexpr = tl.constexpr(has_residual and (block_m * block_n >= 16384))
     row_offsets = tl.program_id(0) * block_m + tl.arange(0, block_m)
     valid_rows = row_offsets < output_rows
     output_volume: tl.constexpr = output_frames * output_height * output_width
@@ -356,15 +354,12 @@ def conv3d_int8_kernel(
             mask=valid_rows[:, None] & valid_input,
             other=0,
         )
-        if use_weight_descriptor:
-            weight_values0 = weight_ptr.load([tl.program_id(1) * block_n, reduction_start]).T
-        else:
-            weight_pointers0 = weight_ptr + cols0[None, :].to(tl.int64) * reduction + k[:, None]
-            weight_values0 = tl.load(
-                weight_pointers0,
-                mask=(k[:, None] < reduction) & valid_cols0[None, :],
-                other=0,
-            )
+        weight_pointers0 = weight_ptr + cols0[None, :].to(tl.int64) * reduction + k[:, None]
+        weight_values0 = tl.load(
+            weight_pointers0,
+            mask=(k[:, None] < reduction) & valid_cols0[None, :],
+            other=0,
+        )
         if accumulator_seed != 0:
             acc0 = tl.dot(input_values, weight_values0, acc0)
         else:

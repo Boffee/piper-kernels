@@ -1,4 +1,4 @@
-"""NVIDIA SM8x/SM12x Model C autotuning stage definitions for ``prepare_attention_qkv``."""
+"""NVIDIA SM8x/SM12x V2 autotune stages for ``prepare_attention_qkv``."""
 
 from __future__ import annotations
 
@@ -8,34 +8,34 @@ from functools import cache, partial
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._tuning import BlockConfig, TraitValue
 from piper_kernels.attention._qkv_prepare._nvidia import backend as nv_backend
 from piper_kernels.attention._qkv_prepare._nvidia import tuning as nv_tuning
 from piper_kernels.attention._qkv_prepare.contracts import QKVPreparePlan
 from piper_kernels.attention._qkv_prepare.dispatch import launch_prepare_attention_qkv
 
-from ..engine import (
-    StageDefinition,
-    StageHarness,
-    all_launched_spills,
-    compress_crossover_threshold,
-    pdl_toggle_space,
-    register_stage,
-    resolve_prod_tuning,
-)
+from .._v2 import register_threshold_stage, register_trait_stage
+from ..engine import StageHarness, all_launched_spills, resolve_prod_tuning
 from ._harness import (
     HEAD_DIMS,
-    TOKEN_TIERS,
     QkvFixture,
+    build_prepare_trait_harness,
     make_qkv_fixture,
     qkv_workloads,
-    register_prepare_stage,
 )
+
+
+def _prepare_nv_trait(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
+    prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
+    return build_prepare_trait_harness(dev, target, pdl_max_tokens=prod.pdl_max_tokens.limit)
 
 
 def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarness[int, bool]:
     resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
-    sms = device_sm_count(dev)
+    mps = device_multiprocessor_count(dev)
 
     @cache
     def _spill_fixture(
@@ -62,7 +62,7 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
                         total_tokens=tokens,
                         total_heads=qh + 2 * kvh,
                         head_dim=head_dim,
-                        num_sms=sms,
+                        num_multiprocessors=mps,
                     ),
                     use_pdl=use_pdl,
                 ),
@@ -80,8 +80,6 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
         prod_out: torch.Tensor,
         use_pdl: bool,
     ) -> torch.Tensor:
-        # Run a lightweight BF16 projection ahead of qkv_prepare_kernel so SM120 PDL
-        # measures real producer-tail -> consumer-prologue overlap rather than a solo launch.
         torch.mm(prod_a, prod_b, out=prod_out)
         launch_prepare_attention_qkv(fix.operands, replace(plan_base, use_pdl=use_pdl))
         return fix.operands.q_out
@@ -108,7 +106,7 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
                     total_tokens=tokens,
                     total_heads=qh + 2 * kvh,
                     head_dim=head_dim,
-                    num_sms=sms,
+                    num_multiprocessors=mps,
                 ),
                 prod_a,
                 prod_b,
@@ -121,36 +119,27 @@ def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarnes
     return StageHarness(runners=runners, spills=spills)
 
 
-PREPARE = register_prepare_stage(
+PREPARE = register_trait_stage(
+    stage_id="qkv_prepare.prepare",
     backends=("cuda",),
     description=(
-        "Tune NVIDIA SM8x/SM12x prepare_attention_qkv (num_warps, tokens_per_cta) rules "
-        "across head_dim 64..1024 and token counts 1..4096."
+        "Tune NVIDIA SM8x/SM12x prepare_attention_qkv TraitTable[BlockConfig] across "
+        "head_dim buckets 64..1024."
     ),
     tuning=nv_tuning,
-    resolve_arch_tuning=nv_tuning.resolve_arch_tuning,
-    pdl_max_tokens=lambda prod: prod.prepare.pdl_max_tokens,
+    stage_field="prepare",
+    prepare=_prepare_nv_trait,
 )
 
-PREPARE_PDL = register_stage(
-    StageDefinition[int, bool](
-        stage_id="qkv_prepare.prepare_pdl",
-        backends=("cuda",),
-        description="Tune NVIDIA prepare.pdl_max_tokens crossover across token counts 1..4096.",
-        tuning=nv_tuning,
-        patch_field="prepare",
-        shapes=TOKEN_TIERS,
-        space=pdl_toggle_space(),
-        spill_key=lambda tok, use_pdl: (tok, use_pdl),
-        prod_cfg=lambda arch, tok: 0 < tok <= arch.prepare.pdl_max_tokens,
-        build_patch=lambda rep: {
-            "pdl_max_tokens": compress_crossover_threshold(rep.results, key=int)
-        },
-        candidate_patch=lambda tok, use_pdl: {"pdl_max_tokens": tok if use_pdl else 0},
-        prepare=_prepare_nv_pdl,
-        coarse_anchor_only=False,
-        use_cuda_graph=True,
-    )
+PDL_MAX_TOKENS = register_threshold_stage(
+    stage_id="qkv_prepare.pdl_max_tokens",
+    backends=("cuda",),
+    description="Tune NVIDIA Blackwell PDL DispatchThreshold across token counts 1..4096.",
+    tuning=nv_tuning,
+    stage_field="pdl_max_tokens",
+    prepare=_prepare_nv_pdl,
+    enable_reason="PDL gdc_wait + gdc_launch_dependents",
+    disable_reason="standard launch (PDL disabled)",
 )
 
-__all__ = ["PREPARE", "PREPARE_PDL"]
+__all__ = ["PDL_MAX_TOKENS", "PREPARE"]

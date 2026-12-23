@@ -135,7 +135,7 @@ def launch_attention(
             window_left=launch.window_left,
             window_right=launch.window_right,
             num_warps=plan.num_warps,
-            num_stages=1,
+            num_stages=plan.num_stages,
             **compile_options,
         )
 

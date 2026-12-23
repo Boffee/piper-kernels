@@ -1,4 +1,4 @@
-"""AMD RDNA4 tuning schema, matchers, and JSON loader for Sparse Piper Attention."""
+"""AMD RDNA4 V2 closed-vocabulary tuning schema and loader for Sparse Piper Attention."""
 
 from __future__ import annotations
 
@@ -7,86 +7,85 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
-
-from .._tuning import (
-    MinmaxScoreConfig,
-    MinmaxScoreRule,
-    MinmaxScoreTuning,
-    match_head_dim_rule,
-    match_minmax_score_config,
-    validate_minmax_score_tuning,
-    validate_paired_attention_rules,
+from piper_kernels._tuning import (
+    TileConfig,
+    TileSpec,
+    TraitTable,
+    TraitTableSpec,
+    TraitValue,
+    TuningSchema,
+    WarpTileConfig,
+    WarpTileSpec,
+    WaveSchedule,
+    WaveScheduleSpec,
 )
 
+from ..contracts import SUPPORTED_HEAD_DIMS, TILE_ROWS
 
-@dataclass(frozen=True, slots=True)
-class AmdAttentionConfig:
-    """AMD RDNA4 wave32 Gluon attention workgroup-mode and K64/K128 schedule config."""
-
-    wgp_mode: bool = True
-    paired_k128: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class AmdAttentionRule:
-    """First-match RDNA4 attention compiler rule keyed by ``d``."""
-
-    d: int
-    cfg: AmdAttentionConfig
-
-
-@dataclass(frozen=True, slots=True)
-class AmdAttentionTuning:
-    """Ordered first-match RDNA4 attention rule table."""
-
-    rules: tuple[AmdAttentionRule, ...]
+MINMAX_BLOCK_M_VALUES: tuple[int, ...] = (32, 64, 128)
+MINMAX_BLOCK_N_VALUES: tuple[int, ...] = (32, 64)
+MINMAX_BLOCK_K_VALUES: tuple[int, ...] = (16, 32)
+MINMAX_NUM_WARPS_VALUES: tuple[int, ...] = (4, 8)
+MINMAX_NUM_STAGES_VALUES: tuple[int, ...] = (1, 2)
 
 
 @dataclass(frozen=True, slots=True)
 class AmdArchTuning:
     """Complete per-GPU AMD RDNA4 tuning profile for Sparse Piper Attention."""
 
-    minmax_score: MinmaxScoreTuning
-    attention: AmdAttentionTuning
+    minmax_score: WaveSchedule[TileConfig]
+    attention: TraitTable[WarpTileConfig]
 
 
-def match_attention_rule(
-    tuning: AmdAttentionTuning,
-    *,
-    head_dim: int,
-) -> AmdAttentionConfig:
-    """Return the first ``AmdAttentionConfig`` matching ``head_dim``."""
-    return match_head_dim_rule(tuning.rules, head_dim=head_dim, vendor_label="AMD")
+def _check_amd_attention_key(
+    key: tuple[TraitValue, ...], cfg: WarpTileConfig, arch: str | None
+) -> None:
+    head_dim = int(key[0])
+    if head_dim == 256 and cfg.block_n != TILE_ROWS:
+        raise ValueError(
+            f"{arch or 'amd'}.attention[head_dim=256]: paired K128 (block_n=128) is unsupported"
+        )
 
 
-def _validate_attention_cfg(cfg: AmdAttentionConfig, label: str) -> None:
-    if type(cfg.wgp_mode) is not bool:
-        raise ValueError(f"{label}: wgp_mode must be a bool, got {cfg.wgp_mode!r}")
+SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
+    arch_type=AmdArchTuning,
+    supported_archs=SUPPORTED_AMD_ARCHITECTURES,
+    stages={
+        "minmax_score": WaveScheduleSpec(
+            tile=TileSpec(
+                block_m_values=MINMAX_BLOCK_M_VALUES,
+                block_n_values=MINMAX_BLOCK_N_VALUES,
+                block_k_values=MINMAX_BLOCK_K_VALUES,
+                num_warps_values=MINMAX_NUM_WARPS_VALUES,
+                num_stages_values=MINMAX_NUM_STAGES_VALUES,
+            ),
+        ),
+        "attention": TraitTableSpec(
+            traits=("head_dim",),
+            keys=tuple((d,) for d in SUPPORTED_HEAD_DIMS),
+            leaf=WarpTileSpec(
+                block_m_values=(TILE_ROWS,),
+                block_n_values=(TILE_ROWS, 2 * TILE_ROWS),
+                block_k_values=(TILE_ROWS,),
+                warps_m_values=(4,),
+                warps_n_values=(1,),
+                num_stages_values=(1,),
+                variant_values=("wgp", "cu"),
+            ),
+            key_check=_check_amd_attention_key,
+        ),
+    },
+)
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and hardware invariants for an AMD RDNA4 tuning table."""
-    if arch is not None and arch not in SUPPORTED_AMD_ARCHITECTURES:
-        raise ValueError(f"Unsupported AMD RDNA4 architecture {arch!r}")
-    label = arch or "amd"
-    validate_minmax_score_tuning(
-        tuning.minmax_score,
-        label=f"{label}.minmax_score",
-        allow_disabled=False,
-        allow_enabled=True,
-        require_lds_only_fences=None,
-    )
-    validate_paired_attention_rules(
-        tuning.attention.rules,
-        label=f"{label}.attention",
-        validate_cfg=_validate_attention_cfg,
-    )
+    SCHEMA.validate(tuning, arch=arch)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset()
-ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
+ARCH_TUNINGS: Mapping[str, AmdArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
@@ -96,17 +95,15 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
 
 __all__ = [
     "ARCH_TUNINGS",
+    "MINMAX_BLOCK_K_VALUES",
+    "MINMAX_BLOCK_M_VALUES",
+    "MINMAX_BLOCK_N_VALUES",
+    "MINMAX_NUM_STAGES_VALUES",
+    "MINMAX_NUM_WARPS_VALUES",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "AmdArchTuning",
-    "AmdAttentionConfig",
-    "AmdAttentionRule",
-    "AmdAttentionTuning",
-    "MinmaxScoreConfig",
-    "MinmaxScoreRule",
-    "MinmaxScoreTuning",
-    "match_attention_rule",
-    "match_minmax_score_config",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

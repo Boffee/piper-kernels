@@ -91,6 +91,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
                 "_rms_norm",
                 "_stochastic_quantization",
                 "_triton",
+                "_tuning",
                 "attention",
                 "cache",
                 "collectives",
@@ -145,6 +146,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
     "_triton": ("l0_toolbox", frozenset({"_amd", "_nvidia"})),
     "_triton/_amd": ("l0_vendor_toolbox", frozenset()),
     "_triton/_nvidia": ("l0_vendor_toolbox", frozenset()),
+    "_tuning": ("l0_toolbox", frozenset()),
     "attention/_kernels": (
         "shared_toolbox",
         frozenset({"piper", "qk_quantization"}),

@@ -9,7 +9,13 @@ from typing import Any
 
 import pytest
 import torch
-from _accelerators import mock_cuda_target, rdna4_available, sm8x_available, sm12x_available
+from _accelerators import (
+    forbid_device_probes,
+    mock_cuda_target,
+    rdna4_available,
+    sm8x_available,
+    sm12x_available,
+)
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -17,7 +23,9 @@ from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import BlockConfig, DispatchThreshold, TraitTable
 from piper_kernels.attention import TrellisKVPagePool, prepare_attention_qkv, trellis_attention
+from piper_kernels.attention._qkv_prepare import dispatch as qkv_dispatch
 from piper_kernels.attention._qkv_prepare._amd import backend as amd_backend
 from piper_kernels.attention._qkv_prepare._amd import tuning as amd_tuning
 from piper_kernels.attention._qkv_prepare._nvidia import backend as nvidia_backend
@@ -1397,12 +1405,12 @@ def test_nvidia_qkv_prepare_planner_preserves_pdl_and_occupancy_clamp() -> None:
 
     for tgt, expect_pdl in ((sm80, False), (sm89, False), (sm120, True), (sm121, True)):
         dec = nvidia_backend.BACKEND.select_plan(
-            tgt, total_tokens=16, total_heads=48, head_dim=64, num_sms=170
+            tgt, total_tokens=16, total_heads=48, head_dim=64, num_multiprocessors=170
         )
         assert (dec.num_warps, dec.tokens_per_cta, dec.use_pdl) == (1, 1, expect_pdl)
         assert (
             nvidia_backend.BACKEND.select_plan(
-                tgt, total_tokens=17, total_heads=48, head_dim=64, num_sms=170
+                tgt, total_tokens=17, total_heads=48, head_dim=64, num_multiprocessors=170
             ).use_pdl
             is False
         )
@@ -1411,72 +1419,106 @@ def test_nvidia_qkv_prepare_planner_preserves_pdl_and_occupancy_clamp() -> None:
         (sm80, 200, 48, 64, 170, (1, 4)),
         (sm120, 64, 48, 64, 170, (1, 1)),
         (sm120, 100, 48, 64, 170, (1, 2)),
-        (sm120, 200, 48, 64, 170, (1, 2)),
+        (sm120, 200, 48, 64, 170, (1, 4)),
         (sm120, 400, 48, 64, 170, (1, 8)),
         (sm89, 4096, 48, 128, 64, (1, 4)),
         (sm89, 4096, 48, 256, 64, (1, 2)),
         (sm89, 4096, 12, 512, 64, (2, 1)),
         (sm89, 4096, 6, 1024, 64, (4, 1)),
     ]
-    for tgt, tokens, heads, hd, sms, expected in plan_cases:
+    for tgt, tokens, heads, hd, mps, expected in plan_cases:
         plan = nvidia_backend.BACKEND.select_plan(
-            tgt, total_tokens=tokens, total_heads=heads, head_dim=hd, num_sms=sms
+            tgt, total_tokens=tokens, total_heads=heads, head_dim=hd, num_multiprocessors=mps
         )
         assert (plan.num_warps, plan.tokens_per_cta) == expected
 
 
 def test_qkv_prepare_validate_tuning_rejects_invalid_tables() -> None:
-    """Verify both NVIDIA and AMD validate_tuning reject physical, ABI, and catch-all errors."""
-    sm89, nv_rule, nv_cfg = (
-        nvidia_tuning.ARCH_TUNINGS["sm89"],
-        nvidia_tuning.PrepareRule,
-        nvidia_tuning.PrepareConfig,
-    )
-    for pattern, bad_prep in (
-        ("requires PDL", replace(sm89.prepare, pdl_max_tokens=16)),
-        (
-            "cannot exceed rule max_tokens",
+    """Verify both NVIDIA and AMD validate_tuning reject physical, ABI, and PDL errors."""
+    sm89 = nvidia_tuning.ARCH_TUNINGS["sm89"]
+    with pytest.raises(ValueError, match="requires PDL"):
+        nvidia_tuning.validate_tuning(
+            replace(sm89, pdl_max_tokens=DispatchThreshold(limit=16)),
+            arch="sm89",
+        )
+    with pytest.raises(ValueError, match="block_size"):
+        nvidia_tuning.validate_tuning(
             replace(
-                sm89.prepare,
-                rules=(
-                    nv_rule(
-                        max_head_dim=64, max_tokens=1, cfg=nv_cfg(num_warps=1, tokens_per_cta=4)
-                    ),
-                    sm89.prepare.rules[-1],
+                sm89,
+                prepare=TraitTable(
+                    traits=("head_dim",),
+                    entries={
+                        **sm89.prepare.entries,
+                        (64,): BlockConfig(block_size=16, num_warps=1),
+                    },
                 ),
             ),
-        ),
-        (
-            "catch-all",
-            replace(sm89.prepare, rules=(nv_rule(max_head_dim=512, cfg=nv_cfg(num_warps=2)),)),
-        ),
-    ):
-        with pytest.raises(ValueError, match=pattern):
-            nvidia_tuning.validate_tuning(replace(sm89, prepare=bad_prep), arch="sm89")
-
-    gfx, amd_rule, amd_cfg = (
-        amd_tuning.ARCH_TUNINGS["gfx1201"],
-        amd_tuning.PrepareRule,
-        amd_tuning.PrepareConfig,
-    )
-    for pattern, bad_prep in (
-        ("num_warps", replace(gfx.prepare, rules=(amd_rule(cfg=amd_cfg(num_warps=16)),))),
-        (
-            "max_head_dim",
+            arch="sm89",
+        )
+    with pytest.raises(ValueError, match="keys mismatch"):
+        nvidia_tuning.validate_tuning(
             replace(
-                gfx.prepare,
-                rules=(amd_rule(max_head_dim=65, cfg=amd_cfg(num_warps=1)), gfx.prepare.rules[-1]),
+                sm89,
+                prepare=TraitTable(
+                    traits=("head_dim",),
+                    entries={(64,): BlockConfig(block_size=1, num_warps=1)},
+                ),
             ),
-        ),
-    ):
-        with pytest.raises(ValueError, match=pattern):
-            amd_tuning.validate_tuning(replace(gfx, prepare=bad_prep), arch="gfx1201")
+            arch="sm89",
+        )
+
+    gfx = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    with pytest.raises(ValueError, match="num_warps"):
+        amd_tuning.validate_tuning(
+            replace(
+                gfx,
+                prepare=TraitTable(
+                    traits=("head_dim",),
+                    entries={**gfx.prepare.entries, (64,): BlockConfig(block_size=1, num_warps=16)},
+                ),
+            ),
+            arch="gfx1201",
+        )
 
     cpu = AcceleratorTarget("cpu", "cpu")
     with pytest.raises(ValueError, match="NVIDIA"):
         nvidia_backend.BACKEND.select_plan(cpu, total_tokens=1, total_heads=8, head_dim=64)
     with pytest.raises(ValueError, match="AMD RDNA4"):
         amd_backend.BACKEND.select_plan(cpu, total_tokens=1, total_heads=8, head_dim=64)
+
+
+@_REQUIRE_GPU
+@pytest.mark.gpu
+def test_qkv_prepare_dispatch_explicit_target_avoids_host_device_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passing explicit target= must never probe host GPU properties or SM count."""
+    device = torch.device("cuda")
+    q = torch.randn((1, 16, 8, 64), dtype=torch.bfloat16, device=device)
+    explicit = (
+        AcceleratorTarget("hip", "gfx1201")
+        if rdna4_available()
+        else AcceleratorTarget("cuda", "sm89")
+    )
+    forbid_device_probes(monkeypatch, "explicit target must not probe host GPU properties")
+    q_out, k_out = qkv_dispatch.prepare_attention_qkv_dispatch(
+        q,
+        None,
+        cos=None,
+        sin=None,
+        value=None,
+        q_norm=None,
+        k_norm=None,
+        positions=None,
+        k_cache=None,
+        v_cache=None,
+        slot_indices=None,
+        paged=False,
+        return_k=False,
+        target=explicit,
+    )
+    assert q_out.shape == q.shape
+    assert k_out.numel() == 0
 
 
 @_REQUIRE_GPU

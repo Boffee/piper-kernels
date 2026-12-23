@@ -57,6 +57,7 @@ from ._precompile import (
 )
 from ._registry import (
     PDL_SUPPORT_GUARD,
+    PROD_ABSENT,
     CandidateRunner,
     PatchBuilder,
     RulesBuilder,
@@ -1033,11 +1034,12 @@ def tune_stage[ShapeT, CfgT](
             raise RuntimeError(
                 f"Search space produced 0 legal candidates for {report_name} shape={shape}"
             )
-        prod = (
+        raw_prod = (
             harness.prod_cfg(shape)
             if harness.prod_cfg is not None
             else (defn.prod_cfg(arch_tuning, shape) if defn.prod_cfg is not None else None)
         )
+        prod = None if raw_prod is PROD_ABSENT else raw_prod
         if prod is not None and prod not in core:
             core.append(prod)
         shape_plans.append((shape, prod, core))
@@ -1149,6 +1151,7 @@ def format_report[ShapeT, CfgT](report: StageReport[ShapeT, CfgT]) -> str:
 
 __all__ = [
     "PDL_SUPPORT_GUARD",
+    "PROD_ABSENT",
     "CandidateFamily",
     "CandidateRunner",
     "ColdWeightRing",

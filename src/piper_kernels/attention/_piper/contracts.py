@@ -79,32 +79,37 @@ class MinmaxScoreInputs:
     """Shape inputs for fused FP32 min/max routing-score tile planning."""
 
     query_blocks: int
+    key_blocks: int = 256
+    batch_heads: int = 4
+    num_multiprocessors: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class MinmaxScorePlan:
-    """Resolved tile dimensions and fence policy for fused FP32 min/max scoring."""
+    """Resolved tile dimensions, launch config, and fence policy for fused FP32 min/max scoring."""
 
     block_m: int
     block_n: int
     block_k: int
+    num_warps: int = 4
+    num_stages: int = 1
     lds_only_fences: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class PrepInputs:
-    """Shape and routing-mode inputs for operand preparation planning."""
+    """Trait and routing-mode inputs for operand preparation planning."""
 
     head_dim: int
-    sequence_length: int
     routing_mode: int
 
 
 @dataclass(frozen=True, slots=True)
 class PrepPlan:
-    """Resolved fused Q/K summary preparation choice."""
+    """Resolved fused Q/K summary preparation choice and warp count."""
 
     use_fused_prep: bool
+    num_warps: int = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +125,7 @@ class AttentionPlan:
 
     block_m: int
     num_warps: int
+    num_stages: int = 1
     max_registers: int | None = None
     wgp_mode: bool = True
     paired_k128: bool = False

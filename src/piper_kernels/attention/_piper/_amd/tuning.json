@@ -2,56 +2,22 @@
   "gfx1200": {
     "provenance": {"source": "manual"},
     "minmax_score": {
-      "rules": [
-        {"max_query_blocks": 127, "cfg": {"block_m": 32, "block_n": 64, "block_k": 16, "lds_only_fences": true}},
-        {"cfg": {"block_m": 64, "block_n": 32, "block_k": 16, "lds_only_fences": true}}
+      "tiles": [
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 16, "num_warps": 4, "num_stages": 1}},
+        {"config": {"block_m": 64, "block_n": 32, "block_k": 16, "num_warps": 4, "num_stages": 1}}
       ]
     },
     "attention": {
-      "rules": [
-        {"d": 64, "cfg": {"wgp_mode": false, "paired_k128": true}},
-        {"d": 128, "cfg": {"wgp_mode": false, "paired_k128": true}},
-        {"d": 256, "cfg": {}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 128, "block_k": 64, "warps_m": 4, "warps_n": 1, "variant": "cu"},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 64, "warps_m": 4, "warps_n": 1, "variant": "cu"},
+        "head_dim=256": {"block_m": 64, "block_n": 64, "block_k": 64, "warps_m": 4, "warps_n": 1, "variant": "wgp"}
+      }
     }
   },
   "gfx1201": {
     "inherits": "gfx1200",
-    "provenance": {
-      "source": "manual",
-      "minmax_score": {
-        "source": "autotuned",
-        "gpu": "AMD Radeon RX 9070 XT",
-        "arch": "gfx1201",
-        "torch": "2.15.0+rocm10.2.0",
-        "triton": "3.9.0",
-        "git": "cc79d529",
-        "src_hash": "53d81056bbb4",
-        "zero_spill": true
-      },
-      "attention": {
-        "source": "autotuned",
-        "gpu": "AMD Radeon RX 9070 XT",
-        "arch": "gfx1201",
-        "torch": "2.15.0+rocm10.2.0",
-        "triton": "3.9.0",
-        "git": "cc79d529",
-        "src_hash": "53d81056bbb4",
-        "zero_spill": true
-      }
-    },
-    "minmax_score": {
-      "rules": [
-        {"max_query_blocks": 64, "cfg": {"block_m": 32, "block_n": 32, "block_k": 16, "lds_only_fences": true}},
-        {"cfg": {"block_m": 64, "block_n": 32, "block_k": 16, "lds_only_fences": true}}
-      ]
-    },
-    "attention": {
-      "rules": [
-        {"d": 64, "cfg": {"wgp_mode": false, "paired_k128": true}},
-        {"d": 128, "cfg": {"wgp_mode": false, "paired_k128": true}},
-        {"d": 256, "cfg": {}}
-      ]
-    }
+    "provenance": {"source": "manual"}
   }
 }

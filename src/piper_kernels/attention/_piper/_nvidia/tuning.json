@@ -2,18 +2,23 @@
   "sm80": {
     "provenance": {"source": "manual"},
     "minmax_score": {
-      "rules": [
-        {"cfg": null}
+      "tiles": [
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 16, "num_warps": 4, "num_stages": 1}},
+        {"config": {"block_m": 64, "block_n": 32, "block_k": 16, "num_warps": 4, "num_stages": 1}}
       ]
     },
     "attention": {
-      "rules": [
-        {"d": 64, "cfg": {"paired_k128": false, "max_registers": 168}},
-        {"d": 128, "cfg": {"paired_k128": true, "max_registers": null}},
-        {"d": 256, "cfg": {"paired_k128": false, "max_registers": null}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 64, "block_k": 64, "warps_m": 4, "warps_n": 1, "maxnreg": 168},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 64, "warps_m": 4, "warps_n": 1},
+        "head_dim=256": {"block_m": 64, "block_n": 64, "block_k": 64, "warps_m": 4, "warps_n": 1}
+      }
     },
-    "prep": {"fused_prep_min_seq_d64": 0, "fused_prep_min_seq_d128": 0, "fused_prep_min_seq_d256": 0}
+    "prep": {
+      "traits": ["head_dim"],
+      "entries": {"head_dim=64": {"block_size": 64, "num_warps": 2}, "head_dim=128": {"block_size": 64, "num_warps": 4}, "head_dim=256": {"block_size": 64, "num_warps": 2}}
+    }
   },
   "sm86": {
     "inherits": "sm80",
@@ -32,9 +37,10 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "c7b365ce",
-        "src_hash": "17e96249f415",
-        "zero_spill": true
+        "git": "b47dfa2b",
+        "src_hash": "adb60583db98",
+        "zero_spill": true,
+        "cuda_graph": true
       },
       "attention": {
         "source": "autotuned",
@@ -42,8 +48,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "c7b365ce",
-        "src_hash": "17e96249f415",
+        "git": "b47dfa2b",
+        "src_hash": "adb60583db98",
         "zero_spill": true
       },
       "prep": {
@@ -52,26 +58,32 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "c7b365ce",
-        "src_hash": "17e96249f415",
+        "git": "b47dfa2b",
+        "src_hash": "adb60583db98",
         "zero_spill": true
       }
     },
     "minmax_score": {
-      "rules": [
-        {"max_query_blocks": 128, "cfg": {"block_m": 32, "block_n": 32, "block_k": 32}},
-        {"max_query_blocks": 256, "cfg": {"block_m": 32, "block_n": 32, "block_k": 16}},
-        {"cfg": {"block_m": 64, "block_n": 32, "block_k": 16}}
+      "tiles": [
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 16, "num_stages": 1}, "wave_cost": 1.0},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 16, "num_stages": 1}, "wave_cost": 1.74},
+        {"config": {"block_m": 64, "block_n": 32, "block_k": 16, "num_stages": 1}, "wave_cost": 1.56},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 16, "num_stages": 1}, "wave_cost": 3.04},
+        {"config": {"block_m": 128, "block_n": 32, "block_k": 16, "num_stages": 1}, "wave_cost": 2.93}
       ]
     },
     "attention": {
-      "rules": [
-        {"d": 64, "cfg": {"paired_k128": true}},
-        {"d": 128, "cfg": {"paired_k128": true, "max_registers": 248}},
-        {"d": 256, "cfg": {}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 128, "block_k": 64, "warps_m": 4, "warps_n": 1},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 64, "warps_m": 4, "warps_n": 1, "maxnreg": 248},
+        "head_dim=256": {"block_m": 64, "block_n": 64, "block_k": 64, "warps_m": 4, "warps_n": 1}
+      }
     },
-    "prep": {"fused_prep_min_seq_d64": 0, "fused_prep_min_seq_d128": 0, "fused_prep_min_seq_d256": 1024}
+    "prep": {
+      "traits": ["head_dim"],
+      "entries": {"head_dim=64": {"block_size": 64, "num_warps": 2}, "head_dim=128": {"block_size": 64, "num_warps": 4}, "head_dim=256": {"block_size": 64, "num_warps": 2}}
+    }
   },
   "sm121": {
     "inherits": "sm120",

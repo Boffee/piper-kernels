@@ -37,11 +37,14 @@ L0_SHARED_MODULES: frozenset[str] = frozenset(
         "_source_hash",
         "_stochastic_quantization",
         "_triton",
+        "_tuning",
         "_tuning_io",
         "_validation",
     }
 )
-ZERO_INTERNAL_DEP_MODULES: frozenset[str] = frozenset({"_triton", "_tuning_io", "_validation"})
+ZERO_INTERNAL_DEP_MODULES: frozenset[str] = frozenset(
+    {"_triton", "_tuning", "_tuning_io", "_validation"}
+)
 DOMAIN_LAYERS: dict[str, int] = {
     **dict.fromkeys(L0_SHARED_MODULES, 0),
     "weights": 1,
@@ -60,6 +63,7 @@ SHARED_INTERNAL_TOOLBOXES: frozenset[str] = frozenset(
         "piper_kernels._source_hash",
         "piper_kernels._stochastic_quantization",
         "piper_kernels._triton",
+        "piper_kernels._tuning",
         "piper_kernels._tuning_io",
         "piper_kernels._validation",
         "piper_kernels.attention._kernels",

@@ -16,6 +16,7 @@ from triton.compiler import ASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import BlockConfig, TileConfig
 from piper_kernels.ops._conv3d.convrot.int8 import contracts, kernels
 from piper_kernels.ops._conv3d.convrot.int8._amd import backend as amd_backend
 from piper_kernels.ops._conv3d.convrot.int8._amd import tuning as amd_tuning
@@ -85,7 +86,6 @@ def _conv3d_source(
         "padding_top": 1 if causal else 0,
         "padding_left": 1 if causal else 0,
         "spatial_reflection": causal,
-        "use_weight_descriptor": False,
         "loop_num_stages": schedule.num_stages,
         "accumulator_seed": accumulator_seed,
     }
@@ -130,6 +130,7 @@ def _prepare_source(
         "channels": channels,
         "group_size": group_size,
         "block_m": block_m,
+        "block_c": contracts.prepare_block_c(group_size),
         "has_group_norm_silu": fused,
     }
     if runtime_specialized:
@@ -198,11 +199,7 @@ def _compile_conv3d(
         contracts.Conv3dPlanInputs(
             channels=channels,
             outputs=outputs,
-            input_rows=rows,
             output_rows=rows,
-            output_height=17,
-            weight_aligned=True,
-            group_norm=False,
         ),
         convolution_plan=convolution_plan,
     )
@@ -244,7 +241,7 @@ def _conv3d_matrix_key(item: tuple[int, int, GPUTarget]) -> tuple[object, ...]:
     channels, rows, target = item
     plan = _select_plan(
         AcceleratorTarget.from_compiler_target(target),
-        contracts.Conv3dPlanInputs(channels, 128, rows, rows, 17, True, False),
+        contracts.Conv3dPlanInputs(channels, 128, rows),
     )
     return (
         target.backend,
@@ -313,16 +310,11 @@ def test_sm120_contiguous_residual_avoids_uncoalesced_spills():
         contracts.Conv3dPlanInputs(
             channels=512,
             outputs=512,
-            input_rows=rows,
             output_rows=rows,
-            output_height=68,
-            weight_aligned=True,
-            group_norm=False,
         ),
     )
     schedule = plan.convolution
     assert schedule.block_m == 128
-    assert not plan.use_weight_descriptor
     source = _conv3d_source(
         channels=512,
         spatial=(5, 68, 120),
@@ -333,11 +325,29 @@ def test_sm120_contiguous_residual_avoids_uncoalesced_spills():
         residual_contiguous=True,
         accumulator_seed=plan.accumulator_seed,
     )
+    # Unspecialized (no divisibility=16 attrs) stays tightly bounded (<=512B);
+    # normal 16B-aligned contiguous tensors compile with 0B spills.
     compile_and_assert_zero_spills(
         source,
         target,
         {"num_warps": schedule.num_warps, "num_stages": schedule.num_stages},
-        max_cuda_spill_bytes=4096,
+        max_cuda_spill_bytes=512,
+    )
+    aligned_source = _conv3d_source(
+        channels=512,
+        spatial=(5, 68, 120),
+        causal=True,
+        schedule=schedule,
+        has_bias=True,
+        has_residual=True,
+        residual_contiguous=True,
+        accumulator_seed=plan.accumulator_seed,
+        runtime_specialized=True,
+    )
+    compile_and_assert_zero_spills(
+        aligned_source,
+        target,
+        {"num_warps": schedule.num_warps, "num_stages": schedule.num_stages},
     )
 
 
@@ -345,63 +355,85 @@ def _prep_rule_params(items):
     return [
         pytest.param(
             ch,
+            gs,
             fused,
             cfg,
-            id=f"c{ch}-{'fused' if fused else 'plain'}-m{cfg.block_m}-w{cfg.num_warps}",
+            id=f"c{ch}-g{gs}-{'fused' if fused else 'plain'}-m{cfg.block_size}-w{cfg.num_warps}",
         )
-        for ch, fused, cfg in dedupe_by_key(items, lambda item: item)
+        for ch, gs, fused, cfg in dedupe_by_key(items, lambda item: item)
     ]
 
 
-_SM120_PRODUCTION_PREP_CASES = _prep_rule_params(
-    (
+_NVIDIA_PRODUCTION_PREP_CASES = [
+    pytest.param(
+        arch,
         ch,
+        gs,
         fused,
-        nv_tuning.match_preparation_config(
-            nv_tuning.ARCH_TUNINGS["sm120"], channels=ch, rows=rows, group_norm=fused
+        cfg,
+        id=(
+            f"sm{arch}-c{ch}-g{gs}-{'fused' if fused else 'plain'}"
+            f"-m{cfg.block_size}-w{cfg.num_warps}"
         ),
     )
-    for ch in nv_tuning.CONV3D_CHANNELS_VALUES
+    for arch, arch_key in ((86, "sm86"), (89, "sm89"), (120, "sm120"))
+    for ch, gs in ((64, 16), (64, 64), (256, 256), (4096, 256))
     for fused in (False, True)
-    for rows in (512, 5000, 100_000)
+    for cfg in (nv_tuning.ARCH_TUNINGS[arch_key].preparation,)
+    if arch == 120 or (ch in (256, 4096) and fused)
+]
+
+
+@pytest.mark.parametrize(
+    ("arch", "channels", "group_size", "fused", "cfg"), _NVIDIA_PRODUCTION_PREP_CASES
 )
-
-
-@pytest.mark.parametrize(("channels", "fused", "cfg"), _SM120_PRODUCTION_PREP_CASES)
-def test_sm120_production_preparation_rules_compile_without_spills(
+def test_nvidia_production_preparation_compiles_without_spills(
+    arch: int,
     channels: int,
+    group_size: int,
     fused: bool,
-    cfg: nv_tuning.NvidiaPreparationConfig,
+    cfg: BlockConfig,
 ) -> None:
-    """Verify every reachable SM120 preparation config compiles with zero register spills."""
-    target = cuda_target(120)
+    """Verify NVIDIA 2D-tiled preparation compiles with zero register spills across SM8x/SM12x."""
+    target = cuda_target(arch)
     source = _prepare_source(
         channels=channels,
-        group_size=64 if channels <= 128 else 256,
-        block_m=cfg.block_m,
+        group_size=group_size,
+        block_m=cfg.block_size,
         fused=fused,
         runtime_specialized=True,
     )
     compile_and_assert_zero_spills(
-        source, target, {"num_warps": cfg.num_warps}, context=(channels, fused, cfg)
+        source, target, {"num_warps": cfg.num_warps}, context=(arch, channels, group_size, fused)
     )
 
 
-_SM120_PRODUCTION_CONV_CASES = [
+_NVIDIA_PRODUCTION_CONV_CASES = [
     pytest.param(
+        arch,
         cfg,
-        id=f"{cfg.block_m}x{cfg.block_n}x{cfg.block_k}-w{cfg.num_warps}-s{cfg.num_stages}",
+        id=(
+            f"sm{arch}-{cfg.block_m}x{cfg.block_n}x{cfg.block_k}-w{cfg.num_warps}-s{cfg.num_stages}"
+        ),
     )
-    for cfg in dict.fromkeys(rule.cfg for rule in nv_tuning.ARCH_TUNINGS["sm120"].convolution.rules)
+    for arch, cfg in dedupe_by_key(
+        (
+            (arch, entry.config)
+            for arch, arch_key in ((80, "sm80"), (86, "sm86"), (89, "sm89"), (120, "sm120"))
+            for entry in nv_tuning.ARCH_TUNINGS[arch_key].convolution.tiles
+        ),
+        lambda item: item,
+    )
 ]
 
 
-@pytest.mark.parametrize("cfg", _SM120_PRODUCTION_CONV_CASES)
-def test_sm120_production_convolution_rules_compile_invariants(
-    cfg: nv_tuning.NvidiaConvolutionConfig,
+@pytest.mark.parametrize(("arch", "cfg"), _NVIDIA_PRODUCTION_CONV_CASES)
+def test_nvidia_production_convolution_rules_compile_invariants(
+    arch: int,
+    cfg: TileConfig,
 ) -> None:
-    """Verify every SM120 production convolution rule emits INT8 MMA with bounded spills."""
-    target = cuda_target(120)
+    """Verify every NVIDIA SM8x/SM12x production convolution tile emits INT8 MMA with 0B spills."""
+    target = cuda_target(arch)
     source = _conv3d_source(
         channels=512,
         spatial=(3, 17, 19),
@@ -412,14 +444,11 @@ def test_sm120_production_convolution_rules_compile_invariants(
         residual_contiguous=True,
         runtime_specialized=True,
     )
-    # 128x128 4-warp tiles trade <=4096B spills for 2-CTA/SM occupancy.
-    max_spills = 0 if cfg.block_m < 128 or cfg.block_n < 128 else 4096
     compiled = compile_and_assert_zero_spills(
         source,
         target,
         {"num_warps": cfg.num_warps, "num_stages": cfg.num_stages},
-        max_cuda_spill_bytes=max_spills,
-        context=cfg,
+        context=(arch, cfg),
     )
     assert "mma.sync" in compiled.asm["ptx"]
 
@@ -428,7 +457,7 @@ _AMD_WIDE_SEEDED_PLAN = contracts.ConvolutionPlan(128, 256, 64, 8, 2)
 _AMD_DEFAULT_MATCHES_WIDE = (
     _select_plan(
         AcceleratorTarget("hip", "gfx1201"),
-        contracts.Conv3dPlanInputs(256, 256, 16384, 16384, 17, True, False),
+        contracts.Conv3dPlanInputs(256, 256, 16384),
     ).convolution
     == _AMD_WIDE_SEEDED_PLAN
 )
@@ -478,7 +507,7 @@ def test_amd_seeded_convolution_compile_invariants(
     ):
         default_plan = _select_plan(
             AcceleratorTarget.from_compiler_target(target),
-            contracts.Conv3dPlanInputs(256, outputs, 16384, 16384, 17, True, False),
+            contracts.Conv3dPlanInputs(256, outputs, 16384),
         )
         assert default_plan == plan
     asm = assert_amdgcn_clean(
@@ -508,7 +537,7 @@ def test_amd_seeded_convolution_compile_invariants(
 def test_amd_preparation_compiles_without_intermediate_rounding(channels, dtype, fused):
     schedule = amd_backend.BACKEND.select_execution_plan(
         AcceleratorTarget("hip", "gfx1201"),
-        contracts.Conv3dPlanInputs(channels, 128, 1024, 1024, 16, True, fused),
+        contracts.Conv3dPlanInputs(channels, 128, 1024),
     ).preparation
     source = _prepare_source(
         channels=channels,
@@ -527,26 +556,27 @@ def test_amd_preparation_compiles_without_intermediate_rounding(channels, dtype,
 
 
 _AMD_PRODUCTION_PREP_CASES = _prep_rule_params(
-    (ch, fused, amd_tuning.match_preparation_config(amd_tuning.ARCH_TUNINGS[arch], channels=ch))
-    for ch in (64, 128, 256, 512, 1024, 2048, 4096)
+    (ch, gs, fused, amd_tuning.ARCH_TUNINGS[arch].preparation)
+    for ch, gs in ((64, 16), (64, 64), (256, 256), (4096, 256))
     for fused in (False, True)
     for arch in ("gfx1200", "gfx1201")
 )
 
 
 @REQUIRES_LINUX_HIP
-@pytest.mark.parametrize(("channels", "fused", "cfg"), _AMD_PRODUCTION_PREP_CASES)
+@pytest.mark.parametrize(("channels", "group_size", "fused", "cfg"), _AMD_PRODUCTION_PREP_CASES)
 def test_amd_production_preparation_rules_compile_without_spills(
     channels: int,
+    group_size: int,
     fused: bool,
-    cfg: amd_tuning.AmdPreparationConfig,
+    cfg: BlockConfig,
 ) -> None:
-    """Verify every RDNA4 production preparation config compiles with zero VGPR/SGPR spills."""
+    """Verify RDNA4 2D-tiled preparation compiles with zero VGPR/SGPR spills across all widths."""
     target = hip_target()
     source = _prepare_source(
         channels=channels,
-        group_size=64 if channels <= 128 else 256,
-        block_m=cfg.block_m,
+        group_size=group_size,
+        block_m=cfg.block_size,
         fused=fused,
         runtime_specialized=True,
     )
@@ -556,7 +586,7 @@ def test_amd_production_preparation_rules_compile_without_spills(
         {"num_warps": cfg.num_warps},
         max_sgpr_spills=0,
         max_private_scratch_bytes=None,
-        context=(channels, fused, cfg),
+        context=(channels, group_size, fused, cfg),
     )
 
 
@@ -573,9 +603,9 @@ _AMD_PRODUCTION_CONV_CASES = [
     )
     for use_seed, cfg in dedupe_by_key(
         (
-            (amd_tuning.ARCH_TUNINGS[arch].convolution.use_int8_accumulator_seed, rule.cfg)
+            (arch == "gfx1201", entry.config)
             for arch in ("gfx1200", "gfx1201")
-            for rule in amd_tuning.ARCH_TUNINGS[arch].convolution.rules
+            for entry in amd_tuning.ARCH_TUNINGS[arch].convolution.tiles
         ),
         lambda item: item,
     )
@@ -587,10 +617,10 @@ _AMD_PRODUCTION_CONV_CASES = [
 @pytest.mark.parametrize(("use_seed", "cfg", "spatial"), _AMD_PRODUCTION_CONV_CASES)
 def test_amd_production_convolution_rules_compile_without_spills(
     use_seed: bool,
-    cfg: amd_tuning.AmdConvolutionConfig,
+    cfg: TileConfig,
     spatial: tuple[int, int, int],
 ) -> None:
-    """Verify every RDNA4 production convolution rule compiles zero-spill on non-pow2 video dims."""
+    """Verify every RDNA4 production convolution palette tile compiles zero-spill on video dims."""
     target = hip_target()
     seed = 0x155555 if use_seed else 0
     source = _conv3d_source(

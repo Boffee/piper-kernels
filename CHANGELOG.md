@@ -5,6 +5,22 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- `piper_kernels._tuning`, `piper_kernels.ops`, `piper_kernels.attention`: introduced the Layer 0
+  closed-vocabulary V2 tuning foundation (`BlockConfig`, `TileConfig`, `WarpTileConfig`,
+  `TraitTable`, `WaveSchedule`/`WaveTile`, `DispatchThreshold`, single-source `TuningSchema`,
+  universal `select_tile`/`clamp_pow2_block_size`, generic `scripts/autotune/_v2.py` stage
+  builders, and a two-sided Side-A/Side-B CI tuning wall in `tests/architecture/test_tuning.py`),
+  standardized `AcceleratorTarget.default_multiprocessor_count`/`warp_size`/`device_multiprocessor_count`,
+  and migrated Wave 1 proving operators (`ops/_conv3d/convrot/int8`, `attention/_qkv_prepare`, and
+  `attention/_piper`) onto V2—replacing 70+ ad-hoc rules and hidden launch dicts with closed types,
+  landing 2-D channel-tiled Conv3D preparation and broadened zero-spill `split_n` (`1.11×`
+  end-to-end RTX 5090 geomean, zero regressions), eliminating `attention/_qkv_prepare` token rule
+  tables (`1.01×` geomean), replacing `attention/_piper` `minmax_score` rules with a zero-spill
+  Pareto-pruned `WaveSchedule` (`1.15×` geomean, zero spills on non-div16 grids), and tuning
+  `attention/_piper` fused Q/K preparation warps (`+22%` faster at `D=256`, `seq=16384`).
+
 ## [0.11.0] - 2026-12-23
 
 ### Fixed

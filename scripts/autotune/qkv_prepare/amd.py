@@ -1,19 +1,34 @@
-"""AMD RDNA4 Model C autotuning stage definitions for ``prepare_attention_qkv``."""
+"""AMD RDNA4 V2 autotune stage for ``prepare_attention_qkv``."""
 
 from __future__ import annotations
 
+import torch
+
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import BlockConfig, TraitValue
 from piper_kernels.attention._qkv_prepare._amd import tuning as amd_tuning
 
-from ._harness import register_prepare_stage
+from .._v2 import register_trait_stage
+from ..engine import StageHarness
+from ._harness import build_prepare_trait_harness
 
-PREPARE = register_prepare_stage(
+
+def _prepare_amd_trait(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
+    return build_prepare_trait_harness(dev, target)
+
+
+PREPARE = register_trait_stage(
+    stage_id="qkv_prepare.prepare",
     backends=("hip",),
     description=(
-        "Tune AMD RDNA4 prepare_attention_qkv (num_warps, tokens_per_cta) rules across "
-        "head_dim 64..1024 and token counts 1..4096 with AMDGPU spill verification."
+        "Tune AMD RDNA4 prepare_attention_qkv TraitTable[BlockConfig] across "
+        "head_dim buckets 64..1024 with AMDGPU spill verification."
     ),
     tuning=amd_tuning,
-    resolve_arch_tuning=amd_tuning.resolve_arch_tuning,
+    stage_field="prepare",
+    prepare=_prepare_amd_trait,
 )
 
 __all__ = ["PREPARE"]

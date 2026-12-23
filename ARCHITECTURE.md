@@ -24,7 +24,7 @@ flowchart TD
     end
     subgraph layer_0["Layer 0 — Shared Toolboxes"]
         l0_shared["L0 shared (_input_activations, _residual, _rms_norm, _source_hash, _stochastic_quantization)"]
-        l0_zero["L0 zero-dep (_triton, _tuning_io, _validation)"]
+        l0_zero["L0 zero-dep (_triton, _tuning, _tuning_io, _validation)"]
     end
     attention --> ops
     ops --> collectives
@@ -45,7 +45,7 @@ flowchart TD
 | L1 | `collectives/` | `piper_kernels.collectives` | `l0_shared`, `l0_zero` |
 | L1 | `cache/` | `piper_kernels.cache` | `l0_zero` |
 | L0 | `_input_activations`, `_residual`, `_rms_norm`, `_source_hash`, `_stochastic_quantization` | internal only | `l0_zero` |
-| L0 | `_triton`, `_tuning_io`, `_validation` | internal only | — |
+| L0 | `_triton`, `_tuning`, `_tuning_io`, `_validation` | internal only | — |
 
 - **Public entry packages (7):** `piper_kernels`, `piper_kernels.attention`, `piper_kernels.cache`, `piper_kernels.collectives`, `piper_kernels.ops`, `piper_kernels.weights`, `piper_kernels.weights.trellis`
 
@@ -56,7 +56,7 @@ Every directory under [`src/piper_kernels/`](src/piper_kernels/) belongs to an e
 - **4-role tuned features (14):** `attention/_piper` (+ `_budget.py`, `_coarse.py`, `_prepared.py`, `_routing.py`), `attention/_projected/convrot/int8_piper`, `attention/_qkv_prepare`, `attention/_sparse_indexer` (+ `_cache.py`), `attention/_trellis_kv` (+ `_overlap.py`, `_pool.py`), `cache/_slot_cache`, `ops/_conv3d/convrot/int8`, `ops/_hyper_connections` (+ `_hc_int8_dispatch.py`), `ops/_linear/convrot/int8`, `ops/_linear/convrot/trellis`, `ops/_moe`, `ops/_moe_router`, `ops/_recurrent`, `ops/_sampling`
 - **3-role features & format routers (9):** `attention/_lse_merge`, `attention/_projected`, `attention/_ring_kv`, `collectives/_collectives`, `ops/_candidate_selector`, `ops/_conv3d`, `ops/_dynamic_conv`, `ops/_ffn`, `ops/_linear`
 - **Allowed composite feature edges (4):** `piper_kernels.attention._projected` → `piper_kernels.attention._piper`, `piper_kernels.attention._projected` → `piper_kernels.ops._linear`, `piper_kernels.ops._ffn` → `piper_kernels.ops._linear`, `piper_kernels.ops._moe` → `piper_kernels.ops._linear`
-- **Shared internal toolboxes (16):** `piper_kernels._input_activations`, `piper_kernels._residual`, `piper_kernels._rms_norm`, `piper_kernels._source_hash`, `piper_kernels._stochastic_quantization`, `piper_kernels._triton`, `piper_kernels._tuning_io`, `piper_kernels._validation`, `piper_kernels.attention._kernels`, `piper_kernels.attention._validation`, `piper_kernels.weights._convrot`, `piper_kernels.weights._dispatch`, `piper_kernels.weights._matmul`, `piper_kernels.weights._update`, `piper_kernels.weights._views`, `piper_kernels.weights.trellis`
+- **Shared internal toolboxes (17):** `piper_kernels._input_activations`, `piper_kernels._residual`, `piper_kernels._rms_norm`, `piper_kernels._source_hash`, `piper_kernels._stochastic_quantization`, `piper_kernels._triton`, `piper_kernels._tuning`, `piper_kernels._tuning_io`, `piper_kernels._validation`, `piper_kernels.attention._kernels`, `piper_kernels.attention._validation`, `piper_kernels.weights._convrot`, `piper_kernels.weights._dispatch`, `piper_kernels.weights._matmul`, `piper_kernels.weights._update`, `piper_kernels.weights._views`, `piper_kernels.weights.trellis`
 
 ## Registered Custom Ops (41)
 

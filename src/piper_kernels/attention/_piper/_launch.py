@@ -41,7 +41,6 @@ from .kernels import (
 from .validation import normalize_shared_force_blocks, valid_block_rows
 
 _DEFAULT_SCORE_PLAN = MinmaxScorePlan(32, 64, 16)
-_FUSED_QK_WARPS = {64: 2, 128: 4, 256: 4}
 
 type LaunchPreparationKernels = Callable[
     [torch.Tensor, torch.Tensor, torch.Tensor, float, PreparedAttentionOperands],
@@ -204,8 +203,8 @@ def minmax_scores(
             block_m=plan.block_m,
             block_n=plan.block_n,
             block_k=plan.block_k,
-            num_warps=4,
-            num_stages=1,
+            num_warps=plan.num_warps,
+            num_stages=plan.num_stages,
             **lds_only_fence_options(plan.lds_only_fences),
         )
     return output
@@ -284,6 +283,8 @@ def _launch_triton_fused_qk(
     key: torch.Tensor,
     scale: float,
     operands: PreparedAttentionOperands,
+    *,
+    num_warps: int,
 ) -> None:
     """Launch fused Q/K quantization + min/max summary Triton kernels."""
     assert operands.query_summary is not None
@@ -317,7 +318,7 @@ def _launch_triton_fused_qk(
             mask_block_lengths=block_lengths is not None,
             head_dim=head_dim,
             block_m=TILE_ROWS,
-            num_warps=_FUSED_QK_WARPS[head_dim],
+            num_warps=num_warps,
         )
         qk_quantization_kernels.sage_quantize_key_tile_centered_per_block_kernel[key_grid](
             key,
@@ -346,7 +347,7 @@ def _launch_triton_fused_qk(
             key_aux_ptr=operands.key_aux,
             sparse_key_blocks=operands.sparse_key_blocks,
             emit_summaries=True,
-            num_warps=_FUSED_QK_WARPS[head_dim],
+            num_warps=num_warps,
         )
 
 
@@ -390,6 +391,7 @@ def prepare_sparse_piper_operands(
     sparse_query_blocks: int | None = None,
     emit_summaries: bool = False,
     launch_kernels: LaunchPreparationKernels | None = None,
+    fused_qk_num_warps: int = 4,
 ) -> PreparedAttentionOperands:
     """Allocate Unified K64 storage once and dispatch backend quantization kernels."""
     batch, kv_heads, logical_sequence_length, head_dim = combined_key.shape
@@ -512,7 +514,7 @@ def prepare_sparse_piper_operands(
             launch_kernels(query, combined_key, combined_value, scale, operands)
         return operands
     if emit_summaries and batch > 0 and tile_count > 0:
-        _launch_triton_fused_qk(query, combined_key, scale, operands)
+        _launch_triton_fused_qk(query, combined_key, scale, operands, num_warps=fused_qk_num_warps)
     if combined_value.numel() > 0 and tile_count > 0:
         _launch_triton_value(combined_value, operands)
     return operands

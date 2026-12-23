@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
-from typing import Any, Protocol
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._tuning import BlockConfig, TileConfig, TraitValue
 from piper_kernels.attention._piper._budget import (
     _normalize_head_keep_ratios,
     _resolve_route_layout,
@@ -18,12 +18,6 @@ from piper_kernels.attention._piper._budget import (
 from piper_kernels.attention._piper._routing import (
     packed_routes_from_sequences,
     routing_scores,
-)
-from piper_kernels.attention._piper._tuning import (
-    MinmaxScoreConfig,
-    MinmaxScoreRule,
-    MinmaxScoreTuning,
-    match_minmax_score_config,
 )
 from piper_kernels.attention._piper.contracts import (
     MINMAX_ROUTING,
@@ -34,26 +28,20 @@ from piper_kernels.attention._piper.contracts import (
     SparsePiperBackend,
     WindowMode,
 )
-from piper_kernels.attention._piper.dispatch import run_sparse_piper_attention
 from piper_kernels.attention._piper.reference import (
     reference_piper_attention,
     reference_sparse_piper_attention,
 )
 
-from ..engine import (
-    SpaceEntry,
-    StageDefinition,
-    StageHarness,
-    StageReport,
-    VendorPlugin,
-    all_launched_spills,
-    build_workload_stage_harness,
-    collapse_runs,
-    register_stage,
-)
+from ..engine import StageHarness, all_launched_spills
 
 _BLOCK_ROWS = 64
 _REF_PARITY_MAX_SEQ = 512
+_MINMAX_CALIB_QUERY_BLOCKS = 256
+_MINMAX_CALIB_KEY_BLOCKS = 128
+_MINMAX_CALIB_HEADS = 4
+_MINMAX_CALIB_KV_HEADS = 1
+_MINMAX_SPILL_UNALIGNED_BLOCKS = 157
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,31 +107,44 @@ class PreparedAttentionFixture:
     raw_fixture: AttentionFixture | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PrepWorkloadFixture:
+    """Deterministic BF16 Q/K/V tensors for fused Q/K preparation benchmarking."""
+
+    query_bhsd: torch.Tensor
+    key_bhsd: torch.Tensor
+    value_bhsd: torch.Tensor
+    sparse_key_blocks: int
+    scale: float
+
+
 def make_minmax_score_fixture(
     dev: torch.device,
-    query_blocks: int,
     *,
-    key_blocks: int = 256,
-    heads: int = 4,
-    kv_heads: int = 2,
+    batch: int = 1,
+    query_blocks: int = _MINMAX_CALIB_QUERY_BLOCKS,
+    key_blocks: int = _MINMAX_CALIB_KEY_BLOCKS,
+    heads: int = _MINMAX_CALIB_HEADS,
+    kv_heads: int = _MINMAX_CALIB_KV_HEADS,
+    head_dim: int = 128,
     seed: int = 100,
 ) -> MinmaxScoreFixture:
-    """Allocate deterministic FP32 D128 min/max block summaries on ``dev``."""
-    gen = torch.Generator(device="cpu").manual_seed(seed + query_blocks)
+    """Allocate deterministic FP32 D128/D256 min/max block summaries on ``dev``."""
+    gen = torch.Generator(device="cpu").manual_seed(seed + query_blocks + head_dim)
     query_summary = torch.randn(
-        (1, heads, query_blocks, 128), generator=gen, dtype=torch.float32
+        (batch, heads, query_blocks, head_dim), generator=gen, dtype=torch.float32
     ).to(dev)
     key_primary = torch.randn(
-        (1, kv_heads, key_blocks, 128), generator=gen, dtype=torch.float32
+        (batch, kv_heads, key_blocks, head_dim), generator=gen, dtype=torch.float32
     ).to(dev)
-    key_aux = torch.randn((1, kv_heads, key_blocks, 128), generator=gen, dtype=torch.float32).to(
-        dev
-    )
+    key_aux = torch.randn(
+        (batch, kv_heads, key_blocks, head_dim), generator=gen, dtype=torch.float32
+    ).to(dev)
     return MinmaxScoreFixture(
         query_summary=query_summary,
         key_primary=key_primary,
         key_aux=key_aux,
-        score_scale=128.0**-0.5,
+        score_scale=float(head_dim) ** -0.5,
     )
 
 
@@ -178,7 +179,7 @@ def make_attention_fixture(
     *,
     seed: int = 200,
 ) -> AttentionFixture:
-    """Allocate deterministic BF16 Q/K/V tensors and resolved route layout on ``dev``."""
+    """Allocate deterministic BF16 Q/K/V tensors and resolved route layout on target device."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     query = torch.randn(
         (spec.batch, spec.seq, spec.heads, spec.head_dim),
@@ -328,23 +329,47 @@ def launch_prepared_attention_fixture(
     return fix.output_bshd
 
 
-def run_attention_fixture(
-    fix: AttentionFixture,
+def make_prep_workload_fixture(
+    dev: torch.device,
+    *,
+    heads: int,
+    kv_heads: int,
+    seq: int,
+    head_dim: int,
+    seed: int,
+) -> PrepWorkloadFixture:
+    """Allocate deterministic BHSD BF16 tensors for fused Q/K preparation benchmarking."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    return PrepWorkloadFixture(
+        query_bhsd=torch.randn((1, heads, seq, head_dim), generator=gen, dtype=torch.bfloat16).to(
+            dev
+        ),
+        key_bhsd=torch.randn((1, kv_heads, seq, head_dim), generator=gen, dtype=torch.bfloat16).to(
+            dev
+        ),
+        value_bhsd=torch.randn(
+            (1, kv_heads, seq, head_dim), generator=gen, dtype=torch.bfloat16
+        ).to(dev),
+        sparse_key_blocks=seq // _BLOCK_ROWS,
+        scale=float(head_dim) ** -0.5,
+    )
+
+
+def run_prep_workload_fixture(
+    fix: PrepWorkloadFixture,
     backend: SparsePiperBackend,
 ) -> torch.Tensor:
-    """Execute full end-to-end Sparse Piper attention with an injected ``backend``."""
-    return run_sparse_piper_attention(
-        fix.query,
-        fix.key,
-        fix.value,
-        fix.layout,
+    """Execute fused Q/K quantization + min/max summary preparation through ``backend``."""
+    ops = backend.prepare(
+        fix.query_bhsd,
+        fix.scale,
         sparse_key_blocks=fix.sparse_key_blocks,
-        sparse_query_blocks=fix.sparse_query_blocks,
-        scale=fix.scale,
-        routing_mode=fix.routing_mode,
-        block_lengths=None,
-        backend=backend,
+        combined_key=fix.key_bhsd,
+        combined_value=fix.value_bhsd,
+        emit_summaries=True,
     )
+    assert ops.query_summary is not None
+    return ops.query_summary
 
 
 def compute_reference_attention(fix: AttentionFixture) -> torch.Tensor:
@@ -405,46 +430,68 @@ def _make_lazy_reference_checker[KeyT](
     return _check
 
 
-def build_minmax_score_harness[CfgT](
+def build_minmax_wave_harness(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    make_be: Callable[[CfgT], SparsePiperBackend],
+    make_be: Callable[[TileConfig], SparsePiperBackend],
     seed_base: int = 100,
-) -> StageHarness[int, CfgT]:
-    """Build a Model C harness for the ``minmax_score`` stage."""
+) -> StageHarness[tuple[int, int], TileConfig]:
+    """Build an exact-wave 3-D harness for tuning ``minmax_score`` :class:`WaveSchedule`.
 
-    @cache
-    def _fixture(query_blocks: int) -> MinmaxScoreFixture:
-        return make_minmax_score_fixture(dev, query_blocks, seed=seed_base)
-
-    def spills(query_blocks: int, cfg: CfgT) -> int:
-        if cfg is None:
-            return 0
-        fix = _fixture(query_blocks)
-        be = make_be(cfg)
-        return all_launched_spills(
-            target,
-            lambda _fix=fix, _be=be: run_minmax_score_fixture(_fix, _be),
+    Sizes ``batch = num_mps``, ``heads = 4``, ``query_blocks = 256``, ``key_blocks = 128``
+    so every tile dividing ``128x64`` launches an exact multiple of ``16 * num_mps`` CTAs
+    (eliminating wave-tail quantization distortion). Spill probes cover non-div16
+    ``(157, 157)`` grids across both ``head_dim=128`` and ``head_dim=256``.
+    """
+    num_mps = max(1, device_multiprocessor_count(dev))
+    sat_fix = make_minmax_score_fixture(
+        dev,
+        batch=num_mps,
+        query_blocks=_MINMAX_CALIB_QUERY_BLOCKS,
+        key_blocks=_MINMAX_CALIB_KEY_BLOCKS,
+        heads=_MINMAX_CALIB_HEADS,
+        kv_heads=_MINMAX_CALIB_KV_HEADS,
+        head_dim=128,
+        seed=seed_base,
+    )
+    spill_fixes = tuple(
+        make_minmax_score_fixture(
+            dev,
+            batch=1,
+            query_blocks=_MINMAX_SPILL_UNALIGNED_BLOCKS,
+            key_blocks=_MINMAX_SPILL_UNALIGNED_BLOCKS,
+            heads=_MINMAX_CALIB_HEADS,
+            kv_heads=_MINMAX_CALIB_KV_HEADS,
+            head_dim=head_dim,
+            seed=seed_base + 500 + head_dim,
         )
+        for head_dim in (128, 256)
+    )
 
-    def runners(query_blocks: int) -> Callable[[CfgT], torch.Tensor]:
-        fix = _fixture(query_blocks)
-        return lambda cfg, _fix=fix: run_minmax_score_fixture(_fix, make_be(cfg))
+    def spills(_shape: tuple[int, int], cfg: TileConfig) -> int:
+        be = make_be(cfg)
+        probes: list[Callable[[], torch.Tensor]] = [
+            (lambda _fix=fix, _be=be: run_minmax_score_fixture(_fix, _be)) for fix in spill_fixes
+        ]
+        return all_launched_spills(target, probes)
+
+    def runners(_shape: tuple[int, int]) -> Callable[[TileConfig], torch.Tensor]:
+        return lambda cfg: run_minmax_score_fixture(sat_fix, make_be(cfg))
 
     return StageHarness(runners=runners, spills=spills, check=minmax_score_parity)
 
 
-def build_attention_harness[ShapeT, CfgT](
+def build_attention_trait_harness[CfgT](
     dev: torch.device,
     target: AcceleratorTarget,
     *,
     base_backend: SparsePiperBackend,
-    workloads_for_shape: Callable[[ShapeT], Sequence[AttentionWorkloadSpec]],
-    make_be: Callable[[CfgT], SparsePiperBackend],
+    workloads_for_head_dim: Callable[[int], Sequence[AttentionWorkloadSpec]],
+    make_be: Callable[[int, CfgT], SparsePiperBackend],
     seed_base: int = 200,
-) -> StageHarness[ShapeT, CfgT]:
-    """Build a Model C harness timing pre-prepared dense and sparse attention kernel launches."""
+) -> StageHarness[tuple[TraitValue, ...], CfgT]:
+    """Build a V2 TraitTable harness timing pre-prepared dense and sparse attention kernels."""
     raw_by_ptr: dict[int, AttentionFixture] = {}
 
     @cache
@@ -456,24 +503,28 @@ def build_attention_harness[ShapeT, CfgT](
             seed=seed_base + spec.seq + spec.head_dim + int(spec.keep_ratio * 1000),
         )
 
-    def spills(shape: ShapeT, cfg: CfgT) -> int:
-        be = make_be(cfg)
+    def spills(trait_key: tuple[TraitValue, ...], cfg: CfgT) -> int:
+        head_dim = int(trait_key[0])
+        be = make_be(head_dim, cfg)
         probes: list[Callable[[], object]] = [
             (lambda _fix=fix, _be=be: launch_prepared_attention_fixture(_fix, _be, target))
-            for spec in workloads_for_shape(shape)
+            for spec in workloads_for_head_dim(head_dim)
             for fix in (_fixture(spec),)
         ]
         return all_launched_spills(target, probes)
 
-    def runners(shape: ShapeT) -> list[Callable[[CfgT], torch.Tensor]]:
+    def runners(trait_key: tuple[TraitValue, ...]) -> list[Callable[[CfgT], torch.Tensor]]:
+        head_dim = int(trait_key[0])
         out: list[Callable[[CfgT], torch.Tensor]] = []
-        for spec in workloads_for_shape(shape):
+        for spec in workloads_for_head_dim(head_dim):
             fix = _fixture(spec)
             if fix.raw_fixture is not None:
                 raw_by_ptr[fix.output_bshd.data_ptr()] = fix.raw_fixture
 
-            def _run(cfg: CfgT, _fix: PreparedAttentionFixture = fix) -> torch.Tensor:
-                return launch_prepared_attention_fixture(_fix, make_be(cfg), target)
+            def _run(
+                cfg: CfgT, _fix: PreparedAttentionFixture = fix, _d: int = head_dim
+            ) -> torch.Tensor:
+                return launch_prepared_attention_fixture(_fix, make_be(_d, cfg), target)
 
             out.append(_run)
         return out
@@ -485,125 +536,64 @@ def build_attention_harness[ShapeT, CfgT](
     )
 
 
-def build_prep_harness[CfgT](
+def build_prep_trait_harness(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    workloads: Sequence[AttentionWorkloadSpec],
-    spill_workloads: (
-        Sequence[AttentionWorkloadSpec] | Callable[[CfgT], Sequence[AttentionWorkloadSpec]]
-    ),
-    make_be: Callable[[CfgT], SparsePiperBackend],
+    seqs: Sequence[int] = (1024, 4096, 16384),
+    make_be: Callable[[int, BlockConfig], SparsePiperBackend],
     seed_base: int = 300,
-) -> StageHarness[str, CfgT]:
-    """Build a Model C harness timing end-to-end preparation + routing + attention."""
-    raw_by_shape: dict[tuple[int, ...], AttentionFixture] = {}
+) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
+    """Build a V2 TraitTable harness timing fused Q/K preparation per ``head_dim``."""
 
     @cache
-    def _fixture(spec: AttentionWorkloadSpec) -> AttentionFixture:
-        fix = make_attention_fixture(
-            dev,
-            spec,
-            seed=seed_base + spec.seq + spec.head_dim + int(spec.keep_ratio * 1000),
-        )
-        if spec.seq <= _REF_PARITY_MAX_SEQ:
-            raw_by_shape[tuple(fix.query.shape)] = fix
-        return fix
-
-    return build_workload_stage_harness(
-        target,
-        workloads=workloads,
-        spill_workloads=spill_workloads,
-        make_be=make_be,
-        make_fixture=lambda spec, _seed: _fixture(spec),
-        run_fixture=run_attention_fixture,
-        seed_base=seed_base,
-        check=_make_lazy_reference_checker(raw_by_shape, lambda t: tuple(t.shape)),
-    )
-
-
-def _build_minmax_score_rules(
-    rep: StageReport[int, MinmaxScoreConfig | None],
-) -> tuple[MinmaxScoreRule, ...]:
-    runs = collapse_runs([(r.shape, r.winner) for r in rep.results])
-    return tuple(MinmaxScoreRule(max_query_blocks=bound, cfg=cfg) for bound, cfg in runs)
-
-
-class _HasMinmaxScore(Protocol):
-    @property
-    def minmax_score(self) -> MinmaxScoreTuning: ...
-
-
-def register_minmax_score_stage[ArchT: _HasMinmaxScore, BackendT: SparsePiperBackend](
-    vendor: VendorPlugin[ArchT, BackendT],
-    *,
-    description: str,
-    shapes: tuple[int, ...],
-    space: tuple[SpaceEntry[Any], ...],
-    seed_base: int,
-    allow_none: bool = False,
-) -> StageDefinition[int, MinmaxScoreConfig | None]:
-    """Register one vendor ``piper_attention.minmax_score`` stage."""
-
-    def _prod_cfg(arch: ArchT, q_blocks: int) -> MinmaxScoreConfig | None:
-        cfg = match_minmax_score_config(arch.minmax_score, query_blocks=q_blocks)
-        if cfg is None and not allow_none:
-            raise ValueError(
-                f"{vendor.backends[0]} minmax_score rule returned None for query_blocks={q_blocks}"
-            )
-        return cfg
-
-    def _prepare(
-        dev: torch.device,
-        target: AcceleratorTarget,
-    ) -> StageHarness[int, MinmaxScoreConfig | None]:
-        make_be = vendor.rules_backend(
-            target,
-            "minmax_score",
-            lambda cfg: MinmaxScoreRule(cfg=cfg),
-        )
-        return build_minmax_score_harness(
-            dev,
-            target,
-            make_be=make_be,
-            seed_base=seed_base,
+    def _fixture(head_dim: int, seq: int) -> PrepWorkloadFixture:
+        return make_prep_workload_fixture(
+            dev, heads=8, kv_heads=4, seq=seq, head_dim=head_dim, seed=seed_base + head_dim + seq
         )
 
-    return register_stage(
-        StageDefinition[int, MinmaxScoreConfig | None](
-            stage_id="piper_attention.minmax_score",
-            backends=vendor.backends,
-            description=description,
-            tuning=vendor.tuning,
-            rules_field="minmax_score",
-            shapes=shapes,
-            space=space,
-            spill_key=lambda _s, c: c,
-            prod_cfg=_prod_cfg,
-            build_rules=_build_minmax_score_rules,
-            candidate_rule=lambda shape, cfg: MinmaxScoreRule(max_query_blocks=shape, cfg=cfg),
-            prepare=_prepare,
-            coarse_anchor_only=False,
+    def spills(trait_key: tuple[TraitValue, ...], cfg: BlockConfig) -> int:
+        head_dim = int(trait_key[0])
+        be = make_be(head_dim, cfg)
+        fix = _fixture(head_dim, seqs[0])
+        return all_launched_spills(
+            target, lambda _fix=fix, _be=be: run_prep_workload_fixture(_fix, _be)
         )
-    )
+
+    def runners(trait_key: tuple[TraitValue, ...]) -> list[Callable[[BlockConfig], torch.Tensor]]:
+        head_dim = int(trait_key[0])
+        out: list[Callable[[BlockConfig], torch.Tensor]] = []
+        for seq in seqs:
+            fix = _fixture(head_dim, seq)
+
+            def _run(
+                cfg: BlockConfig, _fix: PrepWorkloadFixture = fix, _d: int = head_dim
+            ) -> torch.Tensor:
+                return run_prep_workload_fixture(_fix, make_be(_d, cfg))
+
+            out.append(_run)
+        return out
+
+    return StageHarness(runners=runners, spills=spills, check=minmax_score_parity)
 
 
 __all__ = [
     "AttentionFixture",
     "AttentionWorkloadSpec",
     "MinmaxScoreFixture",
+    "PrepWorkloadFixture",
     "PreparedAttentionFixture",
     "attention_output_parity",
-    "build_attention_harness",
-    "build_minmax_score_harness",
-    "build_prep_harness",
+    "build_attention_trait_harness",
+    "build_minmax_wave_harness",
+    "build_prep_trait_harness",
     "compute_reference_attention",
     "launch_prepared_attention_fixture",
     "make_attention_fixture",
     "make_minmax_score_fixture",
+    "make_prep_workload_fixture",
     "make_prepared_attention_fixture",
     "minmax_score_parity",
-    "register_minmax_score_stage",
-    "run_attention_fixture",
     "run_minmax_score_fixture",
+    "run_prep_workload_fixture",
 ]

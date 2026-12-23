@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import torch
 import triton
-from triton.tools.tensor_descriptor import TensorDescriptor
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context, supports_device
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 
 from . import kernels
 from ._amd import backend as _amd_backend
@@ -31,6 +30,7 @@ from .contracts import (
     Padding,
     PreparationPlan,
     output_shape,
+    prepare_block_c,
 )
 
 _NVIDIA_VENDOR: Int8Conv3dBackend = _nvidia_backend.BACKEND
@@ -58,11 +58,10 @@ def select_execution_plan(
     *,
     convolution_plan: ConvolutionPlan | None = None,
 ) -> ConvolutionExecutionPlan:
-    """Resolve preparation, convolution, and weight-load choices once before launch.
+    """Resolve preparation and convolution launch choices once before launch.
 
-    An explicit ``convolution_plan`` lets tuning reuse production preparation
-    and recompute weight-descriptor / accumulator-seed eligibility for the
-    candidate's tile shape.
+    An explicit ``convolution_plan`` lets tuning reuse production preparation and recompute
+    target-specific accumulator-seed eligibility for the candidate's tile shape.
     """
     if target.is_nvidia_cuda:
         return _NVIDIA_VENDOR.select_execution_plan(
@@ -84,12 +83,12 @@ def default_execution_plan(
     weight_qdata: torch.Tensor,
     stride: tuple[int, int, int],
     *,
-    group_norm: bool,
     padding: Padding,
     target: AcceleratorTarget | None = None,
 ) -> ConvolutionExecutionPlan:
     """Resolve the production plan from validated operand metadata."""
     resolved = AcceleratorTarget.from_device(input.device) if target is None else target
+    num_mps = device_multiprocessor_count(input.device) if target is None else 0
     return select_execution_plan(
         resolved,
         Conv3dPlanInputs.from_shapes(
@@ -97,8 +96,7 @@ def default_execution_plan(
             weight_qdata.shape[0],
             stride,
             padding,
-            weight_aligned=weight_qdata.data_ptr() % 16 == 0,
-            group_norm=group_norm,
+            num_multiprocessors=num_mps,
         ),
     )
 
@@ -128,8 +126,11 @@ def _launch_prepare_channelwise(
         norm_weight = norm_bias = mean = rstd = None
         norm_groups = 1
         affine_weight_stride = affine_bias_stride = 1
+    block_c = prepare_block_c(group_size)
     with device_context(input.device):
-        kernels.conv3d_int8_prepare_channelwise_kernel[(triton.cdiv(token_count, plan.block_m),)](
+        kernels.conv3d_int8_prepare_channelwise_kernel[
+            (triton.cdiv(token_count, plan.block_m), channels // block_c)
+        ](
             input,
             qdata,
             token_count,
@@ -145,6 +146,7 @@ def _launch_prepare_channelwise(
             group_size=group_size,
             input_scale=input_scale,
             block_m=plan.block_m,
+            block_c=block_c,
             has_group_norm_silu=has_group_norm,
             affine_weight_ptr=norm_weight,
             affine_bias_ptr=norm_bias,
@@ -266,23 +268,12 @@ def conv3d_prepared(
     residual_strides = residual.stride() if residual is not None else output.stride()
     rows = batch * output_frames * output_height * output_width
     conv_plan = execution_plan.convolution
-    use_weight_descriptor = execution_plan.use_weight_descriptor
     with device_context(input_qdata.device):
-        weight_argument = (
-            TensorDescriptor(
-                base=operands.weight_qdata,
-                shape=[output_channels, 27 * input_channels],
-                strides=[27 * input_channels, 1],
-                block_shape=[conv_plan.block_n, conv_plan.block_k],
-            )
-            if use_weight_descriptor
-            else operands.weight_qdata
-        )
         kernels.conv3d_int8_kernel[
             (triton.cdiv(rows, conv_plan.block_m), triton.cdiv(output_channels, conv_plan.block_n))
         ](
             input_qdata,
-            weight_argument,
+            operands.weight_qdata,
             operands.weight_scale,
             bias_pointer,
             residual_pointer,
@@ -311,7 +302,6 @@ def conv3d_prepared(
             padding_top=operands.padding[2],
             padding_left=operands.padding[0],
             spatial_reflection=operands.spatial_reflection,
-            use_weight_descriptor=use_weight_descriptor,
             residual_stride_batch=residual_strides[0],
             residual_stride_channel=residual_strides[1],
             residual_stride_frame=residual_strides[2],
@@ -339,16 +329,20 @@ def conv3d(
     target: AcceleratorTarget | None = None,
 ) -> torch.Tensor:
     """Prepare input activations (with optional GroupNorm+SiLU) and run INT8 3x3x3 conv."""
-    resolved = require_target(input) if target is None else target
+    if target is None:
+        require_target(input)
+    elif not (supports_target(target) and supports_device(input.device)):
+        raise ValueError(
+            f"ConvRot INT8 Conv3D requires a supported CUDA or ROCm GPU, got {input.device}"
+        )
     has_norm = norm_weight is not None and norm_bias is not None and norm_groups > 0
     plan = (
         default_execution_plan(
             input,
             operands.weight_qdata,
             operands.stride,
-            group_norm=has_norm,
             padding=operands.padding,
-            target=resolved,
+            target=target,
         )
         if execution_plan is None
         else execution_plan

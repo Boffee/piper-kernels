@@ -8,7 +8,7 @@ from functools import partial
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 
 from . import _launch
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
@@ -19,7 +19,7 @@ from ._coarse import (
     _mean_pool_head_major_blocks,
 )
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
-from ._tuning import match_minmax_score_config
+from ._planning import plan_minmax_score_from_schedule
 from .contracts import (
     MEAN_ROUTING,
     SUPPORTED_HEAD_DIMS,
@@ -71,7 +71,7 @@ def select_minmax_scores(
     target: AcceleratorTarget | None = None,
     backend: SparsePiperBackend | None = None,
 ) -> MinmaxScoresFn | None:
-    """Use tiled FP32 scoring for D128/D256 min/max summaries on RDNA4 and SM12x."""
+    """Use tiled FP32 scoring for D128/D256 min/max summaries on NVIDIA SM8x/SM12x and AMD RDNA4."""
     tensors = query_summary, key_primary, key_aux
     if any(
         tensor.ndim != 4
@@ -97,31 +97,27 @@ def select_minmax_scores(
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
         return None
     resolved = AcceleratorTarget.from_device(query_summary.device) if target is None else target
-    query_blocks = query_summary.shape[2]
+    inputs = MinmaxScoreInputs(
+        query_blocks=query_summary.shape[2],
+        key_blocks=key_primary.shape[2],
+        batch_heads=query_summary.shape[0] * query_summary.shape[1],
+        num_multiprocessors=device_multiprocessor_count(query_summary.device)
+        if target is None
+        else 0,
+    )
     plan: MinmaxScorePlan | None
     if backend is not None:
-        plan = backend.plan_minmax_score(resolved, MinmaxScoreInputs(query_blocks=query_blocks))
-    else:
-        amd_arch = resolve_amd_tuning(resolved)
-        if amd_arch is not None:
-            cfg = match_minmax_score_config(amd_arch.minmax_score, query_blocks=query_blocks)
-        else:
-            nv_arch = resolve_nvidia_tuning(resolved)
-            cfg = (
-                None
-                if nv_arch is None
-                else match_minmax_score_config(nv_arch.minmax_score, query_blocks=query_blocks)
-            )
-        plan = (
-            None
-            if cfg is None
-            else MinmaxScorePlan(
-                block_m=cfg.block_m,
-                block_n=cfg.block_n,
-                block_k=cfg.block_k,
-                lds_only_fences=cfg.lds_only_fences,
-            )
+        plan = backend.plan_minmax_score(resolved, inputs)
+    elif (amd_arch := resolve_amd_tuning(resolved)) is not None:
+        plan = plan_minmax_score_from_schedule(
+            amd_arch.minmax_score, resolved, inputs, lds_only_fences=True
         )
+    elif (nv_arch := resolve_nvidia_tuning(resolved)) is not None:
+        plan = plan_minmax_score_from_schedule(
+            nv_arch.minmax_score, resolved, inputs, lds_only_fences=False
+        )
+    else:
+        plan = None
     return None if plan is None else partial(_launch.minmax_scores, plan=plan)
 
 

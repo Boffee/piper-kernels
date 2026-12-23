@@ -441,11 +441,7 @@ def test_group_norm_preserves_small_variance_at_large_frame_offsets():
         contracts.Conv3dPlanInputs(
             channels=128,
             outputs=128,
-            input_rows=2 * 33 * 35,
             output_rows=2 * 33 * 35,
-            output_height=33,
-            weight_aligned=True,
-            group_norm=True,
         ),
     )
     actual = dispatch.prepare_group_norm_silu_input(
@@ -492,16 +488,16 @@ def _nvidia_native_available() -> bool:
 @pytest.mark.gpu
 @pytest.mark.skipif(not _nvidia_native_available(), reason="requires a native NVIDIA backend")
 @pytest.mark.parametrize(
-    ("shape", "outputs", "padding_key", "stride", "fused", "tile"),
+    ("shape", "outputs", "padding_key", "stride", "fused"),
     [
-        ((1, 128, 3, 32, 32), 256, "reflect", (1, 1, 1), False, (64, 128, 128, 4, 3)),
-        ((1, 256, 3, 16, 16), 128, "reflect", (1, 1, 1), True, (64, 64, 128, 4, 3)),
-        ((2, 256, 5, 17, 19), 130, "reflect_right", (1, 2, 2), False, (64, 64, 128, 4, 3)),
-        ((1, 512, 2, 8, 8), 48, "reflect", (1, 1, 1), True, (32, 32, 128, 2, 3)),
+        ((1, 128, 3, 32, 32), 256, "reflect", (1, 1, 1), False),
+        ((1, 256, 3, 16, 16), 128, "reflect", (1, 1, 1), True),
+        ((2, 256, 5, 17, 19), 130, "reflect_right", (1, 2, 2), False),
+        ((1, 512, 2, 8, 8), 48, "reflect", (1, 1, 1), True),
     ],
 )
 def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
-    shape, outputs, padding_key, stride, fused, tile
+    shape, outputs, padding_key, stride, fused
 ):
     torch.manual_seed(2718)
     channels = shape[1]
@@ -520,10 +516,8 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
         weight.qdata,
         stride,
         target=AcceleratorTarget("cuda", "sm89"),
-        group_norm=fused,
         padding=pads,
     )
-    assert sm8x.convolution == contracts.ConvolutionPlan(*tile)
 
     conv_operands = contracts.Conv3dOperands(
         weight_qdata=weight.qdata,
@@ -583,6 +577,67 @@ def test_sm8x_tiles_match_reference_and_production_on_any_nvidia_gpu(
     # INT32 accumulation is exact, so every NVIDIA tile gives the production bits.
     assert torch.equal(actual, production)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=4e-3)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _nvidia_native_available(), reason="requires a native NVIDIA backend")
+@pytest.mark.parametrize("residual_contiguous", [True, False])
+@pytest.mark.parametrize("outputs", [128, 130])
+def test_nvidia_split_n_128x128_residual_and_wide_channel_2d_prepare(
+    residual_contiguous: bool,
+    outputs: int,
+) -> None:
+    """Exercise split_n>=128x128 residual epilogue and 2D-tiled group_size=16/ch=4096 prepare."""
+    torch.manual_seed(777)
+    x = torch.randn(1, 128, 2, 16, 16, device="cuda", dtype=torch.float16)
+    weight = _weight(outputs, 128, device="cuda")
+    bias = torch.randn(outputs, device="cuda", dtype=torch.float16).mul_(0.01)
+    residual = (
+        torch.randn(1, outputs, 2, 16, 16, device="cuda", dtype=torch.float16).mul_(0.1)
+        if residual_contiguous
+        else torch.randn(1, outputs, 2, 16, 16, device="cuda", dtype=torch.float16)
+        .transpose(3, 4)
+        .mul_(0.1)
+    )
+    pads = (1, 1, 1, 1, 2, 0)
+    plan = contracts.ConvolutionExecutionPlan(
+        preparation=contracts.PreparationPlan(32, 8),
+        convolution=contracts.ConvolutionPlan(128, 128, 64, 8, 4),
+    )
+    operands = contracts.Conv3dOperands(
+        weight_qdata=weight.qdata,
+        weight_scale=weight.scale,
+        bias=bias,
+        input_scale=weight.act_per_tensor_scale,
+        stride=(1, 1, 1),
+        padding=pads,
+        spatial_reflection=True,
+        residual=residual,
+    )
+    with torch.no_grad():
+        actual = dispatch.conv3d(x, operands, group_size=64, execution_plan=plan)
+        expected = reference.conv3d(
+            x,
+            weight.qdata,
+            weight.scale,
+            bias,
+            64,
+            weight.act_per_tensor_scale,
+            (1, 1, 1),
+            padding=pads,
+            spatial_reflection=True,
+            residual=residual,
+        )
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=4e-3)
+
+    if residual_contiguous and outputs == 128:
+        for ch, gs in ((64, 16), (4096, 256)):
+            act = torch.randn(1, ch, 1, 4, 8, device="cuda", dtype=torch.float16)
+            scale = torch.tensor(0.05, device="cuda")
+            got = dispatch.prepare_input(act, gs, scale, plan=plan.preparation)
+            ref = reference._prepare_input(act, gs, scale)
+            torch.testing.assert_close(got, ref, atol=1, rtol=0)
+            assert (got != ref).float().mean().item() < 1e-3
 
 
 @pytest.mark.gpu

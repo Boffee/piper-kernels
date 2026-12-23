@@ -123,7 +123,6 @@ def use_fused_operand_preparation(
         resolved,
         PrepInputs(
             head_dim=query.shape[-1],
-            sequence_length=query.shape[2],
             routing_mode=routing_mode,
         ),
     ).use_fused_prep

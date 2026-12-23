@@ -26,7 +26,7 @@ from scripts.autotune.piper_attention import _harness as pa_harness
 from scripts.autotune.piper_attention import amd as amd_stages
 from scripts.autotune.piper_attention import nvidia as nv_stages
 
-from ._helpers import all_stage_candidates, assert_stage_distinguishes_all_candidates
+from ._helpers import assert_stage_distinguishes_all_candidates
 
 
 def test_piper_attention_autotune_stages_distinguish_all_candidates(
@@ -107,39 +107,37 @@ def test_piper_attention_autotune_stages_distinguish_all_candidates(
         assert_stage_distinguishes_all_candidates(stage_defn, target, captured_attn, device=cpu)
 
 
-def test_nvidia_prep_stage_distinguishes_all_candidates_without_timed_validation(
+def test_nvidia_prep_stage_distinguishes_all_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cpu = torch.device("cpu")
     sm120 = AcceleratorTarget("cuda", "sm120")
 
-    def _forbid_in_timed_runner(*_args: object, **_kwargs: object) -> Any:
-        raise AssertionError("reference validation must not run inside timed runners")
-
-    monkeypatch.setattr(pa_harness, "compute_reference_attention", _forbid_in_timed_runner)
-    monkeypatch.setattr(pa_harness, "attention_output_parity", _forbid_in_timed_runner)
+    def _fake_prep_fixture(
+        dev: torch.device,
+        *,
+        heads: int,
+        kv_heads: int,
+        seq: int,
+        head_dim: int,
+        seed: int,
+    ) -> SimpleNamespace:
+        del heads, kv_heads, seq, seed
+        return SimpleNamespace(
+            query_bhsd=torch.empty((1, 1, 64, head_dim), dtype=torch.bfloat16, device=dev),
+            head_dim=head_dim,
+        )
 
     captured_prep: list[Any] = []
 
-    def _capture_prep(
-        query: torch.Tensor,
-        _key: torch.Tensor,
-        _value: torch.Tensor,
-        layout: Any,
-        *,
-        sparse_key_blocks: int,
-        backend: Any,
-        **_kwargs: Any,
-    ) -> torch.Tensor:
-        seq = int(query.shape[1])
-        d = int(query.shape[-1])
-        full_keep = layout.keeps_all_blocks(sparse_key_blocks)
-        prep = backend.plan_prep(sm120, contracts.PrepInputs(d, seq, contracts.MINMAX_ROUTING))
-        effective_fuse = (not full_keep) and prep.use_fused_prep
-        captured_prep.append((d, seq, full_keep, effective_fuse))
-        return torch.empty_like(query)
+    def _capture_prep(fix: Any, backend: Any) -> torch.Tensor:
+        captured_prep.append(
+            backend.plan_prep(sm120, contracts.PrepInputs(fix.head_dim, contracts.MINMAX_ROUTING))
+        )
+        return fix.query_bhsd
 
-    monkeypatch.setattr(pa_harness, "run_sparse_piper_attention", _capture_prep)
+    monkeypatch.setattr(pa_harness, "make_prep_workload_fixture", _fake_prep_fixture)
+    monkeypatch.setattr(pa_harness, "run_prep_workload_fixture", _capture_prep)
     assert_stage_distinguishes_all_candidates(nv_stages.PREP, sm120, captured_prep, device=cpu)
 
 
@@ -148,7 +146,8 @@ def test_attention_shapes_preserve_distinct_sparse_and_dense_regimes() -> None:
     seen_inputs: list[contracts.AttentionInputs] = []
     prod = nv_tuning.ARCH_TUNINGS["sm120"]
 
-    for head_dim in nv_stages.ATTENTION.resolve_shapes(sm120):
+    for trait_key in nv_stages.ATTENTION.resolve_shapes(sm120):
+        head_dim = int(trait_key[0])
         specs = nv_stages._attention_workloads(head_dim)
         assert any(spec.keep_ratio < 1.0 and spec.seq >= 65536 for spec in specs)
         assert any(spec.dense_query_suffix_blocks > 0 for spec in specs)
@@ -158,81 +157,19 @@ def test_attention_shapes_preserve_distinct_sparse_and_dense_regimes() -> None:
             attn_inputs = spec.attention_inputs()
             seen_inputs.append(attn_inputs)
             assert attn_inputs == contracts.AttentionInputs(head_dim=head_dim)
-        assert nv_tuning.match_attention_rule(
-            prod.attention,
-            head_dim=head_dim,
-        ) == nv_stages.ATTENTION.prod_cfg(prod, head_dim)  # type: ignore[misc]
+        assert prod.attention.select(head_dim=head_dim) == nv_stages.ATTENTION.prod_cfg(  # type: ignore[misc]
+            prod, trait_key
+        )
 
     assert len(set(seen_inputs)) == len(nv_stages.ATTENTION.resolve_shapes(sm120))
 
     rdna4 = AcceleratorTarget("hip", "gfx1201")
-    for head_dim in amd_stages.ATTENTION.resolve_shapes(rdna4):
+    for trait_key in amd_stages.ATTENTION.resolve_shapes(rdna4):
+        head_dim = int(trait_key[0])
         specs = amd_stages._amd_attention_workloads(head_dim)
         assert any(spec.keep_ratio < 1.0 for spec in specs)
         assert any(spec.keep_ratio == 1.0 and spec.window_mode is None for spec in specs)
         assert any(spec.window_mode == "causal" and spec.return_lse for spec in specs)
-
-
-def test_nvidia_prep_spill_probes_only_probe_fused_kernel_when_enabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    cpu = torch.device("cpu")
-    probed: list[tuple[str, list[tuple[int, int, bool, bool]]]] = []
-
-    def _fake_run(
-        query: torch.Tensor,
-        _key: torch.Tensor,
-        _value: torch.Tensor,
-        layout: Any,
-        *,
-        sparse_key_blocks: int,
-        backend: Any,
-        **_kwargs: Any,
-    ) -> torch.Tensor:
-        seq = int(query.shape[1])
-        d = int(query.shape[-1])
-        full_keep = layout.keeps_all_blocks(sparse_key_blocks)
-        prep = backend.plan_prep(sm120, contracts.PrepInputs(d, seq, contracts.MINMAX_ROUTING))
-        probed[-1][1].append((d, seq, full_keep, (not full_keep) and prep.use_fused_prep))
-        return torch.empty_like(query)
-
-    def _fake_spills(kernel: object, probes: Any, *, include_amd_sgpr: bool = False) -> int:
-        assert not include_amd_sgpr
-        probed.append((getattr(kernel, "__name__", str(kernel)), []))
-        for probe in probes:
-            probe()
-        return 0
-
-    monkeypatch.setattr(pa_harness, "run_sparse_piper_attention", _fake_run)
-    monkeypatch.setattr(engine, "triton_spills", _fake_spills)
-
-    harness = nv_stages.PREP.prepare(cpu, sm120)
-    assert harness.spills is not None
-
-    for cand in all_stage_candidates(nv_stages.PREP, sm120, "prep"):
-        probed.clear()
-        assert harness.spills("prep", cand) == 0
-        assert len(probed) == 1
-        assert probed[0][0] == "None"
-        runs = probed[0][1]
-        # Attention spill probe must cover both sparse and full-keep D64 workloads.
-        assert {full_keep for _, _, full_keep, _ in runs[:2]} == {False, True}
-        # Fused-prep probes must only append sparse workloads where fused prep is active.
-        assert runs[2:]
-        assert all((not full_keep) and fused for _, _, full_keep, fused in runs[2:])
-
-    # A candidate that disables fused prep across all probe lengths skips the fused-prep probes.
-    probed.clear()
-    disabled_cfg = nv_tuning.NvidiaPrepConfig(
-        fused_prep_min_seq_d64=999999,
-        fused_prep_min_seq_d128=999999,
-        fused_prep_min_seq_d256=999999,
-    )
-    assert harness.spills("prep", disabled_cfg) == 0
-    assert len(probed) == 1
-    assert len(probed[0][1]) == 2
-    assert all(not fused for _, _, _, fused in probed[0][1])
 
 
 @pytest.mark.gpu
