@@ -12,6 +12,7 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
+from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
 from piper_kernels.weights import ConvRotTrellisTensor
@@ -168,6 +169,34 @@ def plan_nvidia_gemm(
     if plan.kernel is None or plan.kernel.name != "gemm":
         return None
     assert type(plan.kernel.config).__name__ == "NvidiaGemmLaunch"
+    return plan.kernel.config
+
+
+def plan_amd_gemm(
+    accel: AcceleratorTarget,
+    num_sms: int,
+    rows: int,
+    *,
+    out_features: int,
+    in_features: int,
+    block_size: int,
+    stream_bytes: int | None = None,
+) -> Any:
+    plan = amd_backend.BACKEND.plan_prepared(
+        LinearPlanInputs(
+            target=accel,
+            rows=rows,
+            out_features=out_features,
+            in_features=in_features,
+            block_size=block_size,
+            num_sms=num_sms,
+            stream_bytes=stream_bytes,
+            min_stream_bytes=stream_bytes,
+        )
+    )
+    if plan.kernel is None or plan.kernel.name != "gemm":
+        return None
+    assert type(plan.kernel.config).__name__ == "AmdGemmLaunch"
     return plan.kernel.config
 
 

@@ -33,6 +33,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: replaced AMD RDNA4 (`gfx1200`/`gfx1201`) `ConvRotTrellisTensor` W8A8 GEMM's
+  14-rule table and per-rule `block_k`/`evict_b`/`group_m`/Split-K fields with a compact
+  zero-spill 8-tile palette (`gemm.tiles` with inline autotuned `cta_cost`), mechanical `block_k`
+  derivation, hardcoded `_GROUP_M = 4`, unified `(tiles, split_k)` Split-K launch grids, and a
+  per-WGP occupancy-cost selector (`128 KiB` Split-K floor, `GEMM_SPLITK_MAX_BLOCK_M = 32`);
+  re-autotuned `gfx1201` in one pass on RX 9070 XT under cold-DRAM HIP Graphs with 0 VGPR/SGPR
+  spills across variable-row and uniform weights (`1.095×` geomean across 90 workloads: up to
+  `1.61×` faster narrow-`N`, `1.05×–1.27×` faster `square`/`down`/`bs128`/`bs64` at `M=16..128`,
+  and `1.09×–1.12×` faster `lm_head` at `M=48..128`).
 - `piper_kernels.ops`: replaced NVIDIA `ConvRotInt8Tensor` W8A8 GEMM's 24-rule 2-D
   `(max_rows, max_out_features)` lookup table and post-hoc tier smoother with a compact zero-spill
   7-tile palette (`gemm.tiles` with inline autotuned `cta_cost`) paired with a pure wave-occupancy

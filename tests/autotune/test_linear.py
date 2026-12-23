@@ -91,55 +91,154 @@ def test_harness_prod_cfg_override_and_nv_gemv_sm_baseline(
     assert cfg_32.warps_k == 1
 
 
-def test_amd_gemm_spill_probes_cover_specializations(
+def test_amd_gemm_exact_wave_runner_and_spill_probes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify AMD GEMM spill callback probes block_size, split_k, and gfx1201 accumulator_seed."""
+    """Verify AMD GEMM runs exact-wave 4.5-bpw unsplit N and probes all spill specializations."""
+    seen_fixtures: list[tuple[int, int, float]] = []
 
-    def _fake_fixture(_dev: torch.device, *, block_size: int, **_kwargs: object) -> SimpleNamespace:
+    def _fake_fixture(
+        dev: torch.device,
+        *,
+        rows: int,
+        out_features: int,
+        in_features: int,
+        block_size: int,
+        code_bits: float = 4.0,
+        **_kwargs: object,
+    ) -> SimpleNamespace:
+        seen_fixtures.append((rows, out_features, code_bits))
+        bpr = in_features // block_size
         return SimpleNamespace(
-            input_qdata=None,
-            input_scale=None,
-            bitstreams=None,
-            block_scales=None,
-            scale=None,
-            row_offsets=None,
-            output=None,
+            input_qdata=torch.zeros((rows, in_features), dtype=torch.int8, device=dev),
+            input_scale=torch.ones(rows, dtype=torch.float32, device=dev),
+            bitstreams=torch.zeros(out_features * bpr * 64, dtype=torch.uint8, device=dev),
+            block_scales=torch.zeros((out_features, bpr), dtype=torch.uint8, device=dev),
+            scale=torch.ones(out_features, dtype=torch.float32, device=dev),
+            row_offsets=torch.zeros(out_features + 1, dtype=torch.int32, device=dev),
+            output=torch.zeros((rows, out_features), dtype=torch.bfloat16, device=dev),
             block_size=block_size,
         )
 
-    launched_specs: list[tuple[int, int, int]] = []
+    launched: list[tuple[int, int, int, bool, bool]] = []
 
-    def _fake_launch_gemm(*_args: object, spec: object, **_kwargs: object) -> None:
-        launched_specs.append((spec.block_k, spec.split_k, spec.accumulator_seed))  # type: ignore[attr-defined]
+    def _fake_launch_gemm(
+        _q: object,
+        _qs: object,
+        _bs: object,
+        _bsc: object,
+        _sc: object,
+        row_offsets: object,
+        bias: object,
+        _out: object,
+        *,
+        spec: object,
+    ) -> None:
+        launched.append(
+            (
+                spec.block_k,  # type: ignore[attr-defined]
+                spec.split_k,  # type: ignore[attr-defined]
+                spec.accumulator_seed,  # type: ignore[attr-defined]
+                row_offsets is not None,
+                bias is not None,
+            )
+        )
 
     probed: list[tuple[str, bool, int]] = []
+    seen_specs: list[Any] = []
+
+    def _fake_runner(make_be: Any, _fix: Any, inp: Any, **_kwargs: object) -> Any:
+        tile = amd_linear_stages.amd_tuning.AmdGemmTileConfig(64, 64, 4, 8, num_stages=2)
+        plan = make_be(tile).plan_prepared(inp)
+        assert plan.kernel is not None
+        seen_specs.append(plan.kernel.config)
+        return lambda _cfg: torch.zeros(1)
+
     monkeypatch.setattr(amd_linear_stages, "device_sm_count", lambda _dev: 32)
     monkeypatch.setattr(amd_linear_stages, "make_prepared_fixture", _fake_fixture)
     monkeypatch.setattr(amd_linear_stages.amd_launch, "launch_gemm", _fake_launch_gemm)
+    monkeypatch.setattr(
+        amd_linear_stages,
+        "ColdWeightRing",
+        lambda *_a, **_kw: SimpleNamespace(views=lambda *_a, **_kw: ()),
+    )
+    monkeypatch.setattr(amd_linear_stages, "make_cached_plan_runner", _fake_runner)
     monkeypatch.setattr(
         engine,
         "triton_spills",
         make_fake_triton_spills(expected_include_amd_sgpr=True, log=probed),
     )
 
-    sample_tile = amd_linear_stages.amd_tuning.ARCH_TUNINGS["gfx1201"].gemm.rules[0].cfg
     cpu = torch.device("cpu")
     h_1201 = amd_linear_stages.GEMM.prepare(cpu, AcceleratorTarget("hip", "gfx1201"))
-    assert h_1201.spills is not None
-    h_1201.spills((16, "div128"), sample_tile)
-    assert {sk for _, sk, _ in launched_specs} == {1, 2}
-    assert {seed for _, _, seed in launched_specs} == {0, GFX1201_INT8_ACCUMULATOR_SEED}
-    assert len(launched_specs) == 8  # 2 block_sizes (256, 128) x 2 split_ks x 2 seeds
+    seen_fixtures.clear()
+    h_1201.runners((64, 64))
+    assert seen_fixtures == [(64, 4 * 128 * 32, 4.5)]
+    assert len(seen_specs) == 1
+    assert (seen_specs[0].block_m, seen_specs[0].block_n, seen_specs[0].split_k) == (64, 64, 1)
 
-    launched_specs.clear()
+    assert h_1201.spills is not None
+    small_tile = amd_linear_stages.amd_tuning.AmdGemmTileConfig(32, 32, 2, 4, num_stages=2)
+    h_1201.spills((32, 32), small_tile)
+    assert len(launched) == 48  # 3 block_sizes x 2 split_ks x 2 seeds x 2 row_offsets x 2 bias
+    assert (
+        {bk for bk, _, _, _, _ in launched},
+        {sk for _, sk, _, _, _ in launched},
+        {seed for _, _, seed, _, _ in launched},
+        {(has_roff, has_bias) for _, _, _, has_roff, has_bias in launched},
+    ) == (
+        {64, 128},
+        {1, 2},
+        {0, GFX1201_INT8_ACCUMULATOR_SEED},
+        {(False, False), (False, True), (True, False), (True, True)},
+    )
+
+    launched.clear()
+    h_1201.spills((512, 128), amd_linear_stages.amd_tuning.AmdGemmTileConfig(512, 128, 8, 32))
+    assert (
+        len(launched),
+        {bk for bk, _, _, _, _ in launched},
+        {sk for _, sk, _, _, _ in launched},
+    ) == (24, {64}, {1})
+
+    launched.clear()
     h_1200 = amd_linear_stages.GEMM.prepare(cpu, AcceleratorTarget("hip", "gfx1200"))
     assert h_1200.spills is not None
-    h_1200.spills((64, "catchall"), sample_tile)
-    assert {sk for _, sk, _ in launched_specs} == {1}
-    assert {seed for _, _, seed in launched_specs} == {0}
-    assert len(launched_specs) == 2  # 2 block_sizes (256, 64) x 1 split_k x 1 seed
-    assert [sgpr for _, sgpr, _ in probed] == [True, True]
+    h_1200.spills((64, 64), amd_linear_stages.amd_tuning.AmdGemmTileConfig(64, 64, 2, 4))
+    assert (
+        len(launched),
+        {sk for _, sk, _, _, _ in launched},
+        {seed for _, _, seed, _, _ in launched},
+        [sgpr for _, sgpr, _ in probed],
+    ) == (12, {1}, {0}, [True, True, True])
+
+
+def test_amd_trellis_gemm_tile_palette_roundtrip() -> None:
+    """Verify AMD Trellis GEMM single-stage tile palette + cta_cost normalization."""
+    amd_t = amd_linear_stages.amd_tuning
+    prod_cfg = amd_linear_stages.GEMM.prod_cfg
+    assert prod_cfg is not None
+    assert amd_linear_stages.GEMM.build_patch is not None
+    sample_ms = (1.0, 1.02, 1.26, 1.20, 1.70, 1.57, 2.42, 4.515)
+    expected_costs = (1.0, 0.51, 0.63, 1.20, 0.85, 1.57, 2.42, 9.03)
+    for arch_name in ("gfx1200", "gfx1201"):
+        target = AcceleratorTarget("hip", arch_name)
+        base = amd_t.ARCH_TUNINGS[arch_name]
+        results = tuple(
+            engine.ShapeResult(sh, prod_cfg(base, sh), ms, 0, prod_cfg(base, sh), ms, 1)
+            for sh, ms in zip(amd_linear_stages.GEMM.resolve_shapes(target), sample_ms, strict=True)
+        )
+        patch = engine.build_stage_patch(
+            amd_linear_stages.GEMM,
+            engine.StageReport(amd_linear_stages.GEMM.stage_id, results, 0.0, 0.0, 0.0),
+        )
+        engine.validate_stage_patch(amd_linear_stages.GEMM, target, patch)
+        assert patch == {
+            "tiles": tuple(
+                engine.replace(t, cta_cost=cost)
+                for t, cost in zip(base.gemm.tiles, expected_costs, strict=True)
+            )
+        }
 
 
 def test_convrot_int8_linear_rule_compression() -> None:

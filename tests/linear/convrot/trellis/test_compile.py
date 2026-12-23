@@ -10,6 +10,7 @@ from typing import Any, cast
 import pytest
 import torch
 import triton
+from _accelerators import rocm_fences_only_lds
 from _compile_resources import (
     REQUIRES_LINUX_HIP,
     SkippedKernel,
@@ -187,40 +188,26 @@ def test_rdna4_trellis_policy_contract() -> None:
             gfx1201, rows=rows, out_features=out_f, input_features=in_f, block_size=bs
         )
 
-    # Validate AMD tuning invariants reject invalid WMMA/LDS/GEMV rules or missing catch-alls.
+    # Validate AMD tuning invariants reject invalid WMMA/LDS/GEMV tiles, rules, or catch-alls.
     tbl = amd_tuning.ARCH_TUNINGS["gfx1201"]
-    base_rule, catchall_rule = tbl.gemm.rules[0], tbl.gemm.rules[-1]
+    base_tile = tbl.gemm.tiles[0]
     wave_catchall = tbl.gemv.rules[-1]
-    bad_gemm_rules = (
-        replace(base_rule, cfg=replace(base_rule.cfg, num_warps=16, warps_m=2, block_n=64)),
-        replace(base_rule, cfg=replace(base_rule.cfg, block_m=16, warps_m=2, num_warps=4)),
-        replace(
-            base_rule, cfg=replace(base_rule.cfg, block_m=16, block_n=32, warps_m=1, num_warps=4)
-        ),
-        replace(
-            base_rule, cfg=replace(base_rule.cfg, block_m=16, block_n=64, warps_m=1, num_warps=8)
-        ),
-        replace(
-            base_rule, cfg=replace(base_rule.cfg, block_m=32, block_n=32, warps_m=2, num_warps=8)
-        ),
-        replace(
-            base_rule, cfg=replace(base_rule.cfg, block_m=64, block_n=32, warps_m=4, num_warps=16)
-        ),
-        replace(
-            catchall_rule, cfg=replace(catchall_rule.cfg, block_m=128, block_n=128, num_stages=2)
-        ),
-        replace(
-            base_rule,
-            cfg=replace(
-                base_rule.cfg,
-                block_m=256,
-                block_n=64,
-                warps_m=8,
-                num_warps=16,
-                block_k=128,
-                num_stages=2,
-            ),
-        ),
+    bad_gemm_tiles = (
+        replace(base_tile, block_m=48),
+        replace(base_tile, block_n=48),
+        replace(base_tile, block_m=64, block_n=64, warps_m=2, num_warps=16),
+        replace(base_tile, block_m=16, block_n=64, warps_m=2, num_warps=4),
+        replace(base_tile, block_m=16, block_n=32, warps_m=1, num_warps=4),
+        replace(base_tile, block_m=16, block_n=64, warps_m=1, num_warps=8),
+        replace(base_tile, block_m=32, block_n=32, warps_m=2, num_warps=8),
+        replace(base_tile, block_m=64, block_n=32, warps_m=4, num_warps=16),
+        replace(base_tile, num_stages=3),
+        replace(base_tile, block_m=512, block_n=128, warps_m=8, num_warps=32, num_stages=2),
+        replace(base_tile, block_m=256, block_n=64, warps_m=4, num_warps=8, num_stages=2),
+        replace(base_tile, cta_cost=0.0),
+        replace(base_tile, cta_cost=float("nan")),
+        replace(base_tile, cta_cost=float("inf")),
+        replace(base_tile, cta_cost=True),  # type: ignore[arg-type]
     )
     bad_gemv_rules = (
         amd_tuning.AmdGemvRule(
@@ -250,25 +237,16 @@ def test_rdna4_trellis_policy_contract() -> None:
         ),
     )
     invalid_tables = [
-        ("catch-all", replace(tbl, gemm=replace(tbl.gemm, rules=tbl.gemm.rules[:-1]))),
+        ("invalid gemm bounds", replace(tbl, gemm=replace(tbl.gemm, tiles=()))),
+        (
+            "AmdGemmTileConfig",
+            replace(tbl, gemm=replace(tbl.gemm, tiles=(base_tile, base_tile))),
+        ),
         ("gemv", replace(tbl, gemv=replace(tbl.gemv, wave_grid_pad_offset=-1))),
         ("catch-all", replace(tbl, gemv=replace(tbl.gemv, rules=tbl.gemv.rules[:-1]))),
         *(
-            (
-                "AmdGemmTileRule",
-                replace(
-                    tbl,
-                    gemm=replace(
-                        tbl.gemm,
-                        rules=(
-                            (*tbl.gemm.rules[:-1], bad)
-                            if bad.max_rows is None
-                            else (bad, *tbl.gemm.rules[1:])
-                        ),
-                    ),
-                ),
-            )
-            for bad in bad_gemm_rules
+            ("AmdGemmTileConfig", replace(tbl, gemm=replace(tbl.gemm, tiles=(bad,))))
+            for bad in bad_gemm_tiles
         ),
         *(
             ("AmdGemv", replace(tbl, gemv=replace(tbl.gemv, rules=(bad, wave_catchall))))
@@ -529,8 +507,12 @@ _RDNA4_GLUON_SPLITK_HIGHCTA_CASES = (
     ("gfx1201-m8-wide-n-bs128-bf16", "gfx1201", 8, 16384, 4096, 128, _BF16, _BF16, False),
     ("gfx1201-m16-splitk-bk256-bf16", "gfx1201", 16, 2048, 14336, 256, _BF16, _BF16, True),
     ("gfx1201-m16-splitk-bk256-fp16-nobias", "gfx1201", 16, 2048, 14336, 256, _FP16, None, True),
-    ("gfx1201-m32-splitk-nw8-bk128-bf16", "gfx1201", 32, 2048, 14336, 128, _BF16, _BF16, True),
+    ("gfx1201-m32-splitk-bk128-bf16", "gfx1201", 32, 2048, 14336, 128, _BF16, _BF16, True),
     ("gfx1201-m32-splitk-bk256-fp32", "gfx1201", 32, 2048, 14336, 256, _FP32, _FP32, True),
+    ("gfx1201-m48-narrow-splitk-bs256-bf16", "gfx1201", 48, 256, 4096, 256, _BF16, _BF16, True),
+    ("gfx1201-m64-outproj-bs256-bf16", "gfx1201", 64, 2048, 4096, 256, _BF16, _BF16, False),
+    ("gfx1201-m128-outproj-bs256-bf16", "gfx1201", 128, 2048, 4096, 256, _BF16, _BF16, False),
+    ("gfx1201-m256-narrow-bs256-bf16", "gfx1201", 256, 512, 4096, 256, _BF16, _BF16, False),
     ("gfx1201-m256-highcta-bf16", "gfx1201", 256, 8192, 4096, 256, _BF16, _BF16, False),
     ("gfx1201-m384-highcta-bf16", "gfx1201", 384, 4096, 4096, 256, _BF16, _BF16, False),
     ("gfx1201-m512-smalln-bf16", "gfx1201", 512, 2048, 4096, 256, _BF16, _BF16, False),
@@ -581,8 +563,14 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
     )
     assert "gemm" in kernels
     amdgcn = assert_amdgcn_clean(
-        kernels["gemm"], max_sgpr_spills=0, check_lds_only_fences=True, context=f"{arch} gemm"
+        kernels["gemm"],
+        max_sgpr_spills=0,
+        check_lds_only_fences=not expect_splitk,
+        context=f"{arch} gemm",
     )
+    if expect_splitk and rocm_fences_only_lds():
+        # LDS barriers stay LDS-only; only arrive_last_cta's GPU-scope acq_rel atomic emits 1.
+        assert amdgcn.count("global_inv") == 1
     required = [
         "v_wmma_i32_16x16x16_iu8",
         "v_mul_u32_u24",
@@ -1051,7 +1039,7 @@ _UNIFORM_LINEAR_CASES = (
     ("m1-splitk-uniform", 1, 64, 65536, 256, 1),
     ("m4-tiled-bpr78-uniform", 4, 6656, 19968, 256, 1),
     ("m32-gemm-uniform", 32, 4096, 2048, 256, 1),
-    ("m64-gemm-splitk-uniform", 64, 1024, 4096, 256, 1),
+    ("m32-gemm-splitk-uniform", 32, 1024, 4096, 256, 1),
     ("m256-bs128-gemm-unsplit-uniform", 256, 8192, 4096, 128, 1),
     ("m16-bs32-decode-uniform", 16, 128, 256, 32, 1),
     ("m4-multi3-uniform", 4, 2048, 2048, 256, 3),

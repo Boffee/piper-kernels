@@ -21,6 +21,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import ffn, linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
+from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nvidia_tuning
 from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
@@ -32,6 +33,7 @@ from ._helpers import (
     make_trellis_inputs,
     make_weight,
     nvidia_mark,
+    plan_amd_gemm,
     plan_nvidia_gemm,
     plan_nvidia_gemv,
     row_offsets_from_widths,
@@ -618,6 +620,89 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
     # Narrow/under-subscribed GEMM unlocks Split-K at >= 256 KiB and stays unsplit below it.
     tiny_sk = _gm(sm120, 170, 48, 256, 2048, 256, 256 * 1024)
     tiny_sk_below = _gm(sm120, 170, 48, 256, 2048, 256, 256 * 1024 - 4)
+    assert tiny_sk is not None
+    assert tiny_sk_below is not None
+    assert tiny_sk.split_k > 1
+    assert tiny_sk_below.split_k == 1
+
+
+def test_rdna4_gluon_w8a8_policy_is_bounded() -> None:
+    """Verify AMD RDNA4 GEMM tile palette bounds, mechanical block_k, Split-K floor, and scaling."""
+
+    def _gm(
+        a: AcceleratorTarget, sms: int, r: int, n: int, k: int, bs: int, sb: int | None = None
+    ) -> Any:
+        return plan_amd_gemm(
+            a, sms, r, out_features=n, in_features=k, block_size=bs, stream_bytes=sb
+        )
+
+    for arch_name in ("gfx1200", "gfx1201"):
+        accel = AcceleratorTarget("hip", arch_name)
+        arch = amd_tuning.resolve_arch_tuning(accel)
+        assert arch is not None
+        assert (arch.gemv.max_rows, arch.gemm.max_rows) == (8, 512)
+        tile_map = {(t.block_m, t.block_n): t for t in arch.gemm.tiles}
+
+        for r, (bs, k), n in product(
+            (9, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512),
+            ((64, 4096), (128, 4096), (256, 4096), (256, 14336)),
+            (256, 2048, 4096, 14336),
+        ):
+            if n == 14336 and k == 14336:
+                continue
+            s = _gm(accel, 32, r, n, k, bs)
+            assert s is not None
+            tile = tile_map[(s.block_m, s.block_n)]
+            assert s.block_k == amd_tuning.gemm_tile_block_k(tile, bs)
+            assert bs % s.block_k == 0
+            assert _is_pow2(s.split_k)
+            assert 1 <= s.split_k <= 8
+            assert s.split_k == 1 or s.block_m <= amd_tuning.GEMM_SPLITK_MAX_BLOCK_M
+            assert s.split_k == 1 or s.split_k * r * n * 4 <= 16 * 1024 * 1024
+            padded = ((r + s.block_m - 1) // s.block_m) * s.block_m
+            assert padded * k < 2**31
+            assert padded * n < 2**31
+
+        for r, n, k, bs, sb in (
+            (8, 4096, 4096, 256, None),
+            (513, 4096, 4096, 256, None),
+            (16, 4096, 4608, 192, None),
+            (16, 4096, 4096, 32, None),
+            (129, 8, 16_777_216, 256, None),
+            (16, 64, 512, 256, 4),
+            (16, 4096, 4096, 256, 2**31),
+        ):
+            assert _gm(accel, 32, r, n, k, bs, sb) is None
+
+    for unsup in ("gfx942", "gfx1100"):
+        assert _gm(AcceleratorTarget("hip", unsup), 32, 16, 4096, 4096, 256) is None
+
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    narrow_48 = _gm(gfx1201, 32, 48, 256, 4096, 256)
+    outproj_64 = _gm(gfx1201, 32, 64, 2048, 4096, 256)
+    wide_512 = _gm(gfx1201, 32, 512, 248320, 2048, 256)
+    assert narrow_48 is not None
+    assert outproj_64 is not None
+    assert wide_512 is not None
+    assert (narrow_48.block_m, narrow_48.block_n) == (32, 32)
+    assert narrow_48.split_k > 1
+    assert (outproj_64.block_m, outproj_64.block_n, outproj_64.split_k) == (64, 64, 1)
+    assert (wide_512.block_m, wide_512.block_n, wide_512.block_k, wide_512.split_k) == (
+        512,
+        128,
+        64,
+        1,
+    )
+    # WGP-count scaling: 32 WGPs splits M=32 out_proj while 8 WGPs stays unsplit.
+    sk_32 = _gm(gfx1201, 32, 32, 2048, 4096, 256)
+    sk_8 = _gm(gfx1201, 8, 32, 2048, 4096, 256)
+    assert sk_32 is not None
+    assert sk_8 is not None
+    assert sk_32.split_k > 1
+    assert sk_8.split_k == 1
+    # Narrow/under-subscribed GEMM unlocks Split-K at >= 128 KiB and stays unsplit below it.
+    tiny_sk = _gm(gfx1201, 32, 48, 256, 2048, 256, 128 * 1024)
+    tiny_sk_below = _gm(gfx1201, 32, 48, 256, 2048, 256, 128 * 1024 - 4)
     assert tiny_sk is not None
     assert tiny_sk_below is not None
     assert tiny_sk.split_k > 1
