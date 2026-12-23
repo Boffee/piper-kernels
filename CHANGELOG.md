@@ -40,6 +40,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.cache` (**breaking pre-1.0**): removed duplicate `SlotDirectory.storage_specs`
+  (use top-level `slot_directory_storage_specs`) and simplified `cache_exchange_slabs_` to
+  require `plan: ExchangePlan` (dropping duplicate raw `num_ops`/`fetch_items`/`evict_items`/
+  `slots`/`src_indices`/`num_resident` keyword overrides).
 - `piper_kernels.cache` (**breaking pre-1.0**, #840): raised `HostMailbox` `max_items` limit
   from `256` to `2048` by moving per-item promotion flags out of Cacheline 0 into a 64B-aligned
   `promoted_flags: uint8[max_items]` payload array (`HostMailboxSpecs.off_promoted_flags`

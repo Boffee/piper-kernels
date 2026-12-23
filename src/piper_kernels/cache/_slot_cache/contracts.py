@@ -100,18 +100,8 @@ class SlotCacheTransferPlan:
     use_pdl: bool
 
 
-@dataclass(frozen=True, slots=True)
-class SlotCachePlan:
-    """Complete execution plan for ``SlotDirectory`` and ``HostMailbox`` stages on a target GPU."""
-
-    ewma: SlotCacheEwmaPlan
-    s3_fifo: SlotCacheS3FifoPlan
-    transfer: SlotCacheTransferPlan
-    use_pdl: bool = False
-
-
 class SlotCacheBackend(Protocol):
-    """Vendor planner protocol resolving shape/mode metadata into stage or full plans."""
+    """Vendor planner protocol resolving shape/mode metadata into per-stage plans."""
 
     def plan_ewma(
         self,
@@ -130,12 +120,6 @@ class SlotCacheBackend(Protocol):
         target: AcceleratorTarget,
         inputs: SlotCacheInputs,
     ) -> SlotCacheTransferPlan: ...
-
-    def plan(
-        self,
-        target: AcceleratorTarget,
-        inputs: SlotCacheInputs,
-    ) -> SlotCachePlan: ...
 
 
 __all__ = [
@@ -168,7 +152,6 @@ __all__ = [
     "SlotCacheBackend",
     "SlotCacheEwmaPlan",
     "SlotCacheInputs",
-    "SlotCachePlan",
     "SlotCacheS3FifoPlan",
     "SlotCacheTransferPlan",
 ]

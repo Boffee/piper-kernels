@@ -167,11 +167,10 @@ def _exchange_slab_tile(
     num_item_bytes,
     num_put_rows,
     active_seq,
-    max_items: tl.constexpr,
-    max_slabs: tl.constexpr,
-    has_offsets: tl.constexpr,
-    has_item_bytes: tl.constexpr,
-    is_vec16: tl.constexpr,
+    max_items,
+    max_slabs,
+    slab_flags: tl.constexpr,
+    slab_shift: tl.constexpr,
     has_fetch: tl.constexpr,
     has_evict: tl.constexpr,
     has_put: tl.constexpr,
@@ -180,6 +179,9 @@ def _exchange_slab_tile(
     block_w: tl.constexpr,
 ):
     """Execute one ``block_w`` uint32 tile of H2D, D2H, Full-Duplex Swap, or GPU-put swap."""
+    has_offsets: tl.constexpr = ((slab_flags >> slab_shift) & 1) != 0
+    has_item_bytes: tl.constexpr = ((slab_flags >> (slab_shift + 1)) & 1) != 0
+    is_vec16: tl.constexpr = ((slab_flags >> (slab_shift + 2)) & 1) != 0
     plan_idx = tl.cast(slice_start, tl.int64) + local_j.to(tl.int64)
     v_id = (
         tl.load(slots_ptr + plan_idx).to(tl.int64)
@@ -596,6 +598,37 @@ def slot_cache_mailbox_doorbell_kernel(
 
 
 @triton.jit
+def _signal_mailbox_done(
+    ring_ptr_ptr,
+    state_ptr,
+    active_seq,
+    num_blocks,
+    num_ring_slots,
+    slot_stride_bytes,
+    accelerator_backend: tl.constexpr,
+):
+    """Flush global stores and publish ``done_seq`` from the last arriving CTA."""
+    wait_global_stores(accelerator_backend)
+    tl.debug_barrier()
+    is_last = tl.cast(1, tl.int32)
+    if num_blocks > 1:
+        # System-scope acq_rel on local GPU VRAM arrive counter guarantees every CTA's prior
+        # PCIe D2H writes are flushed to host visibility before the last CTA rings done_seq.
+        done = tl.atomic_add(
+            state_ptr + _ST_ARRIVE, tl.cast(1, tl.int64), sem="acq_rel", scope="sys"
+        )
+        is_last = (done == (num_blocks - 1)).to(tl.int32)
+        if is_last != 0:
+            tl.atomic_xchg(state_ptr + _ST_ARRIVE, tl.cast(0, tl.int64), sem="relaxed", scope="gpu")
+    if is_last != 0:
+        s_idx = (active_seq - 1) % num_ring_slots
+        ring_base = tl.load(ring_ptr_ptr).to(tl.uint64)
+        slot_u8 = tl.cast(ring_base, tl.pointer_type(tl.uint8)) + s_idx * slot_stride_bytes
+        done_ptr = (slot_u8 + _OFF_DONE_SEQ).to(tl.pointer_type(tl.int64))
+        tl.atomic_store(done_ptr, active_seq, sem="release", scope="sys")
+
+
+@triton.jit
 def slot_cache_exchange_slabs_u32_kernel(
     slab0_ptr,
     so0_ptr,
@@ -640,10 +673,10 @@ def slot_cache_exchange_slabs_u32_kernel(
     num_blocks,
     num_ring_slots,
     slot_stride_bytes,
+    max_items,
+    max_slabs,
     n_slabs: tl.constexpr,
     slab_flags: tl.constexpr,
-    max_items: tl.constexpr,
-    max_slabs: tl.constexpr,
     has_fetch: tl.constexpr,
     has_evict: tl.constexpr,
     has_put: tl.constexpr,
@@ -700,9 +733,8 @@ def slot_cache_exchange_slabs_u32_kernel(
                 active_seq,
                 max_items,
                 max_slabs,
-                (slab_flags & 1) != 0,
-                (slab_flags & 2) != 0,
-                (slab_flags & 4) != 0,
+                slab_flags,
+                0,
                 has_fetch,
                 has_evict,
                 has_put,
@@ -735,9 +767,8 @@ def slot_cache_exchange_slabs_u32_kernel(
                 active_seq,
                 max_items,
                 max_slabs,
-                (slab_flags & 8) != 0,
-                (slab_flags & 16) != 0,
-                (slab_flags & 32) != 0,
+                slab_flags,
+                3,
                 has_fetch,
                 has_evict,
                 has_put,
@@ -770,9 +801,8 @@ def slot_cache_exchange_slabs_u32_kernel(
                 active_seq,
                 max_items,
                 max_slabs,
-                (slab_flags & 64) != 0,
-                (slab_flags & 128) != 0,
-                (slab_flags & 256) != 0,
+                slab_flags,
+                6,
                 has_fetch,
                 has_evict,
                 has_put,
@@ -783,29 +813,15 @@ def slot_cache_exchange_slabs_u32_kernel(
         work_id += num_progs
 
     if signal_done and (active_seq != 0):
-        wait_global_stores(accelerator_backend)
-        tl.debug_barrier()
-        if num_blocks == 1:
-            s_idx = (active_seq - 1) % num_ring_slots
-            ring_base = tl.load(ring_ptr_ptr).to(tl.uint64)
-            slot_u8 = tl.cast(ring_base, tl.pointer_type(tl.uint8)) + s_idx * slot_stride_bytes
-            done_ptr = (slot_u8 + _OFF_DONE_SEQ).to(tl.pointer_type(tl.int64))
-            tl.atomic_store(done_ptr, active_seq, sem="release", scope="sys")
-        else:
-            # System-scope acq_rel on local GPU VRAM arrive counter guarantees every CTA's prior
-            # PCIe D2H writes are flushed to host visibility before the last CTA rings done_seq.
-            done = tl.atomic_add(
-                state_ptr + _ST_ARRIVE, tl.cast(1, tl.int64), sem="acq_rel", scope="sys"
-            )
-            if done == num_blocks - 1:
-                tl.atomic_xchg(
-                    state_ptr + _ST_ARRIVE, tl.cast(0, tl.int64), sem="relaxed", scope="gpu"
-                )
-                s_idx = (active_seq - 1) % num_ring_slots
-                ring_base = tl.load(ring_ptr_ptr).to(tl.uint64)
-                slot_u8 = tl.cast(ring_base, tl.pointer_type(tl.uint8)) + s_idx * slot_stride_bytes
-                done_ptr = (slot_u8 + _OFF_DONE_SEQ).to(tl.pointer_type(tl.int64))
-                tl.atomic_store(done_ptr, active_seq, sem="release", scope="sys")
+        _signal_mailbox_done(
+            ring_ptr_ptr,
+            state_ptr,
+            active_seq,
+            num_blocks,
+            num_ring_slots,
+            slot_stride_bytes,
+            accelerator_backend,
+        )
 
 
 __all__ = [

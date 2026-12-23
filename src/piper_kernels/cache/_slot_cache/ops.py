@@ -1079,84 +1079,37 @@ def cache_build_wave_map_(
     return wave_to_slot
 
 
-def _unpack_exchange_plan(
-    plan: ExchangePlan | None,
-    *,
-    operator: str,
-    num_ops: torch.Tensor | None,
-    fetch_items: torch.Tensor | None,
-    evict_items: torch.Tensor | None,
-    src_indices: torch.Tensor | None,
-    slots: torch.Tensor | None,
-    num_resident: int | None,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    int | None,
-]:
-    if plan is not None:
-        if not isinstance(plan, ExchangePlan):
-            raise TypeError(f"{operator} plan must be an ExchangePlan, got {type(plan).__name__}")
-        num_ops = plan.num_ops if num_ops is None else num_ops
-        fetch_items = plan.fetch_items if fetch_items is None else fetch_items
-        evict_items = plan.evict_items if evict_items is None else evict_items
-        src_indices = plan.src_indices if src_indices is None else src_indices
-        slots = plan.dst_slots if slots is None else slots
-        num_resident = plan.num_resident if num_resident is None else num_resident
-    if num_ops is None:
-        raise ValueError(f"{operator}: plan or num_ops is required")
-    return num_ops, fetch_items, evict_items, src_indices, slots, num_resident
-
-
 def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox exchange front door
     slabs: Sequence[torch.Tensor],
     mailbox: HostMailbox,
+    plan: ExchangePlan,
     *,
-    plan: ExchangePlan | None = None,
-    num_ops: torch.Tensor | None = None,
-    fetch_items: torch.Tensor | None = None,
-    evict_items: torch.Tensor | None = None,
     put_sources: Sequence[torch.Tensor] | None = None,
-    src_indices: torch.Tensor | None = None,
     slot_offsets: Sequence[torch.Tensor | None] | None = None,
     slot_bytes: Sequence[int] | None = None,
     item_bytes: Sequence[torch.Tensor | None] | None = None,
-    slots: torch.Tensor | None = None,
     slot_start: int = 0,
     slice_start: int = 0,
     slice_len: int | None = None,
-    num_resident: int | None = None,
     tag: int = 0,
     flags: int = 0,
     timeout_ns: int | None = None,
 ) -> None:
     """Bidirectional GPU<->Host byte-slab exchange over a caller-owned ``HostMailbox``.
 
-    Accepts either a planned :class:`ExchangePlan` (from :func:`cache_plan_fetch_`,
-    :func:`cache_plan_put_`, or :func:`cache_plan_waves_`) or explicit raw tensors
-    (``num_ops`` plus ``fetch_items``, ``evict_items``, and/or ``put_sources``). Fast-paths
+    Executes an :class:`ExchangePlan` (returned by :func:`cache_plan_fetch_`,
+    :func:`cache_plan_put_`, or :func:`cache_plan_waves_`, or constructed directly). Fast-paths
     ``count <= 0`` and VRAM-only puts with zero evictions entirely on GPU without waking the
     host worker, and resolves up to ``mailbox.specs.max_slabs`` slabs in a single doorbell RTT.
-    When ``num_resident`` is provided (or carried on ``plan``), sets byte ``i`` in
-    ``promoted_flags`` (``uint8[max_items]``) to ``1`` for each fetched item landing in a
-    resident slot ``< num_resident``.
+    When ``plan.num_resident`` is set, sets byte ``i`` in ``promoted_flags``
+    (``uint8[max_items]``) to ``1`` for each fetched item landing in a resident slot
+    ``< plan.num_resident``.
     """
     operator = "cache_exchange_slabs_"
     if not isinstance(mailbox, HostMailbox):
         raise TypeError(f"{operator} mailbox must be a HostMailbox, got {type(mailbox).__name__}")
-    num_ops, fetch_items, evict_items, src_indices, slots, num_resident = _unpack_exchange_plan(
-        plan,
-        operator=operator,
-        num_ops=num_ops,
-        fetch_items=fetch_items,
-        evict_items=evict_items,
-        src_indices=src_indices,
-        slots=slots,
-        num_resident=num_resident,
-    )
+    if not isinstance(plan, ExchangePlan):
+        raise TypeError(f"{operator} plan must be an ExchangePlan, got {type(plan).__name__}")
 
     slab_list = _require_sequence_arg(slabs, name="slabs", operator=operator)
     n_slabs = len(slab_list)
@@ -1198,8 +1151,10 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
     )
     resolved_num_resident = (
         0
-        if num_resident is None
-        else validate_int_in_range(num_resident, name="num_resident", minimum=0, maximum=INT32_MAX)
+        if plan.num_resident is None
+        else validate_int_in_range(
+            plan.num_resident, name="num_resident", minimum=0, maximum=INT32_MAX
+        )
     )
 
     _EXCHANGE_GUARD.call(
@@ -1211,11 +1166,11 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
         so_list,
         sb_list,
         ib_list,
-        fetch_items,
-        evict_items,
-        slots,
-        src_indices,
-        num_ops,
+        plan.fetch_items,
+        plan.evict_items,
+        plan.dst_slots,
+        plan.src_indices,
+        plan.num_ops,
         mailbox.specs.num_slots,
         mailbox.specs.max_items,
         mailbox.specs.max_slabs,

@@ -16,7 +16,6 @@ from ._tuning import (
 from .contracts import (
     SlotCacheEwmaPlan,
     SlotCacheInputs,
-    SlotCachePlan,
     SlotCacheS3FifoPlan,
     SlotCacheTransferPlan,
 )
@@ -100,26 +99,8 @@ def build_transfer_plan(
     )
 
 
-def build_slot_cache_plan(
-    ewma_cfg: EwmaConfig,
-    s3_cfg: S3FifoConfig,
-    tr_cfg: TransferConfig,
-    inputs: SlotCacheInputs,
-    *,
-    use_pdl: bool = False,
-    multi_warp_cm: str = "",
-) -> SlotCachePlan:
-    """Resolve the complete multi-stage ``SlotCachePlan`` for a target GPU."""
-    return SlotCachePlan(
-        ewma=build_ewma_plan(ewma_cfg, inputs, use_pdl=use_pdl, multi_warp_cm=multi_warp_cm),
-        s3_fifo=build_s3_fifo_plan(s3_cfg, inputs, use_pdl=use_pdl, multi_warp_cm=multi_warp_cm),
-        transfer=build_transfer_plan(tr_cfg, inputs, use_pdl=use_pdl),
-        use_pdl=use_pdl,
-    )
-
-
 class SlotCachePlannerBase[ArchT: _SlotCacheArchTable]:
-    """Shared per-stage and full-bundle planner mixin for vendor cache backends."""
+    """Shared per-stage planner mixin for vendor cache backends."""
 
     _multi_warp_cm: str = ""
 
@@ -159,23 +140,10 @@ class SlotCachePlannerBase[ArchT: _SlotCacheArchTable]:
         arch = self._resolve_arch(target)
         return build_transfer_plan(arch.transfer, inputs, use_pdl=self._arch_use_pdl(arch))
 
-    def plan(self, target: AcceleratorTarget, inputs: SlotCacheInputs) -> SlotCachePlan:
-        """Resolve EWMA, S3-FIFO, and bidirectional transfer stage plans for ``target``."""
-        arch = self._resolve_arch(target)
-        return build_slot_cache_plan(
-            arch.ewma,
-            arch.s3_fifo,
-            arch.transfer,
-            inputs,
-            use_pdl=self._arch_use_pdl(arch),
-            multi_warp_cm=self._multi_warp_cm,
-        )
-
 
 __all__ = [
     "SlotCachePlannerBase",
     "build_ewma_plan",
     "build_s3_fifo_plan",
-    "build_slot_cache_plan",
     "build_transfer_plan",
 ]

@@ -105,11 +105,10 @@ between GPU kernels and the caller's host polling worker:
 - **Exclusive resident vs. scratch handoff (`promoted_flags`):** Promoted items land in local
   slots `< directory.num_resident` while temporary scratch spills land in `>= num_resident`
   (always reporting `evict_items[i] == -1`). `ExchangePlan` carries `num_resident` into
-  `cache_exchange_slabs_` (or pass `num_resident=` for raw tensors), setting byte `i` of
-  `promoted_flags` (`uint8[max_items]`) to `1` iff `fetch_items[i]` landed in a resident slot
-  (for `i in [0, num_fetch)`). Exclusive host stores must keep `src_ptrs` alive through
-  `ack_seq` → `done_seq`, then on `done_seq` (`status == 0`) release `fetch_items[i]` iff
-  `promoted_flags[i] != 0` and retain it iff `0`.
+  `cache_exchange_slabs_`, setting byte `i` of `promoted_flags` (`uint8[max_items]`) to `1`
+  iff `fetch_items[i]` landed in a resident slot (for `i in [0, num_fetch)`). Exclusive host
+  stores must keep `src_ptrs` alive through `ack_seq` → `done_seq`, then on `done_seq`
+  (`status == 0`) release `fetch_items[i]` iff `promoted_flags[i] != 0` and retain it iff `0`.
 - **Stream ownership & lifecycle methods:** See `HostMailbox` (one mailbox per concurrent GPU
   stream) and `SlotDirectory` (`invalidate_`, `clear_scratch_`, `reset_scores_`,
   `copy_scores_from_`, `reset_`) docstrings in [`piper_kernels.cache`](../src/piper_kernels/cache/_cache.py).

@@ -439,10 +439,10 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
         "num_blocks": "i32",
         "num_ring_slots": "i32",
         "slot_stride_bytes": "i64",
+        "max_items": "i32",
+        "max_slabs": "i32",
         "n_slabs": "constexpr",
         "slab_flags": "constexpr",
-        "max_items": "constexpr",
-        "max_slabs": "constexpr",
         "has_fetch": "constexpr",
         "has_evict": "constexpr",
         "has_put": "constexpr",
@@ -467,8 +467,6 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
         constexprs={
             "n_slabs": 1,
             "slab_flags": slab_flags,
-            "max_items": 64,
-            "max_slabs": 3,
             "has_fetch": has_fetch,
             "has_evict": has_evict,
             "has_put": has_put,
@@ -482,6 +480,18 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
         attrs=attrs,
     )
     compiled = compile_and_assert_zero_spills(ex_src, target, options={"num_warps": 8})
+    if mode == "swap":
+        ex3_src = ASTSource(
+            cache_kernels.slot_cache_exchange_slabs_u32_kernel,
+            ex_sig,
+            constexprs={
+                **ex_src.constants,
+                "n_slabs": 3,
+                "slab_flags": 4 | (7 << 3) | (3 << 6),
+            },
+            attrs=attrs,
+        )
+        compile_and_assert_zero_spills(ex3_src, target, options={"num_warps": 8})
     if (slab_flags & 4) != 0:
         if target.backend == "cuda":
             ptx = compiled.asm["ptx"]

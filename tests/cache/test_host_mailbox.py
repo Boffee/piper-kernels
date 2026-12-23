@@ -51,7 +51,7 @@ _GPU = pytest.mark.skipif(
     not _HAS_GPU, reason="requires NVIDIA SM80+ or AMD RDNA4 (gfx1200/gfx1201) GPU"
 )
 _DEV = torch.device("cuda:0")
-_MAILBOX_ONLY_KWARGS = frozenset({"tag", "flags", "num_resident"})
+_MAILBOX_ONLY_KWARGS = frozenset({"tag", "flags"})
 _DOORBELL_KERNEL = "slot_cache_mailbox_doorbell_kernel"
 _EXCHANGE_KERNEL = "slot_cache_exchange_slabs_u32_kernel"
 
@@ -467,12 +467,15 @@ def test_host_mailbox_specs_and_meta_fake_tracing() -> None:
     slab, put = _meta((8, 128), torch.uint8), _meta((4, 128), torch.uint8)
     ids, num, big = _meta((4,)), _meta((1,)), _meta((128,))
 
-    cache_exchange_slabs_([slab], mb_meta, num_ops=num, fetch_items=ids, evict_items=ids, slots=ids)
+    cache_exchange_slabs_(
+        [slab], mb_meta, ExchangePlan(num_ops=num, fetch_items=ids, evict_items=ids, dst_slots=ids)
+    )
     plan = ExchangePlan(num_ops=num, evict_items=ids, src_indices=ids, dst_slots=ids)
     cache_exchange_slabs_([slab], mb_meta, plan=plan, put_sources=[put])
     # Plans and explicit slices exceeding max_items are valid (auto-chunked at launch).
-    cache_exchange_slabs_([slab], mb_meta, num_ops=num, fetch_items=big, slots=big)
-    cache_exchange_slabs_([slab], mb_meta, num_ops=num, fetch_items=big, slots=big, slice_len=96)
+    big_plan = ExchangePlan(num_ops=num, fetch_items=big, dst_slots=big)
+    cache_exchange_slabs_([slab], mb_meta, big_plan)
+    cache_exchange_slabs_([slab], mb_meta, big_plan, slice_len=96)
 
     with FakeTensorMode():
         mb_f = HostMailbox(
@@ -484,10 +487,12 @@ def test_host_mailbox_specs_and_meta_fake_tracing() -> None:
         cache_exchange_slabs_(
             [torch.empty((8, 256), dtype=torch.uint8, device="cuda:0")],
             mb_f,
-            num_ops=torch.empty((1,), dtype=torch.int32, device="cuda:0"),
-            fetch_items=f_ids,
-            evict_items=f_ids,
-            slots=f_ids,
+            ExchangePlan(
+                num_ops=torch.empty((1,), dtype=torch.int32, device="cuda:0"),
+                fetch_items=f_ids,
+                evict_items=f_ids,
+                dst_slots=f_ids,
+            ),
         )
 
 
@@ -512,27 +517,45 @@ def test_host_mailbox_validation_errors() -> None:
     mb = HostMailbox(device="meta", ring_ptr=_meta((1,), torch.int64), specs=specs)
     slab, put = _meta((8, 128), torch.uint8), _meta((4, 128), torch.uint8)
     ids, num, ib = _meta((4,)), _meta((1,)), [_meta((16,))]
-    base: dict[str, Any] = {"num_ops": num, "fetch_items": ids}
+    base_plan = ExchangePlan(num_ops=num, fetch_items=ids)
 
-    def _bad(match: str, slabs: list[torch.Tensor] | None = None, **kw: Any) -> None:
-        _expect_error(match, lambda: cache_exchange_slabs_(slabs or [slab], mb, **kw))
+    def _bad(
+        match: str,
+        plan: object = base_plan,
+        *,
+        slabs: list[torch.Tensor] | None = None,
+        exc: type[BaseException] = ValueError,
+        **kw: Any,
+    ) -> None:
+        _expect_error(
+            match,
+            lambda: cache_exchange_slabs_(slabs or [slab], mb, plan, **kw),  # type: ignore[arg-type]
+            exc,
+        )
 
-    _bad("plan or num_ops is required", fetch_items=ids)
-    _bad("at least one of", num_ops=num)
-    _bad("mutually exclusive", **base, put_sources=[put])
-    _bad("src_indices requires put_sources", **base, src_indices=ids)
+    _bad("plan must be an ExchangePlan", "bad-plan", exc=TypeError)
+    _bad("at least one of", ExchangePlan(num_ops=num))
+    _bad("mutually exclusive", put_sources=[put])
+    _bad(
+        "src_indices requires put_sources",
+        ExchangePlan(num_ops=num, fetch_items=ids, src_indices=ids),
+    )
     _bad(
         "item_bytes requires fetch_items or evict_items",
-        num_ops=num,
+        ExchangePlan(num_ops=num),
         put_sources=[put],
         item_bytes=ib,
     )
-    _bad("slot_start must be 0", **base, slots=ids, slot_start=2)
-    _bad("exceeds slabs slot capacity", **base, slot_start=6, slice_len=4)
-    _bad("slice_len", **base, slice_len=-1)
-    _bad("num_resident", **base, num_resident=-1)
-    _bad("multiple of 4", **base, slot_bytes=[6])
-    _bad("number of slabs", slabs=[slab] * 4, **base)
+    _bad(
+        "slot_start must be 0",
+        ExchangePlan(num_ops=num, fetch_items=ids, dst_slots=ids),
+        slot_start=2,
+    )
+    _bad("exceeds slabs slot capacity", slot_start=6, slice_len=4)
+    _bad("slice_len", slice_len=-1)
+    _bad("num_resident", ExchangePlan(num_ops=num, fetch_items=ids, num_resident=-1))
+    _bad("multiple of 4", slot_bytes=[6])
+    _bad("number of slabs", slabs=[slab] * 4)
 
 
 # ---------------------------------------------------------------------------
@@ -552,23 +575,29 @@ def test_gpu_exchange_zero_work_and_vram_only_put_skip_host_wakeup() -> None:
         ids, slots = _int32([0, 1, 2, 3]), _int32([0, 1, 2, 3])
         neg = torch.full((4,), -1, dtype=torch.int32, device=_DEV)
 
-        def _send(**kw: Any) -> None:
-            cache_exchange_slabs_([dev_slab], fix.mailbox, **kw)
+        def _send(plan: ExchangePlan, **kw: Any) -> None:
+            cache_exchange_slabs_([dev_slab], fix.mailbox, plan, **kw)
 
         # 1. num_ops==0, 2. slice_start>=num_ops, 3. all -1 IDs -> no-op, 0 wakeups.
-        _send(num_ops=_int32([0]), fetch_items=ids, evict_items=ids, slots=slots)
-        _send(num_ops=_int32([2]), fetch_items=ids, slots=slots, slice_start=2, slice_len=2)
-        _send(num_ops=_int32([4]), fetch_items=neg, evict_items=neg, slots=slots)
+        _send(ExchangePlan(num_ops=_int32([0]), fetch_items=ids, evict_items=ids, dst_slots=slots))
+        _send(
+            ExchangePlan(num_ops=_int32([2]), fetch_items=ids, dst_slots=slots),
+            slice_start=2,
+            slice_len=2,
+        )
+        _send(ExchangePlan(num_ops=_int32([4]), fetch_items=neg, evict_items=neg, dst_slots=slots))
         assert torch.all(dev_slab == 0x55)
 
         # 4. VRAM-only put_sources (evict_items=None AND all -1): 0 CPU wakeups.
-        _send(num_ops=_int32([2]), put_sources=[put_src], slots=slots)
+        _send(ExchangePlan(num_ops=_int32([2]), dst_slots=slots), put_sources=[put_src])
         _send(
-            num_ops=_int32([2]),
+            ExchangePlan(
+                num_ops=_int32([2]),
+                src_indices=_int32([2, 3, -1, -1]),
+                evict_items=neg,
+                dst_slots=_int32([4, 5, -1, -1]),
+            ),
             put_sources=[put_src],
-            src_indices=_int32([2, 3, -1, -1]),
-            evict_items=neg,
-            slots=_int32([4, 5, -1, -1]),
         )
         torch.cuda.synchronize()
         assert (fix.reqs_handled, int(fix.mailbox.status.item())) == (0, 0)
@@ -607,11 +636,14 @@ def test_gpu_exchange_full_duplex_swap_3_slabs_guards_tails_and_ring_wrap(mode: 
             perm = torch.randperm(num_items, generator=gen)
             f_ids, e_ids = perm[:6].to(torch.int32).clone(), perm[6:12].to(torch.int32).clone()
             e_ids[4], f_ids[5] = -1, -1
+            step_plan = ExchangePlan(
+                num_ops=num6,
+                fetch_items=f_ids.to(_DEV),
+                evict_items=e_ids.to(_DEV),
+                dst_slots=torch.randperm(num_slots, generator=gen)[:6].to(torch.int32).to(_DEV),
+            )
             step_kw = {
-                "num_ops": num6,
-                "fetch_items": f_ids.to(_DEV),
-                "evict_items": e_ids.to(_DEV),
-                "slots": torch.randperm(num_slots, generator=gen)[:6].to(torch.int32).to(_DEV),
+                "plan": step_plan,
                 "tag": 100 + step,
                 "flags": step & 7,
                 **slab_kw,
@@ -690,15 +722,14 @@ def test_gpu_exchange_put_swap_direct_d2h_spill_and_offset_alignments() -> None:
     gen, host_init, dev_act, host_ref, dev_ref = _make_store_pair(widths, 16, 6, 3030)
     put_srcs = [_rand_bytes((8, w), gen, _DEV) for w in widths]
     # 4 ops: empty fill, evicting swap, direct D2H spill (slot=-1), and evicting swap.
-    put_kw = {
-        "num_ops": _int32([4]),
-        "put_sources": put_srcs,
-        "src_indices": _int32([3, 1, 6, 0, -1, -1]),
-        "evict_items": _int32([-1, 5, 9, 12, -1, -1]),
-        "slots": _int32([0, 2, -1, 4, -1, -1]),
-    }
+    put_plan = ExchangePlan(
+        num_ops=_int32([4]),
+        src_indices=_int32([3, 1, 6, 0, -1, -1]),
+        evict_items=_int32([-1, 5, 9, 12, -1, -1]),
+        dst_slots=_int32([0, 2, -1, 4, -1, -1]),
+    )
     with _host_mailbox_fixture(host_init, max_items=16, mode="bounce") as fix:
-        _exchange_with_ref(dev_act, dev_ref, fix, host_ref, **put_kw)
+        _exchange_with_ref(dev_act, dev_ref, fix, host_ref, plan=put_plan, put_sources=put_srcs)
         torch.cuda.synchronize()
         _wait_reqs(fix, 1)
         assert int(fix.mailbox.status.item()) == 0
@@ -714,13 +745,15 @@ def test_gpu_exchange_put_swap_direct_d2h_spill_and_offset_alignments() -> None:
     put_aligned = _rand_bytes((2, 64), gen, _DEV, hi=250)
     put_strided = _rand_bytes((2, 72), gen, _DEV, hi=250)[:, :64]
     raw_base = torch.zeros((260,), dtype=torch.uint8, device=_DEV)
-    off_kw = {"num_ops": _int32([2]), "slots": _int32([2, 0]), "slot_offsets": [so]}
+    off_plan = ExchangePlan(num_ops=_int32([2]), dst_slots=_int32([2, 0]))
     for slab, put_src in (
         (torch.zeros((256,), dtype=torch.uint8, device=_DEV), put_aligned),
         (raw_base[4:], put_aligned),
         (torch.zeros((256,), dtype=torch.uint8, device=_DEV), put_strided),
     ):
-        cache_exchange_slabs_([slab], mb, put_sources=[put_src], slot_bytes=[64], **off_kw)
+        cache_exchange_slabs_(
+            [slab], mb, off_plan, put_sources=[put_src], slot_bytes=[64], slot_offsets=[so]
+        )
         torch.cuda.synchronize()
         assert torch.equal(slab[128:192], put_src[0])
         assert torch.equal(slab[0:64], put_src[1])
@@ -751,8 +784,10 @@ def test_gpu_exchange_auto_chunks_plans_exceeding_max_items() -> None:
 
         # 2. Contiguous slots=None + slot_start=4 + slice_start=12 (24 active -> 2 chunks).
         f36 = torch.randperm(96, generator=gen)[:36].to(dtype=torch.int32, device=_DEV)
-        slice_kw = {"num_ops": _int32([36]), "fetch_items": f36, "slot_start": 4, "slice_start": 12}
-        _exchange_with_ref(dev_act, dev_ref, fix, host_ref, **slice_kw)
+        slice_plan = ExchangePlan(num_ops=_int32([36]), fetch_items=f36)
+        _exchange_with_ref(
+            dev_act, dev_ref, fix, host_ref, plan=slice_plan, slot_start=4, slice_start=12
+        )
         torch.cuda.synchronize()
         assert int(fix.mailbox.status.item()) == 0
         assert torch.equal(dev_act[0], dev_ref[0])
@@ -867,8 +902,9 @@ def test_gpu_exchange_fault_error_sentinel_and_timeout_poison_latch() -> None:
     f01, s01, num2 = _int32([0, 1]), _int32([0, 1]), _int32([2])
 
     # 1. Host error sentinel on seq 2 -> poisons mailbox, protects VRAM, and blocks seq 3.
+    p01 = ExchangePlan(num_ops=num2, fetch_items=f01, dst_slots=s01)
     with _host_mailbox_fixture(host_data, fail_on_seq=2) as fix:
-        cache_exchange_slabs_([dev_slab], fix.mailbox, num_ops=num2, fetch_items=f01, slots=s01)
+        cache_exchange_slabs_([dev_slab], fix.mailbox, p01)
         torch.cuda.synchronize()
         _wait_reqs(fix, 1)
         assert int(fix.mailbox.status.item()) == 0
@@ -878,7 +914,9 @@ def test_gpu_exchange_fault_error_sentinel_and_timeout_poison_latch() -> None:
         for fetch_ids, delta in ((_int32([2, 3]), 1), (_int32([4, 5]), 0)):
             before = fix.reqs_handled
             cache_exchange_slabs_(
-                [dev_slab], fix.mailbox, num_ops=num2, fetch_items=fetch_ids, slots=s23
+                [dev_slab],
+                fix.mailbox,
+                ExchangePlan(num_ops=num2, fetch_items=fetch_ids, dst_slots=s23),
             )
             torch.cuda.synchronize()
             if delta:
@@ -892,9 +930,7 @@ def test_gpu_exchange_fault_error_sentinel_and_timeout_poison_latch() -> None:
     with _host_mailbox_fixture(host_data, timeout_ns=20_000_000, freeze=True) as fix_t:
         for max_ms in (2000.0, 15.0):
             t0 = time.monotonic()
-            cache_exchange_slabs_(
-                [dev_slab], fix_t.mailbox, num_ops=num2, fetch_items=f01, slots=s01
-            )
+            cache_exchange_slabs_([dev_slab], fix_t.mailbox, p01)
             torch.cuda.synchronize()
             assert int(fix_t.mailbox.status.item()) != 0
             assert (time.monotonic() - t0) * 1000.0 < max_ms
@@ -927,7 +963,9 @@ def test_gpu_exchange_opcheck_and_compile() -> None:
             fi: torch.Tensor, ei: torch.Tensor, sl: torch.Tensor, n: torch.Tensor
         ) -> None:
             cache_exchange_slabs_(
-                [dev_slab], mb, num_ops=n, fetch_items=fi, evict_items=ei, slots=sl
+                [dev_slab],
+                mb,
+                ExchangePlan(num_ops=n, fetch_items=fi, evict_items=ei, dst_slots=sl),
             )
 
         with torch.inference_mode():
@@ -947,7 +985,7 @@ def test_gpu_exchange_cuda_graph_2stream_overlap() -> None:
         comp_a = torch.randn((128, 128), device=_DEV, dtype=torch.bfloat16)
         comp_b = torch.randn((128, 128), device=_DEV, dtype=torch.bfloat16)
         comp_out = torch.zeros((128, 128), device=_DEV, dtype=torch.bfloat16)
-        ex_kw = {"num_ops": g_n, "fetch_items": g_fi, "evict_items": g_ei, "slots": g_sl}
+        ex_plan = ExchangePlan(num_ops=g_n, fetch_items=g_fi, evict_items=g_ei, dst_slots=g_sl)
 
         s_comp, s_xfer = torch.cuda.Stream(device=_DEV), torch.cuda.Stream(device=_DEV)
         for st in (s_comp, s_xfer):
@@ -956,16 +994,16 @@ def test_gpu_exchange_cuda_graph_2stream_overlap() -> None:
             with torch.cuda.stream(s_comp):
                 torch.matmul(comp_a, comp_b, out=comp_out)
             with torch.cuda.stream(s_xfer):
-                cache_exchange_slabs_(dev_g, fix_g.mailbox, **ex_kw)
+                cache_exchange_slabs_(dev_g, fix_g.mailbox, ex_plan)
         torch.cuda.synchronize()
-        cache_exchange_slabs_reference_(dev_g_ref, host_g_ref, **ex_kw)
+        cache_exchange_slabs_reference_(dev_g_ref, host_g_ref, ex_plan)
 
         graph, ev_fork, ev_join = torch.cuda.CUDAGraph(), torch.cuda.Event(), torch.cuda.Event()
         with torch.inference_mode(), torch.cuda.graph(graph, stream=s_comp):
             ev_fork.record(s_comp)
             s_xfer.wait_event(ev_fork)
             with torch.cuda.stream(s_xfer):
-                cache_exchange_slabs_(dev_g, fix_g.mailbox, **ex_kw)
+                cache_exchange_slabs_(dev_g, fix_g.mailbox, ex_plan)
                 ev_join.record(s_xfer)
             torch.matmul(comp_a, comp_b, out=comp_out)
             s_comp.wait_event(ev_join)
@@ -976,7 +1014,7 @@ def test_gpu_exchange_cuda_graph_2stream_overlap() -> None:
             g_sl.copy_(_int32([step % 4, (step + 1) % 4]))
             graph.replay()
             torch.cuda.synchronize()
-            cache_exchange_slabs_reference_(dev_g_ref, host_g_ref, **ex_kw)
+            cache_exchange_slabs_reference_(dev_g_ref, host_g_ref, ex_plan)
 
         _wait_reqs(fix_g, 7)
         assert int(fix_g.mailbox.status.item()) == 0
@@ -1084,13 +1122,18 @@ def test_gpu_exchange_aliasing_and_autograd_guards() -> None:
     cpu_slab = torch.zeros((4, 128), dtype=torch.uint8)
 
     def _bad(
-        match: str, slabs: list[torch.Tensor], exc: type[BaseException] = ValueError, **kw: Any
+        match: str,
+        slabs: list[torch.Tensor],
+        plan: ExchangePlan,
+        exc: type[BaseException] = ValueError,
+        **kw: Any,
     ) -> None:
-        _expect_error(match, lambda: cache_exchange_slabs_(slabs, mb, num_ops=num_t, **kw), exc)
+        _expect_error(match, lambda: cache_exchange_slabs_(slabs, mb, plan, **kw), exc)
 
-    _bad("must not alias", [slab, slab], fetch_items=ids, slots=ids)
-    _bad("must not alias", [slab], put_sources=[slab], slots=ids)
-    _bad("requires a CUDA or ROCm GPU", [cpu_slab], fetch_items=ids)
+    fetch_plan = ExchangePlan(num_ops=num_t, fetch_items=ids, dst_slots=ids)
+    _bad("must not alias", [slab, slab], fetch_plan)
+    _bad("must not alias", [slab], ExchangePlan(num_ops=num_t, dst_slots=ids), put_sources=[slab])
+    _bad("requires a CUDA or ROCm GPU", [cpu_slab], ExchangePlan(num_ops=num_t, fetch_items=ids))
     _expect_error(
         "must not alias",
         lambda: HostMailbox(
@@ -1099,7 +1142,7 @@ def test_gpu_exchange_aliasing_and_autograd_guards() -> None:
     )
     with torch.enable_grad():
         grad_slab = torch.zeros((4, 32), dtype=torch.float32, device=_DEV, requires_grad=True)
-        _bad("autograd", [grad_slab], RuntimeError, fetch_items=ids, slots=ids)
+        _bad("autograd", [grad_slab], fetch_plan, RuntimeError)
     assert torch.all(slab == 0x44)
     assert torch.equal(mb.state, snap_state)
 
@@ -1133,22 +1176,28 @@ def test_gpu_exchange_promoted_flags_and_edge_cases(policy: str) -> None:
         cases: tuple[dict[str, Any], ...] = (
             {"plan": cache_plan_fetch_(_int32([10, 11, 12]), directory, promote=False)},
             {
-                "num_ops": _int32([2]),
-                "evict_items": _int32([0, 1]),
-                "slots": _int32([0, 1]),
-                "num_resident": num_res,
+                "plan": ExchangePlan(
+                    num_ops=_int32([2]),
+                    evict_items=_int32([0, 1]),
+                    dst_slots=_int32([0, 1]),
+                    num_resident=num_res,
+                ),
             },
             {
-                "num_ops": _int32([4]),
-                "fetch_items": _int32([20, 21, 22, 23]),
+                "plan": ExchangePlan(
+                    num_ops=_int32([4]),
+                    fetch_items=_int32([20, 21, 22, 23]),
+                    num_resident=num_res,
+                ),
                 "slot_start": 2,
-                "num_resident": num_res,
             },
             {
-                "num_ops": _int32([4]),
-                "fetch_items": _int32([24, -1, 25, 26]),
-                "slots": _int32([0, 1, 99, 7]),
-                "num_resident": 100,
+                "plan": ExchangePlan(
+                    num_ops=_int32([4]),
+                    fetch_items=_int32([24, -1, 25, 26]),
+                    dst_slots=_int32([0, 1, 99, 7]),
+                    num_resident=100,
+                ),
             },
         )
         for kw in cases:
@@ -1395,8 +1444,7 @@ def test_host_mailbox_mixed_cuda_meta_rejects_without_device_probes(
             lambda: cache_exchange_slabs_(
                 [_meta((4, 128), torch.uint8)],
                 mb_cuda,
-                num_ops=_meta((1,)),
-                fetch_items=_meta((2,)),
+                ExchangePlan(num_ops=_meta((1,)), fetch_items=_meta((2,))),
             ),
         )
         _expect_error(
@@ -1404,8 +1452,10 @@ def test_host_mailbox_mixed_cuda_meta_rejects_without_device_probes(
             lambda: cache_exchange_slabs_(
                 [torch.empty((4, 128), dtype=torch.uint8, device="cuda:0")],
                 mb_meta,
-                num_ops=torch.empty((1,), dtype=torch.int32, device="cuda:0"),
-                fetch_items=torch.empty((2,), dtype=torch.int32, device="cuda:0"),
+                ExchangePlan(
+                    num_ops=torch.empty((1,), dtype=torch.int32, device="cuda:0"),
+                    fetch_items=torch.empty((2,), dtype=torch.int32, device="cuda:0"),
+                ),
             ),
         )
     probe.assert_not_called()
@@ -1426,21 +1476,19 @@ def test_host_mailbox_exchange_unsupported_gpu_preserves_version(
     versions = [t._version for t in watched]
     snaps = [t.clone() for t in watched]
     cases = (
-        (_int32([2]), _int32([0, 1]), _int32([0, 1])),
-        (
-            _int32([0]),
-            torch.zeros((0,), dtype=torch.int32, device=_DEV),
-            torch.zeros((0,), dtype=torch.int32, device=_DEV),
+        ExchangePlan(num_ops=_int32([2]), fetch_items=_int32([0, 1]), dst_slots=_int32([0, 1])),
+        ExchangePlan(
+            num_ops=_int32([0]),
+            fetch_items=torch.zeros((0,), dtype=torch.int32, device=_DEV),
+            dst_slots=torch.zeros((0,), dtype=torch.int32, device=_DEV),
         ),
     )
 
     mock_cuda_target(monkeypatch, (7, 5))
-    for num_ops, f_ids, slots in cases:
+    for plan in cases:
 
-        def _call(
-            n: torch.Tensor = num_ops, f: torch.Tensor = f_ids, s: torch.Tensor = slots
-        ) -> None:
-            cache_exchange_slabs_([slab], mb, num_ops=n, fetch_items=f, slots=s)
+        def _call(p: ExchangePlan = plan) -> None:
+            cache_exchange_slabs_([slab], mb, p)
 
         _expect_error("unsupported accelerator", _call)
         with torch.inference_mode():
@@ -1450,19 +1498,15 @@ def test_host_mailbox_exchange_unsupported_gpu_preserves_version(
             assert torch.equal(t, snap)
 
     probe = forbid_device_probes(monkeypatch)
+    meta_plan = ExchangePlan(num_ops=_meta((1,)), fetch_items=_meta((2,)))
     mixed_calls: tuple[tuple[str, Callable[[], object]], ...] = (
         (
             f"num_ops must be on {slab.device}, got meta",
-            lambda: cache_exchange_slabs_([slab], mb, num_ops=_meta((1,)), fetch_items=_meta((2,))),
+            lambda: cache_exchange_slabs_([slab], mb, meta_plan),
         ),
         (
             f"ring_ptr must be on meta, got {mb.device}",
-            lambda: cache_exchange_slabs_(
-                [_meta((4, 128), torch.uint8)],
-                mb,
-                num_ops=_meta((1,)),
-                fetch_items=_meta((2,)),
-            ),
+            lambda: cache_exchange_slabs_([_meta((4, 128), torch.uint8)], mb, meta_plan),
         ),
     )
     for pattern, fn in mixed_calls:
@@ -1481,8 +1525,10 @@ def test_host_mailbox_exchange_unsupported_gpu_preserves_version(
             lambda: cache_exchange_slabs_(
                 [slab],
                 mb,
-                num_ops=_int32([1]),
-                fetch_items="bad",  # type: ignore[arg-type]
+                ExchangePlan(
+                    num_ops=_int32([1]),
+                    fetch_items="bad",  # type: ignore[arg-type]
+                ),
             ),
             exc=TypeError,
         )

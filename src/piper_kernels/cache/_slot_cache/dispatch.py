@@ -112,11 +112,6 @@ def launch_directory_plan_fetch(  # noqa: PLR0913 - validated host-less EWMA fet
         else miss_buf
     )
     out_slots = torch.empty((num_req,), dtype=torch.int32, device=dev)
-    fetch_num_warps = (
-        max(ewma_plan.fetch_num_warps, 8)
-        if ewma_plan.fetch_multi_tile
-        else ewma_plan.fetch_num_warps
-    )
 
     with device_context(dev):
         kernels.slot_cache_directory_plan_fetch_kernel[(1,)](
@@ -159,7 +154,7 @@ def launch_directory_plan_fetch(  # noqa: PLR0913 - validated host-less EWMA fet
             block_q=ewma_plan.fetch_block_q,
             block_scan=ewma_plan.fetch_block_scan,
             cm=ewma_plan.fetch_cache_modifier,
-            num_warps=fetch_num_warps,
+            num_warps=ewma_plan.fetch_num_warps,
         )
     return out_slots
 
@@ -677,10 +672,10 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
                     grid_n,
                     num_ring_slots,
                     slot_stride_bytes,
+                    max_items,
+                    max_slabs,
                     n_slabs=n_chunk,
                     slab_flags=slab_flags,
-                    max_items=max_items,
-                    max_slabs=max_slabs,
                     has_fetch=has_fetch,
                     has_evict=has_evict,
                     has_put=has_put,

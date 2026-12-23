@@ -149,7 +149,6 @@ def _assert_fetch_ref_match(
 def test_slot_directory_specs_meta_and_fake_tracing() -> None:
     """Validate storage_specs, meta multi-tier planners, copy_scores_from_, and FakeTensorMode."""
     base_kw = {"num_items": 64, "num_resident": 16, "num_scratch": 8}
-    assert slot_directory_storage_specs(**base_kw) == SlotDirectory.storage_specs(**base_kw)
     ewma_k = ("item_to_slot", "slot_to_item", "scratch_items", "ewma", "ewma_state")
     s3_k = (
         "item_to_slot",

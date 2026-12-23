@@ -616,22 +616,6 @@ class SlotDirectory:
         return self._policy_tensors[0]
 
     @classmethod
-    def storage_specs(
-        cls,
-        *,
-        num_items: int,
-        num_resident: int,
-        num_scratch: int = 0,
-        policy: CachePolicy = "ewma",
-    ) -> SlotDirectorySpecs:
-        return slot_directory_storage_specs(
-            num_items=num_items,
-            num_resident=num_resident,
-            num_scratch=num_scratch,
-            policy=policy,
-        )
-
-    @classmethod
     def from_tensors(
         cls,
         *,

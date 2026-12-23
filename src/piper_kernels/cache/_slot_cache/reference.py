@@ -1022,33 +1022,25 @@ def _apply_ref_exchange_slab(  # noqa: PLR0913 - internal reference oracle helpe
         _slab_slice(slab, offset, v_id, sb).copy_(put_src[p_row, :sb])
 
 
-def cache_exchange_slabs_reference_(  # noqa: PLR0913 - mirrors cache_exchange_slabs_ semantics
+def cache_exchange_slabs_reference_(
     slabs: Sequence[torch.Tensor],
     host_store: Sequence[torch.Tensor],
+    plan: ExchangePlan,
     *,
-    plan: ExchangePlan | None = None,
-    num_ops: torch.Tensor | None = None,
-    fetch_items: torch.Tensor | None = None,
-    evict_items: torch.Tensor | None = None,
     put_sources: Sequence[torch.Tensor] | None = None,
-    src_indices: torch.Tensor | None = None,
     slot_offsets: Sequence[torch.Tensor | None] | None = None,
     slot_bytes: Sequence[int] | None = None,
     item_bytes: Sequence[torch.Tensor | None] | None = None,
-    slots: torch.Tensor | None = None,
     slot_start: int = 0,
     slice_start: int = 0,
     slice_len: int | None = None,
 ) -> None:
     """Reference oracle for bidirectional ``cache_exchange_slabs_`` over CPU ``host_store``."""
-    if plan is not None:
-        num_ops = plan.num_ops if num_ops is None else num_ops
-        fetch_items = plan.fetch_items if fetch_items is None else fetch_items
-        evict_items = plan.evict_items if evict_items is None else evict_items
-        src_indices = plan.src_indices if src_indices is None else src_indices
-        slots = plan.dst_slots if slots is None else slots
-    if num_ops is None:
-        raise ValueError("cache_exchange_slabs_reference_: plan or num_ops is required")
+    num_ops = plan.num_ops
+    fetch_items = plan.fetch_items
+    evict_items = plan.evict_items
+    src_indices = plan.src_indices
+    slots = plan.dst_slots
     n_slabs = len(slabs)
     offs_list = [None] * n_slabs if slot_offsets is None else list(slot_offsets)
     ib_list = [None] * n_slabs if item_bytes is None else list(item_bytes)

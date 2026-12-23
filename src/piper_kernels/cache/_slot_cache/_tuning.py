@@ -45,15 +45,6 @@ class TransferConfig:
     exchange_max_grid: int = 16
 
 
-_DEFAULT_TRANSFER_CONFIG = TransferConfig(
-    small_warps=4,
-    medium_block_words=1024,
-    large_block_words=4096,
-    large_warps=8,
-    exchange_max_grid=16,
-)
-
-
 def _require_in_ints(
     value: object,
     allowed: tuple[int, ...],
@@ -119,12 +110,12 @@ def resolve_query_tile_dims(
         return 64, small_block_scan, False, small_warps
     if num_requested <= 512:
         return 512, large_block_scan, False, large_warps
-    return 512, large_block_scan, True, large_warps
+    return 512, large_block_scan, True, max(large_warps, 8)
 
 
 def select_transfer_geometry(
     slot_bytes: int,
-    cfg: TransferConfig = _DEFAULT_TRANSFER_CONFIG,
+    cfg: TransferConfig,
 ) -> tuple[int, int, int]:
     """Choose ``(block_words, tiles_per_item, num_warps)`` from ``slot_bytes`` and ``cfg``."""
     words = max(1, slot_bytes // 4)
