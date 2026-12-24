@@ -20,6 +20,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   tables (`1.01×` geomean), replacing `attention/_piper` `minmax_score` rules with a zero-spill
   Pareto-pruned `WaveSchedule` (`1.15×` geomean, zero spills on non-div16 grids), and tuning
   `attention/_piper` fused Q/K preparation warps (`+22%` faster at `D=256`, `seq=16384`).
+- `piper_kernels.ops`, `piper_kernels.cache`, `piper_kernels._triton`: migrated Wave 2 operators
+  (`ops/_sampling` and `cache/_slot_cache`, NVIDIA + AMD in tandem) onto V2 closed-vocabulary
+  `BlockConfig` schemas and removed both from `_LEGACY_TUNING_FEATURES` (11 → 9). Added
+  `AcceleratorTarget.cus_per_multiprocessor` (1 per NVIDIA SM, 2 per RDNA4 WGP) to replace
+  `sampling`'s tuned `ctas_per_sm` with the analytical `4 * num_cus` occupancy law while
+  decoupling `stats`/`compact`/`reduce`/`fallback` into 4 independent `BlockConfig` stages;
+  collapsed `slot_cache`'s 4-knob `EwmaConfig`, 5-knob `TransferConfig`, and `use_pdl` boolean
+  into 3 pure `BlockConfig` stages plus `target.supports_pdl` and NVIDIA's single-CTA
+  `maxnreg=255` register ceiling (eliminating `ptxas` occupancy-driven spilling at 56–72 regs on
+  `grid=(1,)` planners: `slot_cache.ewma` 17.1 µs vs 17.6 µs, `slot_cache.s3_fifo` 19.6 µs vs
+  25.8 µs, `slot_cache.transfer` 7.7 µs vs 9.4 µs on RTX 5090, 0 B spills across all offline
+  `sm80`/`sm120`/`gfx1201` compile matrices).
 
 ## [0.11.0] - 2026-12-23
 

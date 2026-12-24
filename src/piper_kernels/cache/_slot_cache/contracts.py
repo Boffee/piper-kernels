@@ -15,7 +15,13 @@ SHARED_STAGES: frozenset[str] = frozenset({"ewma", "s3_fifo", "transfer"})
 EWMA_META_LEN = 3
 EWMA_RENORM_THRESH = float(1 << 24)
 EWMA_SAMPLE_K = 32
+# Single-CTA EWMA query tile compile buckets; requests above the max bucket use multi-tile mode.
+EWMA_QUERY_BUCKETS: tuple[int, ...] = (16, 64, 512)
 S3_FIFO_META_LEN = 11
+
+# Bidirectional slab-exchange geometry constants (64-word floor, 32-CTA DMA concurrency cap).
+TRANSFER_MIN_BLOCK_WORDS = 64
+TRANSFER_EXCHANGE_MAX_GRID = 32
 
 # HostMailbox binary wire ABI constants (64-byte cacheline-aligned per slot).
 HOST_MAILBOX_ALIGNMENT = 64
@@ -68,15 +74,13 @@ class SlotCacheInputs:
 class SlotCacheEwmaPlan:
     """Resolved EWMA ``SlotDirectory`` fetch, wave-plan, and wave-map launch configuration."""
 
-    fetch_block_q: int
-    fetch_block_scan: int
-    fetch_multi_tile: bool
-    fetch_num_warps: int
-    fetch_cache_modifier: str
-    wave_map_block: int
-    wave_map_num_warps: int
-    wave_map_cache_modifier: str
+    block_q: int
+    block_scan: int
+    multi_tile: bool
+    num_warps: int
+    cache_modifier: str
     use_pdl: bool = False
+    maxnreg: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +91,7 @@ class SlotCacheS3FifoPlan:
     num_warps: int
     cache_modifier: str
     use_pdl: bool
+    maxnreg: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,9 +99,7 @@ class SlotCacheTransferPlan:
     """Resolved bidirectional ``HostMailbox`` byte-slab exchange launch configuration."""
 
     block_words: int
-    tiles_per_item: int
     num_warps: int
-    exchange_max_grid: int
     use_pdl: bool
 
 
@@ -124,6 +127,7 @@ class SlotCacheBackend(Protocol):
 
 __all__ = [
     "EWMA_META_LEN",
+    "EWMA_QUERY_BUCKETS",
     "EWMA_RENORM_THRESH",
     "EWMA_SAMPLE_K",
     "HOST_MAILBOX_ALIGNMENT",
@@ -148,6 +152,8 @@ __all__ = [
     "HOST_MAILBOX_WINDOWS_DEFAULT_TIMEOUT_NS",
     "S3_FIFO_META_LEN",
     "SHARED_STAGES",
+    "TRANSFER_EXCHANGE_MAX_GRID",
+    "TRANSFER_MIN_BLOCK_WORDS",
     "ExchangeSlabOperands",
     "SlotCacheBackend",
     "SlotCacheEwmaPlan",

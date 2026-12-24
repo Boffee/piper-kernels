@@ -1,15 +1,19 @@
-"""NVIDIA 1-shot CPU planner backend bridging ``tuning.json`` to stage plans."""
+"""NVIDIA 1-shot CPU planner backend bridging V2 ``tuning.json`` to stage plans."""
 
 from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from .._planning import SlotCachePlannerBase
-from .tuning import NvidiaArchTuning, resolve_arch_tuning
+from .tuning import NvidiaArchTuning, resolve_arch_tuning, target_supports_pdl
 
 
 class NvidiaSlotCacheBackend(SlotCachePlannerBase[NvidiaArchTuning]):
     """1-shot NVIDIA ``SlotCache`` planner bound to ``tuning.json`` (or an explicit override)."""
+
+    # Single-CTA planners (grid=(1,)) have no co-resident CTAs on the SM; giving ptxas the
+    # 255-register ceiling prevents occupancy-driven spilling at 56-72 regs/thread.
+    _single_cta_maxnreg = 255
 
     def _resolve_arch(self, target: AcceleratorTarget) -> NvidiaArchTuning:
         resolved = resolve_arch_tuning(target)
@@ -17,8 +21,8 @@ class NvidiaSlotCacheBackend(SlotCachePlannerBase[NvidiaArchTuning]):
             raise ValueError(f"SlotCache has no NVIDIA tuning for {target}")
         return resolved if self._arch is None else self._arch
 
-    def _arch_use_pdl(self, arch: NvidiaArchTuning) -> bool:
-        return arch.use_pdl
+    def _target_use_pdl(self, target: AcceleratorTarget) -> bool:
+        return target_supports_pdl(target)
 
 
 def make_backend(arch: NvidiaArchTuning | None = None) -> NvidiaSlotCacheBackend:

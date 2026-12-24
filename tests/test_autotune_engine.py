@@ -1327,7 +1327,7 @@ def test_registered_autotune_coverage_cli_pdl_and_registry_guards() -> None:
         assert parser.parse_args(argv).require_zero_spill is exp_zero
 
     pdl_stages = [s for s in engine.discover_plugins() if "pdl" in s.stage_id]
-    assert {"slot_cache.use_pdl", "moe.use_pdl", "trellis_linear.use_pdl"} <= {
+    assert {"qkv_prepare.pdl_max_tokens", "moe.use_pdl", "trellis_linear.use_pdl"} <= {
         s.stage_id for s in pdl_stages
     }
     for stage in pdl_stages:

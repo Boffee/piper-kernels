@@ -1,4 +1,4 @@
-"""NVIDIA tuning schema, invariants, and JSON loader for ``cache``."""
+"""NVIDIA SM8x/SM12x V2 closed-vocabulary tuning schema and loader for ``cache``."""
 
 from __future__ import annotations
 
@@ -7,45 +7,37 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
-
-from .._tuning import (
-    EwmaConfig,
-    S3FifoConfig,
-    TransferConfig,
-    validate_ewma_config,
-    validate_s3_fifo_config,
-    validate_transfer_config,
-)
+from piper_kernels._tuning import BlockConfig, BlockSpec, TuningSchema
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaArchTuning:
     """Complete per-GPU NVIDIA tuning table for ``SlotCache`` and ``SlotDirectory``."""
 
-    use_pdl: bool
-    ewma: EwmaConfig
-    s3_fifo: S3FifoConfig
-    transfer: TransferConfig
+    ewma: BlockConfig
+    s3_fifo: BlockConfig
+    transfer: BlockConfig
+
+
+SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
+    arch_type=NvidiaArchTuning,
+    supported_archs=SUPPORTED_NVIDIA_ARCHITECTURES,
+    stages={
+        "ewma": BlockSpec(block_size_values=(64, 128, 256, 512), num_warps_values=(1, 2, 4, 8)),
+        "s3_fifo": BlockSpec(block_size_values=(256, 512), num_warps_values=(4, 8)),
+        "transfer": BlockSpec(block_size_values=(1024, 2048, 4096), num_warps_values=(4, 8)),
+    },
+)
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
-    """Validate physical, ABI, and hardware-capability invariants for an NVIDIA cache table."""
-    if arch is not None and arch not in SUPPORTED_NVIDIA_ARCHITECTURES:
-        raise ValueError(f"Unsupported NVIDIA architecture {arch!r}")
-    label = arch or "nvidia"
-    if type(tuning.use_pdl) is not bool:
-        raise ValueError(f"{label}: use_pdl must be a bool, got {tuning.use_pdl!r}")
-    if arch is not None and tuning.use_pdl and not AcceleratorTarget("cuda", arch).supports_pdl:
-        raise ValueError(f"{label}: use_pdl=True requires hardware PDL support")
-    validate_ewma_config(tuning.ewma, label=f"{label}.ewma")
-    validate_s3_fifo_config(tuning.s3_fifo, label=f"{label}.s3_fifo")
-    validate_transfer_config(tuning.transfer, label=f"{label}.transfer")
+    """Validate physical and ABI invariants for an NVIDIA cache table."""
+    SCHEMA.validate(tuning, arch=arch)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl"})
-ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
+VENDOR_STAGES: frozenset[str] = frozenset()
+ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
@@ -53,14 +45,18 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
+def target_supports_pdl(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` enables hardware PDL chains for ``SlotCache``."""
+    return target.supports_pdl
+
+
 __all__ = [
     "ARCH_TUNINGS",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
-    "EwmaConfig",
     "NvidiaArchTuning",
-    "S3FifoConfig",
-    "TransferConfig",
     "resolve_arch_tuning",
+    "target_supports_pdl",
     "validate_tuning",
 ]

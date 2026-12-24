@@ -1,25 +1,17 @@
-"""NVIDIA Model C autotuning stages for ``cache``."""
+"""NVIDIA SM8x/SM12x V2 autotuning stages for ``cache``."""
 
 from __future__ import annotations
 
 from piper_kernels.cache._slot_cache._nvidia import backend as nv_backend
 from piper_kernels.cache._slot_cache._nvidia import tuning as nv_tuning
 
-from ..engine import VendorPlugin
-from ._harness import build_pdl_harness, register_shared_stages
+from ._harness import register_shared_stages
 
-_NV = VendorPlugin(("cuda",), nv_tuning, nv_tuning.resolve_arch_tuning, nv_backend.make_backend)
-
-EWMA, S3_FIFO, TRANSFER = register_shared_stages(_NV, vendor_label="NVIDIA")
-
-USE_PDL = _NV.register_pdl_stage(
-    stage_id="slot_cache.use_pdl",
-    description=(
-        "Tune NVIDIA Programmatic Dependent Launch (PDL) overlap for S3-FIFO planners, "
-        "HostMailbox doorbell -> exchange chains, and EWMA wave-plan -> wave-map chains."
-    ),
-    enable_reason="PDL mailbox doorbell -> exchange and wave-plan -> wave-map launch overlap",
-    prepare=_NV.prepare_field("use_pdl", build_pdl_harness),
+EWMA, S3_FIFO, TRANSFER = register_shared_stages(
+    backends=("cuda",),
+    tuning=nv_tuning,
+    make_backend=nv_backend.make_backend,
+    vendor_label="NVIDIA",
 )
 
-__all__ = ["EWMA", "S3_FIFO", "TRANSFER", "USE_PDL"]
+__all__ = ["EWMA", "S3_FIFO", "TRANSFER"]

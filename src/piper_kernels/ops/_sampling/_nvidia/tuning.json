@@ -1,8 +1,10 @@
 {
   "sm80": {
     "provenance": {"source": "manual"},
-    "pipeline": {"block_v": 2048, "ctas_per_sm": 2, "stats_warps": 4, "compact_warps": 4, "reduce_warps": 4},
-    "fallback": {"block_v": 2048, "warps": 8}
+    "stats": {"block_size": 2048, "num_warps": 4},
+    "compact": {"block_size": 2048, "num_warps": 4},
+    "reduce": {"block_size": 256, "num_warps": 4},
+    "fallback": {"block_size": 2048, "num_warps": 8}
   },
   "sm86": {
     "inherits": "sm80",
@@ -16,14 +18,36 @@
     "inherits": "sm80",
     "provenance": {
       "source": "manual",
-      "pipeline": {
+      "stats": {
         "source": "autotuned",
         "gpu": "NVIDIA GeForce RTX 5090",
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "9e40af89",
-        "src_hash": "f53b2a9605c1",
+        "git": "eee9620a",
+        "src_hash": "308fca0268b2",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "compact": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "eee9620a",
+        "src_hash": "308fca0268b2",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "reduce": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "eee9620a",
+        "src_hash": "308fca0268b2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -33,16 +57,18 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
-        "src_hash": "f53b2a9605c1",
+        "git": "eee9620a",
+        "src_hash": "308fca0268b2",
         "zero_spill": true
       }
     },
-    "pipeline": {"block_v": 2048, "ctas_per_sm": 4, "stats_warps": 4, "compact_warps": 8, "reduce_warps": 4},
-    "fallback": {"block_v": 2048, "warps": 8}
+    "stats": {"block_size": 2048, "num_warps": 4},
+    "compact": {"block_size": 2048, "num_warps": 8},
+    "reduce": {"block_size": 256, "num_warps": 4},
+    "fallback": {"block_size": 2048, "num_warps": 8}
   },
   "sm121": {
-    "inherits": "sm80",
+    "inherits": "sm120",
     "provenance": {"source": "manual"}
   }
 }

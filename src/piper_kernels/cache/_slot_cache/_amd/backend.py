@@ -1,4 +1,4 @@
-"""AMD RDNA4 1-shot CPU planner backend bridging ``tuning.json`` to stage plans."""
+"""AMD RDNA4 1-shot CPU planner backend bridging V2 ``tuning.json`` to stage plans."""
 
 from __future__ import annotations
 

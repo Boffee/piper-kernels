@@ -41,16 +41,16 @@ def select_sampling_plan(
     target: AcceleratorTarget,
     inputs: SamplingInputs,
     *,
-    sm_count: int = 0,
+    num_multiprocessors: int = 0,
     backend: SamplingBackend | None = None,
 ) -> SamplingPlan:
     """Resolve the vendor sampling schedule for ``target`` and ``inputs``."""
     if backend is not None:
-        return backend.plan(target, inputs, sm_count=sm_count)
+        return backend.plan(target, inputs, num_multiprocessors=num_multiprocessors)
     if target.is_nvidia_cuda:
-        return _NVIDIA_VENDOR.plan(target, inputs, sm_count=sm_count)
+        return _NVIDIA_VENDOR.plan(target, inputs, num_multiprocessors=num_multiprocessors)
     if target.is_amd_hip:
-        return _AMD_VENDOR.plan(target, inputs, sm_count=sm_count)
+        return _AMD_VENDOR.plan(target, inputs, num_multiprocessors=num_multiprocessors)
     raise ValueError(f"sampling has no native backend for {target}")
 
 
@@ -322,7 +322,7 @@ def run_vocab_pipeline(
             has_valid_len=has_valid_len,
             need_sum_exp=need_sum_exp,
             need_hist=need_stoch,
-            block_v=plan.block_v,
+            block_v=plan.stats_block_v,
             hist_bins=HIST_BINS,
             bin_scale=HIST_BIN_SCALE,
             num_warps=plan.stats_warps,
@@ -383,7 +383,7 @@ def run_vocab_pipeline(
                 num_draft=step.num_draft,
                 num_chunks=plan.num_chunks,
                 is_verify=step.is_verify,
-                block_v=plan.block_v,
+                block_v=plan.compact_block_v,
                 compact_cap=COMPACT_CAP,
                 num_warps=plan.compact_warps,
                 **step_kwargs,
@@ -481,7 +481,7 @@ def launch_top_k_top_p_sample(
     plan = select_sampling_plan(
         target,
         SamplingInputs(num_rows=num_rows, vocab_size=vocab_size),
-        sm_count=device_multiprocessor_count(device),
+        num_multiprocessors=device_multiprocessor_count(device),
         backend=backend,
     )
     step = _VocabStepInputs(
@@ -556,7 +556,7 @@ def launch_vocab_topk(
     plan = select_sampling_plan(
         target,
         SamplingInputs(num_rows=num_rows, vocab_size=vocab_size),
-        sm_count=device_multiprocessor_count(device),
+        num_multiprocessors=device_multiprocessor_count(device),
         backend=backend,
     )
     transform_kwargs = _logit_transform_kwargs(logit_scale, logit_softcap)
@@ -589,7 +589,7 @@ def launch_vocab_topk(
             plan.num_chunks,
             stride_logits_row,
             need_hist=not is_k1,
-            block_v=plan.block_v,
+            block_v=plan.stats_block_v,
             hist_bins=HIST_BINS,
             bin_scale=HIST_BIN_SCALE,
             num_warps=plan.stats_warps,
@@ -626,7 +626,7 @@ def launch_vocab_topk(
                 vocab_size,
                 plan.num_chunks,
                 stride_logits_row,
-                block_v=plan.block_v,
+                block_v=plan.compact_block_v,
                 compact_cap=COMPACT_CAP,
                 num_warps=plan.compact_warps,
                 **transform_kwargs,
@@ -723,7 +723,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
     plan = select_sampling_plan(
         target,
         SamplingInputs(num_rows=total_steps, vocab_size=vocab_size),
-        sm_count=device_multiprocessor_count(device),
+        num_multiprocessors=device_multiprocessor_count(device),
         backend=backend,
     )
     step = _VocabStepInputs(

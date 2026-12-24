@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from types import ModuleType
+from typing import Any
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.cache._slot_cache._tuning import EwmaConfig, S3FifoConfig, TransferConfig
+from piper_kernels._tuning import BlockConfig
 from piper_kernels.cache._slot_cache.contracts import (
     HOST_MAILBOX_STATE_ELEMENTS,
     S3_FIFO_META_LEN,
@@ -25,49 +27,13 @@ from piper_kernels.cache._slot_cache.dispatch import (
 )
 from piper_kernels.cache._slot_cache.validation import ewma_state_len, s3_fifo_state_len
 
+from .._v2 import prepare_fixed_field, register_fixed_stage
 from ..engine import (
-    CandidateFamily,
-    Refine,
     StageDefinition,
     StageHarness,
-    VendorPlugin,
     all_launched_spills,
     is_benchmarking,
-)
-
-EWMA_SPACE: tuple[CandidateFamily[EwmaConfig], ...] = (
-    CandidateFamily(
-        EwmaConfig,
-        axes={
-            "small_block_scan": (64, 128, 256),
-            "small_warps": (1, 2),
-            "large_block_scan": (256, 512),
-            "large_warps": Refine((4, 8), coarse=4),
-        },
-    ),
-)
-
-S3_FIFO_SPACE: tuple[CandidateFamily[S3FifoConfig], ...] = (
-    CandidateFamily(
-        S3FifoConfig,
-        axes={
-            "block_w": (256, 512),
-            "num_warps": (4, 8),
-        },
-    ),
-)
-
-TRANSFER_SPACE: tuple[CandidateFamily[TransferConfig], ...] = (
-    CandidateFamily(
-        TransferConfig,
-        axes={
-            "small_warps": (2, 4),
-            "medium_block_words": (512, 1024),
-            "large_block_words": (2048, 4096),
-            "large_warps": (4, 8),
-            "exchange_max_grid": Refine((8, 16, 32), coarse=16),
-        },
-    ),
+    unaligned_spills,
 )
 
 
@@ -282,6 +248,10 @@ def run_directory_plan_fetch(
     fix: EwmaFixture,
     target: AcceleratorTarget,
     backend: SlotCacheBackend,
+    *,
+    with_evict_out: bool = True,
+    item_tier: torch.Tensor | None = None,
+    tier_ranges: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Reset ``fix`` and execute ``launch_directory_plan_fetch`` with ``backend``."""
     fix.reset()
@@ -292,11 +262,11 @@ def run_directory_plan_fetch(
         scratch_items=fix.scratch_items,
         ewma=fix.ewma,
         ewma_state=fix.ewma_state,
-        item_tier=None,
-        tier_ranges=None,
+        item_tier=item_tier,
+        tier_ranges=tier_ranges,
         out_miss_items=fix.out_miss_items,
         out_dst_slots=fix.out_dst_slots,
-        out_evicted_items=fix.out_evicted_items,
+        out_evicted_items=fix.out_evicted_items if with_evict_out else None,
         out_num_misses=fix.out_num_misses,
         slot_base=0,
         item_offset=0,
@@ -314,6 +284,9 @@ def run_directory_plan_waves(
     fix: EwmaFixture,
     target: AcceleratorTarget,
     backend: SlotCacheBackend,
+    *,
+    item_tier: torch.Tensor | None = None,
+    num_tiers: int = 1,
 ) -> torch.Tensor:
     """Reset ``fix`` and execute ``launch_directory_plan_waves`` with ``backend``."""
     fix.reset()
@@ -323,12 +296,12 @@ def run_directory_plan_waves(
         scratch_items=fix.scratch_items,
         ewma=fix.ewma,
         ewma_state=fix.ewma_state,
-        item_tier=None,
+        item_tier=item_tier,
         out_miss_items=fix.out_miss_items,
         out_num_misses=fix.out_num_misses,
         num_resident=int(fix.slot_to_item.shape[0]),
         slot_base=0,
-        num_tiers=1,
+        num_tiers=num_tiers,
         item_offset=0,
         item_count=int(fix.item_to_slot.shape[0]),
         update_stats=True,
@@ -366,6 +339,7 @@ def run_s3_fifo_fetch(
     backend: SlotCacheBackend,
     *,
     use_pdl: bool = False,
+    with_evict_out: bool = True,
 ) -> torch.Tensor:
     """Reset ``fix`` and execute ``launch_s3_fifo_plan_fetch`` with ``backend``."""
     fix.reset()
@@ -380,7 +354,7 @@ def run_s3_fifo_fetch(
         s3_stamp=fix.s3_stamp,
         out_miss_items=fix.out_miss_items,
         out_dst_slots=fix.out_dst_slots,
-        out_evicted_items=fix.out_evicted_items,
+        out_evicted_items=fix.out_evicted_items if with_evict_out else None,
         out_num_misses=fix.out_num_misses,
         slot_base=0,
         item_offset=0,
@@ -429,24 +403,30 @@ def run_exchange_slabs(
     fix: TransferFixture,
     target: AcceleratorTarget,
     backend: SlotCacheBackend,
+    *,
+    slabs_override: tuple[ExchangeSlabOperands, ...] | None = None,
+    with_host_swap: bool = False,
 ) -> torch.Tensor:
     """Reset device slab on-stream, run ``launch_exchange_slabs``, and return device slab."""
+    slabs = (fix.slab,) if slabs_override is None else slabs_override
     if not is_benchmarking():
-        fix.slab.slab.zero_()
+        for s in slabs:
+            s.slab.zero_()
     n_slots = int(fix.slots.shape[0])
+    host_items = fix.slots if with_host_swap else None
     launch_exchange_slabs(
-        (fix.slab,),
+        slabs,
         ring_ptr=fix.ring_ptr,
         mailbox_state=fix.mailbox_state,
         scratch_ptrs=fix.scratch_ptrs,
-        fetch_items=None,
-        evict_items=None,
+        fetch_items=host_items,
+        evict_items=host_items,
         slots=fix.slots,
         src_indices=None,
         num_ops=fix.num_ops,
         num_vram_slots=n_slots,
         plan_cap=n_slots,
-        num_item_bytes=0,
+        num_item_bytes=n_slots if any(s.item_bytes is not None for s in slabs) else 0,
         num_put_rows=n_slots,
         num_ring_slots=2,
         max_items=fix.max_items,
@@ -460,39 +440,96 @@ def run_exchange_slabs(
         target=target,
         backend=backend,
     )
-    return fix.slab.slab
+    return slabs[0].slab
 
 
 def build_ewma_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    make_be: Callable[[EwmaConfig], SlotCacheBackend],
-) -> StageHarness[str, EwmaConfig]:
-    """Build a Model C harness covering small/large ``SlotDirectory`` EWMA planners."""
+    make_be: Callable[[BlockConfig], SlotCacheBackend],
+) -> StageHarness[str, BlockConfig]:
+    """Build a V2 harness covering small/mid/large/multi-tile ``SlotDirectory`` EWMA planners."""
     fix_small = make_ewma_fixture(
         dev, num_items=256, num_resident=64, num_scratch=8, num_requested=16, seed=101
     )
-    fix_large = make_ewma_fixture(
-        dev, num_items=512, num_resident=128, num_scratch=16, num_requested=256, seed=102
+    fix_mid = make_ewma_fixture(
+        dev, num_items=301, num_resident=97, num_scratch=13, num_requested=33, seed=104
     )
+    # Non-div16 single-tile (block_q=512) and multi-tile fixtures prevent div16 spill masking.
+    fix_large = make_ewma_fixture(
+        dev, num_items=513, num_resident=129, num_scratch=17, num_requested=100, seed=102
+    )
+    fix_multi = make_ewma_fixture(
+        dev, num_items=1025, num_resident=257, num_scratch=33, num_requested=601, seed=103
+    )
+    multi_item_tier = (torch.arange(1025, dtype=torch.int32, device=dev) & 1).contiguous()
+    multi_tier_ranges = torch.tensor([[0, 128], [128, 257]], dtype=torch.int32, device=dev)
 
-    def spills(_shape: str, cfg: EwmaConfig) -> int:
+    def spills(_shape: str, cfg: BlockConfig) -> int:
         be = make_be(cfg)
-        return all_launched_spills(
+        # CI offline compile contract allows zero-scratch SGPR-to-VGPR spills on RDNA4.
+        live = all_launched_spills(
             target,
             [
                 lambda: run_directory_plan_fetch(fix_small, target, be),
+                lambda: run_directory_plan_fetch(fix_mid, target, be),
                 lambda: run_directory_plan_fetch(fix_large, target, be),
+                lambda: run_directory_plan_fetch(fix_large, target, be, with_evict_out=False),
+                lambda: run_directory_plan_fetch(fix_multi, target, be),
+                lambda: run_directory_plan_fetch(
+                    fix_multi,
+                    target,
+                    be,
+                    with_evict_out=False,
+                    item_tier=multi_item_tier,
+                    tier_ranges=multi_tier_ranges,
+                ),
+                lambda: run_directory_plan_fetch(
+                    fix_multi,
+                    target,
+                    be,
+                    with_evict_out=True,
+                    item_tier=multi_item_tier,
+                    tier_ranges=multi_tier_ranges,
+                ),
                 lambda: run_directory_plan_waves(fix_small, target, be),
                 lambda: run_directory_plan_waves(fix_large, target, be),
+                lambda: run_directory_plan_waves(fix_multi, target, be),
+                lambda: run_directory_plan_waves(
+                    fix_multi, target, be, item_tier=multi_item_tier, num_tiers=2
+                ),
                 lambda: run_build_wave_map(fix_large, target, be),
             ],
+            include_amd_sgpr=False,
         )
 
-    def runners(_shape: str) -> list[Callable[[EwmaConfig], torch.Tensor]]:
+        # Match offline worst-case zero-spill contract (unaligned sliced views / attrs={})
+        # across both single-tile (block_q=512) and multi-tile/multi-tier planners.
+        def _run_unaligned() -> None:
+            run_directory_plan_fetch(fix_large, target, be, with_evict_out=False)
+            run_directory_plan_fetch(fix_multi, target, be, with_evict_out=False)
+            run_directory_plan_fetch(
+                fix_multi,
+                target,
+                be,
+                with_evict_out=True,
+                item_tier=multi_item_tier,
+                tier_ranges=multi_tier_ranges,
+            )
+
+        stripped = unaligned_spills(
+            target,
+            _run_unaligned,
+            widen_i64=None,
+            include_amd_sgpr=False,
+        )
+        return max(live, stripped)
+
+    def runners(_shape: str) -> list[Callable[[BlockConfig], torch.Tensor]]:
         return [
             lambda cfg: run_directory_plan_fetch(fix_small, target, make_be(cfg)),
             lambda cfg: run_directory_plan_fetch(fix_large, target, make_be(cfg)),
+            lambda cfg: run_directory_plan_fetch(fix_multi, target, make_be(cfg)),
             lambda cfg: run_directory_plan_waves(fix_small, target, make_be(cfg)),
             lambda cfg: run_directory_plan_waves(fix_large, target, make_be(cfg)),
             lambda cfg: run_build_wave_map(fix_large, target, make_be(cfg)),
@@ -504,30 +541,38 @@ def build_ewma_harness(
 def build_s3_fifo_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    make_be: Callable[[S3FifoConfig], SlotCacheBackend],
-) -> StageHarness[str, S3FifoConfig]:
-    """Build a Model C harness covering host-less S3-FIFO fetch and put planners."""
+    make_be: Callable[[BlockConfig], SlotCacheBackend],
+) -> StageHarness[str, BlockConfig]:
+    """Build a V2 harness covering host-less S3-FIFO fetch and put planners."""
     fix_fetch = make_s3_fifo_fixture(
         dev, num_items=512, num_resident=128, num_scratch=16, num_ids=128, seed=201
     )
     fix_put = make_s3_fifo_fixture(
         dev, num_items=512, num_resident=128, num_scratch=16, num_ids=64, seed=202
     )
+    pdl = target.supports_pdl
 
-    def spills(_shape: str, cfg: S3FifoConfig) -> int:
+    def spills(_shape: str, cfg: BlockConfig) -> int:
         be = make_be(cfg)
-        return all_launched_spills(
-            target,
-            [
-                lambda: run_s3_fifo_fetch(fix_fetch, target, be),
-                lambda: run_s3_fifo_put(fix_put, target, be),
-            ],
-        )
+        probes: list[Callable[[], object]] = [
+            lambda: run_s3_fifo_fetch(fix_fetch, target, be, use_pdl=False),
+            lambda: run_s3_fifo_fetch(fix_fetch, target, be, use_pdl=False, with_evict_out=False),
+            lambda: run_s3_fifo_put(fix_put, target, be, use_pdl=False),
+        ]
+        if pdl:
+            probes.extend(
+                (
+                    lambda: run_s3_fifo_fetch(fix_fetch, target, be, use_pdl=True),
+                    lambda: run_s3_fifo_put(fix_put, target, be, use_pdl=True),
+                )
+            )
+        # CI offline compile contract allows zero-scratch SGPR-to-VGPR spills on RDNA4.
+        return all_launched_spills(target, probes, include_amd_sgpr=False)
 
-    def runners(_shape: str) -> list[Callable[[S3FifoConfig], torch.Tensor]]:
+    def runners(_shape: str) -> list[Callable[[BlockConfig], torch.Tensor]]:
         return [
-            lambda cfg: run_s3_fifo_fetch(fix_fetch, target, make_be(cfg)),
-            lambda cfg: run_s3_fifo_put(fix_put, target, make_be(cfg)),
+            lambda cfg: run_s3_fifo_fetch(fix_fetch, target, make_be(cfg), use_pdl=pdl),
+            lambda cfg: run_s3_fifo_put(fix_put, target, make_be(cfg), use_pdl=pdl),
         ]
 
     return StageHarness(runners=runners, spills=spills, check=exact_tensor_parity)
@@ -536,141 +581,134 @@ def build_s3_fifo_harness(
 def build_transfer_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    make_be: Callable[[TransferConfig], SlotCacheBackend],
-) -> StageHarness[str, TransferConfig]:
-    """Build a Model C harness covering ``cache_exchange_slabs_`` slab geometry."""
+    make_be: Callable[[BlockConfig], SlotCacheBackend],
+) -> StageHarness[str, BlockConfig]:
+    """Build a V2 harness covering ``cache_exchange_slabs_`` slab geometry."""
     fix_small = make_transfer_fixture(dev, num_slots=16, slot_bytes=2048, seed=301)
     fix_med = make_transfer_fixture(dev, num_slots=32, slot_bytes=16384, seed=302)
     fix_large = make_transfer_fixture(dev, num_slots=32, slot_bytes=65536, seed=303)
+    # 3-slab mixed probe (vec16 + offset/item_bytes + 4B unaligned) catches n_slabs=3 spills.
+    n_s3 = int(fix_med.slots.shape[0])
+    s3_offsets = torch.arange(n_s3, dtype=torch.int64, device=dev) * 16384
+    s3_item_bytes = torch.full((n_s3,), 16384, dtype=torch.int32, device=dev)
+    s3_unaligned_dst = torch.zeros((n_s3, 1020), dtype=torch.uint8, device=dev)
+    s3_unaligned_src = torch.ones((n_s3, 1020), dtype=torch.uint8, device=dev)
+    s3_unaligned_off = torch.arange(n_s3, dtype=torch.int64, device=dev) * 1020
+    mixed_3slabs: tuple[ExchangeSlabOperands, ...] = (
+        fix_med.slab,
+        replace(fix_med.slab, slot_offsets=s3_offsets, item_bytes=s3_item_bytes),
+        ExchangeSlabOperands(
+            slab=s3_unaligned_dst,
+            slot_offsets=s3_unaligned_off,
+            slot_bytes=1020,
+            slab_stride=1020,
+            item_bytes=torch.full((n_s3,), 1020, dtype=torch.int32, device=dev),
+            put_source=s3_unaligned_src,
+            put_stride=1020,
+        ),
+    )
 
-    def spills(_shape: str, cfg: TransferConfig) -> int:
+    def spills(_shape: str, cfg: BlockConfig) -> int:
         be = make_be(cfg)
+        # CI offline compile contract allows zero-scratch SGPR-to-VGPR spills on RDNA4.
+        # Host-swap probe uses warmup-only compilation (zero GPU launch, no host thread needed).
         return all_launched_spills(
             target,
             [
                 lambda: run_exchange_slabs(fix_small, target, be),
                 lambda: run_exchange_slabs(fix_med, target, be),
                 lambda: run_exchange_slabs(fix_large, target, be),
+                lambda: run_exchange_slabs(fix_med, target, be, slabs_override=mixed_3slabs),
+                lambda: run_exchange_slabs(
+                    fix_med, target, be, slabs_override=mixed_3slabs, with_host_swap=True
+                ),
             ],
+            include_amd_sgpr=False,
         )
 
-    def runners(_shape: str) -> list[Callable[[TransferConfig], torch.Tensor]]:
+    def runners(_shape: str) -> list[Callable[[BlockConfig], torch.Tensor]]:
         return [
             lambda cfg: run_exchange_slabs(fix_small, target, make_be(cfg)),
             lambda cfg: run_exchange_slabs(fix_med, target, make_be(cfg)),
             lambda cfg: run_exchange_slabs(fix_large, target, make_be(cfg)),
+            lambda cfg: run_exchange_slabs(
+                fix_med, target, make_be(cfg), slabs_override=mixed_3slabs
+            ),
         ]
 
     return StageHarness(runners=runners, spills=spills, check=exact_tensor_parity)
 
 
-def build_pdl_harness(
-    dev: torch.device,
-    target: AcceleratorTarget,
-    make_be: Callable[[bool], SlotCacheBackend],
-) -> StageHarness[str, bool]:
-    """Build a Model C harness covering wave-plan -> wave-map and S3-FIFO PDL."""
-    fix_s3 = make_s3_fifo_fixture(
-        dev, num_items=256, num_resident=64, num_scratch=16, num_ids=64, seed=502
-    )
-    fix_ewma = make_ewma_fixture(
-        dev, num_items=512, num_resident=128, num_scratch=16, num_requested=128, seed=504
-    )
-
-    def _run_waves_pair(be: SlotCacheBackend) -> torch.Tensor:
-        run_directory_plan_waves(fix_ewma, target, be)
-        launch_build_wave_map(
-            miss_items=fix_ewma.out_miss_items,
-            num_misses=fix_ewma.out_num_misses,
-            wave_to_slot=fix_ewma.wave_to_slot,
-            num_resident=int(fix_ewma.slot_to_item.shape[0]),
-            num_scratch=int(fix_ewma.scratch_items.shape[0]),
-            slot_base=0,
-            wave=0,
-            double_buffer=False,
-            target=target,
-            backend=be,
-        )
-        return fix_ewma.wave_to_slot
-
-    def spills(_shape: str, on: bool) -> int:
-        be = make_be(on)
-        return all_launched_spills(
-            target,
-            [
-                lambda: run_s3_fifo_fetch(fix_s3, target, be, use_pdl=True),
-                lambda: run_directory_plan_waves(fix_ewma, target, be),
-                lambda: run_build_wave_map(fix_ewma, target, be),
-            ],
-        )
-
-    def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:
-        return [
-            lambda on: run_s3_fifo_fetch(fix_s3, target, make_be(on), use_pdl=True),
-            lambda on: _run_waves_pair(make_be(on)),
-        ]
-
-    return StageHarness(runners=runners, spills=spills, check=exact_tensor_parity)
-
-
-def register_shared_stages[ArchT, BackendT: SlotCacheBackend](
-    vendor: VendorPlugin[ArchT, BackendT],
+def register_shared_stages(
     *,
+    backends: tuple[str, ...],
+    tuning: ModuleType,
+    make_backend: Callable[[Any], SlotCacheBackend],
     vendor_label: str,
 ) -> tuple[
-    StageDefinition[str, EwmaConfig],
-    StageDefinition[str, S3FifoConfig],
-    StageDefinition[str, TransferConfig],
+    StageDefinition[str, BlockConfig],
+    StageDefinition[str, BlockConfig],
+    StageDefinition[str, BlockConfig],
 ]:
-    """Register the 3 cross-vendor cache Model C stages for one accelerator backend."""
+    """Register the 3 cross-vendor V2 ``BlockConfig`` cache stages for one backend."""
     return (
-        vendor.register_field_stage(
+        register_fixed_stage(
             stage_id="slot_cache.ewma",
+            backends=backends,
             description=(
-                f"Tune {vendor_label} SlotDirectory EWMA fetch, wave-plan, and wave-map scan "
-                "blocks and warps."
+                f"Tune {vendor_label} SlotDirectory EWMA fetch, wave-plan, and wave-map "
+                "BlockConfig."
             ),
-            patch_field="ewma",
-            space=EWMA_SPACE,
-            prepare=vendor.prepare_field("ewma", build_ewma_harness),
+            tuning=tuning,
+            stage_field="ewma",
+            prepare=prepare_fixed_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="ewma",
+                build_harness=build_ewma_harness,
+            ),
+            use_cuda_graph=False,
         ),
-        vendor.register_field_stage(
+        register_fixed_stage(
             stage_id="slot_cache.s3_fifo",
+            backends=backends,
             description=(
-                f"Tune {vendor_label} S3-FIFO fetch and put directory planner width and warps."
+                f"Tune {vendor_label} S3-FIFO fetch and put directory planner BlockConfig."
             ),
-            patch_field="s3_fifo",
-            space=S3_FIFO_SPACE,
-            prepare=vendor.prepare_field("s3_fifo", build_s3_fifo_harness),
+            tuning=tuning,
+            stage_field="s3_fifo",
+            prepare=prepare_fixed_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="s3_fifo",
+                build_harness=build_s3_fifo_harness,
+            ),
+            use_cuda_graph=False,
         ),
-        vendor.register_field_stage(
+        register_fixed_stage(
             stage_id="slot_cache.transfer",
+            backends=backends,
             description=(
-                f"Tune {vendor_label} bidirectional HostMailbox byte-slab exchange block "
-                "widths, warps, and grid caps."
+                f"Tune {vendor_label} bidirectional HostMailbox byte-slab exchange BlockConfig."
             ),
-            patch_field="transfer",
-            space=TRANSFER_SPACE,
-            spill_key=lambda _s, c: (
-                c.small_warps,
-                c.medium_block_words,
-                c.large_block_words,
-                c.large_warps,
+            tuning=tuning,
+            stage_field="transfer",
+            prepare=prepare_fixed_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="transfer",
+                build_harness=build_transfer_harness,
             ),
-            prepare=vendor.prepare_field("transfer", build_transfer_harness),
+            use_cuda_graph=False,
         ),
     )
 
 
 __all__ = [
-    "EWMA_SPACE",
-    "S3_FIFO_SPACE",
-    "TRANSFER_SPACE",
     "EwmaFixture",
     "S3FifoFixture",
     "TransferFixture",
     "build_ewma_harness",
-    "build_pdl_harness",
     "build_s3_fifo_harness",
     "build_transfer_harness",
     "exact_tensor_parity",

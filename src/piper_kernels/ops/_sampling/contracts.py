@@ -1,13 +1,13 @@
-"""Shared Triton-free contracts and ABI constants for vocabulary sampling and verification."""
+"""Shared Triton-free contracts, ABI constants, and chunk planning for vocabulary sampling."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Protocol
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_multiprocessor_count
 
-SHARED_STAGES: frozenset[str] = frozenset({"pipeline", "fallback"})
+SHARED_STAGES: frozenset[str] = frozenset({"stats", "compact", "reduce", "fallback"})
 
 # Register-resident top-k cap verified zero-spill across supported NVIDIA and AMD GPUs.
 FAST_TOP_K = 64
@@ -22,6 +22,25 @@ RADIX_BINS = 256
 MAX_VOCAB_CHUNKS = 64
 MIN_CHUNK_ELEMS = 2048
 REDUCE_CHUNK_TILE = 8
+# Analytical occupancy target: 4 CTAs per CU/SM (matches 4/SM on NVIDIA and 8/WGP on RDNA4).
+TARGET_WAVES_PER_CU = 4
+
+
+def compute_num_chunks(
+    target: AcceleratorTarget,
+    *,
+    num_rows: int,
+    vocab_size: int,
+    num_multiprocessors: int = 0,
+) -> int:
+    """Choose per-row chunk count to saturate SMs/CUs while keeping chunks >= MIN_CHUNK_ELEMS."""
+    eff_rows = max(1, num_rows)
+    eff_cus = resolve_multiprocessor_count(target, num_multiprocessors) * (
+        target.cus_per_multiprocessor or 1
+    )
+    max_by_vocab = max(1, (vocab_size + MIN_CHUNK_ELEMS - 1) // MIN_CHUNK_ELEMS)
+    target_chunks = max(1, (TARGET_WAVES_PER_CU * eff_cus + eff_rows - 1) // eff_rows)
+    return min(MAX_VOCAB_CHUNKS, max_by_vocab, target_chunks)
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,11 +53,12 @@ class SamplingInputs:
 
 @dataclass(frozen=True, slots=True)
 class SamplingPlan:
-    """Resolved chunking and warp schedule for sampling and speculative verification."""
+    """Resolved chunking and per-kernel launch configs for sampling and speculative verify."""
 
-    block_v: int
     num_chunks: int
+    stats_block_v: int
     stats_warps: int
+    compact_block_v: int
     compact_warps: int
     reduce_warps: int
     fallback_block_v: int
@@ -53,7 +73,7 @@ class SamplingBackend(Protocol):
         target: AcceleratorTarget,
         inputs: SamplingInputs,
         *,
-        sm_count: int = 0,
+        num_multiprocessors: int = 0,
     ) -> SamplingPlan: ...
 
 
@@ -67,7 +87,9 @@ __all__ = [
     "RADIX_BINS",
     "REDUCE_CHUNK_TILE",
     "SHARED_STAGES",
+    "TARGET_WAVES_PER_CU",
     "SamplingBackend",
     "SamplingInputs",
     "SamplingPlan",
+    "compute_num_chunks",
 ]

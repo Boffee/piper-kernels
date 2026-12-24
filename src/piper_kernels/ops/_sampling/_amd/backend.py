@@ -1,11 +1,11 @@
-"""AMD RDNA4 1-shot planner backend bridging ``tuning.json`` to ``SamplingPlan``."""
+"""AMD RDNA4 1-shot planner backend bridging V2 ``tuning.json`` to ``SamplingPlan``."""
 
 from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from ..contracts import SamplingInputs, SamplingPlan
-from .tuning import AmdArchTuning, compute_num_chunks, resolve_arch_tuning
+from ..contracts import SamplingInputs, SamplingPlan, compute_num_chunks
+from .tuning import AmdArchTuning, resolve_arch_tuning
 
 
 class AmdBackend:
@@ -23,28 +23,27 @@ class AmdBackend:
         target: AcceleratorTarget,
         inputs: SamplingInputs,
         *,
-        sm_count: int = 0,
+        num_multiprocessors: int = 0,
     ) -> SamplingPlan:
-        """Resolve chunk count and warp configuration for ``target`` and ``inputs``."""
+        """Resolve chunk count and per-kernel ``BlockConfig``s for ``target`` and ``inputs``."""
         arch = self._resolve_arch(target)
         if arch is None:
             raise ValueError(f"sampling has no AMD RDNA4 tuning for {target}")
-        pipe = arch.pipeline
-        fb = arch.fallback
         num_chunks = compute_num_chunks(
-            pipe,
+            target,
             num_rows=inputs.num_rows,
             vocab_size=inputs.vocab_size,
-            sm_count=sm_count,
+            num_multiprocessors=num_multiprocessors,
         )
         return SamplingPlan(
-            block_v=pipe.block_v,
             num_chunks=num_chunks,
-            stats_warps=pipe.stats_warps,
-            compact_warps=pipe.compact_warps,
-            reduce_warps=pipe.reduce_warps,
-            fallback_block_v=fb.block_v,
-            fallback_warps=fb.warps,
+            stats_block_v=arch.stats.block_size,
+            stats_warps=arch.stats.num_warps,
+            compact_block_v=arch.compact.block_size,
+            compact_warps=arch.compact.num_warps,
+            reduce_warps=arch.reduce.num_warps,
+            fallback_block_v=arch.fallback.block_size,
+            fallback_warps=arch.fallback.num_warps,
         )
 
 

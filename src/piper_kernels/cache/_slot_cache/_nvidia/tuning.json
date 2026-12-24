@@ -1,10 +1,9 @@
 {
   "sm80": {
     "provenance": {"source": "manual"},
-    "use_pdl": false,
-    "ewma": {"small_block_scan": 64, "small_warps": 1, "large_block_scan": 512, "large_warps": 4},
-    "s3_fifo": {"block_w": 512, "num_warps": 8},
-    "transfer": {"small_warps": 4, "medium_block_words": 1024, "large_block_words": 4096, "large_warps": 8, "exchange_max_grid": 16}
+    "ewma": {"block_size": 256, "num_warps": 8},
+    "s3_fifo": {"block_size": 512, "num_warps": 8},
+    "transfer": {"block_size": 4096, "num_warps": 8}
   },
   "sm86": {
     "inherits": "sm80",
@@ -24,8 +23,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
-        "src_hash": "69e2c477b08b",
+        "git": "eee9620a",
+        "src_hash": "157db609c29d",
         "zero_spill": true
       },
       "s3_fifo": {
@@ -34,34 +33,24 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
-        "src_hash": "69e2c477b08b",
+        "git": "eee9620a",
+        "src_hash": "157db609c29d",
         "zero_spill": true
       },
       "transfer": {
-        "source": "manual",
-        "gpu": "NVIDIA GeForce RTX 5090",
-        "arch": "sm120",
-        "torch": "2.15.0+cu132",
-        "triton": "3.9.0",
-        "notes": "exchange_max_grid=32 validated on RTX 5090 bidirectional full-duplex mailbox prototype"
-      },
-      "use_pdl": {
         "source": "autotuned",
         "gpu": "NVIDIA GeForce RTX 5090",
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "af36e08e",
-        "src_hash": "68d486dff2ac",
-        "zero_spill": true,
-        "cuda_graph": true
+        "git": "eee9620a",
+        "src_hash": "157db609c29d",
+        "zero_spill": true
       }
     },
-    "use_pdl": true,
-    "ewma": {"small_block_scan": 64, "small_warps": 1, "large_block_scan": 512, "large_warps": 4},
-    "s3_fifo": {"block_w": 512, "num_warps": 8},
-    "transfer": {"small_warps": 2, "medium_block_words": 1024, "large_block_words": 2048, "large_warps": 8, "exchange_max_grid": 32}
+    "ewma": {"block_size": 256, "num_warps": 4},
+    "s3_fifo": {"block_size": 256, "num_warps": 8},
+    "transfer": {"block_size": 4096, "num_warps": 8}
   },
   "sm121": {
     "inherits": "sm120",
