@@ -1,17 +1,17 @@
 {
   "gfx1200": {
     "provenance": {"source": "manual"},
-    "pipeline": {"block_v": 2048, "ctas_per_sm": 8, "stats_warps": 4, "compact_warps": 4, "reduce_warps": 4},
-    "fallback": {"block_v": 1024, "warps": 4}
+    "stats": {"block_size": 2048, "num_warps": 4},
+    "compact": {"block_size": 2048, "num_warps": 4},
+    "reduce": {"block_size": 256, "num_warps": 4},
+    "fallback": {"block_size": 1024, "num_warps": 4}
   },
   "gfx1201": {
     "inherits": "gfx1200",
     "provenance": {
       "source": "manual",
-      "pipeline": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
       "fallback": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"}
     },
-    "pipeline": {"block_v": 2048, "ctas_per_sm": 8, "stats_warps": 4, "compact_warps": 4, "reduce_warps": 4},
-    "fallback": {"block_v": 1024, "warps": 8}
+    "fallback": {"block_size": 1024, "num_warps": 8}
   }
 }

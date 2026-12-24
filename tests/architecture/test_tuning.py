@@ -25,14 +25,12 @@ _LEGACY_TUNING_FEATURES: frozenset[str] = frozenset(
         "attention/_projected/convrot/int8_piper",
         "attention/_sparse_indexer",
         "attention/_trellis_kv",
-        "cache/_slot_cache",
         "ops/_hyper_connections",
         "ops/_linear/convrot/int8",
         "ops/_linear/convrot/trellis",
         "ops/_moe",
         "ops/_moe_router",
         "ops/_recurrent",
-        "ops/_sampling",
     }
 )
 
@@ -599,7 +597,7 @@ def test_tuning_pdl_capability_and_no_hardcoded_arch_sets() -> None:
                     ):
                         hardcoded_sets.append(f"{mod_name}:{node.lineno}: {elts!r}")
 
-    assert pdl_checked >= 7
+    assert pdl_checked >= 6
     assert not hardcoded_sets, (
         "Use AcceleratorTarget capability predicates / SUPPORTED_*_ARCHITECTURES instead of "
         f"hardcoded architecture sets: {hardcoded_sets}"

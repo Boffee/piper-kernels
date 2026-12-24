@@ -7,6 +7,8 @@ Eliminates duplicated search-space constants and hand-written ``build_patch`` / 
 from __future__ import annotations
 
 from collections.abc import Callable, Hashable, Sequence
+from dataclasses import replace
+from functools import cache
 from types import ModuleType
 from typing import Any, cast
 
@@ -41,6 +43,7 @@ from ._registry import (
     StageHarness,
     compress_crossover_threshold,
     register_stage,
+    resolve_prod_tuning,
 )
 from ._space import CandidateFamily, FixedCandidate, Guard, SpaceEntry
 
@@ -213,6 +216,30 @@ def build_wave_schedule[ShapeT, TileT: (TileConfig, WarpTileConfig)](
         for tile, cost in scored
     )
     return WaveSchedule(tiles=tiles)
+
+
+def prepare_fixed_field[CfgT: (BlockConfig, TileConfig, WarpTileConfig), BackendT](
+    *,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], BackendT],
+    stage_field: str,
+    build_harness: Callable[
+        [torch.device, AcceleratorTarget, Callable[[CfgT], BackendT]],
+        StageHarness[str, CfgT],
+    ],
+) -> Callable[[torch.device, AcceleratorTarget], StageHarness[str, CfgT]]:
+    """Build a ``prepare`` callback binding ``stage_field`` overrides into ``make_backend``."""
+
+    def _prep(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, CfgT]:
+        prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+
+        @cache
+        def _make_be(cfg: CfgT) -> BackendT:
+            return make_backend(replace(prod, **{stage_field: cfg}))
+
+        return build_harness(dev, target, _make_be)
+
+    return _prep
 
 
 def register_fixed_stage[CfgT: (BlockConfig, TileConfig, WarpTileConfig)](
@@ -448,6 +475,7 @@ def register_threshold_stage(  # noqa: PLR0913
 
 __all__ = [
     "build_wave_schedule",
+    "prepare_fixed_field",
     "register_fixed_stage",
     "register_threshold_stage",
     "register_trait_stage",

@@ -155,6 +155,13 @@ class AcceleratorTarget:
         return _DEFAULT_MULTIPROCESSOR_COUNT[self.architecture]
 
     @property
+    def cus_per_multiprocessor(self) -> int | None:
+        """Return compute units per multiprocessor (1 per NVIDIA SM, 2 per RDNA4 WGP)."""
+        if not self.is_known_architecture:
+            return None
+        return 2 if self.is_amd_hip else 1
+
+    @property
     def warp_size(self) -> int | None:
         """Return hardware warp / wave32 lane width for known targets, or ``None``."""
         if not self.is_known_architecture:

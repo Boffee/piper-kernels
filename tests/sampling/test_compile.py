@@ -235,7 +235,7 @@ def _sampling_kernel_cases(
     plan = backend.plan(
         acc_target,
         SamplingInputs(num_rows=64, vocab_size=151_936),
-        sm_count=64,
+        num_multiprocessors=64,
     )
     stats_opts: dict[str, object] = {"num_warps": plan.stats_warps}
     compact_opts: dict[str, object] = {"num_warps": plan.compact_warps}
@@ -289,7 +289,7 @@ def _sampling_kernel_cases(
             sampling_topk_stats_kernel,
             {
                 "need_hist": need_hist,
-                "block_v": plan.block_v,
+                "block_v": plan.stats_block_v,
                 "hist_bins": HIST_BINS,
                 "bin_scale": HIST_BIN_SCALE,
             },
@@ -331,7 +331,7 @@ def _sampling_kernel_cases(
     _add_xform(
         "topk_compact",
         sampling_topk_compact_kernel,
-        {"block_v": plan.block_v, "compact_cap": COMPACT_CAP},
+        {"block_v": plan.compact_block_v, "compact_cap": COMPACT_CAP},
         compact_opts,
     )
     cases.append(
@@ -362,7 +362,7 @@ def _sampling_kernel_cases(
             "is_verify": False,
             "need_sum_exp": True,
             "need_hist": True,
-            "block_v": plan.block_v,
+            "block_v": plan.stats_block_v,
             "hist_bins": HIST_BINS,
             "bin_scale": HIST_BIN_SCALE,
         },
@@ -379,7 +379,7 @@ def _sampling_kernel_cases(
             "has_bitmask": False,
             "penalty_state_mode": 0,
             "has_state_indices": False,
-            "block_v": plan.block_v,
+            "block_v": plan.compact_block_v,
             "compact_cap": COMPACT_CAP,
         },
         compact_opts,

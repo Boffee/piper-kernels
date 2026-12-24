@@ -1,15 +1,17 @@
-"""NVIDIA Model C autotuning stages for vocabulary sampling and speculative verification."""
+"""NVIDIA SM8x/SM12x V2 autotuning stages for vocabulary sampling and verification."""
 
 from __future__ import annotations
 
 from piper_kernels.ops._sampling._nvidia import backend as nv_backend
 from piper_kernels.ops._sampling._nvidia import tuning as nv_tuning
 
-from ..engine import VendorPlugin
 from ._harness import register_shared_stages
 
-_NV = VendorPlugin(("cuda",), nv_tuning, nv_tuning.resolve_arch_tuning, nv_backend.make_backend)
+STATS, COMPACT, REDUCE, FALLBACK = register_shared_stages(
+    backends=("cuda",),
+    tuning=nv_tuning,
+    make_backend=nv_backend.make_backend,
+    vendor_label="NVIDIA",
+)
 
-PIPELINE, FALLBACK = register_shared_stages(_NV, vendor_label="NVIDIA", ctas_per_sm=(1, 2, 4))
-
-__all__ = ["FALLBACK", "PIPELINE"]
+__all__ = ["COMPACT", "FALLBACK", "REDUCE", "STATS"]

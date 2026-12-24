@@ -12,35 +12,62 @@ from _compile_resources import (
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.cache._slot_cache import kernels as cache_kernels
+from piper_kernels.cache._slot_cache._amd import backend as amd_backend
+from piper_kernels.cache._slot_cache._nvidia import backend as nv_backend
+from piper_kernels.cache._slot_cache.contracts import SlotCacheBackend, SlotCacheInputs
+
+
+def _backend_for(target: GPUTarget) -> tuple[AcceleratorTarget, SlotCacheBackend]:
+    acc = AcceleratorTarget.from_compiler_target(target)
+    return acc, (nv_backend.BACKEND if acc.is_nvidia_cuda else amd_backend.BACKEND)
+
+
+def _compile_opts(num_warps: int, maxnreg: int | None = None) -> dict[str, object]:
+    opts: dict[str, object] = {"num_warps": num_warps}
+    if maxnreg is not None:
+        opts["maxnreg"] = maxnreg
+    return opts
 
 
 @pytest.mark.parametrize(
-    ("target", "multi_tier", "multi_tile", "has_evict_out"),
+    ("target", "multi_tier", "multi_tile", "block_q", "has_evict_out"),
     [
         *(
             pytest.param(
                 target,
                 mtier,
                 mtile,
+                bq,
                 evict,
                 marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
-                id=f"{target.backend}-{target.arch}-t{int(mtier)}-m{int(mtile)}-e{int(evict)}",
+                id=f"{target.backend}-{target.arch}-t{int(mtier)}-m{int(mtile)}-q{bq}-e{int(evict)}",
             )
             for target in (cuda_target(120), hip_target("gfx1201"))
             for mtier in (False, True)
-            for mtile in (False, True)
+            for mtile, bq in ((False, 64), (False, 512), (True, 512))
             for evict in (False, True)
         ),
-        pytest.param(cuda_target(80), True, True, True, id="cuda-80-canary"),
+        pytest.param(cuda_target(120), False, False, 16, True, id="cuda-120-q16-canary"),
+        pytest.param(cuda_target(80), True, False, 512, True, id="cuda-80-q512-canary"),
+        pytest.param(cuda_target(80), True, True, 512, True, id="cuda-80-mt-canary"),
     ],
 )
 def test_directory_plan_fetch_compiles_zero_spills(
-    target: GPUTarget, multi_tier: bool, multi_tile: bool, has_evict_out: bool
+    target: GPUTarget,
+    multi_tier: bool,
+    multi_tile: bool,
+    block_q: int,
+    has_evict_out: bool,
 ) -> None:
     """Compile ``slot_cache_directory_plan_fetch_kernel`` offline on NVIDIA and AMD RDNA4."""
-    cm = ".cg" if target.backend == "hip" and multi_tile else ""
-    num_warps = 8 if multi_tile else 1
+    acc, be = _backend_for(target)
+    ewma_plan = be.plan_ewma(
+        acc, SlotCacheInputs(num_requested=513 if multi_tile else block_q, max_copies=16)
+    )
+    assert ewma_plan.block_q == block_q
+    assert ewma_plan.multi_tile is multi_tile
     sig = {
         "requested_ids_ptr": "*i32",
         "item_to_slot_ptr": "*i32",
@@ -87,14 +114,19 @@ def test_directory_plan_fetch_compiles_zero_spills(
         "multi_tier": multi_tier,
         "multi_tile": multi_tile,
         "has_evict_out": has_evict_out,
-        "block_q": 512 if multi_tile else 64,
-        "block_scan": 512 if multi_tile else 64,
-        "cm": cm,
+        "block_q": ewma_plan.block_q,
+        "block_scan": ewma_plan.block_scan,
+        "cm": ewma_plan.cache_modifier,
     }
     src = ASTSource(
-        cache_kernels.slot_cache_directory_plan_fetch_kernel, sig, constexprs=constexprs, attrs={}
+        cache_kernels.slot_cache_directory_plan_fetch_kernel,
+        sig,
+        constexprs=constexprs,
+        attrs={},
     )
-    compile_and_assert_zero_spills(src, target, options={"num_warps": num_warps})
+    compile_and_assert_zero_spills(
+        src, target, options=_compile_opts(ewma_plan.num_warps, ewma_plan.maxnreg)
+    )
 
 
 @pytest.mark.parametrize(
@@ -113,9 +145,9 @@ def test_directory_plan_waves_and_build_wave_map_compile_zero_spills(
     target: GPUTarget, multi_tile: bool
 ) -> None:
     """Compile host-less wave planner and wave-map builder offline on NVIDIA and AMD RDNA4."""
-    cm = ".cg" if target.backend == "hip" and multi_tile else ""
-    num_warps = 8 if multi_tile else 1
-    use_pdl = target.backend == "cuda" and int(target.arch) >= 120
+    acc, be = _backend_for(target)
+    ewma_plan = be.plan_ewma(acc, SlotCacheInputs(num_requested=513 if multi_tile else 64))
+    opts = _compile_opts(ewma_plan.num_warps, ewma_plan.maxnreg)
     waves_sig = {
         "requested_ids_ptr": "*i32",
         "item_to_slot_ptr": "*i32",
@@ -152,15 +184,15 @@ def test_directory_plan_waves_and_build_wave_map_compile_zero_spills(
             "update_stats": True,
             "do_decay": True,
             "has_item_tier": True,
-            "multi_tile": multi_tile,
-            "block_q": 512 if multi_tile else 64,
-            "block_scan": 512 if multi_tile else 64,
-            "cm": cm,
-            "use_pdl": use_pdl,
+            "multi_tile": ewma_plan.multi_tile,
+            "block_q": ewma_plan.block_q,
+            "block_scan": ewma_plan.block_scan,
+            "cm": ewma_plan.cache_modifier,
+            "use_pdl": ewma_plan.use_pdl,
         },
         attrs={},
     )
-    compile_and_assert_zero_spills(waves_src, target, options={"num_warps": num_warps})
+    compile_and_assert_zero_spills(waves_src, target, options=opts)
 
     if not multi_tile:
         map_sig = {
@@ -181,10 +213,14 @@ def test_directory_plan_waves_and_build_wave_map_compile_zero_spills(
         map_src = ASTSource(
             cache_kernels.slot_cache_build_wave_map_kernel,
             map_sig,
-            constexprs={"block": 512, "cm": "", "use_pdl": use_pdl},
+            constexprs={
+                "block": ewma_plan.block_scan,
+                "cm": ewma_plan.cache_modifier,
+                "use_pdl": ewma_plan.use_pdl,
+            },
             attrs={},
         )
-        compile_and_assert_zero_spills(map_src, target, options={"num_warps": 1})
+        compile_and_assert_zero_spills(map_src, target, options=opts)
 
 
 @pytest.mark.parametrize(
@@ -201,8 +237,8 @@ def test_directory_plan_waves_and_build_wave_map_compile_zero_spills(
 )
 def test_s3_fifo_plan_fetch_compiles_zero_spills(target: GPUTarget, has_evict_out: bool) -> None:
     """Compile host-less S3-FIFO fetch planner kernel offline on NVIDIA and AMD RDNA4."""
-    cm = ".cg" if target.backend == "hip" else ""
-    use_pdl = target.backend == "cuda" and int(target.arch) >= 120
+    acc, be = _backend_for(target)
+    s3_plan = be.plan_s3_fifo(acc, SlotCacheInputs(num_requested=64, max_copies=16, use_pdl=True))
     fetch_sig = {
         "requested_ids_ptr": "*i32",
         "item_to_slot_ptr": "*i32",
@@ -243,15 +279,17 @@ def test_s3_fifo_plan_fetch_compiles_zero_spills(target: GPUTarget, has_evict_ou
         constexprs={
             "promote": True,
             "has_evict_out": has_evict_out,
-            "cm": cm,
-            "use_pdl": use_pdl,
-            "block": 512,
-            "batch_w": 512,
-            "scan_w": 512,
+            "cm": s3_plan.cache_modifier,
+            "use_pdl": s3_plan.use_pdl,
+            "block": s3_plan.block_w,
+            "batch_w": s3_plan.block_w,
+            "scan_w": s3_plan.block_w,
         },
         attrs={},
     )
-    compile_and_assert_zero_spills(fetch_src, target, options={"num_warps": 8})
+    compile_and_assert_zero_spills(
+        fetch_src, target, options=_compile_opts(s3_plan.num_warps, s3_plan.maxnreg)
+    )
 
 
 @pytest.mark.parametrize(
@@ -264,8 +302,8 @@ def test_s3_fifo_plan_fetch_compiles_zero_spills(target: GPUTarget, has_evict_ou
 )
 def test_s3_fifo_plan_put_compiles_zero_spills(target: GPUTarget) -> None:
     """Compile host-less S3-FIFO put planner kernel offline on NVIDIA and AMD RDNA4."""
-    cm = ".cg" if target.backend == "hip" else ""
-    use_pdl = target.backend == "cuda" and int(target.arch) >= 120
+    acc, be = _backend_for(target)
+    s3_plan = be.plan_s3_fifo(acc, SlotCacheInputs(num_requested=64, max_copies=16, use_pdl=True))
     put_sig = {
         "item_ids_ptr": "*i32",
         "item_to_slot_ptr": "*i32",
@@ -302,15 +340,17 @@ def test_s3_fifo_plan_put_compiles_zero_spills(target: GPUTarget) -> None:
         put_sig,
         constexprs={
             "admit": True,
-            "cm": cm,
-            "use_pdl": use_pdl,
-            "block": 512,
-            "batch_w": 512,
-            "scan_w": 512,
+            "cm": s3_plan.cache_modifier,
+            "use_pdl": s3_plan.use_pdl,
+            "block": s3_plan.block_w,
+            "batch_w": s3_plan.block_w,
+            "scan_w": s3_plan.block_w,
         },
         attrs={},
     )
-    compile_and_assert_zero_spills(put_src, target, options={"num_warps": 8})
+    compile_and_assert_zero_spills(
+        put_src, target, options=_compile_opts(s3_plan.num_warps, s3_plan.maxnreg)
+    )
 
 
 @pytest.mark.parametrize(
@@ -461,6 +501,10 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
         if (slab_flags & 4) != 0
         else {}
     )
+    acc, be = _backend_for(target)
+    tr_plan = be.plan_transfer(
+        acc, SlotCacheInputs(max_copies=16, max_slot_bytes=65536, use_pdl=True)
+    )
     ex_src = ASTSource(
         cache_kernels.slot_cache_exchange_slabs_u32_kernel,
         ex_sig,
@@ -473,13 +517,15 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
             "has_slots": True,
             "has_src_indices": has_put,
             "signal_done": True,
-            "use_pdl": use_pdl,
-            "block_w": 2048 if (target.backend == "cuda" and int(target.arch) >= 120) else 4096,
+            "use_pdl": tr_plan.use_pdl,
+            "block_w": tr_plan.block_words,
             "accelerator_backend": target.backend,
         },
         attrs=attrs,
     )
-    compiled = compile_and_assert_zero_spills(ex_src, target, options={"num_warps": 8})
+    compiled = compile_and_assert_zero_spills(
+        ex_src, target, options={"num_warps": tr_plan.num_warps}
+    )
     if mode == "swap":
         ex3_src = ASTSource(
             cache_kernels.slot_cache_exchange_slabs_u32_kernel,
@@ -491,7 +537,7 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
             },
             attrs=attrs,
         )
-        compile_and_assert_zero_spills(ex3_src, target, options={"num_warps": 8})
+        compile_and_assert_zero_spills(ex3_src, target, options={"num_warps": tr_plan.num_warps})
     if (slab_flags & 4) != 0:
         if target.backend == "cuda":
             ptx = compiled.asm["ptx"]

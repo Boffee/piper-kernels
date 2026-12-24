@@ -1,4 +1,4 @@
-"""Pure-CPU tuning schema, validation, and 1-shot backend planner tests for ``cache``."""
+"""Pure-CPU V2 tuning schema, validation, and 1-shot backend planner tests for ``cache``."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from piper_kernels._triton.targets import (
     SUPPORTED_AMD_ARCHITECTURES,
     AcceleratorTarget,
 )
+from piper_kernels._tuning import BlockConfig
 from piper_kernels.cache._slot_cache._amd import backend as amd_backend
 from piper_kernels.cache._slot_cache._amd import tuning as amd_tuning
 from piper_kernels.cache._slot_cache._nvidia import backend as nv_backend
@@ -28,14 +29,15 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
     }
     for arch, exp_pdl in nv_expected_pdl.items():
         target = AcceleratorTarget("cuda", arch)
-        for n_req, exp_bq, exp_bscan, exp_mt, exp_warps in (
-            (1, 16, 64, False, 1),
-            (16, 16, 64, False, 1),
-            (17, 64, 64, False, 1),
-            (64, 64, 64, False, 1),
-            (65, 512, 512, False, 4),
-            (512, 512, 512, False, 4),
-            (513, 512, 512, True, 8),
+        cfg = nv_tuning.ARCH_TUNINGS[arch]
+        for n_req, exp_bq, exp_mt in (
+            (1, 16, False),
+            (16, 16, False),
+            (17, 64, False),
+            (64, 64, False),
+            (65, 512, False),
+            (512, 512, False),
+            (513, 512, True),
         ):
             inp = SlotCacheInputs(
                 num_requested=n_req, max_copies=8, max_slot_bytes=4096, use_pdl=True
@@ -43,24 +45,23 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             ewma = nv_backend.BACKEND.plan_ewma(target, inp)
             s3 = nv_backend.BACKEND.plan_s3_fifo(target, inp)
             assert (
-                ewma.fetch_block_q,
-                ewma.fetch_block_scan,
-                ewma.fetch_multi_tile,
-                ewma.fetch_num_warps,
-                ewma.fetch_cache_modifier,
-                ewma.wave_map_block,
-                ewma.wave_map_num_warps,
-                ewma.wave_map_cache_modifier,
+                ewma.block_q,
+                ewma.block_scan,
+                ewma.multi_tile,
+                ewma.num_warps,
+                ewma.cache_modifier,
                 ewma.use_pdl,
-            ) == (exp_bq, exp_bscan, exp_mt, exp_warps, "", 512, 1, "", exp_pdl)
-            assert (s3.block_w, s3.num_warps, s3.cache_modifier, s3.use_pdl) == (
-                512,
-                8,
+                ewma.maxnreg,
+            ) == (exp_bq, cfg.ewma.block_size, exp_mt, cfg.ewma.num_warps, "", exp_pdl, 255)
+            assert (s3.block_w, s3.num_warps, s3.cache_modifier, s3.use_pdl, s3.maxnreg) == (
+                cfg.s3_fifo.block_size,
+                cfg.s3_fifo.num_warps,
                 "",
                 exp_pdl,
+                255,
             )
 
-        # Zero copies disables PDL even when arch.use_pdl and inputs.use_pdl are True.
+        # Zero copies disables PDL on S3-FIFO/transfer even on PDL hardware.
         zero_inp = SlotCacheInputs(
             num_requested=16, max_copies=0, max_slot_bytes=4096, use_pdl=True
         )
@@ -68,39 +69,30 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
         assert not nv_backend.BACKEND.plan_s3_fifo(target, zero_inp).use_pdl
         assert not nv_backend.BACKEND.plan_transfer(target, zero_inp).use_pdl
 
-        small_w = 2 if arch in ("sm120", "sm121") else 4
-        large_bw = 2048 if arch in ("sm120", "sm121") else 4096
-        exp_ex_grid = 32 if arch in ("sm120", "sm121") else 16
-        for slot_bytes, exp_bw, exp_tiles, exp_warps in (
-            (128, 64, 1, small_w),
-            (256, 64, 1, small_w),
-            (1024, 256, 1, small_w),
-            (4096, 1024, 1, small_w),
-            (8192, 1024, 2, 8),
-            (16384, 1024, 4, 8),
-            (20480, large_bw, 3 if large_bw == 2048 else 2, 8),
-            (65536, large_bw, 8 if large_bw == 2048 else 4, 8),
+        max_bw = cfg.transfer.block_size
+        tr_warps = cfg.transfer.num_warps
+        for slot_bytes, exp_bw in (
+            (128, 64),
+            (256, 64),
+            (400, 128),
+            (1020, 256),
+            (1024, 256),
+            (3072, 1024),
+            (4096, min(1024, max_bw)),
+            (12288, min(4096, max_bw)),
+            (16384, min(4096, max_bw)),
+            (20480, max_bw),
+            (65536, max_bw),
         ):
             tr = nv_backend.BACKEND.plan_transfer(
                 target,
                 SlotCacheInputs(max_copies=4, max_slot_bytes=slot_bytes, use_pdl=True),
             )
-            assert (
-                tr.block_words,
-                tr.tiles_per_item,
-                tr.num_warps,
-                tr.exchange_max_grid,
-                tr.use_pdl,
-            ) == (
-                exp_bw,
-                exp_tiles,
-                exp_warps,
-                exp_ex_grid,
-                exp_pdl,
-            )
+            assert (tr.block_words, tr.num_warps, tr.use_pdl) == (exp_bw, tr_warps, exp_pdl)
 
     for arch in SUPPORTED_AMD_ARCHITECTURES:
         target = AcceleratorTarget("hip", arch)
+        cfg = amd_tuning.ARCH_TUNINGS[arch]
         amd_small_in = SlotCacheInputs(
             num_requested=32, max_copies=8, max_slot_bytes=4096, use_pdl=True
         )
@@ -119,21 +111,18 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
         assert not small_ewma.use_pdl
         assert not small_s3.use_pdl
         assert not small_tr.use_pdl
-        assert small_ewma.fetch_cache_modifier == ""
-        assert small_ewma.wave_map_cache_modifier == ""
+        assert small_ewma.maxnreg is None
+        assert small_s3.maxnreg is None
+        exp_ewma_cm = ".cg" if cfg.ewma.num_warps > 1 else ""
+        assert small_ewma.cache_modifier == exp_ewma_cm
+        assert large_ewma.cache_modifier == exp_ewma_cm
         assert small_s3.cache_modifier == ".cg"
-        assert large_ewma.fetch_cache_modifier == ".cg"
-        assert (
-            mt_ewma.fetch_multi_tile,
-            mt_ewma.fetch_num_warps,
-            mt_ewma.fetch_cache_modifier,
-        ) == (
+        assert (mt_ewma.multi_tile, mt_ewma.num_warps, mt_ewma.cache_modifier) == (
             True,
-            8,
-            ".cg",
+            cfg.ewma.num_warps,
+            exp_ewma_cm,
         )
-        assert large_tr.exchange_max_grid == (32 if arch == "gfx1201" else 16)
-        assert (large_tr.block_words, large_tr.tiles_per_item, large_tr.num_warps) == (4096, 4, 8)
+        assert (large_tr.block_words, large_tr.num_warps) == (4096, 8)
 
 
 def test_make_backend_overrides_produce_distinct_plans() -> None:
@@ -143,10 +132,9 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     nv_override = nv_backend.make_backend(
         replace(
             nv_base,
-            use_pdl=False,
-            ewma=replace(nv_base.ewma, small_block_scan=128, large_block_scan=256, large_warps=8),
-            s3_fifo=replace(nv_base.s3_fifo, block_w=256, num_warps=4),
-            transfer=replace(nv_base.transfer, large_block_words=2048, exchange_max_grid=8),
+            ewma=BlockConfig(block_size=128, num_warps=2),
+            s3_fifo=BlockConfig(block_size=256, num_warps=4),
+            transfer=BlockConfig(block_size=1024, num_warps=4),
         )
     )
     inp_small = SlotCacheInputs(num_requested=16, max_copies=8, max_slot_bytes=65536, use_pdl=True)
@@ -158,17 +146,16 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     assert nv_override.plan_transfer(sm120, inp_large) != nv_backend.BACKEND.plan_transfer(
         sm120, inp_large
     )
-    assert nv_override.plan_ewma(sm120, inp_small).wave_map_block == 256
-    assert nv_override.plan_transfer(sm120, inp_large).exchange_max_grid == 8
+    assert nv_override.plan_ewma(sm120, inp_small).block_scan == 128
 
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     amd_base = amd_tuning.ARCH_TUNINGS["gfx1201"]
     amd_override = amd_backend.make_backend(
         replace(
             amd_base,
-            ewma=replace(amd_base.ewma, small_warps=2, large_warps=1),
-            s3_fifo=replace(amd_base.s3_fifo, num_warps=4),
-            transfer=replace(amd_base.transfer, small_warps=2, exchange_max_grid=16),
+            ewma=BlockConfig(block_size=64, num_warps=1),
+            s3_fifo=BlockConfig(block_size=512, num_warps=4),
+            transfer=BlockConfig(block_size=2048, num_warps=4),
         )
     )
     overridden_ewma = amd_override.plan_ewma(gfx1201, inp_small)
@@ -179,10 +166,7 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     assert amd_override.plan_transfer(gfx1201, inp_small) != amd_backend.BACKEND.plan_transfer(
         gfx1201, inp_small
     )
-    assert overridden_ewma.fetch_cache_modifier == ".cg"
-    assert overridden_ewma.wave_map_cache_modifier == ".cg"
-    overridden_mt = amd_override.plan_ewma(gfx1201, SlotCacheInputs(num_requested=513))
-    assert (overridden_mt.fetch_num_warps, overridden_mt.fetch_cache_modifier) == (8, ".cg")
+    assert overridden_ewma.cache_modifier == ""
 
 
 def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> None:
@@ -190,48 +174,28 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
     nv_base = nv_tuning.ARCH_TUNINGS["sm80"]
     amd_base = amd_tuning.ARCH_TUNINGS["gfx1201"]
 
-    with pytest.raises(ValueError, match="hardware PDL"):
-        nv_tuning.validate_tuning(replace(nv_base, use_pdl=True), arch="sm80")
-    with pytest.raises(ValueError, match="use_pdl"):
-        nv_tuning.validate_tuning(replace(nv_base, use_pdl=1), arch="sm80")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="Unsupported NVIDIA"):
+    with pytest.raises(ValueError, match="Unsupported architecture"):
         nv_tuning.validate_tuning(nv_base, arch="sm75")
-    with pytest.raises(ValueError, match="small_warps"):
+    with pytest.raises(ValueError, match="num_warps"):
         nv_tuning.validate_tuning(
-            replace(nv_base, ewma=replace(nv_base.ewma, small_warps=True)),  # type: ignore[arg-type]
+            replace(nv_base, ewma=BlockConfig(block_size=256, num_warps=True)),  # type: ignore[arg-type]
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="large_block_scan"):
+    with pytest.raises(ValueError, match="block_size"):
         nv_tuning.validate_tuning(
-            replace(nv_base, ewma=replace(nv_base.ewma, large_block_scan=48)),
+            replace(nv_base, ewma=BlockConfig(block_size=48, num_warps=4)),
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="block_w"):
+    with pytest.raises(ValueError, match="block_size"):
         nv_tuning.validate_tuning(
-            replace(nv_base, s3_fifo=replace(nv_base.s3_fifo, block_w=64)),
+            replace(nv_base, s3_fifo=BlockConfig(block_size=64, num_warps=4)),
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="exchange_max_grid"):
-        nv_tuning.validate_tuning(
-            replace(nv_base, transfer=replace(nv_base.transfer, exchange_max_grid=0)),
-            arch="sm80",
-        )
-    with pytest.raises(ValueError, match="exchange_max_grid"):
-        nv_tuning.validate_tuning(
-            replace(nv_base, transfer=replace(nv_base.transfer, exchange_max_grid=128)),
-            arch="sm80",
-        )
-    with pytest.raises(ValueError, match="exchange_max_grid"):
-        nv_tuning.validate_tuning(
-            replace(nv_base, transfer=replace(nv_base.transfer, exchange_max_grid=True)),  # type: ignore[arg-type]
-            arch="sm80",
-        )
-
-    with pytest.raises(ValueError, match="Unsupported AMD"):
+    with pytest.raises(ValueError, match="Unsupported architecture"):
         amd_tuning.validate_tuning(amd_base, arch="gfx1100")
-    with pytest.raises(ValueError, match="large_block_words"):
+    with pytest.raises(ValueError, match="block_size"):
         amd_tuning.validate_tuning(
-            replace(amd_base, transfer=replace(amd_base.transfer, large_block_words=128)),
+            replace(amd_base, transfer=BlockConfig(block_size=128, num_warps=4)),
             arch="gfx1201",
         )
 

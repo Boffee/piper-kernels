@@ -19,7 +19,11 @@ from scripts.autotune.sampling import _harness as sampling_harness
 from scripts.autotune.sampling import amd as amd_sampling_stages
 from scripts.autotune.sampling import nvidia as nv_sampling_stages
 
-from ._helpers import assert_stage_distinguishes_all_candidates, assert_stage_roundtrip
+from ._helpers import (
+    assert_stage_distinguishes_all_candidates,
+    assert_stage_roundtrip,
+    make_fake_triton_spills,
+)
 
 
 def test_convrot_int8_conv3d_amd_boundaries_and_zero_spill() -> None:
@@ -88,15 +92,15 @@ def test_qkv_prepare_autotune_v2_stages() -> None:
 def test_sampling_autotune_stages_distinguish_all_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify sampling.pipeline and sampling.fallback distinguish every candidate on all GPUs."""
+    """Verify all 4 V2 sampling BlockConfig stages distinguish every candidate on all GPUs."""
     cpu = torch.device("cpu")
     targets = (
         (AcceleratorTarget("cuda", "sm80"), 108, nv_sampling_stages),
-        (AcceleratorTarget("cuda", "sm86"), 80, nv_sampling_stages),
+        (AcceleratorTarget("cuda", "sm86"), 82, nv_sampling_stages),
         (AcceleratorTarget("cuda", "sm89"), 128, nv_sampling_stages),
         (AcceleratorTarget("cuda", "sm120"), 170, nv_sampling_stages),
         (AcceleratorTarget("cuda", "sm121"), 48, nv_sampling_stages),
-        (AcceleratorTarget("hip", "gfx1200"), 28, amd_sampling_stages),
+        (AcceleratorTarget("hip", "gfx1200"), 16, amd_sampling_stages),
         (AcceleratorTarget("hip", "gfx1201"), 32, amd_sampling_stages),
     )
 
@@ -108,8 +112,9 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
         controls: Any,
         flat_zeros: bool,
         seed: int,
+        with_bitmask: bool = False,
     ) -> sampling_harness.SampleWorkload:
-        del seed
+        del seed, with_bitmask
         val = 0.0 if flat_zeros else 1.0
         logits = torch.full((1, 1), val, dtype=torch.bfloat16).expand(batch_size, vocab_size)
         return sampling_harness.SampleWorkload(logits=logits, controls=controls)
@@ -118,16 +123,15 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
         _dev: torch.device,
         *,
         batch_size: int,
-        num_draft: int,
         vocab_size: int,
         controls: Any,
         flat_zeros: bool,
         seed: int,
-        with_draft_probs: bool = False,
-        with_seen_mask: bool = False,
         block_verification: bool = False,
+        **_unused: Any,
     ) -> sampling_harness.VerifyWorkload:
-        del seed, with_draft_probs, with_seen_mask
+        del seed, _unused
+        num_draft = sampling_harness.VERIFY_DRAFT_TOKENS
         val = 0.0 if flat_zeros else 1.0
         target_logits = torch.full((1, 1, 1), val, dtype=torch.bfloat16).expand(
             batch_size, num_draft + 1, vocab_size
@@ -143,7 +147,7 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
     monkeypatch.setattr(sampling_harness, "make_sample_workload", _light_sample_workload)
     monkeypatch.setattr(sampling_harness, "make_verify_workload", _light_verify_workload)
 
-    for target, sm_count, mod in targets:
+    for target, mp_count, mod in targets:
         captured: list[Any] = []
 
         def _capture_sample(
@@ -152,16 +156,24 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
             *,
             backend: Any,
             _t: AcceleratorTarget = target,
-            _sms: int = sm_count,
+            _mps: int = mp_count,
             _out: list[Any] = captured,
             **_kwargs: Any,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             plan = backend.plan(
                 _t,
                 SamplingInputs(num_rows=int(logits.shape[0]), vocab_size=int(logits.shape[-1])),
-                sm_count=_sms,
+                num_multiprocessors=_mps,
             )
-            _out.append(("sample", plan, bool(logits[0, 0].item() == 0), controls.top_k))
+            _out.append(
+                (
+                    "sample",
+                    plan,
+                    bool(logits[0, 0].item() == 0),
+                    controls.top_k,
+                    controls.temperature,
+                )
+            )
             return torch.empty((logits.shape[0],), dtype=torch.int64), torch.empty((1,))
 
         def _capture_verify(
@@ -172,7 +184,7 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
             *,
             backend: Any,
             _t: AcceleratorTarget = target,
-            _sms: int = sm_count,
+            _mps: int = mp_count,
             _out: list[Any] = captured,
             **_kwargs: Any,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -180,45 +192,78 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
             plan = backend.plan(
                 _t,
                 SamplingInputs(num_rows=total_steps, vocab_size=int(target_logits.shape[-1])),
-                sm_count=_sms,
+                num_multiprocessors=_mps,
             )
-            _out.append(("verify", plan, bool(target_logits[0, 0, 0].item() == 0), controls.top_k))
+            _out.append(
+                (
+                    "verify",
+                    plan,
+                    bool(target_logits[0, 0, 0].item() == 0),
+                    controls.top_k,
+                    controls.temperature,
+                )
+            )
             return (
                 torch.empty((draft_tokens.shape[0], draft_tokens.shape[1] + 1), dtype=torch.int64),
                 torch.empty((1,), dtype=torch.int32),
                 torch.empty((1,), dtype=torch.int64),
             )
 
+        def _capture_topk(
+            logits: torch.Tensor,
+            k: int,
+            *,
+            backend: Any,
+            _t: AcceleratorTarget = target,
+            _mps: int = mp_count,
+            _out: list[Any] = captured,
+            **_kwargs: Any,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            plan = backend.plan(
+                _t,
+                SamplingInputs(num_rows=int(logits.shape[0]), vocab_size=int(logits.shape[-1])),
+                num_multiprocessors=_mps,
+            )
+            _out.append(("topk", plan, False, k, 0.0))
+            return torch.empty((logits.shape[0], k)), torch.empty((logits.shape[0], k))
+
         monkeypatch.setattr(sampling_harness, "launch_top_k_top_p_sample", _capture_sample)
         monkeypatch.setattr(sampling_harness, "launch_speculative_verify", _capture_verify)
+        monkeypatch.setattr(sampling_harness, "launch_vocab_topk", _capture_topk)
 
-        assert_stage_distinguishes_all_candidates(
-            mod.PIPELINE,
-            target,
-            captured,
-            shapes=("pipeline",),
-            device=cpu,
-            expected_count=72,
-            transform=lambda rows: tuple(
-                (
-                    kind,
-                    plan.block_v,
-                    plan.num_chunks,
-                    plan.stats_warps,
-                    plan.compact_warps,
-                    plan.reduce_warps,
-                )
-                for kind, plan, _is_zero, _tk in rows
-            ),
-        )
+        for stage_defn, expected_count, shape_name, extract, forbid_greedy in (
+            (mod.STATS, 6, "stats", lambda p: (p.stats_block_v, p.stats_warps), False),
+            (mod.COMPACT, 6, "compact", lambda p: (p.compact_block_v, p.compact_warps), True),
+            (mod.REDUCE, 2, "reduce", lambda p: (p.reduce_warps,), False),
+        ):
+            assert_stage_roundtrip(stage_defn, target)
 
-        def _fallback_sig(rows: list[Any]) -> tuple[Any, ...]:
-            assert all(is_zero and tk == 0 for _, _, is_zero, tk in rows)
-            return tuple(
-                (kind, plan.fallback_block_v, plan.fallback_warps)
-                for kind, plan, _is_zero, _tk in rows
+            def _pipe_sig(
+                rows: list[Any],
+                _ex: Any = extract,
+                _no_greedy: bool = forbid_greedy,
+            ) -> tuple[Any, ...]:
+                if _no_greedy:
+                    assert all(temp > 0.0 for _, _, _, _, temp in rows)
+                return tuple((kind, plan.num_chunks, _ex(plan)) for kind, plan, _, _, _ in rows)
+
+            assert_stage_distinguishes_all_candidates(
+                stage_defn,
+                target,
+                captured,
+                shapes=(shape_name,),
+                device=cpu,
+                expected_count=expected_count,
+                transform=_pipe_sig,
             )
 
+        def _fallback_sig(rows: list[Any]) -> tuple[Any, ...]:
+            assert all(is_zero and tk == 0 for _, _, is_zero, tk, _ in rows)
+            return tuple(
+                (kind, plan.fallback_block_v, plan.fallback_warps) for kind, plan, _, _, _ in rows
+            )
+
+        assert_stage_roundtrip(mod.FALLBACK, target)
         assert_stage_distinguishes_all_candidates(
             mod.FALLBACK,
             target,
@@ -228,3 +273,23 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
             expected_count=6,
             transform=_fallback_sig,
         )
+
+        # Verify AMD SGPR spill policy: pipeline requires 0 SGPR spills; fallback permits them.
+        for stage_defn, exp_sgpr, exp_probes in (
+            (mod.STATS, target.is_amd_hip, 5),
+            (mod.FALLBACK, False, 4),
+        ):
+            probed: list[tuple[str, bool, int]] = []
+            monkeypatch.setattr(
+                engine,
+                "triton_spills",
+                make_fake_triton_spills(expected_include_amd_sgpr=exp_sgpr, log=probed),
+            )
+            harness = stage_defn.prepare(cpu, target)
+            assert harness.spills is not None
+            assert stage_defn.tuning is not None
+            assert stage_defn.prod_cfg is not None
+            arch_tbl = stage_defn.tuning.resolve_arch_tuning(target)
+            shape = stage_defn.resolve_shapes(target)[0]
+            assert harness.spills(shape, stage_defn.prod_cfg(arch_tbl, shape)) == 0
+            assert probed == [("None", exp_sgpr, exp_probes)]

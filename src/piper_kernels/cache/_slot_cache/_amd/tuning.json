@@ -1,20 +1,16 @@
 {
   "gfx1200": {
     "provenance": {"source": "manual"},
-    "ewma": {"small_block_scan": 64, "small_warps": 1, "large_block_scan": 512, "large_warps": 4},
-    "s3_fifo": {"block_w": 512, "num_warps": 8},
-    "transfer": {"small_warps": 4, "medium_block_words": 1024, "large_block_words": 4096, "large_warps": 8, "exchange_max_grid": 16}
+    "ewma": {"block_size": 256, "num_warps": 8},
+    "s3_fifo": {"block_size": 512, "num_warps": 8},
+    "transfer": {"block_size": 4096, "num_warps": 8}
   },
   "gfx1201": {
     "inherits": "gfx1200",
     "provenance": {
       "source": "manual",
-      "transfer": {"source": "manual", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "notes": "exchange_max_grid=32 matches 32 WGPs (7-15% faster on 2KB-8KB swaps and 3-slab H2D under HIP Graphs)"},
-      "ewma": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "b8ac267c"},
       "s3_fifo": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "b8ac267c"}
     },
-    "transfer": {"small_warps": 4, "medium_block_words": 1024, "large_block_words": 4096, "large_warps": 8, "exchange_max_grid": 32},
-    "ewma": {"small_block_scan": 64, "small_warps": 1, "large_block_scan": 512, "large_warps": 4},
-    "s3_fifo": {"block_w": 256, "num_warps": 8}
+    "s3_fifo": {"block_size": 256, "num_warps": 8}
   }
 }

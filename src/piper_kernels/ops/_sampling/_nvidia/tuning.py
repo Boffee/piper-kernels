@@ -1,4 +1,4 @@
-"""NVIDIA tuning schema, invariants, and JSON loader for vocabulary sampling and verification."""
+"""NVIDIA SM8x/SM12x V2 closed-vocabulary tuning schema and loader for vocabulary sampling."""
 
 from __future__ import annotations
 
@@ -7,37 +7,46 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
+from piper_kernels._tuning import BlockConfig, BlockSpec, TuningSchema
 
-from .._tuning import (
-    FallbackConfig,
-    PipelineConfig,
-    compute_num_chunks,
-    validate_fallback_config,
-    validate_pipeline_config,
-)
+from ..contracts import COMPACT_CAP
+
+_BLOCK_V_VALUES: tuple[int, ...] = (1024, 2048, 4096)
+_NUM_WARPS_VALUES: tuple[int, ...] = (4, 8)
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaArchTuning:
     """Complete per-GPU NVIDIA tuning table for vocabulary sampling and verification."""
 
-    pipeline: PipelineConfig
-    fallback: FallbackConfig
+    stats: BlockConfig
+    compact: BlockConfig
+    reduce: BlockConfig
+    fallback: BlockConfig
+
+
+SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
+    arch_type=NvidiaArchTuning,
+    supported_archs=SUPPORTED_NVIDIA_ARCHITECTURES,
+    stages={
+        "stats": BlockSpec(block_size_values=_BLOCK_V_VALUES, num_warps_values=_NUM_WARPS_VALUES),
+        "compact": BlockSpec(block_size_values=_BLOCK_V_VALUES, num_warps_values=_NUM_WARPS_VALUES),
+        "reduce": BlockSpec(block_size_values=(COMPACT_CAP,), num_warps_values=_NUM_WARPS_VALUES),
+        "fallback": BlockSpec(
+            block_size_values=_BLOCK_V_VALUES, num_warps_values=_NUM_WARPS_VALUES
+        ),
+    },
+)
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
     """Validate physical and ABI invariants for an NVIDIA sampling tuning table."""
-    if arch is not None and arch not in SUPPORTED_NVIDIA_ARCHITECTURES:
-        raise ValueError(f"Unsupported NVIDIA architecture {arch!r}")
-    label = arch or "nvidia"
-    validate_pipeline_config(tuning.pipeline, label=f"{label}.pipeline")
-    validate_fallback_config(tuning.fallback, label=f"{label}.fallback")
+    SCHEMA.validate(tuning, arch=arch)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset()
-ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
+ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
@@ -47,12 +56,10 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
 
 __all__ = [
     "ARCH_TUNINGS",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
-    "FallbackConfig",
     "NvidiaArchTuning",
-    "PipelineConfig",
-    "compute_num_chunks",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

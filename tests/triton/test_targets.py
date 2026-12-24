@@ -295,6 +295,9 @@ def test_default_multiprocessor_count_warp_size_and_resolver() -> None:
     cpu = AcceleratorTarget("cpu")
     assert sm120.default_multiprocessor_count == 170
     assert gfx1201.default_multiprocessor_count == 32
+    assert sm120.cus_per_multiprocessor == 1
+    assert gfx1201.cus_per_multiprocessor == 2
+    assert cpu.cus_per_multiprocessor is None
     assert cpu.default_multiprocessor_count is None
     assert sm120.warp_size == 32
     assert gfx1201.warp_size == 32

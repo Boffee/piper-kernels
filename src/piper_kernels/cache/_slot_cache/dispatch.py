@@ -15,6 +15,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from . import kernels
 from .contracts import (
+    TRANSFER_EXCHANGE_MAX_GRID,
     ExchangeSlabOperands,
     SlotCacheBackend,
     SlotCacheInputs,
@@ -24,6 +25,15 @@ from .validation import host_mailbox_slot_layout, resolve_fetch_plan_limits
 
 def _align16(n: int) -> int:
     return ((n + 15) // 16) * 16
+
+
+def _planner_launch_opts(*, use_pdl: bool = False, maxnreg: int | None = None) -> dict[str, object]:
+    opts: dict[str, object] = {}
+    if use_pdl:
+        opts["launch_pdl"] = True
+    if maxnreg is not None:
+        opts["maxnreg"] = maxnreg
+    return opts
 
 
 def _require_mailbox_primitives() -> None:
@@ -108,7 +118,7 @@ def launch_directory_plan_fetch(  # noqa: PLR0913 - validated host-less EWMA fet
     miss_buf = torch.empty((max(1, min(num_req, item_count)),), dtype=torch.int32, device=dev)
     seen_miss = (
         torch.zeros((max(1, item_count),), dtype=torch.uint8, device=dev)
-        if ewma_plan.fetch_multi_tile
+        if ewma_plan.multi_tile
         else miss_buf
     )
     out_slots = torch.empty((num_req,), dtype=torch.int32, device=dev)
@@ -149,12 +159,13 @@ def launch_directory_plan_fetch(  # noqa: PLR0913 - validated host-less EWMA fet
             promote=promote,
             has_item_tier=has_item_tier,
             multi_tier=multi_tier,
-            multi_tile=ewma_plan.fetch_multi_tile,
+            multi_tile=ewma_plan.multi_tile,
             has_evict_out=has_evict_out,
-            block_q=ewma_plan.fetch_block_q,
-            block_scan=ewma_plan.fetch_block_scan,
-            cm=ewma_plan.fetch_cache_modifier,
-            num_warps=ewma_plan.fetch_num_warps,
+            block_q=ewma_plan.block_q,
+            block_scan=ewma_plan.block_scan,
+            cm=ewma_plan.cache_modifier,
+            num_warps=ewma_plan.num_warps,
+            **_planner_launch_opts(maxnreg=ewma_plan.maxnreg),
         )
     return out_slots
 
@@ -212,7 +223,7 @@ def launch_s3_fifo_plan_fetch(  # noqa: PLR0913 - validated host-less S3-FIFO fe
     work_stride = 4 * s3_plan.block_w
     ws = torch.empty((nr_len + work_stride,), dtype=torch.int32, device=dev)
     out_slots = torch.empty((num_req,), dtype=torch.int32, device=dev)
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if s3_plan.use_pdl else {}
+    launch_opts = _planner_launch_opts(use_pdl=s3_plan.use_pdl, maxnreg=s3_plan.maxnreg)
 
     with device_context(dev):
         kernels.slot_cache_s3_fifo_plan_fetch_kernel[(1,)](
@@ -251,7 +262,7 @@ def launch_s3_fifo_plan_fetch(  # noqa: PLR0913 - validated host-less S3-FIFO fe
             batch_w=s3_plan.block_w,
             scan_w=s3_plan.block_w,
             num_warps=s3_plan.num_warps,
-            **pdl_opts,
+            **launch_opts,
         )
     return out_slots
 
@@ -296,7 +307,7 @@ def launch_s3_fifo_plan_put(  # noqa: PLR0913 - validated host-less S3-FIFO put 
     work_stride = 4 * s3_plan.block_w
     ws = torch.empty((5 * np_len + work_stride,), dtype=torch.int32, device=dev)
     out_slots = torch.empty((num_put,), dtype=torch.int32, device=dev)
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if s3_plan.use_pdl else {}
+    launch_opts = _planner_launch_opts(use_pdl=s3_plan.use_pdl, maxnreg=s3_plan.maxnreg)
 
     with device_context(dev):
         kernels.slot_cache_s3_fifo_plan_put_kernel[(1,)](
@@ -330,7 +341,7 @@ def launch_s3_fifo_plan_put(  # noqa: PLR0913 - validated host-less S3-FIFO put 
             batch_w=s3_plan.block_w,
             scan_w=s3_plan.block_w,
             num_warps=s3_plan.num_warps,
-            **pdl_opts,
+            **launch_opts,
         )
     return out_slots
 
@@ -371,7 +382,7 @@ def launch_directory_plan_waves(  # noqa: PLR0913 - validated host-less wave pla
 
     seen_miss = (
         torch.empty((max(1, item_count),), dtype=torch.uint8, device=dev)
-        if ewma_plan.fetch_multi_tile
+        if ewma_plan.multi_tile
         else out_num_misses
     )
 
@@ -399,12 +410,13 @@ def launch_directory_plan_waves(  # noqa: PLR0913 - validated host-less wave pla
             update_stats=update_stats,
             do_decay=decay != 1.0,
             has_item_tier=has_item_tier,
-            multi_tile=ewma_plan.fetch_multi_tile,
-            block_q=ewma_plan.fetch_block_q,
-            block_scan=ewma_plan.fetch_block_scan,
-            cm=ewma_plan.fetch_cache_modifier,
+            multi_tile=ewma_plan.multi_tile,
+            block_q=ewma_plan.block_q,
+            block_scan=ewma_plan.block_scan,
+            cm=ewma_plan.cache_modifier,
             use_pdl=ewma_plan.use_pdl,
-            num_warps=ewma_plan.fetch_num_warps,
+            num_warps=ewma_plan.num_warps,
+            **_planner_launch_opts(maxnreg=ewma_plan.maxnreg),
         )
 
 
@@ -434,7 +446,7 @@ def launch_build_wave_map(
         SlotCacheInputs(max_copies=buf_size),
     )
 
-    pdl_kw = {"launch_pdl": True} if ewma_plan.use_pdl else {}
+    launch_opts = _planner_launch_opts(use_pdl=ewma_plan.use_pdl, maxnreg=ewma_plan.maxnreg)
     with device_context(dev):
         kernels.slot_cache_build_wave_map_kernel[(1,)](
             miss_items if miss_cap > 0 else num_misses,
@@ -447,11 +459,11 @@ def launch_build_wave_map(
             buf_size,
             slot_base,
             wave,
-            block=ewma_plan.wave_map_block,
-            cm=ewma_plan.wave_map_cache_modifier,
+            block=ewma_plan.block_scan,
+            cm=ewma_plan.cache_modifier,
             use_pdl=ewma_plan.use_pdl,
-            num_warps=ewma_plan.wave_map_num_warps,
-            **pdl_kw,
+            num_warps=ewma_plan.num_warps,
+            **launch_opts,
         )
 
 
@@ -647,7 +659,7 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
                 total_tiles,
                 slab_flags,
             ) in slab_chunks:
-                grid_n = min(max(1, sub_len * total_tiles), chunk_plan.exchange_max_grid)
+                grid_n = min(max(1, sub_len * total_tiles), TRANSFER_EXCHANGE_MAX_GRID)
                 chunk_pdl = chunk_plan.use_pdl
                 chunk_pdl_opts: dict[str, object] = {"launch_pdl": True} if chunk_pdl else {}
                 kernels.slot_cache_exchange_slabs_u32_kernel[(grid_n,)](
