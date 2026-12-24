@@ -508,37 +508,15 @@ def test_v2_write_stage_patch_leaf_override_and_atomic_validation(tmp_path: Path
 
 def test_triton_spills_and_all_launched_spills_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify triton_spills and all_launched_spills warmup capture, SGPR flags, and guards."""
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     clean, sgpr_lane = _make_compiled_amd(), _make_compiled_amd(sgpr=4, priv=0)
     priv_spill, spilling = _make_compiled_amd(sgpr=4, priv=16), _make_compiled_amd(vgpr=4)
 
-    class _FakeKernel:
-        __name__ = "fake_kernel"
-
-        def __init__(self, table: dict[str, object]) -> None:
-            self._table = table
-
-        def run(self, mode: str) -> object:
-            return self._table[mode]
-
-    fake = _FakeKernel({"clean": clean, "sgpr": sgpr_lane, "priv": priv_spill, "spill": spilling})
-    assert engine.triton_spills(fake, lambda: fake.run("spill")) == 4
-    assert engine.triton_spills(fake, lambda: fake.run("spill")) == 4
-    assert engine.triton_spills(fake, lambda: fake.run("sgpr")) == 0
-    assert engine.triton_spills(fake, lambda: fake.run("sgpr"), include_amd_sgpr=True) == 4
-    assert engine.compiled_spills(sgpr_lane, include_amd_sgpr=True) == 4
-    assert engine.triton_spills(fake, lambda: fake.run("priv")) == 16
-    assert engine.triton_spills(fake, [lambda: fake.run("clean"), lambda: fake.run("spill")]) == 4
-    assert "run" not in fake.__dict__  # restore must not shadow class-level patching
-
-    _expect_error("did not launch", lambda: engine.triton_spills(fake, lambda: None), RuntimeError)
-    _expect_error("at least one probe", lambda: engine.triton_spills(fake, []))
-
-    # Real JITFunction probes force warmup=True (zero GPU launches, zero sync).
+    # All JITFunction probes force warmup=True (zero GPU launches, zero sync).
     seen_warmups, stub_run = _patch_jit_warmup(monkeypatch)
-    jit_clean, jit_sgpr, jit_spill = (
+    jit_clean, jit_sgpr, jit_priv, jit_spill = (
         _FakeJit(clean, "jit_clean"),
         _FakeJit(sgpr_lane, "jit_sgpr"),
+        _FakeJit(priv_spill, "jit_priv"),
         _FakeJit(spilling, "jit_spill"),
     )
 
@@ -550,12 +528,58 @@ def test_triton_spills_and_all_launched_spills_contracts(monkeypatch: pytest.Mon
         _run_jits(jit_sgpr, jit_spill),
         _run_jits(jit_clean, jit_spill),
     )
+    assert (
+        engine.compiled_spills(sgpr_lane, include_amd_sgpr=True),
+        engine.triton_spills(jit_spill, _run_jits(jit_spill)),
+        engine.triton_spills(jit_sgpr, run_sgpr),
+        engine.triton_spills(jit_priv, _run_jits(jit_priv)),
+        engine.triton_spills(None, [run_clean, _run_jits(jit_spill)]),
+    ) == (4, 4, 0, 16, 4)
+    seen_warmups.clear()
     assert engine.triton_spills(jit_sgpr, run_sgpr_spill, include_amd_sgpr=True) == 4
-    assert (seen_warmups, JITFunction.run is stub_run) == ([True, True], True)
+    assert (seen_warmups, JITFunction.run is stub_run) == ([True], True)
+
+    _expect_error(
+        "did not launch", lambda: engine.triton_spills(jit_clean, lambda: None), RuntimeError
+    )
+    _expect_error("at least one probe", lambda: engine.triton_spills(jit_clean, []))
+    _expect_error("non-empty", lambda: engine.triton_spills((), run_clean))
+    _expect_error("JITFunction", lambda: engine.triton_spills(object(), run_clean), TypeError)
+    _expect_error("JITFunction", lambda: engine.triton_spills((object(),), run_clean), TypeError)
 
     seen_warmups.clear()
     assert engine.all_launched_spills(_SM120, run_clean_spill) == 4
     assert (seen_warmups, JITFunction.run is stub_run) == ([True, True], True)
+
+    # Filtering to a subset of kernels skips compiling/checking bystander kernels.
+    seen_warmups.clear()
+    assert (
+        engine.all_launched_spills(
+            _GFX1201,
+            _run_jits(jit_clean, jit_sgpr, jit_spill),
+            kernels=(jit_clean,),
+            require_kernels=(jit_clean,),
+        )
+        == 0
+    )
+    assert seen_warmups == [True]
+    assert (
+        engine.all_launched_spills(
+            _GFX1201,
+            _run_jits(jit_clean, jit_sgpr, jit_spill),
+            kernels=(jit_clean, jit_sgpr),
+            require_kernels=(jit_clean, jit_sgpr),
+        )
+        == 4
+    )
+    _expect_error(
+        "did not launch",
+        lambda: engine.all_launched_spills(_GFX1201, run_sgpr, kernels=(jit_clean,)),
+        RuntimeError,
+    )
+    assert (
+        engine.all_launched_spills(_GFX1201, run_sgpr, kernels=(jit_clean,), allow_empty=True) == 0
+    )
 
     # AMD auto-includes SGPR spills (unless overridden); CUDA does not.
     assert engine.all_launched_spills(_SM120, run_sgpr) == 0
@@ -579,6 +603,29 @@ def test_triton_spills_and_all_launched_spills_contracts(monkeypatch: pytest.Mon
     )
     assert engine.all_launched_spills(_SM120, [run_clean, lambda: None], allow_empty=True) == 0
     _expect_error("at least one probe", lambda: engine.all_launched_spills(_SM120, []))
+
+    # During PrecompilePool capture, kernel filtering must still skip bystander kernels.
+    seen_warmups.clear()
+    captured_jits: list[str] = []
+
+    def _capture_run(jit_self: _FakeJit, *_args: object, **_kwargs: object) -> None:
+        captured_jits.append(jit_self.__name__)
+
+    monkeypatch.setattr(JITFunction, "run", _capture_run)
+    tok = _precompile._CAPTURING.set(True)
+    try:
+        assert (
+            engine.all_launched_spills(
+                _GFX1201,
+                _run_jits(jit_clean, jit_sgpr, jit_spill),
+                kernels=(jit_clean,),
+            )
+            == 0
+        )
+        _expect_error("JITFunction", lambda: engine.triton_spills(object(), run_clean), TypeError)
+    finally:
+        _precompile._CAPTURING.reset(tok)
+    assert captured_jits == ["jit_clean"]
 
 
 def test_cuda_ptxas_spill_sidecar_parsing_and_precedence(
@@ -623,9 +670,11 @@ def test_cuda_ptxas_spill_sidecar_parsing_and_precedence(
 
         clean_cuda = _make_cuda_compiled("clean_hash", 2)
         spill_cuda = _make_cuda_compiled("spill_hash", 0)
-        fake = SimpleNamespace(__name__="fake_cuda", run=lambda obj: obj)
-        assert engine.triton_spills(fake, lambda: fake.run(clean_cuda)) == 0
-        assert engine.triton_spills(fake, lambda: fake.run(spill_cuda)) == 104
+        _patch_jit_warmup(monkeypatch)
+        jit_clean_cuda = _FakeJit(clean_cuda, "clean_cuda")
+        jit_spill_cuda = _FakeJit(spill_cuda, "spill_cuda")
+        assert engine.triton_spills(jit_clean_cuda, lambda: jit_clean_cuda.run(warmup=False)) == 0
+        assert engine.triton_spills(jit_spill_cuda, lambda: jit_spill_cuda.run(warmup=False)) == 104
 
         # Warp-specialized Gluon kernels expand num_warps (8 -> 12); recover pre-WS num_warps.
         seen_opts: list[dict[str, object]] = []

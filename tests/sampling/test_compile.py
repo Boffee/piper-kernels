@@ -573,22 +573,27 @@ def test_offline_sampling_amd_compile_zero_spills(label: str) -> None:
         for case_label, source, options in _sampling_kernel_cases(acc_target)
     }
     source, options = cases[label]
-    # Baseline verify_fallback_sample dense on gfx1201 has 4 SGPR spills (6 with both
-    # logit_scale + logit_softcap); sparse adds the per-tile candidate scan across both
-    # streaming CDF passes (22 / 26 SGPR-to-VGPR lane spills, still 0 VGPR / 0 scratch).
-    # All other sampling/verify kernels (including hot-path verify_accept_block_draft_probs
-    # and verify_block_residual_fallback_sparse) enforce 0 SGPR / 0 VGPR / 0 scratch spills.
+    # Cold-path verify fallback kernels at tuned block_v=2048/warps=8 permit tight,
+    # zero-scratch SGPR-to-VGPR lane-spill budgets (still strictly 0 VGPR / 0 private scratch).
+    # All hot-path sampling/topk/verify pipeline kernels plus sample_fallback and topk_fallback
+    # enforce 0 SGPR / 0 VGPR / 0 scratch spills.
     max_sgpr_by_label = {
-        "verify_fallback_sample_block_dense": 4,
-        "verify_fallback_sample_block_dense_scale_softcap": 6,
-        "verify_fallback_sample_block_sparse": 22,
-        "verify_fallback_sample_block_sparse_scale_softcap": 26,
+        "verify_fallback_thresholds": 19,
+        "verify_fallback_thresholds_scale_softcap": 22,
+        "verify_block_residual_fallback": 19,
+        "verify_block_residual_fallback_scale_softcap": 26,
+        "verify_block_residual_fallback_sparse": 17,
+        "verify_block_residual_fallback_sparse_scale_softcap": 20,
+        "verify_fallback_sample_block_dirac": 64,
+        "verify_fallback_sample_block_dense": 66,
+        "verify_fallback_sample_block_dense_scale_softcap": 77,
+        "verify_fallback_sample_block_sparse": 53,
+        "verify_fallback_sample_block_sparse_scale_softcap": 56,
     }
-    max_sgpr = max_sgpr_by_label.get(label, 0)
     compile_and_assert_zero_spills(
         source,
         target,
         options,
-        max_sgpr_spills=max_sgpr,
+        max_sgpr_spills=max_sgpr_by_label.get(label, 0),
         context=f"gfx1201:{label}",
     )

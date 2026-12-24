@@ -796,7 +796,7 @@ def test_moe_router_autotune_stages_distinguish_all_candidates(
             (stages[1], target.is_amd_hip, len(router_harness.SIMT_SPILL_SPECS)),
             (stages[2], target.is_amd_hip, len(router_harness.TOPK_SPILL_SPECS)),
             (stages[3], False, 2),
-            (stages[4], target.is_amd_hip, 1),
+            (stages[4], target.is_amd_hip, 2),
             (stages[5], False, 2),
         ):
             probed: list[tuple[str, bool, int]] = []

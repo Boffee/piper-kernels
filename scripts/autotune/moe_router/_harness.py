@@ -14,6 +14,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
     device_multiprocessor_count,
+    resolve_compute_unit_count,
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import (
@@ -205,6 +206,23 @@ TOPK_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
         has_bias=True,
         convrot_group_size=256,
     ),
+    # High-row prefill (M=256/512, E=256) exposes per-CU wave saturation on Stage-2 topk.
+    RouterWorkloadSpec(
+        rows=256,
+        num_experts=256,
+        hidden_size=4096,
+        top_k=8,
+        num_shared_gates=1,
+        has_bias=True,
+    ),
+    RouterWorkloadSpec(
+        rows=512,
+        num_experts=256,
+        hidden_size=4096,
+        top_k=8,
+        num_shared_gates=1,
+        has_bias=True,
+    ),
     RouterWorkloadSpec(
         rows=1,
         num_experts=2048,
@@ -390,7 +408,7 @@ def build_tc_wave_harness(
     tc_tile_spec = tuning.SCHEMA.stages["tc"].tile
     live_mps = device_multiprocessor_count(dev) if dev.type == "cuda" else 0
     eff_mps = resolve_multiprocessor_count(target, live_mps)
-    eff_cus = eff_mps * (target.cus_per_multiprocessor or 1)
+    eff_cus = resolve_compute_unit_count(target, live_mps)
     max_target_waves = max(1, ROUTER_TARGET_WARPS_PER_CU // min(tc_tile_spec.num_warps_values))
     calib_m, calib_experts = _tc_calib_dims(
         eff_cus,
@@ -563,6 +581,13 @@ def _simt_max_rows_specs(rows: int) -> tuple[RouterWorkloadSpec, ...]:
             hidden_size=2048,
             top_k=8,
             num_shared_gates=1,
+            fp32_weight=True,
+        ),
+        RouterWorkloadSpec(
+            rows=rows,
+            num_experts=256,
+            hidden_size=2048,
+            top_k=8,
             fp32_weight=True,
         ),
     )

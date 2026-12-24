@@ -18,6 +18,7 @@ from piper_kernels._triton.targets import (
     device_multiprocessor_count,
     gfx1201_int8_accumulator_seed,
     int8_accumulator_seed_for_width,
+    resolve_compute_unit_count,
     resolve_multiprocessor_count,
 )
 
@@ -306,3 +307,8 @@ def test_default_multiprocessor_count_warp_size_and_resolver() -> None:
     assert resolve_multiprocessor_count(sm120, 0) == 170
     assert resolve_multiprocessor_count(gfx1201) == 32
     assert resolve_multiprocessor_count(cpu) == 1
+    assert resolve_compute_unit_count(sm120, 64) == 64
+    assert resolve_compute_unit_count(sm120, 0) == 170
+    assert resolve_compute_unit_count(gfx1201, 16) == 32
+    assert resolve_compute_unit_count(gfx1201) == 64
+    assert resolve_compute_unit_count(cpu) == 1

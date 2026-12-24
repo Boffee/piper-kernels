@@ -488,7 +488,7 @@ def build_attention_trait_harness[CfgT](
     *,
     base_backend: SparsePiperBackend,
     workloads_for_head_dim: Callable[[int], Sequence[AttentionWorkloadSpec]],
-    make_be: Callable[[int, CfgT], SparsePiperBackend],
+    make_be: Callable[[tuple[TraitValue, ...], CfgT], SparsePiperBackend],
     seed_base: int = 200,
 ) -> StageHarness[tuple[TraitValue, ...], CfgT]:
     """Build a V2 TraitTable harness timing pre-prepared dense and sparse attention kernels."""
@@ -505,7 +505,7 @@ def build_attention_trait_harness[CfgT](
 
     def spills(trait_key: tuple[TraitValue, ...], cfg: CfgT) -> int:
         head_dim = int(trait_key[0])
-        be = make_be(head_dim, cfg)
+        be = make_be(trait_key, cfg)
         probes: list[Callable[[], object]] = [
             (lambda _fix=fix, _be=be: launch_prepared_attention_fixture(_fix, _be, target))
             for spec in workloads_for_head_dim(head_dim)
@@ -522,9 +522,11 @@ def build_attention_trait_harness[CfgT](
                 raw_by_ptr[fix.output_bshd.data_ptr()] = fix.raw_fixture
 
             def _run(
-                cfg: CfgT, _fix: PreparedAttentionFixture = fix, _d: int = head_dim
+                cfg: CfgT,
+                _fix: PreparedAttentionFixture = fix,
+                _key: tuple[TraitValue, ...] = trait_key,
             ) -> torch.Tensor:
-                return launch_prepared_attention_fixture(_fix, make_be(_d, cfg), target)
+                return launch_prepared_attention_fixture(_fix, make_be(_key, cfg), target)
 
             out.append(_run)
         return out
@@ -541,7 +543,7 @@ def build_prep_trait_harness(
     target: AcceleratorTarget,
     *,
     seqs: Sequence[int] = (1024, 4096, 16384),
-    make_be: Callable[[int, BlockConfig], SparsePiperBackend],
+    make_be: Callable[[tuple[TraitValue, ...], BlockConfig], SparsePiperBackend],
     seed_base: int = 300,
 ) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
     """Build a V2 TraitTable harness timing fused Q/K preparation per ``head_dim``."""
@@ -554,7 +556,7 @@ def build_prep_trait_harness(
 
     def spills(trait_key: tuple[TraitValue, ...], cfg: BlockConfig) -> int:
         head_dim = int(trait_key[0])
-        be = make_be(head_dim, cfg)
+        be = make_be(trait_key, cfg)
         fix = _fixture(head_dim, seqs[0])
         return all_launched_spills(
             target, lambda _fix=fix, _be=be: run_prep_workload_fixture(_fix, _be)
@@ -567,9 +569,11 @@ def build_prep_trait_harness(
             fix = _fixture(head_dim, seq)
 
             def _run(
-                cfg: BlockConfig, _fix: PrepWorkloadFixture = fix, _d: int = head_dim
+                cfg: BlockConfig,
+                _fix: PrepWorkloadFixture = fix,
+                _key: tuple[TraitValue, ...] = trait_key,
             ) -> torch.Tensor:
-                return run_prep_workload_fixture(_fix, make_be(_d, cfg))
+                return run_prep_workload_fixture(_fix, make_be(_key, cfg))
 
             out.append(_run)
         return out

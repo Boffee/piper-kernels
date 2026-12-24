@@ -234,10 +234,11 @@ def compiled_spills(compiled: object, *, include_amd_sgpr: bool = False) -> int:
 def _collect_jit_compiles(
     probes: Sequence[Callable[[], object]],
     *,
-    filter_kernel: object | None = None,
+    filter_kernels: Sequence[object] | None = None,
     require_launch: bool = True,
 ) -> list[tuple[object, object]]:
     """Invoke ``probes`` with ``JITFunction.run(..., warmup=True)`` and record compiles."""
+    filter_ids = None if filter_kernels is None else {id(k) for k in filter_kernels}
     jit_cls: Any = JITFunction
     orig_cls_run = jit_cls.run
     all_launched: list[tuple[object, object]] = []
@@ -250,9 +251,11 @@ def _collect_jit_compiles(
             _launched: list[tuple[object, object]] = launched,
             **kwargs: object,
         ) -> object:
+            if filter_ids is not None and id(jit_self) not in filter_ids:
+                return None
             kwargs["warmup"] = True
             compiled = orig_cls_run(jit_self, *args, **kwargs)
-            if compiled is not None and (filter_kernel is None or jit_self is filter_kernel):
+            if compiled is not None:
                 _launched.append((jit_self, compiled))
             return compiled
 
@@ -262,16 +265,17 @@ def _collect_jit_compiles(
         finally:
             jit_cls.run = orig_cls_run
         if require_launch and not launched:
-            if filter_kernel is not None:
-                name = getattr(filter_kernel, "__name__", filter_kernel)
-                raise RuntimeError(f"Spill probe did not launch {name!r}")
+            if filter_kernels is not None:
+                names = [getattr(k, "__name__", None) or repr(k) for k in filter_kernels]
+                label = repr(names[0]) if len(names) == 1 else repr(names)
+                raise RuntimeError(f"Spill probe did not launch {label}")
             raise RuntimeError("Spill probe did not launch any Triton/Gluon kernel")
         all_launched.extend(launched)
     return all_launched
 
 
 def triton_spills(
-    kernel: object | None,
+    kernel: object | Sequence[object] | None,
     run_once: Callable[[], object] | Sequence[Callable[[], object]],
     *,
     include_amd_sgpr: bool = False,
@@ -281,90 +285,70 @@ def triton_spills(
     """Inspect max register/scratch spills observed on ``kernel`` (or all launched kernels).
 
     Pass ``kernel=None`` to inspect EVERY Triton/Gluon ``JITFunction`` launched by ``run_once``
-    in a single pass (the backend used by :func:`all_launched_spills`). For real Triton/Gluon
-    ``JITFunction`` kernels (and ``kernel=None``), forces ``warmup=True`` on ``JITFunction.run``
-    so spill probes inspect compiled metadata/ISA with zero GPU launches while still reporting
-    cached hits accurately. Raises ``RuntimeError`` if a probe finishes without launching the
-    expected kernel(s) (unless ``allow_empty=True`` with ``kernel=None``).
+    in a single pass, or pass one/several ``JITFunction``s to compile and inspect only those
+    kernels (skipping bystander kernels). Forces ``warmup=True`` on ``JITFunction.run`` so spill
+    probes inspect compiled metadata/ISA with zero GPU launches while still reporting cached
+    hits accurately. Raises ``RuntimeError`` if a probe finishes without launching the expected
+    kernel(s) (unless ``allow_empty=True``).
     """
     probes = (run_once,) if callable(run_once) else tuple(run_once)
     if not probes:
         raise ValueError("triton_spills requires at least one probe callable")
-    if is_capturing():
-        for probe in probes:
-            probe()
-        return 0
-    if kernel is None or isinstance(kernel, JITFunction):
-        launched = _collect_jit_compiles(
-            probes,
-            filter_kernel=kernel,
-            require_launch=(kernel is not None) or not allow_empty,
-        )
-        if require_kernels:
-            seen_ids = {id(k) for k, _ in launched}
-            missing = [
-                getattr(k, "__name__", None) or repr(k)
-                for k in require_kernels
-                if id(k) not in seen_ids
-            ]
-            if missing:
-                raise RuntimeError(f"Spill probe did not launch required kernels: {missing}")
-        return max(
-            (compiled_spills(c, include_amd_sgpr=include_amd_sgpr) for _, c in launched),
-            default=0,
-        )
-
-    worst = 0
-    jit: Any = kernel
-    has_own_run = "run" in getattr(jit, "__dict__", {})
-    orig_run = jit.run
-    for probe in probes:
-        recorded: list[object] = []
-
-        def _recording_run(
-            *args: object,
-            _recorded: list[object] = recorded,
-            **kwargs: object,
-        ) -> object:
-            compiled = orig_run(*args, **kwargs)
-            if compiled is not None:
-                _recorded.append(compiled)
-            return compiled
-
-        jit.run = _recording_run
-        try:
-            probe()
-            torch.cuda.synchronize()
-        finally:
-            if has_own_run:
-                jit.run = orig_run
-            else:
-                del jit.run
-        if not recorded:
-            raise RuntimeError(
-                f"Spill probe did not launch {getattr(kernel, '__name__', kernel)!r}"
+    if kernel is None:
+        filter_kernels: tuple[object, ...] | None = None
+    elif isinstance(kernel, JITFunction):
+        filter_kernels = (kernel,)
+    elif isinstance(kernel, Sequence) and not isinstance(kernel, (str, bytes)):
+        filter_kernels = tuple(kernel)
+        if not filter_kernels:
+            raise ValueError("triton_spills kernels filter must be non-empty")
+        if not all(isinstance(k, JITFunction) for k in filter_kernels):
+            raise TypeError(
+                "triton_spills kernel sequence must contain only Triton/Gluon JITFunctions"
             )
-        worst = max(
-            worst,
-            *(compiled_spills(c, include_amd_sgpr=include_amd_sgpr) for c in recorded),
+    else:
+        raise TypeError(
+            "triton_spills kernel must be None, a Triton/Gluon JITFunction, or a sequence of them"
         )
-    return worst
+    if is_capturing():
+        _collect_jit_compiles(probes, filter_kernels=filter_kernels, require_launch=False)
+        return 0
+    launched = _collect_jit_compiles(
+        probes,
+        filter_kernels=filter_kernels,
+        require_launch=not allow_empty,
+    )
+    if require_kernels:
+        seen_ids = {id(k) for k, _ in launched}
+        missing = [
+            getattr(k, "__name__", None) or repr(k)
+            for k in require_kernels
+            if id(k) not in seen_ids
+        ]
+        if missing:
+            raise RuntimeError(f"Spill probe did not launch required kernels: {missing}")
+    return max(
+        (compiled_spills(c, include_amd_sgpr=include_amd_sgpr) for _, c in launched),
+        default=0,
+    )
 
 
 def all_launched_spills(
     target: AcceleratorTarget,
     run_once: Callable[[], object] | Sequence[Callable[[], object]],
     *,
+    kernels: Sequence[object] | None = None,
     require_kernels: Sequence[object] = (),
     allow_empty: bool = False,
     include_amd_sgpr: bool | None = None,
 ) -> int:
-    """Return max register/scratch spills across EVERY Triton/Gluon kernel launched by ``run_once``.
+    """Return max register/scratch spills across Triton/Gluon kernels launched by ``run_once``.
 
     Forces ``warmup=True`` on ``JITFunction.run`` (zero GPU launches), defaults AMDGPU SGPR spill
     inspection to ``target.is_amd_hip`` (override with ``include_amd_sgpr=False`` for kernels
-    whose CI contract allows zero-scratch SGPR-to-VGPR lane spills), and catches spills in
-    secondary/helper kernels without requiring callers to manually enumerate every kernel object.
+    whose CI contract allows zero-scratch SGPR-to-VGPR lane spills), and optionally filters
+    compilation and spill inspection to ``kernels`` so multi-stage pipelines ignore bystander
+    kernels owned by other stages.
     """
     extra: dict[str, Any] = {}
     if require_kernels:
@@ -372,7 +356,7 @@ def all_launched_spills(
     if allow_empty:
         extra["allow_empty"] = allow_empty
     check_sgpr = target.is_amd_hip if include_amd_sgpr is None else include_amd_sgpr
-    return triton_spills(None, run_once, include_amd_sgpr=check_sgpr, **extra)
+    return triton_spills(kernels, run_once, include_amd_sgpr=check_sgpr, **extra)
 
 
 def _is_stride_param(name: str) -> bool:
@@ -454,7 +438,7 @@ def unaligned_spills(
     return worst
 
 
-def build_shaped_workload_harness[ShapeT, SpecT: Hashable, FixtureT, CfgT, BackendT](
+def build_shaped_workload_harness[ShapeT, SpecT: Hashable, FixtureT, CfgT, BackendT](  # noqa: PLR0913
     target: AcceleratorTarget,
     *,
     workloads: Callable[[ShapeT], Sequence[SpecT]],
@@ -466,6 +450,8 @@ def build_shaped_workload_harness[ShapeT, SpecT: Hashable, FixtureT, CfgT, Backe
     runner_seed: Callable[[ShapeT, SpecT, int], int] | None = None,
     spill_seed: Callable[[SpecT], int] | None = None,
     check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None,
+    spill_kernels: Sequence[object] | None = None,
+    include_amd_sgpr: bool | None = None,
 ) -> StageHarness[ShapeT, CfgT]:
     """Build a multi-shape harness over ``workloads(shape)`` with ``all_launched_spills`` probes."""
     next_spill_seed = seed_base + 500
@@ -488,7 +474,11 @@ def build_shaped_workload_harness[ShapeT, SpecT: Hashable, FixtureT, CfgT, Backe
             return 0
         be = make_be(shape, cfg)
         return all_launched_spills(
-            target, [partial(run_fixture, spill_fixture(spec), be) for spec in specs]
+            target,
+            [partial(run_fixture, spill_fixture(spec), be) for spec in specs],
+            kernels=spill_kernels,
+            require_kernels=spill_kernels or (),
+            include_amd_sgpr=include_amd_sgpr,
         )
 
     def _run_one(fix: FixtureT, shape: ShapeT, cfg: CfgT) -> torch.Tensor:
@@ -514,7 +504,7 @@ def build_shaped_workload_harness[ShapeT, SpecT: Hashable, FixtureT, CfgT, Backe
     )
 
 
-def build_workload_stage_harness[SpecT: Hashable, FixtureT, CfgT, BackendT](
+def build_workload_stage_harness[SpecT: Hashable, FixtureT, CfgT, BackendT](  # noqa: PLR0913
     target: AcceleratorTarget,
     *,
     workloads: Sequence[SpecT],
@@ -525,6 +515,8 @@ def build_workload_stage_harness[SpecT: Hashable, FixtureT, CfgT, BackendT](
     seed_base: int = 100,
     spill_seed: Callable[[SpecT], int] | None = None,
     check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None,
+    spill_kernels: Sequence[object] | None = None,
+    include_amd_sgpr: bool | None = None,
 ) -> StageHarness[str, CfgT]:
     """Build a single-shape harness over ``workloads`` with ``all_launched_spills`` probes."""
     shaped_spills: Callable[[str, CfgT], Sequence[SpecT]] | Sequence[SpecT] | None = (
@@ -540,6 +532,8 @@ def build_workload_stage_harness[SpecT: Hashable, FixtureT, CfgT, BackendT](
         seed_base=seed_base,
         spill_seed=spill_seed,
         check=check,
+        spill_kernels=spill_kernels,
+        include_amd_sgpr=include_amd_sgpr,
     )
 
 

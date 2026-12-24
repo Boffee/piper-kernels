@@ -242,6 +242,36 @@ def prepare_fixed_field[CfgT: (BlockConfig, TileConfig, WarpTileConfig), Backend
     return _prep
 
 
+def prepare_trait_field[CfgT: (BlockConfig, TileConfig, WarpTileConfig), BackendT](
+    *,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], BackendT],
+    stage_field: str,
+    build_harness: Callable[
+        [torch.device, AcceleratorTarget, Callable[[tuple[TraitValue, ...], CfgT], BackendT]],
+        StageHarness[tuple[TraitValue, ...], CfgT],
+    ],
+) -> Callable[[torch.device, AcceleratorTarget], StageHarness[tuple[TraitValue, ...], CfgT]]:
+    """Build a ``prepare`` callback binding ``TraitTable`` entry overrides into ``make_backend``."""
+
+    def _prep(
+        dev: torch.device, target: AcceleratorTarget
+    ) -> StageHarness[tuple[TraitValue, ...], CfgT]:
+        prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+        table: TraitTable[CfgT] = getattr(prod, stage_field)
+
+        @cache
+        def _make_be(trait_key: tuple[TraitValue, ...], cfg: CfgT) -> BackendT:
+            entries = {**table.entries, trait_key: cfg}
+            return make_backend(
+                replace(prod, **{stage_field: TraitTable(traits=table.traits, entries=entries)})
+            )
+
+        return build_harness(dev, target, _make_be)
+
+    return _prep
+
+
 def register_fixed_stage[CfgT: (BlockConfig, TileConfig, WarpTileConfig)](
     *,
     stage_id: str,
@@ -476,6 +506,7 @@ def register_threshold_stage(  # noqa: PLR0913
 __all__ = [
     "build_wave_schedule",
     "prepare_fixed_field",
+    "prepare_trait_field",
     "register_fixed_stage",
     "register_threshold_stage",
     "register_trait_stage",

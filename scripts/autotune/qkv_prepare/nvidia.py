@@ -9,13 +9,12 @@ from functools import cache, partial
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
-from piper_kernels._tuning import BlockConfig, TraitValue
 from piper_kernels.attention._qkv_prepare._nvidia import backend as nv_backend
 from piper_kernels.attention._qkv_prepare._nvidia import tuning as nv_tuning
 from piper_kernels.attention._qkv_prepare.contracts import QKVPreparePlan
 from piper_kernels.attention._qkv_prepare.dispatch import launch_prepare_attention_qkv
 
-from .._v2 import register_threshold_stage, register_trait_stage
+from .._v2 import prepare_trait_field, register_threshold_stage, register_trait_stage
 from ..engine import StageHarness, all_launched_spills, resolve_prod_tuning
 from ._harness import (
     HEAD_DIMS,
@@ -25,12 +24,19 @@ from ._harness import (
     qkv_workloads,
 )
 
-
-def _prepare_nv_trait(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
-    prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
-    return build_prepare_trait_harness(dev, target, pdl_max_tokens=prod.pdl_max_tokens.limit)
+_prepare_nv_trait = prepare_trait_field(
+    tuning=nv_tuning,
+    make_backend=nv_backend.make_backend,
+    stage_field="prepare",
+    build_harness=lambda dev, target, make_be: build_prepare_trait_harness(
+        dev,
+        target,
+        make_be,
+        pdl_max_tokens=resolve_prod_tuning(
+            nv_tuning.resolve_arch_tuning, target
+        ).pdl_max_tokens.limit,
+    ),
+)
 
 
 def _prepare_nv_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarness[int, bool]:

@@ -13,6 +13,41 @@
   },
   "gfx1201": {
     "inherits": "gfx1200",
-    "provenance": {"source": "manual"}
+    "provenance": {
+      "source": "manual",
+      "preparation": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "9cc3b308",
+        "src_hash": "e740963fa8a6",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "convolution": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "9cc3b308",
+        "src_hash": "e740963fa8a6",
+        "zero_spill": true,
+        "cuda_graph": true
+      }
+    },
+    "preparation": {"block_size": 16, "num_warps": 4},
+    "convolution": {
+      "tiles": [
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 128}, "wave_cost": 1.0},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 128}, "wave_cost": 1.55},
+        {"config": {"block_m": 64, "block_n": 128, "block_k": 64}, "wave_cost": 2.89},
+        {"config": {"block_m": 128, "block_n": 64, "block_k": 128}, "wave_cost": 2.87},
+        {"config": {"block_m": 128, "block_n": 128, "block_k": 128, "num_warps": 8}, "wave_cost": 5.3},
+        {"config": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8}, "wave_cost": 10.36}
+      ]
+    }
   }
 }
