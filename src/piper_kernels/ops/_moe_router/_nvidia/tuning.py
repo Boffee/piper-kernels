@@ -1,4 +1,4 @@
-"""NVIDIA tuning schema, invariants, and JSON loader for ``moe_router``."""
+"""NVIDIA SM8x/SM12x V2 closed-vocabulary tuning schema and loader for ``moe_router``."""
 
 from __future__ import annotations
 
@@ -7,130 +7,69 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
-
-from .._tuning import (
-    ROUTER_WARP_COUNTS,
-    TopKConfig,
-    compute_split_k,
-    fits_triton_topk,
-    next_pow2,
-    resolve_simt_dims,
-    resolve_topk_dims,
-    validate_topk_config,
+from piper_kernels._tuning import (
+    BlockConfig,
+    BlockSpec,
+    DispatchThreshold,
+    ThresholdSpec,
+    TileConfig,
+    TileSpec,
+    TuningSchema,
+    WaveSchedule,
+    WaveScheduleSpec,
 )
 
-
-@dataclass(frozen=True, slots=True)
-class NvidiaTcConfig:
-    """NVIDIA Stage-1 Split-K Tensor Core routing schedule knobs."""
-
-    min_rows_routed: int
-    min_rows_shared_gate: int
-    max_rows: int
-    block_m: int
-    ctas_per_sm: int
-    num_warps: int
-    max_stages: int
-    large_block_m: int = 16
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaSimtConfig:
-    """NVIDIA Stage-1 Split-K SIMT routing schedule knobs."""
-
-    max_rows: int
-    ctas_per_sm: int
-    num_warps: int
-    multi_row_512_max_bm: int
-    fused_max_rows: int = 1
+# Minimum 4 warps (= 1024 elems/chunk) keeps single-pass 8-chunk warp32 ConvRot row prep
+# active across all supported hidden sizes up to 8192 without a separate prep launch.
+_ROUTER_WARPS: tuple[int, ...] = (4, 8)
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaArchTuning:
-    """Complete per-GPU NVIDIA tuning table for ``moe_router``."""
+    """Complete per-GPU NVIDIA V2 tuning table for ``moe_router``."""
 
-    use_pdl: bool
-    tc: NvidiaTcConfig
-    simt: NvidiaSimtConfig
-    topk: TopKConfig
-
-
-def _validate_tc_config(cfg: NvidiaTcConfig, *, label: str) -> None:
-    if type(cfg.min_rows_routed) is not int or cfg.min_rows_routed < 2:
-        raise ValueError(f"{label}: min_rows_routed must be an int >= 2, got {cfg.min_rows_routed}")
-    if type(cfg.min_rows_shared_gate) is not int or cfg.min_rows_shared_gate < cfg.min_rows_routed:
-        raise ValueError(
-            f"{label}: min_rows_shared_gate must be >= min_rows_routed "
-            f"({cfg.min_rows_routed}), got {cfg.min_rows_shared_gate}"
-        )
-    if type(cfg.max_rows) is not int or not (cfg.min_rows_shared_gate <= cfg.max_rows <= 256):
-        raise ValueError(
-            f"{label}: max_rows must be in [{cfg.min_rows_shared_gate}, 256], got {cfg.max_rows}"
-        )
-    if type(cfg.block_m) is not int or cfg.block_m not in (16, 32, 64):
-        raise ValueError(f"{label}: block_m must be in (16, 32, 64), got {cfg.block_m!r}")
-    if type(cfg.large_block_m) is not int or cfg.large_block_m not in (16, 32, 64):
-        raise ValueError(
-            f"{label}: large_block_m must be in (16, 32, 64), got {cfg.large_block_m!r}"
-        )
-    if cfg.large_block_m < cfg.block_m:
-        raise ValueError(
-            f"{label}: large_block_m ({cfg.large_block_m}) must be >= block_m ({cfg.block_m})"
-        )
-    if type(cfg.ctas_per_sm) is not int or not (1 <= cfg.ctas_per_sm <= 32):
-        raise ValueError(f"{label}: ctas_per_sm must be in [1, 32], got {cfg.ctas_per_sm!r}")
-    if type(cfg.num_warps) is not int or cfg.num_warps not in ROUTER_WARP_COUNTS:
-        raise ValueError(
-            f"{label}: num_warps must be in {ROUTER_WARP_COUNTS}, got {cfg.num_warps!r}"
-        )
-    if type(cfg.max_stages) is not int or not (1 <= cfg.max_stages <= 4):
-        raise ValueError(f"{label}: max_stages must be in [1, 4], got {cfg.max_stages!r}")
+    tc: WaveSchedule[TileConfig]
+    simt: BlockConfig
+    topk: BlockConfig
+    tc_max_rows: DispatchThreshold
+    simt_max_rows: DispatchThreshold
+    fused_simt_max_rows: DispatchThreshold
 
 
-def _validate_simt_config(cfg: NvidiaSimtConfig, *, label: str) -> None:
-    if type(cfg.max_rows) is not int or not (1 <= cfg.max_rows <= 256):
-        raise ValueError(f"{label}: max_rows must be in [1, 256], got {cfg.max_rows!r}")
-    if type(cfg.ctas_per_sm) is not int or not (1 <= cfg.ctas_per_sm <= 32):
-        raise ValueError(f"{label}: ctas_per_sm must be in [1, 32], got {cfg.ctas_per_sm!r}")
-    if type(cfg.num_warps) is not int or cfg.num_warps not in ROUTER_WARP_COUNTS:
-        raise ValueError(
-            f"{label}: num_warps must be in {ROUTER_WARP_COUNTS}, got {cfg.num_warps!r}"
-        )
-    if type(cfg.multi_row_512_max_bm) is not int or cfg.multi_row_512_max_bm not in (
-        0,
-        2,
-        4,
-        8,
-        16,
-    ):
-        raise ValueError(
-            f"{label}: multi_row_512_max_bm must be in (0, 2, 4, 8, 16), "
-            f"got {cfg.multi_row_512_max_bm!r}"
-        )
-    if type(cfg.fused_max_rows) is not int or cfg.fused_max_rows not in (1, 2, 4, 8):
-        raise ValueError(
-            f"{label}: fused_max_rows must be in (1, 2, 4, 8), got {cfg.fused_max_rows!r}"
-        )
+SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
+    arch_type=NvidiaArchTuning,
+    supported_archs=SUPPORTED_NVIDIA_ARCHITECTURES,
+    stages={
+        "tc": WaveScheduleSpec(
+            tile=TileSpec(
+                block_m_values=(16, 32, 64),
+                block_n_values=(16, 32),
+                block_k_values=(64, 128),
+                num_warps_values=_ROUTER_WARPS,
+                num_stages_values=(1, 2),
+            )
+        ),
+        "simt": BlockSpec(block_size_values=(256, 512), num_warps_values=_ROUTER_WARPS),
+        "topk": BlockSpec(block_size_values=(512, 1024), num_warps_values=_ROUTER_WARPS),
+        "tc_max_rows": ThresholdSpec(
+            min_limit=0, max_limit=256, candidate_limits=(32, 64, 128, 256)
+        ),
+        "simt_max_rows": ThresholdSpec(
+            min_limit=0, max_limit=256, candidate_limits=(8, 16, 32, 64)
+        ),
+        "fused_simt_max_rows": ThresholdSpec(min_limit=1, max_limit=16, candidate_limits=(2, 4, 8)),
+    },
+)
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
-    """Validate physical, ABI, and hardware-capability invariants for an NVIDIA router table."""
-    if arch is not None and arch not in SUPPORTED_NVIDIA_ARCHITECTURES:
-        raise ValueError(f"Unsupported NVIDIA architecture {arch!r}")
-    label = arch or "nvidia"
-    if not isinstance(tuning.use_pdl, bool):
-        raise ValueError(f"{label}: use_pdl must be a bool, got {tuning.use_pdl!r}")
-    if arch is not None and tuning.use_pdl and not AcceleratorTarget("cuda", arch).supports_pdl:
-        raise ValueError(f"{label}: use_pdl=True requires hardware PDL support")
-    _validate_tc_config(tuning.tc, label=f"{label}.tc")
-    _validate_simt_config(tuning.simt, label=f"{label}.simt")
-    validate_topk_config(tuning.topk, label=f"{label}.topk")
+    """Validate physical and ABI invariants for an NVIDIA ``moe_router`` table."""
+    SCHEMA.validate(tuning, arch=arch)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl"})
-ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
+VENDOR_STAGES: frozenset[str] = frozenset()
+ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
@@ -138,19 +77,22 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
+def target_supports_pdl(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` enables hardware PDL Stage-1 -> Stage-2 overlap.
+
+    Lives in ``tuning.py`` (not ``backend.py``) to satisfy the role-purity boundary that keeps
+    hardware capability predicates out of backend planners.
+    """
+    return target.supports_pdl
+
+
 __all__ = [
     "ARCH_TUNINGS",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "NvidiaArchTuning",
-    "NvidiaSimtConfig",
-    "NvidiaTcConfig",
-    "TopKConfig",
-    "compute_split_k",
-    "fits_triton_topk",
-    "next_pow2",
     "resolve_arch_tuning",
-    "resolve_simt_dims",
-    "resolve_topk_dims",
+    "target_supports_pdl",
     "validate_tuning",
 ]

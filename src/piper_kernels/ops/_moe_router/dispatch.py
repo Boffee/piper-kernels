@@ -40,16 +40,16 @@ def select_moe_router_plan(
     target: AcceleratorTarget,
     inputs: MoERouterInputs,
     *,
-    num_sms: int = 0,
+    num_multiprocessors: int = 0,
     backend: MoERouterBackend | None = None,
 ) -> MoERouterPlan:
     """Resolve the vendor ``moe_router`` execution plan for ``target`` and ``inputs``."""
     if backend is not None:
-        return backend.plan(target, inputs, num_sms=num_sms)
+        return backend.plan(target, inputs, num_multiprocessors=num_multiprocessors)
     if target.is_nvidia_cuda:
-        return _NVIDIA_VENDOR.plan(target, inputs, num_sms=num_sms)
+        return _NVIDIA_VENDOR.plan(target, inputs, num_multiprocessors=num_multiprocessors)
     if target.is_amd_hip:
-        return _AMD_VENDOR.plan(target, inputs, num_sms=num_sms)
+        return _AMD_VENDOR.plan(target, inputs, num_multiprocessors=num_multiprocessors)
     raise ValueError(f"moe_router has no native backend for {target}")
 
 
@@ -229,7 +229,7 @@ def _launch_router_stage2_topk(  # noqa: PLR0913 - validated Stage-2 router ABI
     if sg_mode == kernels.SG_MODE_FUSED and shared_gate_weight is not None:
         sw_arg = shared_gate_weight
         stride_swe, stride_swk = shared_gate_weight.stride(0), shared_gate_weight.stride(1)
-        block_sg_k = min(1024, max(64, triton.next_power_of_2(hidden_size)))
+        block_sg_k = topk_plan.block_sg_k
     else:
         sw_arg = partials
         stride_swe = stride_swk = 0
@@ -629,7 +629,7 @@ def moe_router_dispatch(  # noqa: PLR0913 - validated custom_op tensor surface
                 shared_gate_weight is not None and shared_gate_weight.dtype is torch.float32
             ),
         ),
-        num_sms=device_multiprocessor_count(device),
+        num_multiprocessors=device_multiprocessor_count(device),
         backend=backend,
     )
     fence_opts = lds_only_fence_options(plan.lds_only_fences)

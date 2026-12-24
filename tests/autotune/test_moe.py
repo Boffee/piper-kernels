@@ -25,6 +25,7 @@ from ._helpers import (
     all_stage_candidates,
     assert_stage_distinguishes_all_candidates,
     assert_stage_roundtrip,
+    make_fake_triton_spills,
 )
 
 
@@ -657,26 +658,65 @@ def test_moe_autotune_stages_distinguish_all_candidates(
 def test_moe_router_autotune_stages_distinguish_all_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify every moe_router autotune stage distinguishes all active candidates on all GPUs."""
+    """Verify every V2 moe_router autotune stage round-trips and distinguishes all candidates."""
     cpu = torch.device("cpu")
     nv_stages_all = (
         nv_router_stages.TC,
         nv_router_stages.SIMT,
         nv_router_stages.TOPK,
-        nv_router_stages.USE_PDL,
+        nv_router_stages.TC_MAX_ROWS,
+        nv_router_stages.SIMT_MAX_ROWS,
+        nv_router_stages.FUSED_SIMT_MAX_ROWS,
     )
-    amd_stages_all = (amd_router_stages.TC, amd_router_stages.SIMT, amd_router_stages.TOPK)
+    amd_stages_all = (
+        amd_router_stages.TC,
+        amd_router_stages.SIMT,
+        amd_router_stages.TOPK,
+        amd_router_stages.TC_MAX_ROWS,
+        amd_router_stages.SIMT_MAX_ROWS,
+        amd_router_stages.FUSED_SIMT_MAX_ROWS,
+    )
     targets = (
         (AcceleratorTarget("cuda", "sm80"), 108, nv_stages_all),
-        (AcceleratorTarget("cuda", "sm86"), 80, nv_stages_all),
+        (AcceleratorTarget("cuda", "sm86"), 82, nv_stages_all),
         (AcceleratorTarget("cuda", "sm89"), 128, nv_stages_all),
         (AcceleratorTarget("cuda", "sm120"), 170, nv_stages_all),
         (AcceleratorTarget("cuda", "sm121"), 48, nv_stages_all),
-        (AcceleratorTarget("hip", "gfx1200"), 28, amd_stages_all),
+        (AcceleratorTarget("hip", "gfx1200"), 16, amd_stages_all),
         (AcceleratorTarget("hip", "gfx1201"), 32, amd_stages_all),
     )
 
-    for target, num_sms, stages in targets:
+    def _light_fixture(
+        _dev: torch.device,
+        spec: router_harness.RouterWorkloadSpec,
+        *,
+        seed: int,
+    ) -> router_harness.RouterFixture:
+        del seed
+        x = torch.empty((1, 1), dtype=torch.bfloat16).expand(spec.rows, spec.hidden_size)
+        w_dt = torch.float32 if spec.fp32_weight else torch.bfloat16
+        w = torch.empty((1, 1), dtype=w_dt).expand(spec.num_experts, spec.hidden_size)
+        sw = (
+            torch.empty((1, 1), dtype=torch.bfloat16).expand(
+                spec.num_shared_gates, spec.hidden_size
+            )
+            if spec.num_shared_gates > 0
+            else None
+        )
+        return router_harness.RouterFixture(
+            x=x,
+            weight=w,
+            top_k=spec.top_k,
+            bias=None,
+            correction_bias=None,
+            num_shared_experts=spec.num_shared_gates,
+            shared_gate_weight=sw,
+            convrot_group_size=spec.convrot_group_size,
+        )
+
+    monkeypatch.setattr(router_harness, "make_router_fixture", _light_fixture)
+
+    for target, num_mps, stages in targets:
         captured: list[Any] = []
 
         def _capture_router(
@@ -688,7 +728,7 @@ def test_moe_router_autotune_stages_distinguish_all_candidates(
             shared_gate_weight: torch.Tensor | None = None,
             backend: Any,
             _t: AcceleratorTarget = target,
-            _sms: int = num_sms,
+            _mps: int = num_mps,
             _out: list[Any] = captured,
             **_kwargs: Any,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -711,19 +751,70 @@ def test_moe_router_autotune_stages_distinguish_all_candidates(
                         shared_gate_weight is not None and shared_gate_weight.dtype is torch.float32
                     ),
                 ),
-                num_sms=_sms,
+                num_multiprocessors=_mps,
             )
             _out.append(plan)
             empty_i32 = torch.empty((1,), dtype=torch.int32)
             empty_f32 = torch.empty((1,), dtype=torch.float32)
             return empty_i32, empty_f32, torch.empty((1,), dtype=torch.int8), empty_f32
 
+        def _capture_stage1_tc(
+            fix: router_harness.RouterFixture,
+            tgt: AcceleratorTarget,
+            backend: Any,
+            *,
+            num_multiprocessors: int,
+            _out: list[Any] = captured,
+        ) -> torch.Tensor:
+            plan = backend.plan(
+                tgt,
+                MoERouterInputs(
+                    rows=int(fix.x.shape[0]),
+                    num_experts=int(fix.weight.shape[0]),
+                    hidden_size=int(fix.x.shape[-1]),
+                    top_k=fix.top_k,
+                    is_same_16bit=True,
+                ),
+                num_multiprocessors=num_multiprocessors,
+            )
+            assert plan.splitk is not None
+            assert plan.splitk.mode == "tc"
+            assert plan.splitk.split_k == 1
+            _out.append(plan.splitk)
+            return torch.empty((1,), dtype=torch.float32)
+
         monkeypatch.setattr(router_harness, "moe_router_dispatch", _capture_router)
+        monkeypatch.setattr(router_harness, "run_router_stage1_tc", _capture_stage1_tc)
 
         for stage_defn in stages:
-            assert_stage_distinguishes_all_candidates(
-                stage_defn, target, captured, shapes=(stage_defn.shapes[0],), device=cpu
+            assert_stage_roundtrip(stage_defn, target)
+            assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
+
+        # Verify AMD SGPR spill policy: SIMT/TOPK require 0 SGPR spills; TC permits them.
+        for stage_defn, exp_sgpr, exp_probes in (
+            (stages[0], False, len(router_harness.TC_SPILL_SPECS)),
+            (stages[1], target.is_amd_hip, len(router_harness.SIMT_SPILL_SPECS)),
+            (stages[2], target.is_amd_hip, len(router_harness.TOPK_SPILL_SPECS)),
+            (stages[3], False, 2),
+            (stages[4], target.is_amd_hip, 1),
+            (stages[5], False, 2),
+        ):
+            probed: list[tuple[str, bool, int]] = []
+            monkeypatch.setattr(
+                engine,
+                "triton_spills",
+                make_fake_triton_spills(expected_include_amd_sgpr=exp_sgpr, log=probed),
             )
+            harness = stage_defn.prepare(cpu, target)
+            assert harness.spills is not None
+            assert stage_defn.tuning is not None
+            assert stage_defn.prod_cfg is not None
+            arch_tbl = stage_defn.tuning.resolve_arch_tuning(target)
+            shape = stage_defn.resolve_shapes(target)[0]
+            prod_cand = stage_defn.prod_cfg(arch_tbl, shape)
+            cand = prod_cand.cfg if isinstance(prod_cand, engine.ParityBaseline) else prod_cand
+            assert harness.spills(shape, cand) == 0
+            assert probed == [("None", exp_sgpr, exp_probes)]
 
 
 def test_build_amd_trellis_gemv_rules_round_trip_and_denoise() -> None:

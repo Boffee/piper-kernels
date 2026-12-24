@@ -32,6 +32,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `grid=(1,)` planners: `slot_cache.ewma` 17.1 µs vs 17.6 µs, `slot_cache.s3_fifo` 19.6 µs vs
   25.8 µs, `slot_cache.transfer` 7.7 µs vs 9.4 µs on RTX 5090, 0 B spills across all offline
   `sm80`/`sm120`/`gfx1201` compile matrices).
+- `piper_kernels._tuning`, `piper_kernels.ops`: added Layer 0 analytical Split-K planners
+  (`plan_split_k` and joint `select_splitk_tile` using a unified `block_k`-invariant wave-time
+  cost model with warp-scaled occupancy and SM-wave tail quantization) and migrated Wave 2B
+  (`ops/_moe_router`, NVIDIA + AMD in tandem) onto V2 closed-vocabulary schemas
+  (`WaveSchedule[TileConfig]` for Stage-1 TC/WMMA, `BlockConfig` for SIMT and Stage-2
+  `block_sg_k`/warps, and three allowlisted `DispatchThreshold` stages `tc_max_rows`,
+  `simt_max_rows`, `fused_simt_max_rows`), shrinking `_LEGACY_TUNING_FEATURES` (9 → 8) and
+  removing `moe_router.use_pdl` in favor of `target.supports_pdl` plus shared Triton-free
+  `ops/_moe_router/_planning.py` (with 128-bit vector-width single-row SIMT `block_k` derivation
+  and post-PDL-peel `num_stages` capping). Joint Split-K + `WaveSchedule` selection unlocks wider
+  `32×32×64` tiles at larger `M` on RTX 5090 (`M=64, E=256` `1.07×`, `M=128, E=256` `1.20×`,
+  `M=128, E=512` `1.04×`, `1.01×` cold / `1.02×` graph geomean across 20 workloads, 0 B spills
+  across offline `sm80`/`sm120`/`gfx1201` compile matrices).
 
 ## [0.11.0] - 2026-12-23
 

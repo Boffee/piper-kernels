@@ -29,7 +29,6 @@ _LEGACY_TUNING_FEATURES: frozenset[str] = frozenset(
         "ops/_linear/convrot/int8",
         "ops/_linear/convrot/trellis",
         "ops/_moe",
-        "ops/_moe_router",
         "ops/_recurrent",
     }
 )
@@ -40,6 +39,18 @@ _ALLOWED_DISPATCH_THRESHOLDS: dict[tuple[str, str], str] = {
         "attention/_qkv_prepare",
         "pdl_max_tokens",
     ): "Blackwell PDL producer-tail overlap threshold (0 disables PDL on non-PDL GPUs)",
+    (
+        "ops/_moe_router",
+        "tc_max_rows",
+    ): "Split-K TC projection vs cuBLAS/rocBLAS GEMM + Stage-2 topk crossover",
+    (
+        "ops/_moe_router",
+        "simt_max_rows",
+    ): "Split-K FP32 SIMT projection vs cuBLAS/rocBLAS GEMM + Stage-2 topk crossover",
+    (
+        "ops/_moe_router",
+        "fused_simt_max_rows",
+    ): "Single-launch O(M*E*H) fused SIMT vs 2-stage O(E*H) Split-K TC crossover",
 }
 
 _KNOB_NAME_RE = re.compile(

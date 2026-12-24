@@ -1,24 +1,68 @@
-"""Shared GPU workload harnesses and spill probes for ``moe_router`` autotuning."""
+"""Shared V2 GPU harnesses, calibration, and spill probes for ``moe_router`` autotuning."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cache, partial
+from types import ModuleType
+from typing import Any
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._moe_router._tuning import TopKConfig
-from piper_kernels.ops._moe_router.contracts import MoERouterBackend
-from piper_kernels.ops._moe_router.dispatch import moe_router_dispatch
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    device_multiprocessor_count,
+    resolve_multiprocessor_count,
+)
+from piper_kernels._tuning import (
+    BlockConfig,
+    DispatchThreshold,
+    TileConfig,
+    WaveSchedule,
+    WaveTile,
+)
+from piper_kernels.ops._moe_router.contracts import (
+    ROUTER_TARGET_WARPS_PER_CU,
+    TRITON_MAX_EXPERTS,
+    MoERouterBackend,
+    MoERouterInputs,
+)
+from piper_kernels.ops._moe_router.dispatch import (
+    _launch_router_stage1_tc,
+    _prep_launch_args,
+    moe_router_dispatch,
+)
 
+from .._v2 import (
+    WaveTileShape,
+    prepare_fixed_field,
+    register_fixed_stage,
+    register_threshold_stage,
+    register_wave_schedule_stage,
+)
 from ..engine import (
-    CandidateFamily,
     StageDefinition,
     StageHarness,
-    VendorPlugin,
+    all_launched_spills,
     build_workload_stage_harness,
+    resolve_prod_tuning,
 )
+
+_TC_CALIB_HIDDEN = 4096
+
+
+def _tc_calib_dims(eff_cus: int, max_bm: int, max_bn: int, target_waves: int) -> tuple[int, int]:
+    """Return exact zero-tail ``(calib_m, calib_experts)`` spanning ``target_waves * eff_cus``."""
+    target_tiles = max(1, eff_cus) * max(1, target_waves)
+    max_n_tiles = max(1, TRITON_MAX_EXPERTS // max_bn)
+    n_tiles = max(
+        (d for d in range(min(max_n_tiles, target_tiles), 0, -1) if target_tiles % d == 0),
+        default=max(1, target_waves),
+    )
+    m_tiles = target_tiles // n_tiles
+    return m_tiles * max_bm, n_tiles * max_bn
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,17 +94,59 @@ class RouterFixture:
     convrot_group_size: int
 
 
-TOPK_SPACE: tuple[CandidateFamily[TopKConfig], ...] = (
-    CandidateFamily(
-        TopKConfig,
-        axes={
-            "small_e_warps": (4, 8),
-            "large_e_warps": (4, 8),
-        },
+TC_SPILL_SPECS: tuple[RouterWorkloadSpec, ...] = (
+    RouterWorkloadSpec(rows=16, num_experts=256, hidden_size=4096, top_k=8),
+    RouterWorkloadSpec(rows=32, num_experts=256, hidden_size=4096, top_k=8),
+    RouterWorkloadSpec(rows=16, num_experts=512, hidden_size=4096, top_k=8, convrot_group_size=256),
+    RouterWorkloadSpec(
+        rows=64,
+        num_experts=256,
+        hidden_size=4096,
+        top_k=8,
+        num_shared_gates=1,
+        convrot_group_size=256,
+    ),
+    # Non-128-multiple hidden size with ConvRot prep exercises k_aligned=False + prep_chunks > 0.
+    RouterWorkloadSpec(rows=64, num_experts=256, hidden_size=3008, top_k=8, convrot_group_size=64),
+)
+
+SIMT_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
+    RouterWorkloadSpec(rows=1, num_experts=64, hidden_size=8192, top_k=8),
+    RouterWorkloadSpec(
+        rows=1,
+        num_experts=256,
+        hidden_size=4096,
+        top_k=8,
+        num_shared_gates=1,
+        convrot_group_size=256,
+    ),
+    RouterWorkloadSpec(
+        rows=8,
+        num_experts=256,
+        hidden_size=2048,
+        top_k=8,
+        num_shared_gates=1,
+        fp32_weight=True,
+    ),
+    RouterWorkloadSpec(
+        rows=16,
+        num_experts=256,
+        hidden_size=4096,
+        top_k=8,
+        num_shared_gates=1,
+        fp32_weight=True,
+    ),
+    RouterWorkloadSpec(
+        rows=32,
+        num_experts=256,
+        hidden_size=4096,
+        top_k=8,
+        num_shared_gates=1,
+        fp32_weight=True,
     ),
 )
 
-TOPK_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
+SIMT_SPILL_SPECS: tuple[RouterWorkloadSpec, ...] = (
     RouterWorkloadSpec(
         rows=1,
         num_experts=256,
@@ -71,6 +157,36 @@ TOPK_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
         has_corr=True,
         convrot_group_size=256,
     ),
+    RouterWorkloadSpec(
+        rows=1,
+        num_experts=1024,
+        hidden_size=2048,
+        top_k=32,
+        num_shared_gates=1,
+        has_bias=True,
+        has_corr=True,
+    ),
+    RouterWorkloadSpec(
+        rows=16,
+        num_experts=256,
+        hidden_size=2048,
+        top_k=8,
+        num_shared_gates=1,
+        fp32_weight=True,
+        convrot_group_size=256,
+    ),
+    # Non-block_k-multiple hidden size exercises k_aligned=False masked SIMT K-loop.
+    RouterWorkloadSpec(
+        rows=8,
+        num_experts=256,
+        hidden_size=2000,
+        top_k=8,
+        num_shared_gates=1,
+        fp32_weight=True,
+    ),
+)
+
+TOPK_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
     RouterWorkloadSpec(
         rows=16,
         num_experts=256,
@@ -110,9 +226,12 @@ TOPK_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
     ),
 )
 
+# rows=257 (> tc_max_rows.max_limit=256) exercises Stage-2 topk with piggybacked ConvRot prep
+# (prep_chunks > 0) and avoids launching RDNA4 Stage-1 TC under strict SGPR spill checks;
+# rows=1, E=2048 covers the 2-stage SIMT (split_k > 1) -> Stage-2 topk path.
 TOPK_SPILL_SPECS: tuple[RouterWorkloadSpec, ...] = (
     RouterWorkloadSpec(
-        rows=128,
+        rows=257,
         num_experts=256,
         hidden_size=4096,
         top_k=8,
@@ -122,7 +241,17 @@ TOPK_SPILL_SPECS: tuple[RouterWorkloadSpec, ...] = (
         convrot_group_size=256,
     ),
     RouterWorkloadSpec(
-        rows=128,
+        rows=257,
+        num_experts=2048,
+        hidden_size=2048,
+        top_k=64,
+        num_shared_gates=1,
+        has_bias=True,
+        has_corr=True,
+        convrot_group_size=256,
+    ),
+    RouterWorkloadSpec(
+        rows=1,
         num_experts=2048,
         hidden_size=2048,
         top_k=64,
@@ -197,68 +326,430 @@ def run_router_fixture(fix: RouterFixture, backend: MoERouterBackend) -> torch.T
     return topk_weights
 
 
-def build_router_stage_harness[CfgT](
+def run_router_stage1_tc(
+    fix: RouterFixture,
+    target: AcceleratorTarget,
+    backend: MoERouterBackend,
+    *,
+    num_multiprocessors: int,
+) -> torch.Tensor:
+    """Run pure Stage-1 ``moe_router_splitk_tc_kernel`` for exact 1-wave ``WaveSchedule`` timing."""
+    rows, hidden_size = fix.x.shape
+    num_experts = fix.weight.shape[0]
+    plan = backend.plan(
+        target,
+        MoERouterInputs(
+            rows=rows,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            top_k=fix.top_k,
+            is_same_16bit=True,
+        ),
+        num_multiprocessors=num_multiprocessors,
+    )
+    assert plan.splitk is not None
+    assert plan.splitk.mode == "tc"
+    partials = torch.empty(
+        (rows, plan.splitk.split_k, num_experts), dtype=torch.float32, device=fix.x.device
+    )
+    prep_chunks, q_arg, sc_arg, st_arg, prep_kwargs = _prep_launch_args(
+        partials,
+        prep_qdata=None,
+        prep_scale=None,
+        convrot_group_size=0,
+        convrot_input_scale=None,
+        hidden_size=hidden_size,
+        num_warps=plan.splitk.num_warps,
+        target=target,
+    )
+    _launch_router_stage1_tc(
+        fix.x,
+        fix.weight,
+        partials,
+        plan=replace(plan, use_pdl=False),
+        q_arg=q_arg,
+        sc_arg=sc_arg,
+        st_arg=st_arg,
+        prep_chunks=prep_chunks,
+        prep_kwargs=prep_kwargs,
+        fence_opts=lds_only_fence_options(plan.lds_only_fences),
+    )
+    return partials
+
+
+def build_tc_wave_harness(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    workloads: Sequence[RouterWorkloadSpec],
-    spill_workloads: Sequence[RouterWorkloadSpec],
-    make_be: Callable[[CfgT], MoERouterBackend],
+    tuning: ModuleType,
+    make_backend: Callable[[Any], MoERouterBackend],
     seed_base: int = 100,
-) -> StageHarness[str, CfgT]:
-    """Build a Model C harness running ``workloads`` and auto-probing spills."""
+) -> StageHarness[WaveTileShape, TileConfig]:
+    """Build a saturated ``split_k=1`` cold-L2 harness for tuning ``moe_router.tc``."""
+    prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+    tc_tile_spec = tuning.SCHEMA.stages["tc"].tile
+    live_mps = device_multiprocessor_count(dev) if dev.type == "cuda" else 0
+    eff_mps = resolve_multiprocessor_count(target, live_mps)
+    eff_cus = eff_mps * (target.cus_per_multiprocessor or 1)
+    max_target_waves = max(1, ROUTER_TARGET_WARPS_PER_CU // min(tc_tile_spec.num_warps_values))
+    calib_m, calib_experts = _tc_calib_dims(
+        eff_cus,
+        max(tc_tile_spec.block_m_values),
+        max(tc_tile_spec.block_n_values),
+        max_target_waves,
+    )
+
+    @cache
+    def _calib_fixture() -> RouterFixture:
+        return make_router_fixture(
+            dev,
+            RouterWorkloadSpec(
+                rows=calib_m,
+                num_experts=calib_experts,
+                hidden_size=_TC_CALIB_HIDDEN,
+                top_k=8,
+            ),
+            seed=seed_base + 1,
+        )
+
+    @cache
+    def _make_be(cfg: TileConfig, max_rows: int) -> MoERouterBackend:
+        return make_backend(
+            replace(
+                prod,
+                tc=WaveSchedule(tiles=(WaveTile(config=cfg),)),
+                tc_max_rows=DispatchThreshold(limit=max_rows),
+                fused_simt_max_rows=DispatchThreshold(limit=1),
+            )
+        )
+
+    @cache
+    def _spill_fixtures() -> tuple[RouterFixture, ...]:
+        return tuple(
+            make_router_fixture(
+                dev,
+                spec,
+                seed=seed_base + 500 + spec.rows + spec.num_experts + spec.hidden_size,
+            )
+            for spec in TC_SPILL_SPECS
+        )
+
+    def spills(_shape: WaveTileShape, cfg: TileConfig) -> int:
+        be = _make_be(cfg, 256)
+        # CI offline compile contract allows zero-scratch SGPR-to-VGPR spills on RDNA4 TC.
+        return all_launched_spills(
+            target,
+            [partial(run_router_fixture, fix, be) for fix in _spill_fixtures()],
+            include_amd_sgpr=False,
+        )
+
+    def _run_sat(cfg: TileConfig) -> torch.Tensor:
+        return run_router_stage1_tc(
+            _calib_fixture(),
+            target,
+            _make_be(cfg, calib_m),
+            num_multiprocessors=eff_mps,
+        )
+
+    return StageHarness(runners=lambda _shape: _run_sat, spills=spills)
+
+
+def build_simt_harness(
+    dev: torch.device,
+    target: AcceleratorTarget,
+    make_be: Callable[[BlockConfig], MoERouterBackend],
+) -> StageHarness[str, BlockConfig]:
+    """Build a V2 harness covering fused M=1 and multi-row FP32 Split-K SIMT routing."""
     return build_workload_stage_harness(
         target,
-        workloads=workloads,
-        spill_workloads=spill_workloads,
+        workloads=SIMT_WORKLOADS,
+        spill_workloads=SIMT_SPILL_SPECS,
         make_be=make_be,
         make_fixture=lambda spec, seed: make_router_fixture(dev, spec, seed=seed),
         run_fixture=run_router_fixture,
-        seed_base=seed_base,
-        spill_seed=lambda spec: seed_base + 500 + spec.rows + spec.num_experts + spec.hidden_size,
+        seed_base=200,
+        spill_seed=lambda spec: 700 + spec.rows + spec.num_experts + spec.hidden_size,
     )
 
 
 def build_topk_harness(
     dev: torch.device,
     target: AcceleratorTarget,
-    make_be: Callable[[TopKConfig], MoERouterBackend],
-) -> StageHarness[str, TopKConfig]:
-    """Build a Model C harness for Stage-2 ``moe_router.topk`` across ``E=256`` and ``E=2048``."""
-    return build_router_stage_harness(
-        dev,
+    make_be: Callable[[BlockConfig], MoERouterBackend],
+) -> StageHarness[str, BlockConfig]:
+    """Build a V2 harness for Stage-2 ``moe_router.topk`` across ``E=256`` and ``E=2048``."""
+    return build_workload_stage_harness(
         target,
         workloads=TOPK_WORKLOADS,
         spill_workloads=TOPK_SPILL_SPECS,
         make_be=make_be,
+        make_fixture=lambda spec, seed: make_router_fixture(dev, spec, seed=seed),
+        run_fixture=run_router_fixture,
         seed_base=300,
+        spill_seed=lambda spec: 800 + spec.rows + spec.num_experts + spec.hidden_size,
     )
 
 
-def register_topk_stage[ArchT, BackendT: MoERouterBackend](
-    vendor: VendorPlugin[ArchT, BackendT],
+def build_threshold_harness(
+    dev: torch.device,
+    target: AcceleratorTarget,
     *,
-    description: str,
-) -> StageDefinition[str, TopKConfig]:
-    """Register the Stage-2 ``moe_router.topk`` autotuning stage for one accelerator backend."""
-    return vendor.register_field_stage(
-        stage_id="moe_router.topk",
-        description=description,
-        patch_field="topk",
-        space=TOPK_SPACE,
-        prepare=vendor.prepare_field("topk", build_topk_harness),
+    tuning: ModuleType,
+    make_backend: Callable[[Any], MoERouterBackend],
+    stage_field: str,
+    disabled_limit: int,
+    make_specs: Callable[[int], Sequence[RouterWorkloadSpec]],
+    seed_base: int,
+) -> StageHarness[int, bool]:
+    """Build a V2 monotonic crossover harness for a ``moe_router`` ``DispatchThreshold``."""
+    prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+
+    @cache
+    def _make_be(rows: int, enabled: bool) -> MoERouterBackend:
+        limit = rows if enabled else disabled_limit
+        overrides: dict[str, object] = {stage_field: DispatchThreshold(limit=limit)}
+        if stage_field == "fused_simt_max_rows":
+            overrides["tc_max_rows"] = DispatchThreshold(limit=max(prod.tc_max_rows.limit, rows))
+        elif stage_field == "simt_max_rows":
+            # Prevent fused_simt_max_rows=8 from hijacking multi-row FP32 SIMT probes at pt=8.
+            overrides["fused_simt_max_rows"] = DispatchThreshold(limit=1)
+        return make_backend(replace(prod, **overrides))
+
+    @cache
+    def _fixtures(rows: int) -> tuple[RouterFixture, ...]:
+        return tuple(
+            make_router_fixture(dev, spec, seed=seed_base + rows * 31 + idx)
+            for idx, spec in enumerate(make_specs(rows))
+        )
+
+    def spills(rows: int, enabled: bool) -> int:
+        be = _make_be(rows, enabled)
+        # Threshold probes may launch TC on RDNA4 where zero-scratch SGPR spills are permitted.
+        include_sgpr = False if stage_field != "simt_max_rows" else None
+        return all_launched_spills(
+            target,
+            [partial(run_router_fixture, fix, be) for fix in _fixtures(rows)],
+            include_amd_sgpr=include_sgpr,
+        )
+
+    def runners(rows: int) -> list[Callable[[bool], torch.Tensor]]:
+        return [
+            lambda enabled, fix=fix, m=rows: run_router_fixture(fix, _make_be(m, enabled))
+            for fix in _fixtures(rows)
+        ]
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+def _tc_max_rows_specs(rows: int) -> tuple[RouterWorkloadSpec, ...]:
+    return (
+        RouterWorkloadSpec(
+            rows=rows,
+            num_experts=256,
+            hidden_size=4096,
+            top_k=8,
+            num_shared_gates=1,
+            convrot_group_size=256,
+        ),
+        RouterWorkloadSpec(rows=rows, num_experts=512, hidden_size=4096, top_k=8),
+    )
+
+
+def _simt_max_rows_specs(rows: int) -> tuple[RouterWorkloadSpec, ...]:
+    return (
+        RouterWorkloadSpec(
+            rows=rows,
+            num_experts=256,
+            hidden_size=2048,
+            top_k=8,
+            num_shared_gates=1,
+            fp32_weight=True,
+        ),
+    )
+
+
+def _fused_simt_max_rows_specs(rows: int) -> tuple[RouterWorkloadSpec, ...]:
+    return (
+        RouterWorkloadSpec(
+            rows=rows,
+            num_experts=256,
+            hidden_size=2048,
+            top_k=8,
+            num_shared_gates=1,
+            convrot_group_size=256,
+        ),
+        RouterWorkloadSpec(
+            rows=rows,
+            num_experts=256,
+            hidden_size=4096,
+            top_k=8,
+            num_shared_gates=1,
+            convrot_group_size=256,
+        ),
+    )
+
+
+def register_shared_stages(
+    *,
+    backends: tuple[str, ...],
+    tuning: ModuleType,
+    make_backend: Callable[[Any], MoERouterBackend],
+    vendor_label: str,
+) -> tuple[
+    StageDefinition[WaveTileShape, TileConfig],
+    StageDefinition[str, BlockConfig],
+    StageDefinition[str, BlockConfig],
+    StageDefinition[int, bool],
+    StageDefinition[int, bool],
+    StageDefinition[int, bool],
+]:
+    """Register all 6 cross-vendor V2 ``moe_router`` stages for one accelerator backend."""
+
+    def _prepare_simt(dev: torch.device, tgt: AcceleratorTarget) -> StageHarness[str, BlockConfig]:
+        prod = resolve_prod_tuning(tuning.resolve_arch_tuning, tgt)
+        pinned = replace(
+            prod,
+            simt_max_rows=DispatchThreshold(limit=max(prod.simt_max_rows.limit, 32)),
+            fused_simt_max_rows=DispatchThreshold(limit=1),
+        )
+        return build_simt_harness(dev, tgt, lambda cfg: make_backend(replace(pinned, simt=cfg)))
+
+    return (
+        register_wave_schedule_stage(
+            stage_id="moe_router.tc",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} Stage-1 Split-K TC/WMMA router WaveSchedule tiles "
+                "and normalized 1-wave costs."
+            ),
+            tuning=tuning,
+            stage_field="tc",
+            prepare=lambda dev, tgt: build_tc_wave_harness(
+                dev, tgt, tuning=tuning, make_backend=make_backend
+            ),
+            use_cuda_graph=True,
+            cold_l2=True,
+        ),
+        # End-to-end router stages execute in 3-15 us, where single-replay cold L2 timing
+        # quantizes in ~2 us hardware timer ticks (25-50% noise); unrolled CUDA Graphs
+        # (cold_l2=False) recover sub-0.05 us resolution across both config and threshold stages.
+        register_fixed_stage(
+            stage_id="moe_router.simt",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} Stage-1 Split-K SIMT router BlockConfig across "
+                "M=1 decode and multi-row FP32 workloads."
+            ),
+            tuning=tuning,
+            stage_field="simt",
+            prepare=_prepare_simt,
+            use_cuda_graph=True,
+            cold_l2=False,
+        ),
+        register_fixed_stage(
+            stage_id="moe_router.topk",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} Stage-2 register-resident reduce + tl.topk BlockConfig "
+                "across E=256 and E=2048."
+            ),
+            tuning=tuning,
+            stage_field="topk",
+            prepare=prepare_fixed_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="topk",
+                build_harness=build_topk_harness,
+            ),
+            use_cuda_graph=True,
+            cold_l2=False,
+        ),
+        register_threshold_stage(
+            stage_id="moe_router.tc_max_rows",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} Split-K TC vs BLAS + Stage-2 topk row crossover threshold."
+            ),
+            tuning=tuning,
+            stage_field="tc_max_rows",
+            prepare=lambda dev, tgt: build_threshold_harness(
+                dev,
+                tgt,
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="tc_max_rows",
+                disabled_limit=0,
+                make_specs=_tc_max_rows_specs,
+                seed_base=400,
+            ),
+            enable_reason="Split-K TC projection + Stage-2 topk",
+            disable_reason="cuBLAS/rocBLAS GEMM + Stage-2 topk",
+            use_cuda_graph=True,
+            cold_l2=False,
+        ),
+        register_threshold_stage(
+            stage_id="moe_router.simt_max_rows",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} Split-K FP32 SIMT vs BLAS + Stage-2 topk crossover threshold."
+            ),
+            tuning=tuning,
+            stage_field="simt_max_rows",
+            prepare=lambda dev, tgt: build_threshold_harness(
+                dev,
+                tgt,
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="simt_max_rows",
+                disabled_limit=0,
+                make_specs=_simt_max_rows_specs,
+                seed_base=500,
+            ),
+            enable_reason="Split-K FP32 SIMT projection + Stage-2 topk",
+            disable_reason="cuBLAS/rocBLAS FP32 GEMM + Stage-2 topk",
+            use_cuda_graph=True,
+            cold_l2=False,
+        ),
+        register_threshold_stage(
+            stage_id="moe_router.fused_simt_max_rows",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} 1-launch fused SIMT vs 2-stage Split-K TC row crossover."
+            ),
+            tuning=tuning,
+            stage_field="fused_simt_max_rows",
+            prepare=lambda dev, tgt: build_threshold_harness(
+                dev,
+                tgt,
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="fused_simt_max_rows",
+                disabled_limit=1,
+                make_specs=_fused_simt_max_rows_specs,
+                seed_base=600,
+            ),
+            enable_reason="1-launch fused SIMT (block_m=1)",
+            disable_reason="2-stage Split-K TC + Stage-2 topk",
+            use_cuda_graph=True,
+            cold_l2=False,
+        ),
     )
 
 
 __all__ = [
-    "TOPK_SPACE",
+    "SIMT_SPILL_SPECS",
+    "SIMT_WORKLOADS",
+    "TC_SPILL_SPECS",
     "TOPK_SPILL_SPECS",
     "TOPK_WORKLOADS",
     "RouterFixture",
     "RouterWorkloadSpec",
-    "build_router_stage_harness",
+    "build_simt_harness",
+    "build_tc_wave_harness",
+    "build_threshold_harness",
     "build_topk_harness",
     "make_router_fixture",
-    "register_topk_stage",
+    "register_shared_stages",
     "run_router_fixture",
+    "run_router_stage1_tc",
 ]

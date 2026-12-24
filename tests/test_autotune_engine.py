@@ -1785,8 +1785,9 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
 
     by_key = {(d.backends[0], d.stage_id): d for d in engine.discover_plugins()}
     for backend_name in ("cuda", "hip"):
-        st = by_key[(backend_name, "trellis_linear.gemm")]
-        assert (st.use_cuda_graph, st.cold_l2) == (True, False), backend_name
+        for hot_stage in ("trellis_linear.gemm", "moe_router.simt"):
+            st = by_key[(backend_name, hot_stage)]
+            assert (st.use_cuda_graph, st.cold_l2) == (True, False), (backend_name, hot_stage)
     hip_a = (
         "trellis_linear.gemv",
         "trellis_kv.frozen",
@@ -1796,7 +1797,6 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     hip_b = (
         "hyper_connections.int8_m1",
         "moe_router.tc",
-        "moe_router.simt",
         "recurrent.gdn_recurrent",
     )
     for hip_id in (*hip_a, *hip_b):

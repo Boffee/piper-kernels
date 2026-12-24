@@ -1,40 +1,21 @@
 {
   "gfx1200": {
     "provenance": {"source": "manual"},
-    "tc": {"max_rows": 64, "block_m": 32, "block_n": 32, "block_k": 64, "ctas_per_wgp": 8, "num_warps": 4, "max_stages": 2},
-    "simt": {"max_rows": 32, "ctas_per_wgp": 8, "num_warps": 4, "multi_row_max_block_k": 512},
-    "topk": {"small_e_warps": 4, "large_e_warps": 8}
+    "tc": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 16, "block_k": 128, "num_warps": 4, "num_stages": 1}},
+        {"config": {"block_m": 32, "block_n": 16, "block_k": 128, "num_warps": 4, "num_stages": 1}},
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 64, "num_warps": 4, "num_stages": 1}}
+      ]
+    },
+    "simt": {"block_size": 512, "num_warps": 4},
+    "topk": {"block_size": 1024, "num_warps": 8},
+    "tc_max_rows": {"limit": 64},
+    "simt_max_rows": {"limit": 32},
+    "fused_simt_max_rows": {"limit": 4}
   },
   "gfx1201": {
     "inherits": "gfx1200",
-    "provenance": {
-      "source": "manual",
-      "tc": {
-        "source": "autotuned",
-        "gpu": "AMD Radeon RX 9070 XT",
-        "arch": "gfx1201",
-        "torch": "2.15.0+rocm10.2.0",
-        "triton": "3.9.0",
-        "git": "b1bfccdb",
-        "src_hash": "1f920fc0c642",
-        "zero_spill": true,
-        "cuda_graph": true
-      },
-      "simt": {
-        "source": "autotuned",
-        "gpu": "AMD Radeon RX 9070 XT",
-        "arch": "gfx1201",
-        "torch": "2.15.0+rocm10.2.0",
-        "triton": "3.9.0",
-        "git": "b1bfccdb",
-        "src_hash": "1f920fc0c642",
-        "zero_spill": true,
-        "cuda_graph": true
-      },
-      "topk": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"}
-    },
-    "tc": {"max_rows": 64, "block_m": 32, "block_n": 16, "block_k": 128, "ctas_per_wgp": 4, "num_warps": 4, "max_stages": 1},
-    "simt": {"max_rows": 32, "ctas_per_wgp": 8, "num_warps": 4, "multi_row_max_block_k": 512},
-    "topk": {"small_e_warps": 4, "large_e_warps": 8}
+    "provenance": {"source": "manual"}
   }
 }

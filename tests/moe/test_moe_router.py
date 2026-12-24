@@ -492,18 +492,17 @@ def test_select_moe_router_plan_fused_simt_policy() -> None:
     q8 = MoERouterInputs(
         rows=8, num_experts=256, hidden_size=2048, top_k=8, num_shared_experts=1, num_shared_gates=1
     )
-    dsv3 = MoERouterInputs(rows=2, num_experts=256, hidden_size=7168, top_k=8)
     e1024 = MoERouterInputs(rows=1, num_experts=1024, hidden_size=2048, top_k=32)
     big_m1 = MoERouterInputs(rows=1, num_experts=2048, hidden_size=2048, top_k=64)
     big_m4 = MoERouterInputs(rows=4, num_experts=2048, hidden_size=256, top_k=64)
 
     for backend, archs, fused_inputs, non_fused in (
-        ("cuda", ("sm80", "sm86", "sm89", "sm120", "sm121"), (q1, e1024), ((q4, None),)),
+        ("cuda", ("sm80", "sm86", "sm89", "sm120", "sm121"), (q1, e1024), ((q4, "tc"),)),
         (
             "hip",
             ("gfx1200", "gfx1201"),
             (q1, q4, e1024),
-            ((q8, "tc"), (dsv3, "tc"), (big_m4, "tc")),
+            ((q8, "tc"), (big_m4, "tc")),
         ),
     ):
         for arch in archs:
@@ -547,7 +546,7 @@ def test_select_moe_router_plan_fused_simt_policy() -> None:
         pytest.param(8, 512, 2048, 8, id="gemv-m8-e512"),
         pytest.param(9, 64, 127, 4, id="blas-m9-odd-h"),
         pytest.param(33, 256, 2048, 8, id="blas-m33-qwen4"),
-        pytest.param(256, 128, 256, 1, id="blas-m256-topk1"),
+        pytest.param(260, 128, 256, 1, id="blas-m260-topk1"),
         pytest.param(4, 8, 64, 8, id="gemv-topk-eq-e"),
         pytest.param(16, 1024, 128, 16, id="blas-e1024-k16"),
         pytest.param(4, 2048, 64, 32, id="gemv-e2048-k32"),
@@ -854,10 +853,42 @@ def test_gpu_composes_and_folded_shared_expert_matches_unfolded_ffn() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _expected_router_launches(
+    tgt: AcceleratorTarget,
+    *,
+    rows: int,
+    num_experts: int,
+    hidden_size: int,
+    top_k: int,
+    sw: torch.Tensor | None = None,
+    is_same_16bit: bool = True,
+    has_fp32_routed_weight: bool = False,
+) -> list[str]:
+    plan = select_moe_router_plan(
+        tgt,
+        MoERouterInputs(
+            rows=rows,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            top_k=top_k,
+            num_shared_experts=0 if sw is None else int(sw.shape[0]),
+            num_shared_gates=0 if sw is None else int(sw.shape[0]),
+            is_same_16bit=is_same_16bit,
+            has_fp32_routed_weight=has_fp32_routed_weight,
+            has_fp32_shared_gate=(sw is not None and sw.dtype is _FP32),
+        ),
+    )
+    if plan.splitk is None:
+        return [_REDUCE_KERNEL]
+    if plan.fuse_topk:
+        return [_SIMT_KERNEL]
+    stage1 = _TC_KERNEL if plan.splitk.mode == "tc" else _SIMT_KERNEL
+    return [stage1, _REDUCE_KERNEL]
+
+
 @_gpu_test
 def test_gpu_m1_launches_single_splitk_kernel() -> None:
-    is_hip = torch.version.hip is not None
-    is_sm8x = not is_hip and torch.cuda.get_device_capability()[0] < 12
+    tgt = AcceleratorTarget.from_device(torch.device("cuda"))
     scale = 2048**-0.5
     w = _cuda_randn(256, 2048, scale=scale)
     sw1, sw3 = _cuda_randn(1, 2048, scale=scale), _cuda_randn(3, 2048, dtype=_FP32, scale=scale)
@@ -871,19 +902,15 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
     ):
         assert _run_and_capture_launches(call)[1] == [_SIMT_KERNEL]
 
-    xs = {rows: _cuda_randn(rows, 2048) for rows in (4, 8, 12, 32)}
+    xs = {rows: _cuda_randn(rows, 2048) for rows in (2, 4, 8, 12, 32, 256, 512)}
     for rows, xm in xs.items():
         for sw in (None, sw1, sw3):
             (ids_mt, wts_mt), launched = _run_and_capture_launches(
                 lambda xm=xm, sw=sw: moe_router(xm, w, top_k=8, shared_gate_weight=sw)
             )
-            sm8x_simt = is_sm8x and rows <= (8 if sw is not None else 4)
-            exp = (
-                [_SIMT_KERNEL]
-                if (is_hip and rows == 4)
-                else [_SIMT_KERNEL if sm8x_simt else _TC_KERNEL, _REDUCE_KERNEL]
+            assert launched == _expected_router_launches(
+                tgt, rows=rows, num_experts=256, hidden_size=2048, top_k=8, sw=sw
             )
-            assert launched == exp
             _assert_router_matches(
                 ids_mt, wts_mt, *moe_router_reference(xm, w, top_k=8, shared_gate_weight=sw)
             )
@@ -892,19 +919,10 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
         lambda: moe_router(xs[8], w.float(), top_k=8, shared_gate_weight=sw1)
     )
     assert fp32_launches == [_SIMT_KERNEL, _REDUCE_KERNEL]
-
-    blas_m = 256 if (not is_hip and not is_sm8x) else 128
-    m2_exp = [_SIMT_KERNEL, _REDUCE_KERNEL] if is_sm8x else [_SIMT_KERNEL]
-    for rows, exp_launch in ((2, m2_exp), (blas_m, [_REDUCE_KERNEL])):
-        xr = _cuda_randn(rows, 2048)
-        for sw in (None, sw1, sw3):
-            (ids_r, wts_r), launched_r = _run_and_capture_launches(
-                lambda xr=xr, sw=sw: moe_router(xr, w, top_k=8, shared_gate_weight=sw)
-            )
-            assert launched_r == exp_launch
-            _assert_router_matches(
-                ids_r, wts_r, *moe_router_reference(xr, w, top_k=8, shared_gate_weight=sw)
-            )
+    _, blas_launches = _run_and_capture_launches(
+        lambda: moe_router(xs[512], w, top_k=8, shared_gate_weight=sw1)
+    )
+    assert blas_launches == [_REDUCE_KERNEL]
 
     for m in (4, 12, 72):
         x_k = _cuda_randn(m, 140)[:, 1:129:2]
@@ -1174,10 +1192,12 @@ def test_gpu_small_batch_pdl_chained_graph_replay(weight_dtype: torch.dtype, m: 
         pytest.param(32, 3072, 256, id="m32-h3072-g256"),
         pytest.param(32, 7168, 256, id="m32-h7168-g256"),
         pytest.param(128, 4096, 256, id="m128-h4096-g256"),
+        pytest.param(260, 4096, 256, id="m260-h4096-g256"),
     ],
 )
 def test_gpu_prepare_for_parity_and_launches(m: int, hidden_size: int, group_size: int) -> None:
     """Verify bit-exact prepare_for parity vs prepare_input and zero extra Triton launches."""
+    tgt = AcceleratorTarget.from_device(torch.device("cuda"))
     x, w = _make_inputs(m, 64, hidden_size, seed=1800 + m + hidden_size)
     g = torch.Generator(device="cpu").manual_seed(1850 + hidden_size)
     sw = _scaled_tensor((1, hidden_size), hidden_size**-0.5, g)
@@ -1204,19 +1224,9 @@ def test_gpu_prepare_for_parity_and_launches(m: int, hidden_size: int, group_siz
         _assert_prepared_bit_exact(prep.data, prep.scale, prepare_input(x, q_gu))
         assert ref_prep.scale is not None
         torch.testing.assert_close(prep.scale, ref_prep.scale, atol=1e-5, rtol=1e-5)
-
-        is_hip = torch.version.hip is not None
-        is_sm8x = not is_hip and torch.cuda.get_device_capability()[0] < 12
-        amd_fused = is_hip and (m == 1 or (m <= 8 and m * 65 * hidden_size <= 3_200_000))
-        tc_max = 128 if (not is_hip and not is_sm8x) else 64
-        if m == 1 or amd_fused:
-            assert launched == [_SIMT_KERNEL]
-        elif is_sm8x and m <= 8:
-            assert launched == [_SIMT_KERNEL, _REDUCE_KERNEL]
-        elif m <= tc_max:
-            assert launched == [_TC_KERNEL, _REDUCE_KERNEL]
-        else:
-            assert launched == [_REDUCE_KERNEL]
+        assert launched == _expected_router_launches(
+            tgt, rows=m, num_experts=64, hidden_size=hidden_size, top_k=4, sw=sw
+        )
 
     ids_d, wts_d, prep_d = moe_router(x, w, top_k=4, shared_gate_weight=sw, prepare_for=hp_gu)
     assert (prep_d.format, prep_d.scale, prep_d.group_size) == ("unquantized", None, 0)
@@ -1405,7 +1415,12 @@ def test_gpu_fused_simt_graph_workspace_replays(m: int) -> None:
         seed_step=7,
         workspace=GraphWorkspace(torch.device("cuda")),
     )
-    if m == 1 or torch.version.hip is not None:
-        assert launched == [_SIMT_KERNEL]
-    else:
-        assert len(launched) == 2
+    tgt = AcceleratorTarget.from_device(torch.device("cuda"))
+    assert launched == _expected_router_launches(
+        tgt,
+        rows=m,
+        num_experts=256,
+        hidden_size=2048,
+        top_k=8,
+        sw=router_kw["shared_gate_weight"],
+    )
