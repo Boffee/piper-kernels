@@ -1,4 +1,4 @@
-"""NVIDIA SM8x and SM12x tuning schema, matchers, and JSON loader for Sparse Piper."""
+"""NVIDIA SM8x and SM12x V2 closed-vocabulary tuning schema and loader for Sparse Piper."""
 
 from __future__ import annotations
 
@@ -7,127 +7,106 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
-
-from .._tuning import (
-    MinmaxScoreConfig,
-    MinmaxScoreRule,
-    MinmaxScoreTuning,
-    match_head_dim_rule,
-    match_minmax_score_config,
-    validate_minmax_score_tuning,
-    validate_paired_attention_rules,
+from piper_kernels._tuning import (
+    BlockConfig,
+    BlockSpec,
+    TileConfig,
+    TileSpec,
+    TraitTable,
+    TraitTableSpec,
+    TraitValue,
+    TuningSchema,
+    WarpTileConfig,
+    WarpTileSpec,
+    WaveSchedule,
+    WaveScheduleSpec,
 )
 
-_MIN_MAX_REGISTERS = 64
-_MAX_MAX_REGISTERS = 255
+from ..contracts import SUPPORTED_HEAD_DIMS, TILE_ROWS
 
-
-@dataclass(frozen=True, slots=True)
-class NvidiaAttentionConfig:
-    """NVIDIA Unified K64/K128 direct-MMA Gluon attention schedule and register-cap config."""
-
-    paired_k128: bool = False
-    max_registers: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaAttentionRule:
-    """First-match NVIDIA attention schedule rule keyed by ``d``."""
-
-    d: int
-    cfg: NvidiaAttentionConfig
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaAttentionTuning:
-    """NVIDIA direct-MMA ``cp.async`` attention rule table."""
-
-    rules: tuple[NvidiaAttentionRule, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaPrepConfig:
-    """NVIDIA fused Q/K summary preparation sequence-length crossovers."""
-
-    fused_prep_min_seq_d64: int
-    fused_prep_min_seq_d128: int
-    fused_prep_min_seq_d256: int
+MINMAX_BLOCK_M_VALUES: tuple[int, ...] = (32, 64, 128)
+MINMAX_BLOCK_N_VALUES: tuple[int, ...] = (32, 64)
+MINMAX_BLOCK_K_VALUES: tuple[int, ...] = (16, 32)
+MINMAX_NUM_WARPS_VALUES: tuple[int, ...] = (4, 8)
+MINMAX_NUM_STAGES_VALUES: tuple[int, ...] = (1, 2)
+PREP_NUM_WARPS_VALUES: tuple[int, ...] = (2, 4, 8)
+_ATTENTION_MAXNREG_BY_DIM: Mapping[int, tuple[int | None, ...]] = {
+    64: (None, 128, 168),
+    128: (None, 192, 248),
+    256: (None,),
+}
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaArchTuning:
     """Complete per-GPU NVIDIA tuning profile for Sparse Piper Attention."""
 
-    minmax_score: MinmaxScoreTuning
-    attention: NvidiaAttentionTuning
-    prep: NvidiaPrepConfig
+    minmax_score: WaveSchedule[TileConfig]
+    attention: TraitTable[WarpTileConfig]
+    prep: TraitTable[BlockConfig]
 
 
-def match_attention_rule(
-    tuning: NvidiaAttentionTuning,
-    *,
-    head_dim: int,
-) -> NvidiaAttentionConfig:
-    """Return the first ``NvidiaAttentionConfig`` matching ``head_dim``."""
-    return match_head_dim_rule(tuning.rules, head_dim=head_dim, vendor_label="NVIDIA")
-
-
-def match_use_fused_prep(prep: NvidiaPrepConfig, *, head_dim: int, sequence_length: int) -> bool:
-    """Return whether Q/K quantization fuses min/max routing summaries."""
-    if head_dim == 64:
-        threshold = prep.fused_prep_min_seq_d64
-    elif head_dim == 128:
-        threshold = prep.fused_prep_min_seq_d128
-    else:
-        threshold = prep.fused_prep_min_seq_d256
-    return sequence_length >= threshold
-
-
-def _validate_attention_cfg(cfg: NvidiaAttentionConfig, label: str) -> None:
-    if cfg.max_registers is not None and (
-        isinstance(cfg.max_registers, bool)
-        or not _MIN_MAX_REGISTERS <= cfg.max_registers <= _MAX_MAX_REGISTERS
-    ):
+def _check_nv_attention_key(
+    key: tuple[TraitValue, ...], cfg: WarpTileConfig, arch: str | None
+) -> None:
+    head_dim = int(key[0])
+    label = f"{arch or 'nvidia'}.attention[head_dim={head_dim}]"
+    if head_dim == 256 and cfg.block_n != TILE_ROWS:
+        raise ValueError(f"{label}: paired K128 (block_n=128) is unsupported for head_dim=256")
+    allowed_regs = _ATTENTION_MAXNREG_BY_DIM[head_dim]
+    if cfg.maxnreg not in allowed_regs:
         raise ValueError(
-            f"{label}: max_registers must be None or in "
-            f"[{_MIN_MAX_REGISTERS}, {_MAX_MAX_REGISTERS}], got {cfg.max_registers!r}"
+            f"{label}: maxnreg={cfg.maxnreg!r} must be in {allowed_regs!r} for head_dim={head_dim}"
         )
 
 
-def _validate_prep_config(cfg: NvidiaPrepConfig, *, label: str) -> None:
-    for name, value in (
-        ("fused_prep_min_seq_d64", cfg.fused_prep_min_seq_d64),
-        ("fused_prep_min_seq_d128", cfg.fused_prep_min_seq_d128),
-        ("fused_prep_min_seq_d256", cfg.fused_prep_min_seq_d256),
-    ):
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"{label}: {name} must be a non-negative int, got {value!r}")
+SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
+    arch_type=NvidiaArchTuning,
+    supported_archs=SUPPORTED_NVIDIA_ARCHITECTURES,
+    stages={
+        "minmax_score": WaveScheduleSpec(
+            tile=TileSpec(
+                block_m_values=MINMAX_BLOCK_M_VALUES,
+                block_n_values=MINMAX_BLOCK_N_VALUES,
+                block_k_values=MINMAX_BLOCK_K_VALUES,
+                num_warps_values=MINMAX_NUM_WARPS_VALUES,
+                num_stages_values=MINMAX_NUM_STAGES_VALUES,
+            ),
+        ),
+        "attention": TraitTableSpec(
+            traits=("head_dim",),
+            keys=tuple((d,) for d in SUPPORTED_HEAD_DIMS),
+            leaf=WarpTileSpec(
+                block_m_values=(TILE_ROWS,),
+                block_n_values=(TILE_ROWS, 2 * TILE_ROWS),
+                block_k_values=(TILE_ROWS,),
+                warps_m_values=(4,),
+                warps_n_values=(1,),
+                num_stages_values=(1,),
+                maxnreg_values=(None, 128, 168, 192, 248),
+            ),
+            key_check=_check_nv_attention_key,
+        ),
+        "prep": TraitTableSpec(
+            traits=("head_dim",),
+            keys=tuple((d,) for d in SUPPORTED_HEAD_DIMS),
+            leaf=BlockSpec(
+                block_size_values=(TILE_ROWS,),
+                num_warps_values=PREP_NUM_WARPS_VALUES,
+            ),
+        ),
+    },
+)
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and hardware-capability invariants for an NVIDIA tuning table."""
-    if arch is not None and arch not in SUPPORTED_NVIDIA_ARCHITECTURES:
-        raise ValueError(f"Unsupported NVIDIA architecture {arch!r}")
-    label = arch or "nvidia"
-    validate_minmax_score_tuning(
-        tuning.minmax_score,
-        label=f"{label}.minmax_score",
-        allow_disabled=True,
-        allow_enabled=True,
-        require_lds_only_fences=False,
-    )
-    validate_paired_attention_rules(
-        tuning.attention.rules,
-        label=f"{label}.attention",
-        validate_cfg=_validate_attention_cfg,
-    )
-    _validate_prep_config(tuning.prep, label=f"{label}.prep")
+    SCHEMA.validate(tuning, arch=arch)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset({"prep"})
-ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
+ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
@@ -137,19 +116,16 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
 
 __all__ = [
     "ARCH_TUNINGS",
+    "MINMAX_BLOCK_K_VALUES",
+    "MINMAX_BLOCK_M_VALUES",
+    "MINMAX_BLOCK_N_VALUES",
+    "MINMAX_NUM_STAGES_VALUES",
+    "MINMAX_NUM_WARPS_VALUES",
+    "PREP_NUM_WARPS_VALUES",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
-    "MinmaxScoreConfig",
-    "MinmaxScoreRule",
-    "MinmaxScoreTuning",
     "NvidiaArchTuning",
-    "NvidiaAttentionConfig",
-    "NvidiaAttentionRule",
-    "NvidiaAttentionTuning",
-    "NvidiaPrepConfig",
-    "match_attention_rule",
-    "match_minmax_score_config",
-    "match_use_fused_prep",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

@@ -1,38 +1,30 @@
-"""AMD RDNA4 Model C autotuning stages for Unified K64 Piper Attention."""
+"""AMD RDNA4 V2 autotune stages for Unified K64 Piper Attention."""
 
 from __future__ import annotations
+
+from dataclasses import replace
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import (
+    TileConfig,
+    TraitTable,
+    TraitValue,
+    WarpTileConfig,
+    WaveSchedule,
+    WaveTile,
+)
 from piper_kernels.attention._piper._amd import backend as amd_backend
 from piper_kernels.attention._piper._amd import tuning as amd_tuning
-from piper_kernels.attention._piper._tuning import MinmaxScoreConfig
 
-from ..engine import (
-    CandidateFamily,
-    Guard,
-    StageDefinition,
-    StageHarness,
-    StageReport,
-    VendorPlugin,
-    register_stage,
-)
+from .._v2 import register_trait_stage, register_wave_schedule_stage
+from ..engine import StageHarness, resolve_prod_tuning
 from ._harness import (
     AttentionWorkloadSpec,
-    build_attention_harness,
-    register_minmax_score_stage,
+    build_attention_trait_harness,
+    build_minmax_wave_harness,
 )
-
-_AMD = VendorPlugin(
-    backends=("hip",),
-    tuning=amd_tuning,
-    resolve=amd_tuning.resolve_arch_tuning,
-    make_backend=amd_backend.make_backend,
-)
-
-_AMD_MINMAX_SHAPES: tuple[int, ...] = (16, 64, 127, 128, 256)
-_AMD_ATTENTION_SHAPES: tuple[int, ...] = (64, 128, 256)
 
 
 def _amd_attention_workloads(head_dim: int) -> tuple[AttentionWorkloadSpec, ...]:
@@ -59,102 +51,64 @@ def _amd_attention_workloads(head_dim: int) -> tuple[AttentionWorkloadSpec, ...]
     )
 
 
-def _amd_attention_override_rules(
-    cfg: amd_tuning.AmdAttentionConfig,
-) -> tuple[amd_tuning.AmdAttentionRule, ...]:
-    d256_cfg = (
-        amd_tuning.AmdAttentionConfig(wgp_mode=cfg.wgp_mode, paired_k128=False)
-        if cfg.paired_k128
-        else cfg
-    )
-    return (
-        amd_tuning.AmdAttentionRule(d=64, cfg=cfg),
-        amd_tuning.AmdAttentionRule(d=128, cfg=cfg),
-        amd_tuning.AmdAttentionRule(d=256, cfg=d256_cfg),
-    )
+def _prepare_amd_minmax(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[tuple[int, int], TileConfig]:
+    prod = resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
 
+    def _make_be(cfg: TileConfig) -> amd_backend.AmdBackend:
+        return amd_backend.make_backend(
+            replace(prod, minmax_score=WaveSchedule(tiles=(WaveTile(config=cfg),)))
+        )
 
-def _build_amd_attention_rules(
-    rep: StageReport[int, amd_tuning.AmdAttentionConfig],
-) -> tuple[amd_tuning.AmdAttentionRule, ...]:
-    return tuple(amd_tuning.AmdAttentionRule(d=r.shape, cfg=r.winner) for r in rep.results)
+    return build_minmax_wave_harness(dev, target, make_be=_make_be, seed_base=160)
 
 
 def _prepare_amd_attention(
-    dev: torch.device,
-    target: AcceleratorTarget,
-) -> StageHarness[int, amd_tuning.AmdAttentionConfig]:
-    make_be = _AMD.rules_backend(target, "attention", _amd_attention_override_rules)
-    return build_attention_harness(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[tuple[TraitValue, ...], WarpTileConfig]:
+    prod = resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
+
+    def _make_be(head_dim: int, cfg: WarpTileConfig) -> amd_backend.AmdBackend:
+        entries = {**prod.attention.entries, (head_dim,): cfg}
+        return amd_backend.make_backend(
+            replace(prod, attention=TraitTable(traits=("head_dim",), entries=entries))
+        )
+
+    return build_attention_trait_harness(
         dev,
         target,
         base_backend=amd_backend.BACKEND,
-        workloads_for_shape=_amd_attention_workloads,
-        make_be=make_be,
+        workloads_for_head_dim=_amd_attention_workloads,
+        make_be=_make_be,
         seed_base=260,
     )
 
 
-MINMAX_SCORE = register_minmax_score_stage(
-    _AMD,
+MINMAX_SCORE = register_wave_schedule_stage(
+    stage_id="piper_attention.minmax_score",
+    backends=("hip",),
     description=(
-        "Tune AMD RDNA4 FP32 min/max routing-score tile geometry and LDS-only fence "
-        "policy across query-block regimes."
+        "Tune AMD RDNA4 FP32 min/max routing-score WaveSchedule[TileConfig] "
+        "with wave_cost calibration."
     ),
-    shapes=_AMD_MINMAX_SHAPES,
-    space=(
-        CandidateFamily(
-            MinmaxScoreConfig,
-            name="MinmaxScoreConfig[rdna4]",
-            axes={
-                "block_m": (32, 64, 128),
-                "block_n": (32, 64),
-                "block_k": (16, 32),
-                "lds_only_fences": (True, False),
-            },
-        ),
-    ),
-    seed_base=160,
+    tuning=amd_tuning,
+    stage_field="minmax_score",
+    prepare=_prepare_amd_minmax,
+    use_cuda_graph=False,
 )
 
-ATTENTION = register_stage(
-    StageDefinition[int, amd_tuning.AmdAttentionConfig](
-        stage_id="piper_attention.attention",
-        backends=_AMD.backends,
-        description=(
-            "Tune AMD RDNA4 pinned-VOPD Gluon unified Piper attention workgroup mode "
-            "(WGP vs CU) and paired-K128 scheduling across sparse and dense workloads."
-        ),
-        tuning=_AMD.tuning,
-        rules_field="attention",
-        shapes=_AMD_ATTENTION_SHAPES,
-        space=(
-            CandidateFamily(
-                amd_tuning.AmdAttentionConfig,
-                name="AmdAttentionConfig[d64_d128]",
-                when=Guard("D64/D128 RDNA4 Piper attention", lambda _t, d: d in (64, 128)),
-                axes={
-                    "wgp_mode": (True, False),
-                    "paired_k128": (False, True),
-                },
-            ),
-            CandidateFamily(
-                amd_tuning.AmdAttentionConfig,
-                name="AmdAttentionConfig[d256]",
-                when=Guard("D256 RDNA4 Piper attention", lambda _t, d: d == 256),
-                axes={
-                    "wgp_mode": (True, False),
-                    "paired_k128": False,
-                },
-            ),
-        ),
-        spill_key=lambda d, c: (d, c),
-        prod_cfg=lambda arch, d: amd_tuning.match_attention_rule(arch.attention, head_dim=d),
-        build_rules=_build_amd_attention_rules,
-        candidate_rule=lambda head_dim, cfg: amd_tuning.AmdAttentionRule(d=head_dim, cfg=cfg),
-        prepare=_prepare_amd_attention,
-        coarse_anchor_only=False,
-    )
+ATTENTION = register_trait_stage(
+    stage_id="piper_attention.attention",
+    backends=("hip",),
+    description=(
+        "Tune AMD RDNA4 pinned-VOPD Gluon unified Piper attention TraitTable[WarpTileConfig] "
+        "across WGP/CU mode and paired-K128 scheduling."
+    ),
+    tuning=amd_tuning,
+    stage_field="attention",
+    prepare=_prepare_amd_attention,
+    use_cuda_graph=False,
 )
 
 __all__ = ["ATTENTION", "MINMAX_SCORE"]

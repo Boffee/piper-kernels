@@ -18,11 +18,7 @@ from ..contracts import (
 )
 from .launch import launch_attention as _launch_attention
 from .launch import launch_operand_preparation
-from .tuning import (
-    AmdArchTuning,
-    match_attention_rule,
-    resolve_arch_tuning,
-)
+from .tuning import AmdArchTuning, resolve_arch_tuning
 
 _prepare_amd_operands = partial(
     prepare_sparse_piper_operands,
@@ -34,6 +30,7 @@ class AmdBackend(PiperBackendBase[AmdArchTuning]):
     """Flat 1-shot AMD RDNA4 (``gfx1200``/``gfx1201``) planner backend for Piper Attention."""
 
     _vendor_label = "AMD"
+    _lds_only_fences = True
 
     def __init__(self, arch: AmdArchTuning | None = None) -> None:
         super().__init__(
@@ -57,13 +54,14 @@ class AmdBackend(PiperBackendBase[AmdArchTuning]):
         arch: AmdArchTuning,
         inputs: AttentionInputs,
     ) -> AttentionPlan:
-        cfg = match_attention_rule(arch.attention, head_dim=inputs.head_dim)
+        cfg = arch.attention.select(head_dim=inputs.head_dim)
         return AttentionPlan(
-            block_m=TILE_ROWS,
-            num_warps=4,
+            block_m=cfg.block_m,
+            num_warps=cfg.num_warps,
+            num_stages=cfg.num_stages,
             max_registers=None,
-            wgp_mode=cfg.wgp_mode,
-            paired_k128=cfg.paired_k128,
+            wgp_mode=(cfg.variant != "cu"),
+            paired_k128=(cfg.block_n == 2 * TILE_ROWS),
         )
 
 

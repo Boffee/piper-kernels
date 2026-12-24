@@ -11,12 +11,18 @@ if TYPE_CHECKING:
     import torch
 
 MAX_HEAD_DIM = 1024
+HEAD_DIM_BUCKETS: tuple[int, ...] = (64, 128, 256, 512, 1024)
 SHARED_STAGES: frozenset[str] = frozenset({"prepare"})
 
 
 def next_power_of_2(n: int) -> int:
     """Return the smallest power of two ``>= n`` (minimum ``1``)."""
     return 1 if n <= 1 else 1 << (n - 1).bit_length()
+
+
+def head_dim_bucket(head_dim: int) -> int:
+    """Map an even ``head_dim`` in ``[2, 1024]`` to its compile-time ``BLOCK_D`` trait bucket."""
+    return max(HEAD_DIM_BUCKETS[0], next_power_of_2(head_dim))
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,9 +68,11 @@ class QKVPrepareOperands:
 
 
 __all__ = [
+    "HEAD_DIM_BUCKETS",
     "MAX_HEAD_DIM",
     "SHARED_STAGES",
     "QKVPrepareOperands",
     "QKVPreparePlan",
+    "head_dim_bucket",
     "next_power_of_2",
 ]

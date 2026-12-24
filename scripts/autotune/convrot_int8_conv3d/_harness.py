@@ -1,15 +1,15 @@
-"""Shared synthetic GPU workload builders for ConvRot INT8 Conv3D autotuning."""
+"""Shared synthetic GPU workload builders for V2 ConvRot INT8 Conv3D autotuning."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache, partial
-from typing import Any, Protocol
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._tuning import BlockConfig, TileConfig
 from piper_kernels.ops._conv3d.convrot.int8 import dispatch
 from piper_kernels.ops._conv3d.convrot.int8.contracts import (
     Conv3dOperands,
@@ -22,46 +22,32 @@ from piper_kernels.ops._conv3d.convrot.int8.contracts import (
 )
 
 from ..engine import (
+    ColdWeightRing,
     StageHarness,
-    StageReport,
     all_launched_spills,
-    collapse_interior_ties,
-    collapse_runs,
     default_int8_parity,
-    prune_identical_tiers,
+    run_cold_weight_ring,
 )
 
-type ConvolutionShape = tuple[int, int | None]
+type TileShape = tuple[int, int]
 
 CAUSAL_REFLECT_PADDING: Padding = (1, 1, 1, 1, 2, 0)
 STRIDE_UNIT: tuple[int, int, int] = (1, 1, 1)
-
-
-def probe_outputs(out_tier: int | None) -> int:
-    """Resolve an output-channel tier to its representative probe width (1024 for unbounded)."""
-    return 1024 if out_tier is None else out_tier
-
-
-_SPATIAL_DIMS_BY_ROWS: dict[int, tuple[int, int, int]] = {
-    96: (1, 8, 12),
-    1024: (1, 32, 32),
-    1280: (1, 32, 40),
-    2048: (2, 32, 32),
-    4096: (1, 64, 64),
-    5040: (1, 60, 84),
-    5120: (5, 32, 32),
-    20160: (5, 48, 84),
-    40800: (5, 68, 120),
-    80640: (5, 96, 168),
-    293760: (9, 136, 240),
-}
-
-
-def spatial_dims_for_rows(rows: int) -> tuple[int, int, int]:
-    """Return ``(frames, height, width)`` with ``frames * height * width == rows``."""
-    if rows in _SPATIAL_DIMS_BY_ROWS:
-        return _SPATIAL_DIMS_BY_ROWS[rows]
-    raise ValueError(f"Unsupported Conv3D autotune row count {rows}")
+_PREP_SPILL_SPECS: tuple[tuple[int, int, bool], ...] = tuple(
+    (channels, group_size, group_norm)
+    for channels, group_size in ((64, 16), (64, 64), (256, 256), (4096, 256))
+    for group_norm in (False, True)
+)
+_PREP_WORKLOAD_SPECS: tuple[tuple[int, int, int, int, bool], ...] = (
+    (64, 5, 68, 120, False),
+    (256, 5, 68, 120, False),
+    (256, 5, 68, 120, True),
+    (512, 5, 48, 84, False),
+    (1024, 5, 32, 32, True),
+    (4096, 1, 32, 32, True),
+)
+_CONV_CALIB_CHANNELS = 256
+_CONV_CALIB_M_WAVES = 2
 
 
 def group_size_for_channels(channels: int) -> int:
@@ -103,6 +89,7 @@ def make_preparation_fixture(
     height: int,
     width: int,
     group_norm: bool,
+    group_size: int | None = None,
     dtype: torch.dtype = torch.float16,
     seed: int = 101,
 ) -> PreparationFixture:
@@ -112,7 +99,7 @@ def make_preparation_fixture(
         (1, channels, frames, height, width), generator=gen, device=dev, dtype=dtype
     )
     input_scale = torch.tensor(8.0 / 127.0, device=dev, dtype=torch.float32)
-    group_size = group_size_for_channels(channels)
+    resolved_group = group_size_for_channels(channels) if group_size is None else group_size
     norm_groups = min(32, channels)
     if group_norm:
         norm_weight = 1.0 + 0.1 * torch.randn(
@@ -125,7 +112,7 @@ def make_preparation_fixture(
     return PreparationFixture(
         activation=activation,
         input_scale=input_scale,
-        group_size=group_size,
+        group_size=resolved_group,
         norm_weight=norm_weight,
         norm_bias=norm_bias,
         norm_groups=norm_groups,
@@ -191,80 +178,16 @@ def make_prepared_conv3d_fixture(
     )
 
 
-class PreparationConfigLike(Protocol):
-    """Structural contract for vendor Conv3D preparation leaf configs."""
-
-    @property
-    def block_m(self) -> int: ...
-
-    @property
-    def num_warps(self) -> int: ...
-
-
-class ConvolutionConfigLike(Protocol):
-    """Structural contract for vendor Conv3D convolution leaf configs."""
-
-    @property
-    def block_m(self) -> int: ...
-
-    @property
-    def block_n(self) -> int: ...
-
-    @property
-    def block_k(self) -> int: ...
-
-    @property
-    def num_warps(self) -> int: ...
-
-    @property
-    def num_stages(self) -> int: ...
-
-
-def compress_convolution_tiers[CfgT](
-    report: StageReport[ConvolutionShape, CfgT],
-    *,
-    smooth_tier: Callable[[list[tuple[int, CfgT]]], list[tuple[int, CfgT]]] | None = None,
-) -> tuple[
-    dict[int | None, list[tuple[int, CfgT]]],
-    dict[int | None, list[tuple[int | None, CfgT]]],
-    list[int | None],
-]:
-    """Group, smooth, run-collapse (``min_bound=127``), and prune 2-D convolution tiers."""
-    raw_by_tier: dict[int | None, list[tuple[int, CfgT]]] = {}
-    for res in report.results:
-        rows, out_tier = res.shape
-        raw_by_tier.setdefault(out_tier, []).append((rows, res.winner))
-
-    by_tier: dict[int | None, list[tuple[int | None, CfgT]]] = {}
-    for out_tier, entries in raw_by_tier.items():
-        ordered = sorted(entries, key=lambda item: item[0])
-        if smooth_tier is None:
-            smoothed = list(
-                zip(
-                    (r for r, _ in ordered),
-                    collapse_interior_ties([c for _, c in ordered]),
-                    strict=True,
-                )
-            )
-        else:
-            smoothed = smooth_tier(ordered)
-        by_tier[out_tier] = collapse_runs(smoothed, min_bound=127)
-    return raw_by_tier, by_tier, prune_identical_tiers(by_tier)
-
-
-def build_preparation_harness[ShapeT](
+def build_preparation_harness(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    spill_specs: Callable[[ShapeT], Sequence[tuple[int, bool]]],
-    workload_specs: Callable[[ShapeT], Sequence[tuple[int, int, bool]]],
     seed_base: int = 100,
-) -> StageHarness[ShapeT, Any]:
-    """Build a shared GPU preparation harness parameterized by vendor spill/workload specs."""
+) -> StageHarness[str, BlockConfig]:
+    """Build a shared GPU preparation harness for tuning one fixed :class:`BlockConfig`."""
 
     @cache
-    def _spill_fixture(channels: int, group_norm: bool) -> PreparationFixture:
-        # Use odd non-power-of-two spatial dims so constexpr division is not folded to bit shifts.
+    def _spill_fixture(channels: int, group_size: int, group_norm: bool) -> PreparationFixture:
         return make_preparation_fixture(
             dev,
             channels=channels,
@@ -272,11 +195,12 @@ def build_preparation_harness[ShapeT](
             height=17,
             width=19,
             group_norm=group_norm,
-            seed=seed_base + 500 + channels + int(group_norm),
+            group_size=group_size,
+            seed=seed_base + 500 + channels + group_size + int(group_norm),
         )
 
-    def _run_fixture(fix: PreparationFixture, cfg: PreparationConfigLike) -> torch.Tensor:
-        plan = PreparationPlan(block_m=cfg.block_m, num_warps=cfg.num_warps)
+    def _run_fixture(fix: PreparationFixture, cfg: BlockConfig) -> torch.Tensor:
+        plan = PreparationPlan(block_m=cfg.block_size, num_warps=cfg.num_warps)
         if fix.norm_weight is not None and fix.norm_bias is not None:
             return dispatch.prepare_group_norm_silu_input(
                 fix.activation,
@@ -295,44 +219,63 @@ def build_preparation_harness[ShapeT](
             plan=plan,
         )
 
-    def spills(shape: ShapeT, cfg: PreparationConfigLike) -> int:
+    def spills(_shape: str, cfg: BlockConfig) -> int:
         probes = [
-            partial(_run_fixture, _spill_fixture(ch, gn), cfg) for ch, gn in spill_specs(shape)
+            partial(_run_fixture, _spill_fixture(ch, gs, gn), cfg)
+            for ch, gs, gn in _PREP_SPILL_SPECS
         ]
         return all_launched_spills(target, probes)
 
-    def runners(shape: ShapeT) -> list[Callable[[PreparationConfigLike], torch.Tensor]]:
-        out: list[Callable[[PreparationConfigLike], torch.Tensor]] = []
-        for idx, (channels, rows, group_norm) in enumerate(workload_specs(shape)):
-            frames, height, width = spatial_dims_for_rows(rows)
-            fix = make_preparation_fixture(
-                dev,
-                channels=channels,
-                frames=frames,
-                height=height,
-                width=width,
-                group_norm=group_norm,
-                seed=seed_base + channels + rows + int(group_norm) + idx,
+    def runners(_shape: str) -> list[Callable[[BlockConfig], torch.Tensor]]:
+        return [
+            partial(
+                _run_fixture,
+                make_preparation_fixture(
+                    dev,
+                    channels=channels,
+                    frames=frames,
+                    height=height,
+                    width=width,
+                    group_norm=group_norm,
+                    seed=seed_base + channels + frames * height * width + int(group_norm) + idx,
+                ),
             )
-            out.append(partial(_run_fixture, fix))
-        return out
+            for idx, (channels, frames, height, width, group_norm) in enumerate(
+                _PREP_WORKLOAD_SPECS
+            )
+        ]
 
     return StageHarness(runners=runners, spills=spills, check=default_int8_parity)
 
 
-def build_convolution_harness[CfgT: ConvolutionConfigLike](
+def build_convolution_wave_harness(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
     backend: Int8Conv3dBackend,
-    spill_probe_specs: Callable[[CfgT], Sequence[tuple[int, int, int, int, int]]],
-    workloads_for_tier: Callable[[int | None], Sequence[tuple[int, int]]],
-    epilogue_on_second_workload: bool = False,
+    tile_shapes: Sequence[TileShape],
+    spill_probe_specs: Callable[[TileConfig], Sequence[tuple[int, int, int, int, int]]],
     seed_base: int = 200,
-) -> StageHarness[ConvolutionShape, CfgT]:
-    """Build a shared GPU convolution harness parameterized by vendor backend and probes."""
+) -> StageHarness[TileShape, TileConfig]:
+    """Build an exact-wave cold-L2 GPU harness for tuning a Conv3D :class:`WaveSchedule`."""
+    num_mps = max(1, device_multiprocessor_count(dev))
+    max_bm = max(bm for bm, _ in tile_shapes)
+    max_bn = max(bn for _, bn in tile_shapes)
+    calib_height = max(2, num_mps)
+    calib_width = _CONV_CALIB_M_WAVES * max_bm
+    sat_fix = make_prepared_conv3d_fixture(
+        dev,
+        channels=_CONV_CALIB_CHANNELS,
+        outputs=max_bn,
+        frames=1,
+        height=calib_height,
+        width=calib_width,
+        seed=seed_base + 1,
+    )
+    ring = ColdWeightRing(dev, dtype=torch.int8)
+    sat_views = ring.views(sat_fix.operands.weight_qdata, max_slots=160)
 
-    def resolve_plan(cfg: CfgT, fix: PreparedConv3dFixture) -> ConvolutionExecutionPlan:
+    def resolve_plan(cfg: TileConfig, fix: PreparedConv3dFixture) -> ConvolutionExecutionPlan:
         return backend.select_execution_plan(
             target,
             Conv3dPlanInputs.from_shapes(
@@ -340,8 +283,7 @@ def build_convolution_harness[CfgT: ConvolutionConfigLike](
                 fix.outputs,
                 STRIDE_UNIT,
                 CAUSAL_REFLECT_PADDING,
-                weight_aligned=fix.operands.weight_qdata.data_ptr() % 16 == 0,
-                group_norm=False,
+                num_multiprocessors=num_mps,
             ),
             convolution_plan=ConvolutionPlan(
                 block_m=cfg.block_m,
@@ -369,59 +311,47 @@ def build_convolution_harness[CfgT: ConvolutionConfigLike](
             height=height,
             width=width,
             with_bias_and_residual=with_bias_and_residual,
-            seed=seed_base + 500 + channels + outputs + height + int(with_bias_and_residual),
+            seed=seed_base + 500 + channels + outputs + frames * height * width,
         )
 
-    def _run_fixture(fix: PreparedConv3dFixture, cfg: CfgT) -> torch.Tensor:
-        return dispatch.conv3d_prepared(
-            fix.input_qdata,
-            fix.operands,
-            execution_plan=resolve_plan(cfg, fix),
-        )
-
-    def spills(_shape: ConvolutionShape, cfg: CfgT) -> int:
-        probes = [
-            partial(_run_fixture, _spill_fixture(ch, out, fr, h, w, ep), cfg)
-            for ch, out, fr, h, w in spill_probe_specs(cfg)
-            for ep in (False, True)
-        ]
+    def spills(_shape: TileShape, cfg: TileConfig) -> int:
+        probes: list[Callable[[], torch.Tensor]] = []
+        for ch, out, fr, h, w in spill_probe_specs(cfg):
+            for with_res in (False, True):
+                fix = _spill_fixture(ch, out, fr, h, w, with_res)
+                probes.append(
+                    partial(
+                        dispatch.conv3d_prepared,
+                        fix.input_qdata,
+                        fix.operands,
+                        execution_plan=resolve_plan(cfg, fix),
+                    )
+                )
         return all_launched_spills(target, probes)
 
-    def runners(shape: ConvolutionShape) -> list[Callable[[CfgT], torch.Tensor]]:
-        rows, out_tier = shape
-        frames, height, width = spatial_dims_for_rows(rows)
-        out: list[Callable[[CfgT], torch.Tensor]] = []
-        for idx, (outputs, channels) in enumerate(workloads_for_tier(out_tier)):
-            fix = make_prepared_conv3d_fixture(
-                dev,
-                channels=channels,
-                outputs=outputs,
-                frames=frames,
-                height=height,
-                width=width,
-                with_bias_and_residual=(epilogue_on_second_workload and idx == 1),
-                seed=seed_base + rows + outputs + channels + idx,
-            )
-            out.append(partial(_run_fixture, fix))
-        return out
+    def _run_sat(cfg: TileConfig) -> torch.Tensor:
+        plan = resolve_plan(cfg, sat_fix)
+        return run_cold_weight_ring(
+            sat_views,
+            lambda w: dispatch.conv3d_prepared(
+                sat_fix.input_qdata,
+                replace(sat_fix.operands, weight_qdata=w),
+                execution_plan=plan,
+            ),
+        )
 
-    return StageHarness(runners=runners, spills=spills)
+    return StageHarness(runners=lambda _shape: _run_sat, spills=spills)
 
 
 __all__ = [
     "CAUSAL_REFLECT_PADDING",
     "STRIDE_UNIT",
-    "ConvolutionConfigLike",
-    "ConvolutionShape",
-    "PreparationConfigLike",
     "PreparationFixture",
     "PreparedConv3dFixture",
-    "build_convolution_harness",
+    "TileShape",
+    "build_convolution_wave_harness",
     "build_preparation_harness",
-    "compress_convolution_tiers",
     "group_size_for_channels",
     "make_preparation_fixture",
     "make_prepared_conv3d_fixture",
-    "probe_outputs",
-    "spatial_dims_for_rows",
 ]

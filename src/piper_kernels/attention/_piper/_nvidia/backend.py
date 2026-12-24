@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from .._launch import prepare_sparse_piper_operands
@@ -15,12 +17,10 @@ from ..contracts import (
     PrepPlan,
 )
 from .launch import launch_attention as _launch_attention
-from .tuning import (
-    NvidiaArchTuning,
-    match_attention_rule,
-    match_use_fused_prep,
-    resolve_arch_tuning,
-)
+from .tuning import NvidiaArchTuning, resolve_arch_tuning
+
+if TYPE_CHECKING:
+    import torch
 
 
 class NvidiaBackend(PiperBackendBase[NvidiaArchTuning]):
@@ -36,22 +36,21 @@ class NvidiaBackend(PiperBackendBase[NvidiaArchTuning]):
             launch_attention_fn=_launch_attention,
         )
 
+    def _fused_qk_num_warps(self, device: torch.device, head_dim: int) -> int:
+        arch = self._arch_for_device(device)
+        return arch.prep.select(head_dim=head_dim).num_warps
+
     def plan_prep(
         self,
         target: AcceleratorTarget,
         inputs: PrepInputs,
     ) -> PrepPlan:
-        """Resolve NVIDIA fused Q/K summary preparation."""
+        """Resolve NVIDIA fused Q/K summary preparation and warp count."""
         arch = self._arch_for_target(target)
+        prep_cfg = arch.prep.select(head_dim=inputs.head_dim)
         return PrepPlan(
-            use_fused_prep=(
-                inputs.routing_mode != MEAN_ROUTING
-                and match_use_fused_prep(
-                    arch.prep,
-                    head_dim=inputs.head_dim,
-                    sequence_length=inputs.sequence_length,
-                )
-            ),
+            use_fused_prep=inputs.routing_mode != MEAN_ROUTING,
+            num_warps=prep_cfg.num_warps,
         )
 
     def _plan_attention_for_arch(
@@ -59,12 +58,13 @@ class NvidiaBackend(PiperBackendBase[NvidiaArchTuning]):
         arch: NvidiaArchTuning,
         inputs: AttentionInputs,
     ) -> AttentionPlan:
-        cfg = match_attention_rule(arch.attention, head_dim=inputs.head_dim)
+        cfg = arch.attention.select(head_dim=inputs.head_dim)
         return AttentionPlan(
-            block_m=TILE_ROWS,
-            num_warps=TILE_ROWS // 16,
-            max_registers=cfg.max_registers,
-            paired_k128=cfg.paired_k128,
+            block_m=cfg.block_m,
+            num_warps=cfg.num_warps,
+            num_stages=cfg.num_stages,
+            max_registers=cfg.maxnreg,
+            paired_k128=(cfg.block_n == 2 * TILE_ROWS),
         )
 
 

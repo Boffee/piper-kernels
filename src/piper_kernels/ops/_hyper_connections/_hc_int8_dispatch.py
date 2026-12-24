@@ -20,7 +20,7 @@ from piper_kernels._rms_norm import (
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import device_context, supports_device
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._validation import in_fake_mode
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
@@ -876,7 +876,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
             n_down=n_down,
             total_rows=concrete_rows,
         ),
-        num_sms=0 if is_dynamic else device_sm_count(device),
+        num_sms=0 if is_dynamic else device_multiprocessor_count(device),
     )
     stream_strides = _resolve_stream_stage1_strides(
         x,

@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_multiprocessor_count
+from piper_kernels._tuning import TileConfig, WaveSchedule, select_tile
 
-from ._tuning import MinmaxScoreTuning, match_minmax_score_config
 from .contracts import (
     AttentionInputs,
     AttentionPlan,
@@ -25,11 +25,37 @@ if TYPE_CHECKING:
     import torch
 
 
+def plan_minmax_score_from_schedule(
+    schedule: WaveSchedule[TileConfig],
+    target: AcceleratorTarget,
+    inputs: MinmaxScoreInputs,
+    *,
+    lds_only_fences: bool,
+) -> MinmaxScorePlan:
+    """Resolve one ``MinmaxScorePlan`` from a ``WaveSchedule`` via wave-occupancy selection."""
+    num_mps = resolve_multiprocessor_count(target, inputs.num_multiprocessors)
+    cfg = select_tile(
+        schedule,
+        rows=inputs.query_blocks,
+        cols=inputs.key_blocks,
+        batch=inputs.batch_heads,
+        num_multiprocessors=num_mps,
+    )
+    return MinmaxScorePlan(
+        block_m=cfg.block_m,
+        block_n=cfg.block_n,
+        block_k=cfg.block_k,
+        num_warps=cfg.num_warps,
+        num_stages=cfg.num_stages,
+        lds_only_fences=lds_only_fences,
+    )
+
+
 class HasMinmaxScore(Protocol):
     """Protocol satisfied by vendor arch-tuning records carrying ``minmax_score``."""
 
     @property
-    def minmax_score(self) -> MinmaxScoreTuning: ...
+    def minmax_score(self) -> WaveSchedule[TileConfig]: ...
 
 
 class _LaunchAttentionFn(Protocol):
@@ -61,6 +87,7 @@ class _PrepareOperandsFn(Protocol):
         block_lengths: torch.Tensor | None = None,
         sparse_query_blocks: int | None = None,
         emit_summaries: bool = False,
+        fused_qk_num_warps: int = 4,
     ) -> PreparedAttentionOperands: ...
 
 
@@ -68,6 +95,7 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
     """Shared planner/dispatch boilerplate for NVIDIA and AMD Unified-K64 backends."""
 
     _vendor_label: ClassVar[str]
+    _lds_only_fences: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -113,12 +141,14 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         target: AcceleratorTarget,
         inputs: MinmaxScoreInputs,
     ) -> MinmaxScorePlan | None:
-        """Resolve the fused min/max routing-score tile plan, or ``None`` if disabled."""
+        """Resolve the fused min/max routing-score tile plan via wave-occupancy selection."""
         arch = self._arch_for_target(target)
-        cfg = match_minmax_score_config(arch.minmax_score, query_blocks=inputs.query_blocks)
-        if cfg is None:
-            return None
-        return MinmaxScorePlan(cfg.block_m, cfg.block_n, cfg.block_k, cfg.lds_only_fences)
+        return plan_minmax_score_from_schedule(
+            arch.minmax_score,
+            target,
+            inputs,
+            lds_only_fences=self._lds_only_fences,
+        )
 
     def plan_prep(
         self,
@@ -137,6 +167,10 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         arch = self._arch_for_target(target)
         return self._plan_attention_for_arch(arch, inputs)
 
+    def _fused_qk_num_warps(self, device: torch.device, head_dim: int) -> int:
+        del device, head_dim
+        return 4
+
     def prepare(
         self,
         query: torch.Tensor,
@@ -150,6 +184,9 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         emit_summaries: bool = False,
     ) -> PreparedAttentionOperands:
         """Allocate and quantize Q/K/V operands into Unified K64 5-D tile-packed storage."""
+        fused_warps = (
+            self._fused_qk_num_warps(query.device, query.shape[-1]) if emit_summaries else 4
+        )
         return self._prepare_fn(
             query,
             scale,
@@ -159,6 +196,7 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=emit_summaries,
+            fused_qk_num_warps=fused_warps,
         )
 
     def launch_attention(
@@ -192,4 +230,4 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         )
 
 
-__all__ = ["HasMinmaxScore", "PiperBackendBase"]
+__all__ = ["HasMinmaxScore", "PiperBackendBase", "plan_minmax_score_from_schedule"]

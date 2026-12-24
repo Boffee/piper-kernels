@@ -18,7 +18,10 @@ import triton
 import triton.runtime
 from torch._guards import detect_fake_mode  # noqa: TID251 - L0 leaf cannot import _validation
 
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    device_multiprocessor_count,
+)
 
 _LOAD_LOCKS_GUARD = threading.Lock()
 _DEVICE_LOAD_LOCKS: dict[int, threading.Lock] = {}
@@ -336,7 +339,7 @@ __all__ = [
     "acquire_last_cta_counters",
     "cdiv",
     "device_context",
-    "device_sm_count",
+    "device_multiprocessor_count",
     "launch_serialized_kernel",
     "parse_triton_version",
     "supports_device",

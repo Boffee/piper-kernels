@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import torch
 
 from piper_kernels._triton.runtime import device_context, supports_device
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 
 from . import kernels
 from ._amd.backend import BACKEND as _AMD_VENDOR
@@ -481,7 +481,7 @@ def launch_top_k_top_p_sample(
     plan = select_sampling_plan(
         target,
         SamplingInputs(num_rows=num_rows, vocab_size=vocab_size),
-        sm_count=device_sm_count(device),
+        sm_count=device_multiprocessor_count(device),
         backend=backend,
     )
     step = _VocabStepInputs(
@@ -556,7 +556,7 @@ def launch_vocab_topk(
     plan = select_sampling_plan(
         target,
         SamplingInputs(num_rows=num_rows, vocab_size=vocab_size),
-        sm_count=device_sm_count(device),
+        sm_count=device_multiprocessor_count(device),
         backend=backend,
     )
     transform_kwargs = _logit_transform_kwargs(logit_scale, logit_softcap)
@@ -723,7 +723,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
     plan = select_sampling_plan(
         target,
         SamplingInputs(num_rows=total_steps, vocab_size=vocab_size),
-        sm_count=device_sm_count(device),
+        sm_count=device_multiprocessor_count(device),
         backend=backend,
     )
     step = _VocabStepInputs(

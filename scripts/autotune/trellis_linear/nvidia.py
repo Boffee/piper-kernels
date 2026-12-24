@@ -10,7 +10,7 @@ from functools import cache
 import torch
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as convrot_int8_dispatch
 from piper_kernels.ops._linear.convrot.trellis import dispatch as trellis_dispatch
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nv_backend
@@ -111,7 +111,7 @@ def _prepare_nv_gemm(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], nv_tuning.NvidiaGemmTileConfig]:
     prod = _NV.resolve_prod(target)
-    num_sms = max(1, device_sm_count(dev))
+    num_sms = max(1, device_multiprocessor_count(dev))
     # Derive exact-wave output width directly from the widest palette tile (no wave-tail bias).
     n_wide = _GEMM_CALIB_WAVES * max(bn for _, bn in _NVIDIA_GEMM_TILE_SHAPES) * num_sms
 
@@ -379,7 +379,7 @@ def _prepare_nv_gemv(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int, int | None], nv_tuning.NvidiaGemvConfig]:
     prod = _NV.resolve_prod(target)
-    num_sms = max(1, device_sm_count(dev))
+    num_sms = max(1, device_multiprocessor_count(dev))
     multi_spills = _make_multi_gemv_spill_probe(target, use_pdl=prod.use_pdl)
     make_be = _NV.rules_backend(target, "gemv", lambda cfg: nv_tuning.NvidiaGemvRule(cfg=cfg))
 
@@ -541,7 +541,7 @@ _NVIDIA_PDL_WORKLOADS: tuple[tuple[int, int, int, int], ...] = (
 
 def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, bool]:
     prod = _NV.resolve_prod(target)
-    num_sms = max(1, device_sm_count(dev))
+    num_sms = max(1, device_multiprocessor_count(dev))
     make_be = _NV.field_backend(target, "use_pdl")
 
     @cache

@@ -7,7 +7,7 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from piper_kernels._triton.runtime import device_sm_count
+from piper_kernels._triton.runtime import device_multiprocessor_count
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from .._planning import build_attention_plan, cdiv, prepare_attention_stages
@@ -193,7 +193,7 @@ class NvidiaBackend:
         """Resolve NVIDIA Viterbi encoder config and launcher in one shot."""
         return self._plan_encoder(
             self._arch_for(device).encoder,
-            max(1, device_sm_count(device)),
+            max(1, device_multiprocessor_count(device)),
             bpw=bpw,
             head_dim=head_dim,
             total_tokens=total_tokens,
@@ -271,7 +271,9 @@ class NvidiaBackend:
 
     def plan_attention(self, device: torch.device, inputs: AttentionInputs) -> AttentionPlan:
         """Resolve a complete 1-shot NVIDIA attention execution plan for ``device``."""
-        return self._plan_for_arch(self._arch_for(device), max(1, device_sm_count(device)), inputs)
+        return self._plan_for_arch(
+            self._arch_for(device), max(1, device_multiprocessor_count(device)), inputs
+        )
 
     @staticmethod
     def _plan_for_arch(

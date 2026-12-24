@@ -14,7 +14,7 @@ import triton
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
-    device_sm_count,
+    device_multiprocessor_count,
     gfx1201_int8_accumulator_seed,
 )
 from piper_kernels.ops._linear._splitk import (
@@ -47,7 +47,7 @@ def _try_launch_splitk(
         return False
     paired = operands.paired
     split_k = select_int8_split_k(
-        device_sm_count(operands.input_qdata.device),
+        device_multiprocessor_count(operands.input_qdata.device),
         rows=m,
         out_features=n,
         in_features=k,

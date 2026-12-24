@@ -14,7 +14,7 @@ from collections.abc import Sequence
 import torch
 
 from piper_kernels._triton.runtime import supports_device
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.ops._linear._common import (
     empty_linear_output,
     group_multi_projection_chunks,
@@ -142,7 +142,7 @@ def _single_plan_inputs(
         out_features=out_features,
         in_features=in_features,
         block_size=block_size,
-        num_sms=device_sm_count(x_2d.device),
+        num_sms=device_multiprocessor_count(x_2d.device),
         stream_bytes=stream_bytes,
         min_stream_bytes=stream_bytes,
         x_ptr_align=align16(x_2d.data_ptr()),
@@ -496,7 +496,7 @@ def _try_launch_fused_multi_w8a8(
             out_features=slots.total_n,
             in_features=slots.in_features,
             block_size=block_size,
-            num_sms=device_sm_count(input_qdata.device),
+            num_sms=device_multiprocessor_count(input_qdata.device),
             num_projs=slots.num_projs,
             stream_bytes=slots.total_stream_bytes,
             min_stream_bytes=min(active_bs_bytes),

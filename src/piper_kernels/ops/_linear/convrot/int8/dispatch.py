@@ -21,7 +21,7 @@ from piper_kernels._input_activations import (
 )
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual import apply_residual_add_triton as apply_residual_add
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.ops._linear._common import group_multi_projection_chunks
 from piper_kernels.weights._convrot import dispatch as _convrot_dispatch
 from piper_kernels.weights._convrot.int8 import dispatch as _convrot_int8_dispatch
@@ -274,7 +274,9 @@ class LinearBackend:
         swiglu: bool = False,
     ) -> LinearExecutionPlan:
         """Resolve production tuning, accepting an explicit target for offline tuning."""
-        live_sms = device_sm_count(weight_qdata.device) or None if target is None else None
+        live_sms = (
+            device_multiprocessor_count(weight_qdata.device) or None if target is None else None
+        )
         target = AcceleratorTarget.from_device(weight_qdata.device) if target is None else target
         return self.vendor.select_execution_plan(
             target,
@@ -325,7 +327,7 @@ class LinearBackend:
                 input_scale=input_scale,
                 target=target,
                 streaming_min_rows=_streaming_preparation_min_rows(
-                    target, device_sm_count(input_2d.device)
+                    target, device_multiprocessor_count(input_2d.device)
                 ),
             )
         else:

@@ -9,7 +9,11 @@ import torch
 import triton
 
 from piper_kernels._rms_norm.validation import Norm
-from piper_kernels._triton.runtime import device_context, device_sm_count, supports_device
+from piper_kernels._triton.runtime import (
+    device_context,
+    device_multiprocessor_count,
+    supports_device,
+)
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from ._amd.backend import BACKEND as _AMD_VENDOR
@@ -32,7 +36,7 @@ def select_plan(
     total_tokens: int,
     total_heads: int,
     head_dim: int,
-    num_sms: int = 0,
+    num_multiprocessors: int = 0,
 ) -> QKVPreparePlan:
     """Select the accelerator-specific launch plan for ``target``."""
     if target.is_nvidia_cuda:
@@ -41,7 +45,7 @@ def select_plan(
             total_tokens=total_tokens,
             total_heads=total_heads,
             head_dim=head_dim,
-            num_sms=num_sms,
+            num_multiprocessors=num_multiprocessors,
         )
     if target.is_amd_hip:
         return _AMD_VENDOR.select_plan(
@@ -49,7 +53,7 @@ def select_plan(
             total_tokens=total_tokens,
             total_heads=total_heads,
             head_dim=head_dim,
-            num_sms=num_sms,
+            num_multiprocessors=num_multiprocessors,
         )
     raise ValueError(f"prepare_attention_qkv has no native backend for {target}")
 
@@ -298,7 +302,7 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
         total_tokens=total_tokens,
         total_heads=total_heads,
         head_dim=head_dim,
-        num_sms=device_sm_count(device),
+        num_multiprocessors=device_multiprocessor_count(device) if target is None else 0,
     )
     operands = QKVPrepareOperands(
         query=query,

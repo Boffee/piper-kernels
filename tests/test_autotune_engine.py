@@ -26,12 +26,22 @@ from triton.compiler import ASTSource
 from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import (
+    DispatchThreshold,
+    ThresholdSpec,
+    TileConfig,
+    TileSpec,
+    TuningSchema,
+    WaveSchedule,
+    WaveScheduleSpec,
+    WaveTile,
+)
 from scripts.autotune import __main__ as cli_main
-from scripts.autotune import _precompile, engine
-from scripts.autotune.convrot_int8_conv3d import nvidia as nv_conv3d_stages
+from scripts.autotune import _precompile, _registry, _v2, engine
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_linear_stages
 from scripts.autotune.moe import amd as amd_moe_stages
 from scripts.autotune.moe import nvidia as nv_moe_stages
+from scripts.autotune.piper_attention import nvidia as nv_piper_stages
 from scripts.autotune.qkv_prepare import nvidia as nv_qkv_stages
 from scripts.autotune.trellis_kv import nvidia as nv_stages
 from scripts.autotune.trellis_linear import nvidia as nv_linear_stages
@@ -398,28 +408,25 @@ def test_write_stage_rules_and_patch_contracts_with_inherits(tmp_path: Path) -> 
     assert written["sm120"].get("provenance") == json.loads(before)["sm120"].get("provenance")
     assert not engine.write_stage_rules(nv_frozen, _SM121, sm120_rules, **kw_r)[1]
 
-    # 2. Sub-dataclass patch (PREPARE_PDL) preserves rules and shadows parent on Python default 0.
-    qkv_t, pdl_stage = nv_qkv_stages.nv_tuning, nv_qkv_stages.PREPARE_PDL
-    assert "-> prepare" in engine.describe_stage_space(pdl_stage, _SM120)
+    # 2. V2 closed-type patch (PDL_MAX_TOKENS) preserves sibling stages and shadows parent default.
+    qkv_t, pdl_stage = nv_qkv_stages.nv_tuning, nv_qkv_stages.PDL_MAX_TOKENS
+    assert "-> pdl_max_tokens" in engine.describe_stage_space(pdl_stage, _SM120)
     qkv_dest = tmp_path / "qkv_tuning.json"
     shutil.copy(qkv_t.TUNING_DATA_PATH, qkv_dest)
-    before_qkv_rules = qkv_t.ARCH_TUNINGS["sm120"].prepare.rules
+    before_qkv_prep = qkv_t.ARCH_TUNINGS["sm120"].prepare
     prov_5090 = {"source": "autotuned", "gpu": "RTX 5090"}
     kw_p = {"provenance": prov_5090, "dest_override": qkv_dest}
-    assert engine.write_stage_patch(pdl_stage, _SM120, {"pdl_max_tokens": 128}, **kw_p)[1]
-    assert not engine.write_stage_patch(pdl_stage, _SM120, {"pdl_max_tokens": 128}, **kw_p)[1]
-    assert _load_json(qkv_dest)["sm120"]["provenance"]["prepare_pdl"]["gpu"] == "RTX 5090"
-    assert engine.write_stage_patch(
-        pdl_stage, _SM121, {"pdl_max_tokens": 0}, dest_override=qkv_dest
-    )[1]
-    rel_qkv = engine.load_arch_tunings(qkv_dest, qkv_t.NvidiaArchTuning)
-    assert (rel_qkv["sm120"].prepare.pdl_max_tokens, rel_qkv["sm121"].prepare.pdl_max_tokens) == (
-        128,
-        0,
-    )
-    assert (rel_qkv["sm120"].prepare.rules, rel_qkv["sm121"].prepare.rules) == (
-        before_qkv_rules,
-        before_qkv_rules,
+    thr_128 = nv_qkv_stages.nv_tuning.DispatchThreshold(limit=128)
+    thr_0 = nv_qkv_stages.nv_tuning.DispatchThreshold(limit=0)
+    assert engine.write_stage_patch(pdl_stage, _SM120, thr_128, **kw_p)[1]
+    assert not engine.write_stage_patch(pdl_stage, _SM120, thr_128, **kw_p)[1]
+    assert _load_json(qkv_dest)["sm120"]["provenance"]["pdl_max_tokens"]["gpu"] == "RTX 5090"
+    assert engine.write_stage_patch(pdl_stage, _SM121, thr_0, dest_override=qkv_dest)[1]
+    rel_qkv = qkv_t.SCHEMA.load(qkv_dest)
+    assert (rel_qkv["sm120"].pdl_max_tokens, rel_qkv["sm121"].pdl_max_tokens) == (thr_128, thr_0)
+    assert (rel_qkv["sm120"].prepare, rel_qkv["sm121"].prepare) == (
+        before_qkv_prep,
+        before_qkv_prep,
     )
 
     # 3. Top-level scalar patch (USE_PDL): child sm121 False shadows parent sm120 True.
@@ -432,25 +439,66 @@ def test_write_stage_rules_and_patch_contracts_with_inherits(tmp_path: Path) -> 
     assert (rel_nv["sm120"].use_pdl, rel_nv["sm121"].use_pdl) == (True, False)
     assert _load_json(nv_dest)["sm121"]["provenance"]["use_pdl"]["gpu"] == "RTX 5090"
 
-    # 4. Whole sub-dataclass or nested dataclass patches are rejected (prevents inherits leak).
-    whole, sm121_qkv = qkv_t.ARCH_TUNINGS["sm120"].prepare, qkv_t.ARCH_TUNINGS["sm121"]
+    # 4. Whole legacy sub-dataclass patches are rejected (prevents inherits leak).
+    whole_legacy, sm121_lin = nv_lin_t.ARCH_TUNINGS["sm120"].gemv, nv_lin_t.ARCH_TUNINGS["sm121"]
     bad_patches = (
-        ("field mapping patch", lambda: engine.apply_stage_patch(sm121_qkv, "prepare", whole)),
+        ("field mapping patch", lambda: engine.apply_stage_patch(sm121_lin, "gemv", whole_legacy)),
         (
             "JSON scalar or sequence",
-            lambda: engine.apply_stage_patch(sm121_qkv, "prepare", {"pdl_max_tokens": whole}),
+            lambda: engine.apply_stage_patch(sm121_lin, "gemv", {"max_rows": whole_legacy}),
         ),
         (
             "JSON scalar or sequence",
-            lambda: engine.write_tuning_patch(qkv_dest, "sm121", "prepare", whole),
+            lambda: engine.write_tuning_patch(nv_dest, "sm121", "gemv", whole_legacy),
         ),
         (
             "field mapping patch",
-            lambda: engine.write_stage_patch(pdl_stage, _SM121, whole, dest_override=qkv_dest),
+            lambda: engine.write_stage_patch(
+                nv_linear_stages.GEMV, _SM121, whole_legacy, dest_override=nv_dest
+            ),
         ),
     )
     for match, fn in bad_patches:
         _expect_error(match, fn, TypeError)
+
+
+def test_v2_write_stage_patch_leaf_override_and_atomic_validation(tmp_path: Path) -> None:
+    """Verify V2 child leaf default-override round-trips and failed provenance never mutates."""
+    piper_t = nv_piper_stages.nv_tuning
+    piper_dest = tmp_path / "piper_tuning.json"
+    shutil.copy(piper_t.TUNING_DATA_PATH, piper_dest)
+    sm89_t = AcceleratorTarget("cuda", "sm89")
+    sm89_attn = piper_t.ARCH_TUNINGS["sm89"].attention
+    assert sm89_attn.select(head_dim=64).maxnreg == 168
+    cleared_entries = {
+        **sm89_attn.entries,
+        (64,): piper_t.WarpTileConfig(64, 64, 64, 4, 1, maxnreg=None),
+    }
+    cleared_table = piper_t.TraitTable(traits=("head_dim",), entries=cleared_entries)
+    assert engine.write_stage_patch(
+        nv_piper_stages.ATTENTION,
+        sm89_t,
+        cleared_table,
+        provenance={"source": "autotuned", "gpu": "RTX 5090"},
+        dest_override=piper_dest,
+    )[1]
+    rel_piper = piper_t.SCHEMA.load(piper_dest)
+    assert rel_piper["sm89"].attention.select(head_dim=64).maxnreg is None
+    assert rel_piper["sm80"].attention.select(head_dim=64).maxnreg == 168
+
+    before_bad = piper_dest.read_text(encoding="utf-8")
+    bad_wave = WaveSchedule(tiles=(WaveTile(TileConfig(32, 32, 16, 4, 1), wave_cost=1.0),))
+    _expect_error(
+        "hand-guessed costs are forbidden",
+        lambda: engine.write_stage_patch(
+            nv_piper_stages.MINMAX_SCORE,
+            sm89_t,
+            bad_wave,
+            provenance={"source": "manual"},
+            dest_override=piper_dest,
+        ),
+    )
+    assert piper_dest.read_text(encoding="utf-8") == before_bad
 
 
 # ---------------------------------------------------------------------------
@@ -1158,30 +1206,27 @@ def test_declarative_search_space_schema_refine_legality_and_stage_guards() -> N
         build_rules=nv_stages.build_reduce_rules,
         candidate_rule=lambda sk, c: nv_t.ReduceRule(max_split_k=sk, cfg=c),
     )
-    lossy_prep = engine.replace(
-        nv_conv3d_stages.PREPARATION,
-        build_rules=lambda rep: (
-            nv_conv3d_stages.nv_tuning.NvidiaPreparationRule(cfg=rep.results[-1].winner),
-        ),
+    lossy_reduce = engine.replace(
+        nv_stages.REDUCE,
+        build_rules=lambda rep: (nv_t.ReduceRule(cfg=rep.results[-1].winner),),
     )
     for match, stg in (
         ("produced 0 legal kept candidates", dead_stage),
         ("outside the declared search space", drift_stage),
-        ("round-trip mismatch", lossy_prep),
+        ("round-trip mismatch", lossy_reduce),
     ):
         _expect_error(match, lambda s=stg: engine.validate_stage_space(s))
 
     # 4. StageDefinition constructor guards for rules_field / patch_field / candidate_* / smooths.
-    c3d_t = nv_conv3d_stages.nv_tuning
     ident, noop_val, empty_r = (lambda _s, c: c), (lambda _t, _s, _c: None), (lambda _r: ())
-    prep_kw = {"tuning": c3d_t, "rules_field": "preparation"}
+    prep_kw = {"tuning": nv_t, "rules_field": "reduce"}
     both_kw = {"tuning": nv_t, "rules_field": "reduce", "patch_field": "pdl_epilogue"}
 
     def _bad_stage(match: str, **kw: Any) -> None:
         _expect_error(match, lambda: _make_stage("test.guard", **kw))
 
     _bad_stage("at most one", **prep_kw, candidate_rule=ident, validate_candidate=noop_val)
-    _bad_stage("writable tuning", tuning=c3d_t, rules_field=None, candidate_rule=ident)
+    _bad_stage("writable tuning", tuning=nv_t, rules_field=None, candidate_rule=ident)
     _bad_stage("build_rules", **prep_kw, candidate_rule=ident)
     _bad_stage("candidate_rule or validate_candidate", **prep_kw, build_rules=empty_r)
     _bad_stage("smooths_rules requires rules_field", smooths_rules=True)
@@ -1229,8 +1274,15 @@ def test_registered_autotune_search_spaces_are_valid_on_cpu(op_name: str) -> Non
                 tgt = AcceleratorTarget(defn.backends[0], arch)
                 desc = engine.describe_stage_space(defn, tgt)
                 assert f"=== {defn.stage_id} " in desc
-                n = len(defn.resolve_shapes(tgt))
-                assert f"Production coverage: {n}/{n} shapes inside declared space" in desc
+                assert "outside: shape=" not in desc
+                assert "Production coverage: " in desc
+                cov_line = next(
+                    line.strip() for line in desc.splitlines() if "Production coverage:" in line
+                )
+                frac = cov_line.split("Production coverage:", 1)[1].strip().split(" ", 1)[0]
+                lhs, rhs = frac.split("/")
+                assert int(lhs) == int(rhs), cov_line
+                assert int(rhs) >= 1, cov_line
 
     for backend, expected_ids in sorted(by_backend.items()):
         probe = _SM120 if backend == "cuda" else _GFX1201
@@ -1250,16 +1302,18 @@ def test_registered_autotune_coverage_cli_pdl_and_registry_guards() -> None:
     assert leaf_rows
     by_leaf = {(label, sec, fld): status for label, sec, fld, status in leaf_rows}
     assert set(by_leaf.values()) == {"writable", "invariant", "untuned"}
+    present_leaves = {fld for _, _, fld, _ in leaf_rows}
+    stale_invariants = _registry._INVARIANT_LEAF_FIELDS - present_leaves
+    assert not stale_invariants, f"Prune stale _INVARIANT_LEAF_FIELDS: {sorted(stale_invariants)}"
     for key, expected in (
         (("attention/_trellis_kv/_nvidia", "frozen", "rules"), "writable"),
-        (("attention/_qkv_prepare/_nvidia", "prepare", "pdl_max_tokens"), "writable"),
+        (("attention/_qkv_prepare/_nvidia", "pdl_max_tokens", "limit"), "writable"),
+        (("ops/_conv3d/convrot/int8/_nvidia", "preparation", "block_size"), "writable"),
+        (("ops/_conv3d/convrot/int8/_amd", "convolution", "tiles"), "writable"),
         (("ops/_linear/convrot/trellis/_nvidia", "gemm", "l2_small_weight_max_rows"), "writable"),
         (("ops/_moe/_nvidia", "int8_gemv", "batched_warps_n"), "writable"),
-        (("attention/_qkv_prepare/_nvidia", "prepare", "default_sm_count"), "invariant"),
-        (("ops/_conv3d/convrot/int8/_amd", "convolution", "lds_only_fences"), "invariant"),
         (("ops/_linear/convrot/trellis/_nvidia", "gemm", "max_rows"), "untuned"),
         (("attention/_trellis_kv/_nvidia", "encoder", "l2_budget_mb"), "untuned"),
-        (("attention/_qkv_prepare/_nvidia", "prepare", "min_ctas_per_sm"), "untuned"),
     ):
         assert by_leaf[key] == expected
 
@@ -1795,3 +1849,181 @@ def test_normalize_tile_cta_costs_normalizes_floors_and_rejects_invalid() -> Non
         engine.normalize_tile_cta_costs(
             engine.StageReport("test.tiles", bad_base, 0.0, 0.0, 0.0), work_scale=lambda t: t.bn
         )
+
+
+def test_v2_builders_frontier_truncation_variants_and_nonzero_min_limit() -> None:
+    """Verify V2 wave-schedule frontier truncation, default work_scale, variants, and min_limit."""
+    # 1. Default work_scale preserves distinct-area tiles under synthetic winner_ms=1.0,
+    #    and frontier truncation retains BOTH min-cost anchor and max-throughput (area/cost) anchor.
+    tiles_and_ms = (
+        (TileConfig(16, 16, 64), 4.0),  # area=256, cost=1024, tput=0.25 (min-cost anchor)
+        (TileConfig(32, 16, 64), 2.5),  # area=512, cost=1280, tput=0.40
+        (TileConfig(32, 32, 64), 1.6),  # area=1024, cost=1638.4, tput=0.625
+        (TileConfig(64, 32, 64), 1.1),  # area=2048, cost=2252.8, tput=0.909
+        (TileConfig(64, 64, 64), 0.75),  # area=4096, cost=3072.0, tput=1.333
+        (TileConfig(128, 64, 64), 0.50),  # area=8192, cost=4096.0, tput=2.0
+        (TileConfig(128, 128, 64), 0.35),  # area=16384, cost=5734.4, tput=2.857 (max-tput anchor)
+    )
+    rep = engine.StageReport(
+        "test.frontier",
+        tuple(
+            engine.ShapeResult((t.block_m, t.block_n), t, ms, 0, t, ms, 1) for t, ms in tiles_and_ms
+        ),
+        0.0,
+        0.0,
+        0.0,
+    )
+    sched = _v2.build_wave_schedule(rep, max_tiles=4)
+    kept_cfgs = [entry.config for entry in sched.tiles]
+    assert len(kept_cfgs) == 4
+    assert kept_cfgs[0] == tiles_and_ms[0][0]
+    assert tiles_and_ms[-1][0] in kept_cfgs
+    assert sched.tiles[0].wave_cost == 1.0
+
+    synth_rep = engine.StageReport(
+        "test.synth",
+        tuple(
+            engine.ShapeResult((t.block_m, t.block_n), t, 1.0, 0, t, 1.0, 1)
+            for t, _ in tiles_and_ms[:4]
+        ),
+        0.0,
+        0.0,
+        0.0,
+    )
+    assert len(_v2.build_wave_schedule(synth_rep).tiles) == 4
+
+    # Strictly slower oversized tile divisible by a finer tile is reverse-dominance pruned.
+    slow_big_rep = engine.StageReport(
+        "test.revdom",
+        (
+            engine.ShapeResult(
+                (64, 32), TileConfig(64, 32, 16), 1.0, 0, TileConfig(64, 32, 16), 1.0, 1
+            ),
+            engine.ShapeResult(
+                (128, 32), TileConfig(128, 32, 16), 0.9, 0, TileConfig(128, 32, 16), 0.9, 1
+            ),
+            engine.ShapeResult(
+                (128, 64), TileConfig(128, 64, 16), 1.1, 0, TileConfig(128, 64, 16), 1.1, 1
+            ),
+        ),
+        0.0,
+        0.0,
+        0.0,
+    )
+    rev_cfgs = [entry.config for entry in _v2.build_wave_schedule(slow_big_rep).tiles]
+    assert rev_cfgs == [TileConfig(64, 32, 16), TileConfig(128, 32, 16)]
+
+    # 2. Multi-variant WaveSchedule shapes include variant, and ThresholdSpec honors min_limit > 0.
+    @dataclass(frozen=True, slots=True)
+    class _VarArch:
+        sched: WaveSchedule[TileConfig]
+        thr: DispatchThreshold
+
+    var_spec = WaveScheduleSpec(
+        tile=TileSpec(
+            block_m_values=(32, 64),
+            block_n_values=(32,),
+            block_k_values=(64,),
+            variant_values=("a", "b"),
+        )
+    )
+    thr_spec = ThresholdSpec(min_limit=4, candidate_limits=(8, 16, 32))
+    schema = TuningSchema(
+        arch_type=_VarArch,
+        supported_archs=("sm120",),
+        stages={"sched": var_spec, "thr": thr_spec},
+    )
+    base_arch = _VarArch(
+        sched=WaveSchedule(
+            tiles=(
+                WaveTile(TileConfig(32, 32, 64, variant="a")),
+                WaveTile(TileConfig(64, 32, 64, variant="b")),
+            )
+        ),
+        thr=DispatchThreshold(limit=4),
+    )
+    fake_mod = ModuleType("fake_v2_mod")
+    fake_mod.SCHEMA = schema  # type: ignore[attr-defined]
+    fake_mod.ARCH_TUNINGS = {"sm120": base_arch}  # type: ignore[attr-defined]
+    fake_mod.validate_tuning = lambda tbl, *, arch=None: schema.validate(tbl, arch=arch)  # type: ignore[attr-defined]
+
+    shapes = _v2._default_wave_tile_shapes(var_spec.tile, multi_variant=True)(_SM120)
+    assert shapes == (("a", 32, 32), ("b", 32, 32), ("a", 64, 32), ("b", 64, 32))
+    assert (
+        engine.compress_crossover_threshold(
+            _make_results(((8, False), (16, False), (32, False))), key=int, disabled=4
+        )
+        == 4
+    )
+    # ThresholdSpec with candidate <= min_limit must fail fast at registration time.
+    bad_thr_mod = ModuleType("bad_thr_mod")
+    bad_thr_mod.SCHEMA = TuningSchema(  # type: ignore[attr-defined]
+        arch_type=_VarArch,
+        supported_archs=("sm120",),
+        stages={"sched": var_spec, "thr": ThresholdSpec(min_limit=8, candidate_limits=(4, 16))},
+    )
+    _expect_error(
+        "exceed min_limit=8",
+        lambda: _v2.register_threshold_stage(
+            stage_id="test_bad.thr",
+            backends=("cuda",),
+            description="bad",
+            tuning=bad_thr_mod,
+            stage_field="thr",
+            prepare=_default_prepare,
+        ),
+    )
+
+
+def test_absent_wave_schedule_tile_still_enforces_parity_without_prod_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tiles absent from a shipped WaveSchedule still verify parity against a shipped baseline."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    stage = nv_piper_stages.MINMAX_SCORE
+    assert stage.tuning is not None
+    assert stage.prod_cfg is not None
+    sm120_arch = stage.tuning.ARCH_TUNINGS["sm120"]
+    shipped_shapes = {(t.config.block_m, t.config.block_n) for t in sm120_arch.minmax_score.tiles}
+    absent_shape = (128, 64)
+    assert absent_shape not in shipped_shapes
+    assert absent_shape in stage.resolve_shapes(_SM120)
+    raw_prod = stage.prod_cfg(sm120_arch, absent_shape)
+    assert isinstance(raw_prod, engine.ParityBaseline)
+    assert raw_prod.cfg in {t.config for t in sm120_arch.minmax_score.tiles}
+
+    cands = engine.expand_coarse_space(
+        stage.space,
+        _SM120,
+        absent_shape,
+        validator=engine.make_candidate_validator(stage, _SM120),
+    )[0]
+    assert len(cands) >= 2
+    c_bad, c_good = cands[0], cands[1]
+    last_cfg: list[TileConfig] = []
+
+    def _runner(cfg: TileConfig) -> torch.Tensor:
+        last_cfg.append(cfg)
+        return torch.full((4,), 999.0 if cfg == c_bad else 1.0, dtype=torch.float32)
+
+    def _bench(fn: Callable[[], object], _w: int, _r: int) -> float:
+        fn()
+        cfg = last_cfg[-1]
+        if cfg == c_bad:
+            return 0.1
+        if cfg == c_good:
+            return 1.0
+        return 5.0
+
+    harness = engine.StageHarness(
+        runners=lambda _s: _runner,
+        spills=lambda _s, _c: 0,
+    )
+    report = engine.tune_stage(stage, harness, _SM120, bench_fn=_bench)
+    by_shape = {r.shape: r for r in report.results}
+    res = by_shape[absent_shape]
+    assert res.winner == c_good
+    assert res.prod_cfg is None
+    assert res.prod_ms is None
+    assert res.prod_rejected is None
+    assert res.rejected.get("parity", 0) == 1

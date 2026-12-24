@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
+from torch._guards import detect_fake_mode  # noqa: TID251 - L0 leaf cannot import _validation
 
 SUPPORTED_NVIDIA_ARCHITECTURES: tuple[str, ...] = ("sm80", "sm86", "sm89", "sm120", "sm121")
 SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = ("gfx1200", "gfx1201")
@@ -30,6 +31,20 @@ _MAX_SHARED_MEM_BYTES: Mapping[str, int] = MappingProxyType(
         "gfx1201": 65_536,
     }
 )
+# Typical multiprocessor counts (SMs on NVIDIA CUDA, WGPs on AMD RDNA4 HIP) used only as
+# a fallback when planning without a live device handle (e.g. CPU tests or symbolic tracing).
+_DEFAULT_MULTIPROCESSOR_COUNT: Mapping[str, int] = MappingProxyType(
+    {
+        "sm80": 108,
+        "sm86": 82,
+        "sm89": 128,
+        "sm120": 170,
+        "sm121": 48,
+        "gfx1200": 16,
+        "gfx1201": 32,
+    }
+)
+_WARP_SIZE = 32
 
 
 def _normalize_architecture(architecture: object | None) -> str | None:
@@ -132,6 +147,27 @@ class AcceleratorTarget:
             return None
         return _MAX_SHARED_MEM_BYTES[self.architecture]
 
+    @property
+    def default_multiprocessor_count(self) -> int | None:
+        """Return typical SM (CUDA) or WGP (RDNA4 HIP) count for this arch, or ``None``."""
+        if not self.is_known_architecture or self.architecture is None:
+            return None
+        return _DEFAULT_MULTIPROCESSOR_COUNT[self.architecture]
+
+    @property
+    def warp_size(self) -> int | None:
+        """Return hardware warp / wave32 lane width for known targets, or ``None``."""
+        if not self.is_known_architecture:
+            return None
+        return _WARP_SIZE
+
+
+def resolve_multiprocessor_count(target: AcceleratorTarget, count: int = 0) -> int:
+    """Return ``count`` when positive, else ``target.default_multiprocessor_count`` (floor 1)."""
+    if count > 0:
+        return count
+    return target.default_multiprocessor_count or 1
+
 
 def int8_accumulator_seed_for_width(
     reduction_width: int,
@@ -170,11 +206,13 @@ def gfx1201_int8_accumulator_seed(
 _SM_COUNT_CACHE: dict[int, int] = {}
 
 
-def device_sm_count(device: torch.device | int) -> int:
-    """Return cached multiprocessor count for a CUDA/ROCm device, or ``0`` if unavailable."""
+def device_multiprocessor_count(device: torch.device | int) -> int:
+    """Return cached multiprocessor count (SMs on CUDA, WGPs on RDNA4) or ``0``."""
+    if detect_fake_mode() is not None or (
+        isinstance(device, torch.device) and device.type != "cuda"
+    ):
+        return 0
     if isinstance(device, torch.device):
-        if device.type != "cuda":
-            return 0
         if device.index is not None:
             device_index = int(device.index)
         elif not torch.cuda.is_available():

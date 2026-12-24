@@ -9,10 +9,10 @@ import torch
 from _accelerators import rdna4_available
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._conv3d.convrot.int8.contracts import Conv3dPlanInputs
 from piper_kernels.ops._sampling.contracts import SamplingInputs
 from scripts.autotune import engine
 from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
-from scripts.autotune.qkv_prepare import _harness as qkv_harness
 from scripts.autotune.qkv_prepare import amd as amd_qkv_stages
 from scripts.autotune.qkv_prepare import nvidia as nv_qkv_stages
 from scripts.autotune.sampling import _harness as sampling_harness
@@ -23,28 +23,23 @@ from ._helpers import assert_stage_distinguishes_all_candidates, assert_stage_ro
 
 
 def test_convrot_int8_conv3d_amd_boundaries_and_zero_spill() -> None:
-    """Verify AMD Conv3D rule-builder boundary contracts and live RDNA4 zero-spill probes."""
-    amd_conv_rebuilt, _ = assert_stage_roundtrip(
+    """Verify AMD Conv3D WaveSchedule round-trip contracts and live RDNA4 zero-spill probes."""
+    amd_conv_rebuilt, built_sched = assert_stage_roundtrip(
         amd_conv3d_stages.CONVOLUTION, AcceleratorTarget("hip", "gfx1201")
     )
-    # Narrow outputs / tiny rows keep block_n=64; unaligned outputs (384) keep wide 128-col tiles.
-    assert (
-        amd_conv3d_stages.amd_tuning.match_convolution_config(
-            amd_conv_rebuilt, rows=3072, outputs=32
-        ).block_n
-        == 64
+    assert len(built_sched.tiles) == len(
+        amd_conv3d_stages.amd_tuning.ARCH_TUNINGS["gfx1201"].convolution.tiles
     )
+    assert min(t.wave_cost for t in built_sched.tiles) == 1.0
+    assert amd_conv_rebuilt.convolution == built_sched
+
+    # Production analytical prior selects compact tiles on small grids and wide tiles on large ones.
+    tgt = AcceleratorTarget("hip", "gfx1201")
+    be = amd_conv3d_stages.amd_backend.BACKEND
+    assert be.select_execution_plan(tgt, Conv3dPlanInputs(256, 32, 3072)).convolution.block_n == 64
+    assert be.select_execution_plan(tgt, Conv3dPlanInputs(256, 384, 18)).convolution.block_n == 64
     assert (
-        amd_conv3d_stages.amd_tuning.match_convolution_config(
-            amd_conv_rebuilt, rows=18, outputs=384
-        ).block_n
-        == 64
-    )
-    assert (
-        amd_conv3d_stages.amd_tuning.match_convolution_config(
-            amd_conv_rebuilt, rows=20160, outputs=384
-        ).block_n
-        == 128
+        be.select_execution_plan(tgt, Conv3dPlanInputs(256, 256, 16384)).convolution.block_n == 256
     )
 
     if rdna4_available():
@@ -56,68 +51,38 @@ def test_convrot_int8_conv3d_amd_boundaries_and_zero_spill() -> None:
         assert conv_harness.spills is not None
         for arch_name in ("gfx1200", "gfx1201"):
             arch_tbl = amd_conv3d_stages.amd_tuning.ARCH_TUNINGS[arch_name]
-            for prep_rule in arch_tbl.preparation.rules:
-                assert prep_harness.spills(prep_rule.max_channels, prep_rule.cfg) == 0, (
+            assert prep_harness.spills("preparation", arch_tbl.preparation) == 0, (
+                arch_name,
+                arch_tbl.preparation,
+            )
+            for entry in arch_tbl.convolution.tiles:
+                tile = entry.config
+                assert conv_harness.spills((tile.block_m, tile.block_n), tile) == 0, (
                     arch_name,
-                    prep_rule,
-                )
-            for conv_rule in arch_tbl.convolution.rules:
-                assert conv_harness.spills((1280, 256), conv_rule.cfg) == 0, (
-                    arch_name,
-                    conv_rule,
+                    tile,
                 )
 
 
-def test_qkv_prepare_autotune_rule_compression() -> None:
-    """Verify qkv_prepare PDL hardware skip reason, 2-D compression, and zero-spill probes."""
+def test_qkv_prepare_autotune_v2_stages() -> None:
+    """Verify qkv_prepare V2 TraitTable round-trip, PDL hardware guard, and zero-spill probes."""
     pdl_sm89 = engine.describe_stage_space(
-        nv_qkv_stages.PREPARE_PDL, AcceleratorTarget("cuda", "sm89")
+        nv_qkv_stages.PDL_MAX_TOKENS, AcceleratorTarget("cuda", "sm89")
     )
-    assert "requires hardware PDL support" in pdl_sm89
+    assert "ThresholdSpec hardware/range check" in pdl_sm89
 
-    # Non-identical d tiers keep their sealing catch-all so smaller d never leaks into wider d's
-    # max_tokens rules, while identical trailing tiers and 1-point interior ties collapse cleanly.
-    c1 = qkv_harness.PrepareConfig(num_warps=1, tokens_per_cta=1)
-    c2 = qkv_harness.PrepareConfig(num_warps=2, tokens_per_cta=1)
-    c4 = qkv_harness.PrepareConfig(num_warps=4, tokens_per_cta=1)
-    c_blip = qkv_harness.PrepareConfig(num_warps=1, tokens_per_cta=8)
-    synthetic = engine.StageReport(
-        name="qkv_prepare.prepare",
-        results=(
-            engine.ShapeResult((64, 1), c2, 1.0, 0, c1, 1.0, 4),
-            engine.ShapeResult((64, 64), c1, 1.0, 0, c1, 1.0, 16),
-            engine.ShapeResult((64, 256), c_blip, 1.0, 0, c1, 1.0, 16),
-            engine.ShapeResult((64, 1024), c1, 1.0, 0, c1, 1.0, 16),
-            engine.ShapeResult((128, 1), c4, 1.0, 0, c1, 1.0, 4),
-            engine.ShapeResult((128, 64), c1, 1.0, 0, c1, 1.0, 16),
-            engine.ShapeResult((128, 1024), c1, 1.0, 0, c1, 1.0, 16),
-            engine.ShapeResult((256, 1), c1, 1.0, 0, c1, 1.0, 4),
-            engine.ShapeResult((256, 1024), c1, 1.0, 0, c1, 1.0, 16),
-        ),
-        prep_s=0.0,
-        coarse_s=0.0,
-        fine_s=0.0,
-    )
-    rules = qkv_harness.build_prepare_rules(synthetic)
-    assert rules == (
-        qkv_harness.PrepareRule(max_head_dim=64, max_tokens=1, cfg=c2),
-        qkv_harness.PrepareRule(max_head_dim=64, cfg=c1),
-        qkv_harness.PrepareRule(max_head_dim=128, max_tokens=1, cfg=c4),
-        qkv_harness.PrepareRule(cfg=c1),
-    )
-    assert qkv_harness.match_prepare_config(rules, head_dim=64, total_tokens=1) == c2
-    assert qkv_harness.match_prepare_config(rules, head_dim=64, total_tokens=256) == c1
-    assert qkv_harness.match_prepare_config(rules, head_dim=128, total_tokens=1) == c4
-    assert qkv_harness.match_prepare_config(rules, head_dim=256, total_tokens=1) == c1
+    assert_stage_roundtrip(nv_qkv_stages.PREPARE, AcceleratorTarget("cuda", "sm120"))
+    assert_stage_roundtrip(nv_qkv_stages.PDL_MAX_TOKENS, AcceleratorTarget("cuda", "sm120"))
+    assert_stage_roundtrip(amd_qkv_stages.PREPARE, AcceleratorTarget("hip", "gfx1201"))
 
     if rdna4_available():
         dev = torch.device("cuda:0")
         target = AcceleratorTarget.from_device(dev)
         harness = amd_qkv_stages.PREPARE.prepare(dev, target)
         assert harness.spills is not None
-        for rule in amd_qkv_stages.amd_tuning.ARCH_TUNINGS["gfx1201"].prepare.rules:
-            head_dim = 1024 if rule.max_head_dim is None else rule.max_head_dim
-            assert harness.spills((head_dim, 16), rule.cfg) == 0, (head_dim, rule.cfg)
+        for trait_key, cfg in amd_qkv_stages.amd_tuning.ARCH_TUNINGS[
+            "gfx1201"
+        ].prepare.entries.items():
+            assert harness.spills(trait_key, cfg) == 0, (trait_key, cfg)
 
 
 def test_sampling_autotune_stages_distinguish_all_candidates(

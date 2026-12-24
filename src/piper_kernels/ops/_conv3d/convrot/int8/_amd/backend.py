@@ -1,8 +1,13 @@
-"""AMD RDNA4 1-shot planner backend bridging ``tuning.json`` to shared contracts."""
+"""Pure AMD RDNA4 1-shot planner backend bridging ``tuning.py`` to ``dispatch.py``."""
 
 from __future__ import annotations
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    gfx1201_int8_accumulator_seed,
+    resolve_multiprocessor_count,
+)
+from piper_kernels._tuning import select_tile
 
 from ..contracts import (
     Conv3dPlanInputs,
@@ -11,24 +16,20 @@ from ..contracts import (
     PreparationPlan,
     tile_count,
 )
-from .tuning import (
-    AmdArchTuning,
-    accumulator_seed,
-    match_convolution_config,
-    match_preparation_config,
-    resolve_arch_tuning,
-)
+from .tuning import AmdArchTuning, resolve_arch_tuning
 
 
 class AmdBackend:
-    """1-shot AMD RDNA4 Conv3D planner bound to ``tuning.json`` (or an explicit override)."""
+    """1-shot AMD RDNA4 Conv3D planner bound to ``tuning.json``."""
 
     def __init__(self, arch: AmdArchTuning | None = None) -> None:
         self._arch = arch
 
-    def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning | None:
+    def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning:
         resolved = resolve_arch_tuning(target)
-        return None if resolved is None else (resolved if self._arch is None else self._arch)
+        if resolved is None:
+            raise ValueError(f"ConvRot INT8 Conv3D execution has no optimized tuning for {target}")
+        return resolved if self._arch is None else self._arch
 
     def select_execution_plan(
         self,
@@ -37,48 +38,45 @@ class AmdBackend:
         *,
         convolution_plan: ConvolutionPlan | None = None,
     ) -> ConvolutionExecutionPlan:
-        """Resolve AMD RDNA4 preparation, convolution, and accumulator-seed execution choices."""
+        """Resolve RDNA4 preparation, convolution, LDS-fence, and accumulator-seed plans."""
         arch = self._resolve_arch(target)
-        if arch is None:
-            raise ValueError(f"ConvRot INT8 Conv3D execution has no optimized tuning for {target}")
-        prep_cfg = match_preparation_config(arch, channels=inputs.channels)
+        prep_cfg = arch.preparation
         if convolution_plan is None:
-            conv_cfg = match_convolution_config(
-                arch, rows=inputs.output_rows, outputs=inputs.outputs
+            num_mps = resolve_multiprocessor_count(target, inputs.num_multiprocessors)
+            conv_cfg = select_tile(
+                arch.convolution,
+                rows=inputs.output_rows,
+                cols=inputs.outputs,
+                num_multiprocessors=num_mps,
             )
-            conv_plan = ConvolutionPlan(
+            convolution_plan = ConvolutionPlan(
                 block_m=conv_cfg.block_m,
                 block_n=conv_cfg.block_n,
                 block_k=conv_cfg.block_k,
                 num_warps=conv_cfg.num_warps,
                 num_stages=conv_cfg.num_stages,
             )
-        else:
-            conv_plan = convolution_plan
+        output_tiles = tile_count(
+            inputs.output_rows,
+            inputs.outputs,
+            convolution_plan.block_m,
+            convolution_plan.block_n,
+        )
         return ConvolutionExecutionPlan(
-            preparation=PreparationPlan(block_m=prep_cfg.block_m, num_warps=prep_cfg.num_warps),
-            convolution=conv_plan,
-            use_weight_descriptor=False,
-            lds_only_fences=arch.convolution.lds_only_fences,
-            accumulator_seed=accumulator_seed(
-                arch,
-                27 * inputs.channels,
-                tile_count(
-                    inputs.output_rows, inputs.outputs, conv_plan.block_m, conv_plan.block_n
-                ),
+            preparation=PreparationPlan(block_m=prep_cfg.block_size, num_warps=prep_cfg.num_warps),
+            convolution=convolution_plan,
+            lds_only_fences=True,
+            accumulator_seed=gfx1201_int8_accumulator_seed(
+                target, 27 * inputs.channels, output_tiles
             ),
         )
 
 
 def make_backend(arch: AmdArchTuning | None = None) -> AmdBackend:
-    """Build an AMD backend, either resolving tuning per-target or pinned to ``arch``."""
+    """Create an AMD RDNA4 Conv3D planner optionally pinned to ``arch``."""
     return AmdBackend(arch)
 
 
 BACKEND = make_backend()
 
-__all__ = [
-    "BACKEND",
-    "AmdBackend",
-    "make_backend",
-]
+__all__ = ["BACKEND", "AmdBackend", "make_backend"]

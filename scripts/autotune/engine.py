@@ -58,6 +58,7 @@ from ._precompile import (
 from ._registry import (
     PDL_SUPPORT_GUARD,
     CandidateRunner,
+    ParityBaseline,
     PatchBuilder,
     RulesBuilder,
     StageDefinition,
@@ -903,6 +904,7 @@ def _tune_one_shape[ShapeT, CfgT](
     ctx: _TuneContext[ShapeT, CfgT],
     shape: ShapeT,
     prod: CfgT | None,
+    ref_cfg: CfgT | None,
     core: Sequence[CfgT],
 ) -> tuple[ShapeResult[ShapeT, CfgT], float, float, float, float]:
     """Run prep, coarse/refine screening, and fine scoring for a single shape."""
@@ -912,9 +914,9 @@ def _tune_one_shape[ShapeT, CfgT](
     t0 = time.perf_counter()
     runners = _normalize_runners(harness.runners(shape))
     refs: list[torch.Tensor | None] = [None] * len(runners)
-    if prod is not None:
+    if ref_cfg is not None:
         for idx, runner in enumerate(runners):
-            ref_val = runner(prod)
+            ref_val = runner(ref_cfg)
             torch.cuda.synchronize()
             if isinstance(ref_val, torch.Tensor):
                 refs[idx] = ref_val.clone()
@@ -1026,21 +1028,27 @@ def tune_stage[ShapeT, CfgT](
     report_name = f"{defn.stage_id} ({target.backend}:{target.architecture})"
     validator = make_candidate_validator(defn, target)
 
-    shape_plans: list[tuple[ShapeT, CfgT | None, list[CfgT]]] = []
+    shape_plans: list[tuple[ShapeT, CfgT | None, CfgT | None, list[CfgT]]] = []
     for shape in defn.resolve_shapes(target):
         core, _ = expand_coarse_space(defn.space, target, shape, validator=validator)
         if not core:
             raise RuntimeError(
                 f"Search space produced 0 legal candidates for {report_name} shape={shape}"
             )
-        prod = (
+        raw_prod = (
             harness.prod_cfg(shape)
             if harness.prod_cfg is not None
             else (defn.prod_cfg(arch_tuning, shape) if defn.prod_cfg is not None else None)
         )
+        if isinstance(raw_prod, ParityBaseline):
+            prod: CfgT | None = None
+            ref_cfg: CfgT | None = raw_prod.cfg
+        else:
+            prod = raw_prod
+            ref_cfg = raw_prod
         if prod is not None and prod not in core:
             core.append(prod)
-        shape_plans.append((shape, prod, core))
+        shape_plans.append((shape, prod, ref_cfg, core))
 
     workers = default_compile_workers() if opts.compile_workers is None else opts.compile_workers
     use_precompile = bench_fn is None and workers > 1
@@ -1059,7 +1067,7 @@ def tune_stage[ShapeT, CfgT](
             seen_spills: set[Hashable] = set()
             seen_hashes: set[str] = set()
             jobs: list[CompileJob] = []
-            for shape, _prod, core in shape_plans:
+            for shape, _prod, _ref_cfg, core in shape_plans:
                 runners = _normalize_runners(harness.runners(shape))
                 jobs.extend(
                     active_pool.capture(
@@ -1090,8 +1098,10 @@ def tune_stage[ShapeT, CfgT](
             use_cuda_graph=effective_cuda_graph,
             cold_l2=defn.cold_l2,
         )
-        for shape, prod, core in shape_plans:
-            res, pre_dt, prep_dt, coarse_dt, fine_dt = _tune_one_shape(ctx, shape, prod, core)
+        for shape, prod, ref_cfg, core in shape_plans:
+            res, pre_dt, prep_dt, coarse_dt, fine_dt = _tune_one_shape(
+                ctx, shape, prod, ref_cfg, core
+            )
             results.append(res)
             precompile_s += pre_dt
             prep_s += prep_dt
@@ -1154,6 +1164,7 @@ __all__ = [
     "ColdWeightRing",
     "FixedCandidate",
     "Guard",
+    "ParityBaseline",
     "PatchBuilder",
     "PrecompilePool",
     "Refine",

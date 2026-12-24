@@ -15,6 +15,11 @@ import torch
 import triton
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import (
+    CLOSED_TUNING_TYPES,
+    read_raw_tuning_tables,
+    serialize_tuning_value,
+)
 
 _EMPTY_COUNTS: Mapping[str, int] = MappingProxyType({})
 _COMPACT_RULE_LIMIT = 160
@@ -74,6 +79,8 @@ def to_json_data(
     tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
 ) -> object:
     """Serialize a typed tuning dataclass/tuple into compact JSON-compatible data."""
+    if isinstance(value, CLOSED_TUNING_TYPES):
+        return serialize_tuning_value(value)
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, (tuple, list)):
@@ -163,7 +170,9 @@ def _patch_arch_entry(
     provenance_key: str | None,
     location: Path,
 ) -> None:
-    if isinstance(patch, Mapping):
+    if isinstance(patch, CLOSED_TUNING_TYPES):
+        entry[stage_key] = serialize_tuning_value(patch)
+    elif isinstance(patch, Mapping):
         stage_obj = entry.setdefault(stage_key, {})
         if not isinstance(stage_obj, dict):
             raise ValueError(f"Expected object at {arch}.{stage_key} in {location}")
@@ -184,7 +193,7 @@ def _patch_arch_entry(
         prov_obj[provenance_key or stage_key] = dict(provenance)
 
 
-def write_tuning_patch(
+def prepare_tuning_patch(
     source: Path,
     arch: str,
     stage_key: str,
@@ -193,9 +202,10 @@ def write_tuning_patch(
     tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
     provenance: Mapping[str, Any] | None = None,
     provenance_key: str | None = None,
-) -> bool:
-    """Patch ``stage_key`` (sub-field mapping, scalar, or dataclass) and provenance in JSON."""
+) -> tuple[Path, bool, str, dict[str, dict[str, Any]]]:
+    """Prepare patched JSON text and full in-memory raw tables without writing to disk."""
     if source.is_dir():
+        raw_tables = read_raw_tuning_tables(source)
         target_file = source / f"{arch}.json"
         original = target_file.read_text(encoding="utf-8") if target_file.is_file() else ""
         entry: dict[str, Any] = json.loads(original) if original else {}
@@ -210,10 +220,8 @@ def write_tuning_patch(
             location=target_file,
         )
         updated = format_tuning_json(entry)
-        if updated == original:
-            return False
-        target_file.write_text(updated, encoding="utf-8")
-        return True
+        raw_tables[arch] = json.loads(updated)
+        return target_file, updated != original, updated, raw_tables
 
     original = source.read_text(encoding="utf-8")
     root: dict[str, Any] = json.loads(original)
@@ -230,9 +238,32 @@ def write_tuning_patch(
         location=source,
     )
     updated = format_tuning_json(root)
-    if updated == original:
+    return source, updated != original, updated, json.loads(updated)
+
+
+def write_tuning_patch(
+    source: Path,
+    arch: str,
+    stage_key: str,
+    patch: object,
+    *,
+    tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
+    provenance: Mapping[str, Any] | None = None,
+    provenance_key: str | None = None,
+) -> bool:
+    """Patch ``stage_key`` (sub-field mapping, scalar, or dataclass) and provenance in JSON."""
+    target_file, changed, updated, _ = prepare_tuning_patch(
+        source,
+        arch,
+        stage_key,
+        patch,
+        tag_types=tag_types,
+        provenance=provenance,
+        provenance_key=provenance_key,
+    )
+    if not changed:
         return False
-    source.write_text(updated, encoding="utf-8")
+    target_file.write_text(updated, encoding="utf-8")
     return True
 
 
@@ -438,6 +469,7 @@ __all__ = [
     "format_dataclass_literal",
     "format_tuning_json",
     "make_provenance",
+    "prepare_tuning_patch",
     "report_to_dict",
     "to_json_data",
     "write_json_run",

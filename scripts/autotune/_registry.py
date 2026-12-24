@@ -17,14 +17,23 @@ import torch
 import triton
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
+from piper_kernels._tuning import CLOSED_TUNING_TYPES, TuningSchema
+from piper_kernels._tuning_io import (
+    _deserialize_value as _legacy_deserialize_value,
+)
+from piper_kernels._tuning_io import (
+    load_arch_tunings,
+)
+from piper_kernels._tuning_io import (
+    resolve_raw_tuning as _legacy_resolve_raw_tuning,
+)
 
 from ._io import (
     ShapeResult,
     StageReport,
     _validate_atomic_patch_value,
     compute_source_hash,
-    write_tuning_patch,
+    prepare_tuning_patch,
 )
 from ._space import (
     CandidateFamily,
@@ -46,13 +55,20 @@ _CACHE_MISS = object()
 
 
 @dataclass(frozen=True, slots=True)
+class ParityBaseline[CfgT]:
+    """Parity-only baseline config for a searched shape absent from production."""
+
+    cfg: CfgT
+
+
+@dataclass(frozen=True, slots=True)
 class StageHarness[ShapeT, CfgT]:
     """GPU benchmark harness created lazily by ``StageDefinition.prepare(dev, target)``."""
 
     runners: Callable[[ShapeT], CandidateRunner[CfgT] | Sequence[CandidateRunner[CfgT]]]
     spills: Callable[[ShapeT, CfgT], int | None] | None = None
     check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None
-    prod_cfg: Callable[[ShapeT], CfgT] | None = None
+    prod_cfg: Callable[[ShapeT], CfgT | ParityBaseline[CfgT]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +81,7 @@ class StageDefinition[ShapeT, CfgT]:
     shapes: Sequence[ShapeT] | Callable[[AcceleratorTarget], Sequence[ShapeT]]
     space: tuple[SpaceEntry[Any], ...]
     prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[ShapeT, CfgT]]
-    prod_cfg: Callable[[Any, ShapeT], CfgT] | None = None
+    prod_cfg: Callable[[Any, ShapeT], CfgT | ParityBaseline[CfgT]] | None = None
     spill_key: Callable[[ShapeT, CfgT], Hashable] | None = None
     tuning: ModuleType | None = None
     rules_field: str | None = None
@@ -591,6 +607,8 @@ def apply_stage_patch[ArchT](base_table: ArchT, field_name: str, patch: object) 
     """Return a copy of ``base_table`` with ``patch`` applied to ``field_name``."""
     if not hasattr(base_table, field_name):
         raise ValueError(f"{type(base_table).__name__} has no attribute {field_name!r}")
+    if isinstance(patch, CLOSED_TUNING_TYPES):
+        return replace(base_table, **{field_name: patch})  # type: ignore[type-var]
     current = getattr(base_table, field_name)
     label = f"{type(base_table).__name__}.{field_name}"
     if is_dataclass(current) and not isinstance(current, type):
@@ -678,25 +696,40 @@ def write_stage_patch(
     dest: Path = mod.TUNING_DATA_PATH if dest_override is None else dest_override
     tag_types: Mapping[str, type[Any]] = getattr(mod, "TAG_TYPES", MappingProxyType({}))
     arch_cls = type(mod.ARCH_TUNINGS[arch_name])
-    before = load_arch_tunings(dest, arch_cls, tag_types=tag_types)[arch_name]
+    schema = getattr(mod, "SCHEMA", None)
+    is_v2 = isinstance(schema, TuningSchema)
+    if is_v2:
+        before = schema.load(dest)[arch_name]
+    else:
+        before = load_arch_tunings(dest, arch_cls, tag_types=tag_types)[arch_name]
     expected = apply_stage_patch(before, defn.target_field, patch)
     mod.validate_tuning(expected, arch=arch_name)
-    changed = write_tuning_patch(
+    # Prepare and fully validate the serialized round-trip in memory before mutating disk.
+    target_file, changed, updated_text, patched_raw = prepare_tuning_patch(
         dest,
         arch_name,
         defn.target_field,
         patch,
         tag_types=tag_types,
         provenance=provenance,
-        provenance_key=defn.stage_name,
+        provenance_key=defn.target_field if is_v2 else defn.stage_name,
     )
-    reloaded = load_arch_tunings(dest, arch_cls, tag_types=tag_types)[arch_name]
+    if is_v2:
+        reloaded = schema.deserialize_arch(patched_raw, arch_name, source_name=dest.name)
+        schema.validate_raw_provenance(patched_raw[arch_name], arch=arch_name)
+    else:
+        merged = _legacy_resolve_raw_tuning(patched_raw, arch_name)
+        reloaded = _legacy_deserialize_value(
+            arch_cls, merged, tag_types=tag_types, path=f"{dest.name}:{arch_name}"
+        )
     mod.validate_tuning(reloaded, arch=arch_name)
     if reloaded != expected:
         raise RuntimeError(
             f"Persisted tuning mismatch for {defn.stage_id} ({arch_name}) in {dest}: "
             "reloaded table does not equal expected patched table"
         )
+    if changed:
+        target_file.write_text(updated_text, encoding="utf-8")
     return dest, changed
 
 
@@ -840,13 +873,14 @@ def _validate_shape_space(
             full_set.update(fam_refined)
     if defn.prod_cfg is not None:
         prod = defn.prod_cfg(base_table, shape)
-        if validator is not None:
-            validator(target, shape, prod)
-        if defn.is_writable and prod not in full_set:
-            raise ValueError(
-                f"{defn.stage_id} ({arch_name}) shape={shape}: production config {prod!r} "
-                "is outside the declared search space"
-            )
+        if not isinstance(prod, ParityBaseline):
+            if validator is not None:
+                validator(target, shape, prod)
+            if defn.is_writable and prod not in full_set:
+                raise ValueError(
+                    f"{defn.stage_id} ({arch_name}) shape={shape}: production config {prod!r} "
+                    "is outside the declared search space"
+                )
     return core, len(full_set)
 
 
@@ -877,7 +911,13 @@ def validate_stage_space(defn: StageDefinition[Any, Any]) -> None:
                     ShapeResult(s, prod, 1.0, 0, prod, 1.0, 1)
                     for s in shapes
                     for prod in (defn.prod_cfg(base_table, s),)
+                    if not isinstance(prod, ParityBaseline)
                 )
+                if not prod_results:
+                    raise ValueError(
+                        f"{defn.stage_id} ({arch_name}): prod_cfg returned ParityBaseline "
+                        "for all shapes"
+                    )
                 prod_patch = build_stage_patch(
                     defn, StageReport(defn.stage_id, prod_results, 0.0, 0.0, 0.0)
                 )
@@ -901,7 +941,11 @@ def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTar
     if defn.prod_cfg is not None and defn.tuning is not None:
         mod: Any = defn.tuning
         arch_tuning = mod.resolve_arch_tuning(target)
-        prod_by_shape = {s: defn.prod_cfg(arch_tuning, s) for s in shapes}
+        prod_by_shape = {
+            s: prod
+            for s in shapes
+            if not isinstance((prod := defn.prod_cfg(arch_tuning, s)), ParityBaseline)
+        }
     dest_label = (
         f" -> {defn.rules_field}.rules"
         if defn.rules_field is not None
@@ -957,13 +1001,11 @@ _INVARIANT_LEAF_FIELDS: frozenset[str] = frozenset(
     {
         "bitonic_max_pad",
         "boundaries",
-        "default_sm_count",
         "default_target_ctas",
         "enable_128m_fast_path",
         "fallback",
         "hash_max_ratio",
         "hash_max_ucap",
-        "lds_only_fences",
         "max_warps",
         "residual_kernels",
         "shared_min_rows",
@@ -1053,6 +1095,8 @@ def _collect_patch_stage_leaves(defn: StageDefinition[Any, Any]) -> set[str]:
         for sh in first_shapes
     )
     patch = build_stage_patch(defn, StageReport(defn.stage_id, sample_results, 0.0, 0.0, 0.0))
+    if isinstance(patch, CLOSED_TUNING_TYPES):
+        return set(section_fields)
     if isinstance(patch, Mapping):
         return {str(k) for k in patch}
     if is_dataclass(patch):
@@ -1132,9 +1176,12 @@ def stage_provenance_status(
         raw = _read_raw_arch_entry(dest, arch) or {}
         raw_prov = raw.get("provenance")
         prov: dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
-        stage_prov = prov.get(defn.stage_name)
-        if not isinstance(stage_prov, dict) and defn.target_field:
-            stage_prov = prov.get(defn.target_field)
+        is_v2 = isinstance(getattr(mod, "SCHEMA", None), TuningSchema)
+        primary_key = defn.target_field if (is_v2 and defn.target_field) else defn.stage_name
+        fallback_key = defn.stage_name if primary_key == defn.target_field else defn.target_field
+        stage_prov = prov.get(primary_key)
+        if not isinstance(stage_prov, dict) and fallback_key:
+            stage_prov = prov.get(fallback_key)
         cur_hash = compute_source_hash(defn.tuning)
 
         if isinstance(stage_prov, dict) and stage_prov.get("source") == "autotuned":
@@ -1425,6 +1472,7 @@ def select_stages(
 __all__ = [
     "PDL_SUPPORT_GUARD",
     "CandidateRunner",
+    "ParityBaseline",
     "PatchBuilder",
     "RulesBuilder",
     "StageDefinition",

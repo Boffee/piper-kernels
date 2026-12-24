@@ -13,7 +13,7 @@ import triton
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import rdna4_wave32_grid_x, warp32_row_chunks
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context, supports_device
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.weights._convrot.int8.dispatch import rotate_quantize_input
 
 from . import kernels
@@ -629,7 +629,7 @@ def moe_router_dispatch(  # noqa: PLR0913 - validated custom_op tensor surface
                 shared_gate_weight is not None and shared_gate_weight.dtype is torch.float32
             ),
         ),
-        num_sms=device_sm_count(device),
+        num_sms=device_multiprocessor_count(device),
         backend=backend,
     )
     fence_opts = lds_only_fence_options(plan.lds_only_fences)

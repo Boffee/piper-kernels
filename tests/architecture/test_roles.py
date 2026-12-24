@@ -193,7 +193,9 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         contracts_mode="data_only",
         parent_vendor=("_isa",),
         vendor_scope="same_if_vendor",
-        external_exact=frozenset({"piper_kernels._tuning_io", "piper_kernels._triton.targets"}),
+        external_exact=frozenset(
+            {"piper_kernels._tuning", "piper_kernels._tuning_io", "piper_kernels._triton.targets"}
+        ),
     ),
     "contracts": RoleImportRule(
         parent_shared=frozenset({"_launch"}),
@@ -204,7 +206,7 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
     "planning": RoleImportRule(
         own_exact=frozenset({"_tuning"}),
         contracts_mode="any",
-        external_exact=_CONTRACTS_EXT,
+        external_exact=_CONTRACTS_EXT | {"piper_kernels._tuning"},
         parent_feature_suffixes=("._splitk", "._budget", ".contracts"),
         composite_suffixes=("._splitk", "._budget", ".contracts"),
     ),
@@ -220,6 +222,7 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
                 "piper_kernels._triton.targets",
                 "piper_kernels._triton.runtime",
                 "piper_kernels._triton.amd_compiler_workarounds",
+                "piper_kernels._tuning",
                 "piper_kernels.weights.trellis._layout",
                 "piper_kernels.weights._convrot.int8._packing",
                 "piper_kernels.attention._kernels.qk_quantization.int8.sage.reference",

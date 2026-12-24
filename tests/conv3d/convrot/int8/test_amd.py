@@ -57,8 +57,6 @@ def test_preparation_matches_reference(channels, group_size, dtype):
             1,
             (1, 1, 1),
             (0, 0, 0, 0, 0, 0),
-            weight_aligned=True,
-            group_norm=False,
         ),
     ).preparation
     actual = dispatch.prepare_input(activation, group_size, scale, plan=plan)
@@ -104,7 +102,6 @@ def test_prepared_convolution_matches_exact_integer_accumulation(channels, paddi
             prepared.permute(0, 4, 1, 2, 3),
             weight,
             stride,
-            group_norm=False,
             padding=pads,
         ),
     )
@@ -212,7 +209,6 @@ def test_wide_seeded_convolution_matches_exact_integer_accumulation(channels, fu
         prepared.permute(0, 4, 1, 2, 3),
         weight,
         (1, 1, 1),
-        group_norm=False,
         padding=pads,
     )
     wide_seeded_plan = replace(

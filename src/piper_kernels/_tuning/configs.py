@@ -1,0 +1,216 @@
+"""Closed Layer 0 GPU kernel tuning configuration and selection container types.
+
+Every V2 vendor ``tuning.py`` module composes its per-GPU ``ArchTuning`` exclusively from
+these six closed L0 types (plus :class:`WaveTile` as the element type of
+:class:`WaveSchedule`), keeping kernel launch hyperparameters separate from scheduling
+cost-model metadata and preventing ad-hoc rule tables.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any
+
+MAX_WAVE_SCHEDULE_TILES = 8
+
+# Closed allowlist of compile-time structural trait names permitted as TraitTable keys.
+# Runtime tensor dimensions (m, n, k, rows, cols, tokens, seq_len, batch) are forbidden.
+ALLOWED_TRAIT_NAMES: frozenset[str] = frozenset(
+    {
+        "bits_per_weight",
+        "block_size",
+        "dtype",
+        "epilogue",
+        "gqa_group_size",
+        "group_size",
+        "head_dim",
+        "is_causal",
+    }
+)
+
+type TraitValue = int | str | bool
+
+
+@dataclass(frozen=True, slots=True)
+class BlockConfig:
+    """Closed L0 1-D threadblock/CTA kernel configuration."""
+
+    block_size: int
+    num_warps: int
+    num_stages: int = 1
+    maxnreg: int | None = None
+    waves_per_eu: int | None = None
+    variant: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TileConfig:
+    """Closed L0 2-D/3-D tiled Triton kernel configuration."""
+
+    block_m: int
+    block_n: int
+    block_k: int = 0
+    num_warps: int = 4
+    num_stages: int = 2
+    group_size_m: int = 0
+    maxnreg: int | None = None
+    waves_per_eu: int | None = None
+    variant: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WarpTileConfig:
+    """Closed L0 2-D/3-D Gluon explicit warp-partitioned kernel configuration."""
+
+    block_m: int
+    block_n: int
+    block_k: int
+    warps_m: int
+    warps_n: int
+    warps_k: int = 1
+    num_stages: int = 1
+    group_size_m: int = 0
+    maxnreg: int | None = None
+    waves_per_eu: int | None = None
+    variant: str | None = None
+
+    @property
+    def num_warps(self) -> int:
+        """Total warps per CTA derived from the explicit warp grid."""
+        return self.warps_m * self.warps_n * self.warps_k
+
+
+type LeafConfig = BlockConfig | TileConfig | WarpTileConfig
+type TileLike = TileConfig | WarpTileConfig
+
+
+def format_trait_key(traits: tuple[str, ...], values: tuple[TraitValue, ...]) -> str:
+    """Serialize a canonical trait tuple to a JSON key (e.g. ``'head_dim=128'``)."""
+    if len(traits) != len(values):
+        raise ValueError(f"Trait key length mismatch: traits={traits!r}, values={values!r}")
+    parts: list[str] = []
+    for name, val in zip(traits, values, strict=True):
+        encoded = ("true" if val else "false") if isinstance(val, bool) else str(val)
+        parts.append(f"{name}={encoded}")
+    return ",".join(parts)
+
+
+def parse_trait_key(traits: tuple[str, ...], raw_key: str) -> tuple[TraitValue, ...]:
+    """Parse a canonical JSON trait key back into a typed ``(val, ...)`` tuple."""
+    parts = raw_key.split(",")
+    if len(parts) != len(traits):
+        raise ValueError(
+            f"Trait key {raw_key!r} has {len(parts)} fields, expected {len(traits)} for {traits!r}"
+        )
+    values: list[TraitValue] = []
+    for expected_name, part in zip(traits, parts, strict=True):
+        name, sep, raw_val = part.partition("=")
+        if not sep or name != expected_name or not raw_val:
+            raise ValueError(
+                f"Trait key {raw_key!r} segment {part!r} must have form '{expected_name}=<value>'"
+            )
+        if raw_val == "true":
+            values.append(True)
+        elif raw_val == "false":
+            values.append(False)
+        elif raw_val.isascii() and (
+            raw_val.isdigit() or (raw_val.startswith("-") and raw_val[1:].isdigit())
+        ):
+            values.append(int(raw_val))
+        else:
+            values.append(raw_val)
+    return tuple(values)
+
+
+@dataclass(frozen=True, slots=True)
+class TraitTable[ConfigT: (BlockConfig, TileConfig, WarpTileConfig)]:
+    """Compile-time structural trait lookup table (never keyed on runtime shapes)."""
+
+    traits: tuple[str, ...]
+    entries: Mapping[tuple[TraitValue, ...], ConfigT]
+
+    def __post_init__(self) -> None:
+        if not self.traits or len(set(self.traits)) != len(self.traits):
+            raise ValueError(
+                f"TraitTable.traits must be non-empty unique names, got {self.traits!r}"
+            )
+        unknown = set(self.traits) - ALLOWED_TRAIT_NAMES
+        if unknown:
+            raise ValueError(
+                f"TraitTable traits {sorted(unknown)} are not allowed compile-time traits "
+                f"(allowed: {sorted(ALLOWED_TRAIT_NAMES)})"
+            )
+        if not self.entries:
+            raise ValueError("TraitTable.entries must be non-empty")
+        for key in self.entries:
+            if len(key) != len(self.traits):
+                raise ValueError(
+                    f"TraitTable key {key!r} length does not match traits {self.traits!r}"
+                )
+        if not isinstance(self.entries, MappingProxyType):
+            object.__setattr__(self, "entries", MappingProxyType(dict(self.entries)))
+
+    def select(self, **trait_values: TraitValue) -> ConfigT:
+        """Return the configuration matching ``trait_values`` exactly."""
+        if set(trait_values) != set(self.traits):
+            raise KeyError(
+                f"TraitTable.select expects traits {self.traits!r}, got {tuple(trait_values)!r}"
+            )
+        key = tuple(trait_values[name] for name in self.traits)
+        try:
+            return self.entries[key]
+        except KeyError as exc:
+            formatted = format_trait_key(self.traits, key)
+            raise KeyError(f"No TraitTable entry for {formatted!r}") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class WaveTile[TileT: (TileConfig, WarpTileConfig)]:
+    """One zero-spill tile candidate paired with an optional measured relative wave latency."""
+
+    config: TileT
+    wave_cost: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
+    """Zero-spill 2-D tile schedule selected by wave-occupancy cost."""
+
+    tiles: tuple[WaveTile[TileT], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchThreshold:
+    """Strictly allowlisted scalar crossover threshold (e.g. GEMV/GEMM or Blackwell PDL)."""
+
+    limit: int
+
+
+CLOSED_TUNING_TYPES: tuple[type[Any], ...] = (
+    BlockConfig,
+    TileConfig,
+    WarpTileConfig,
+    TraitTable,
+    WaveSchedule,
+    DispatchThreshold,
+)
+
+__all__ = [
+    "ALLOWED_TRAIT_NAMES",
+    "CLOSED_TUNING_TYPES",
+    "MAX_WAVE_SCHEDULE_TILES",
+    "BlockConfig",
+    "DispatchThreshold",
+    "LeafConfig",
+    "TileConfig",
+    "TileLike",
+    "TraitTable",
+    "TraitValue",
+    "WarpTileConfig",
+    "WaveSchedule",
+    "WaveTile",
+    "format_trait_key",
+    "parse_trait_key",
+]

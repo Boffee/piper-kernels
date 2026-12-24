@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton import targets as targets_mod
 from piper_kernels._triton.targets import (
@@ -14,9 +15,10 @@ from piper_kernels._triton.targets import (
     SUPPORTED_AMD_ARCHITECTURES,
     SUPPORTED_NVIDIA_ARCHITECTURES,
     AcceleratorTarget,
-    device_sm_count,
+    device_multiprocessor_count,
     gfx1201_int8_accumulator_seed,
     int8_accumulator_seed_for_width,
+    resolve_multiprocessor_count,
 )
 
 
@@ -246,18 +248,26 @@ def test_gfx1201_int8_accumulator_seed_thresholds() -> None:
     )
 
 
-def test_device_sm_count_cpu_and_meta_avoid_cuda_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_device_multiprocessor_count_cpu_and_meta_avoid_cuda_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def unexpected_probe(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("CPU/meta device_sm_count must not probe torch.cuda")
+        raise AssertionError(
+            "CPU/meta/FakeTensor device_multiprocessor_count must not probe torch.cuda"
+        )
 
-    monkeypatch.setattr(torch.cuda, "is_available", unexpected_probe)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", unexpected_probe)
+    with FakeTensorMode():
+        monkeypatch.setattr(torch.cuda, "is_available", unexpected_probe)
+        monkeypatch.setattr(torch.cuda, "current_device", unexpected_probe)
+        monkeypatch.setattr(torch.cuda, "get_device_properties", unexpected_probe)
 
-    assert device_sm_count(torch.device("cpu")) == 0
-    assert device_sm_count(torch.device("meta")) == 0
+        assert device_multiprocessor_count(torch.device("cuda:1")) == 0
+        assert device_multiprocessor_count(torch.device("cuda")) == 0
+    assert device_multiprocessor_count(torch.device("cpu")) == 0
+    assert device_multiprocessor_count(torch.device("meta")) == 0
 
 
-def test_device_sm_count_caches_eager_only(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_device_multiprocessor_count_caches_eager_only(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[int] = []
     synthetic_index = 127
 
@@ -269,11 +279,27 @@ def test_device_sm_count_caches_eager_only(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(torch.cuda, "get_device_properties", fake_props)
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    assert device_sm_count(torch.device("cuda", synthetic_index)) == 128
-    assert device_sm_count(torch.device("cuda", synthetic_index)) == 128
+    assert device_multiprocessor_count(torch.device("cuda", synthetic_index)) == 128
+    assert device_multiprocessor_count(torch.device("cuda", synthetic_index)) == 128
     assert calls == [synthetic_index, synthetic_index]
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
-    assert device_sm_count(torch.device("cuda", synthetic_index)) == 128
-    assert device_sm_count(synthetic_index) == 128
+    assert device_multiprocessor_count(torch.device("cuda", synthetic_index)) == 128
+    assert device_multiprocessor_count(synthetic_index) == 128
     assert calls == [synthetic_index, synthetic_index, synthetic_index]
+
+
+def test_default_multiprocessor_count_warp_size_and_resolver() -> None:
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    cpu = AcceleratorTarget("cpu")
+    assert sm120.default_multiprocessor_count == 170
+    assert gfx1201.default_multiprocessor_count == 32
+    assert cpu.default_multiprocessor_count is None
+    assert sm120.warp_size == 32
+    assert gfx1201.warp_size == 32
+    assert cpu.warp_size is None
+    assert resolve_multiprocessor_count(sm120, 64) == 64
+    assert resolve_multiprocessor_count(sm120, 0) == 170
+    assert resolve_multiprocessor_count(gfx1201) == 32
+    assert resolve_multiprocessor_count(cpu) == 1

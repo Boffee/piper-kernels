@@ -8,10 +8,13 @@ from _nvidia_resources import (
     stack_frame_bytes,
 )
 from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import TileConfig
 from piper_kernels.attention._piper._nvidia import backend as nv_backend
+from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
 from piper_kernels.attention._piper._nvidia.kernels import (
     piper_attention_nvidia_kernel,
 )
@@ -19,6 +22,7 @@ from piper_kernels.attention._piper.contracts import (
     AttentionInputs,
     AttentionPlan,
 )
+from piper_kernels.attention._piper.kernels import sparse_piper_minmax_scores_kernel
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="requires Linux NVIDIA compiler tooling"
@@ -299,5 +303,66 @@ def test_nvidia_dense_mode_windows_lse_sinks_compile_zero_spills(
     assert compiled.asm["cubin"]
     _assert_vectorized_global_stores(compiled.asm["ptx"])
     assert compiled.metadata.shared <= _TWO_CTA_SHARED_MEMORY_LIMIT
+    assert spill_store_bytes == 0
+    assert stack_frame_bytes(compiled) == 0
+
+
+_NVIDIA_MINMAX_SCORE_CASES = [
+    pytest.param(
+        arch,
+        head_dim,
+        cfg,
+        id=(
+            f"sm{arch}-d{head_dim}-{cfg.block_m}x{cfg.block_n}x{cfg.block_k}"
+            f"-w{cfg.num_warps}-s{cfg.num_stages}"
+        ),
+    )
+    for arch, arch_key in ((80, "sm80"), (89, "sm89"), (120, "sm120"))
+    for head_dim in (128, 256)
+    for cfg in dict.fromkeys(
+        entry.config for entry in nv_tuning.ARCH_TUNINGS[arch_key].minmax_score.tiles
+    )
+]
+
+
+@pytest.mark.parametrize(("arch", "head_dim", "cfg"), _NVIDIA_MINMAX_SCORE_CASES)
+def test_nvidia_minmax_score_production_tiles_compile_zero_spills(
+    arch: int, head_dim: int, cfg: TileConfig
+) -> None:
+    """Verify NVIDIA minmax_score production tiles compile 0B spills on non-div16 grids."""
+    kernel = sparse_piper_minmax_scores_kernel
+    constants: dict[str, object] = {
+        "has_score_scale": True,
+        "head_dim": head_dim,
+        "block_m": cfg.block_m,
+        "block_n": cfg.block_n,
+        "block_k": cfg.block_k,
+    }
+    signature = {name: "i32" for name in kernel.arg_names if name not in constants}
+    signature.update(
+        query_ptr="*fp32",
+        primary_ptr="*fp32",
+        auxiliary_ptr="*fp32",
+        output_ptr="*fp32",
+        query_batch_stride="i64",
+        query_head_stride="i64",
+        query_block_stride="i64",
+        primary_batch_stride="i64",
+        primary_head_stride="i64",
+        primary_block_stride="i64",
+        auxiliary_batch_stride="i64",
+        auxiliary_head_stride="i64",
+        auxiliary_block_stride="i64",
+        score_scale="fp32",
+    )
+    # Only pointer args have 16B alignment; query_blocks/key_blocks are non-div16 (e.g. 157x157).
+    attrs = {(idx,): [["tt.divisibility", 16]] for idx in (0, 1, 2, 3)}
+    source = ASTSource(kernel, signature, constants, attrs)
+    compiled, spill_store_bytes = compile_with_spill_stores(
+        source,
+        target=GPUTarget("cuda", arch, 32),
+        options={"num_warps": cfg.num_warps, "num_stages": cfg.num_stages},
+    )
+    assert compiled.asm["cubin"]
     assert spill_store_bytes == 0
     assert stack_frame_bytes(compiled) == 0

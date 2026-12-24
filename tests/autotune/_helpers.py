@@ -81,14 +81,17 @@ def assert_stage_roundtrip[ShapeT, CfgT](
     results = tuple(
         engine.ShapeResult(
             shape=shape,
-            winner=pick(base, shape),
+            winner=winner,
             winner_ms=0.01,
             winner_spills=0,
-            prod_cfg=defn.prod_cfg(base, shape),
+            prod_cfg=None if isinstance(prod, engine.ParityBaseline) else prod,
             prod_ms=0.01,
             evaluated=1,
         )
         for shape in defn.resolve_shapes(target)
+        for prod in (defn.prod_cfg(base, shape),)
+        for winner in (pick(base, shape),)
+        if not isinstance(winner, engine.ParityBaseline)
     )
     report = engine.StageReport(defn.stage_id, results, 0.0, 0.0, 0.0)
     patch = engine.build_stage_patch(defn, report)

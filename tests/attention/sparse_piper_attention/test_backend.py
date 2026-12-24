@@ -222,8 +222,9 @@ def _prepared_attention(head_dim, *, ratio=0.5, device="cpu"):
         (AcceleratorTarget("hip", "gfx1100"), False),
         (AcceleratorTarget("hip", "gfx942"), False),
         (AcceleratorTarget("cuda", "sm120"), True),
-        (AcceleratorTarget("cuda", "sm89"), False),
-        (AcceleratorTarget("cuda", "sm80"), False),
+        (AcceleratorTarget("cuda", "sm89"), True),
+        (AcceleratorTarget("cuda", "sm80"), True),
+        (AcceleratorTarget("cuda", "sm90"), False),
         (AcceleratorTarget("cpu"), False),
     ],
 )
@@ -252,8 +253,8 @@ def test_score_selection_is_independent_and_uses_operand_target(target, supporte
 )
 @pytest.mark.parametrize("query_heads_per_kv_head", [1, 3])
 def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_head):
-    primary = torch.empty(1, 2, 17, 128)
-    block_ms = []
+    primary = torch.empty(1, 2, 256, 128)
+    tile_areas = []
     for query_blocks in (1, 32, 65, 128, 384, 385):
         query = torch.empty(1, 2 * query_heads_per_kv_head, query_blocks, 128)
         selected = dispatch.select_minmax_scores(query, primary, primary, target=target)
@@ -262,9 +263,9 @@ def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_h
         plan = selected.keywords["plan"]
         assert isinstance(plan, contracts.MinmaxScorePlan)
         assert plan.lds_only_fences is target.is_amd_hip
-        block_ms.append(plan.block_m)
-    assert block_ms == sorted(block_ms)
-    assert block_ms[-1] > block_ms[0]
+        tile_areas.append(plan.block_m * plan.block_n)
+    assert tile_areas == sorted(tile_areas)
+    assert tile_areas[-1] > tile_areas[0]
 
 
 @pytest.mark.parametrize(

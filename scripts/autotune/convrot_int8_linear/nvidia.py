@@ -8,7 +8,7 @@ from functools import cache
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import launch as nv_launch
@@ -119,7 +119,7 @@ def _prepare_nv_gemm(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[str, int, int], nv_tuning.NvidiaGemmConfig]:
     prod = _resolve_no_gemv(target)
-    num_sms = max(1, device_sm_count(dev))
+    num_sms = max(1, device_multiprocessor_count(dev))
     # Derive exact-wave calibration dims directly from the widest palette tiles (no wave-tail bias).
     tile_shapes = _nvidia_gemm_tile_shapes(target)
     m_sat = _GEMM_CALIB_M_WAVES * max(bm for _, bm, _ in tile_shapes)
@@ -286,7 +286,7 @@ def _prepare_nv_gemv(
         ]
         return all_launched_spills(target, probes)
 
-    live_sms = device_sm_count(dev) or None
+    live_sms = device_multiprocessor_count(dev) or None
 
     def runners(_shape: str) -> list[Callable[[nv_tuning.NvidiaGemvTuning], torch.Tensor]]:
         ring = ColdWeightRing(dev, dtype=torch.int8, seed=699)

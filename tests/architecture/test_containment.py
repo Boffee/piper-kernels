@@ -116,6 +116,7 @@ _BLESSED_L0_AND_LAYOUT_SEAMS: frozenset[str] = frozenset(
         "piper_kernels._triton.primitives",
         "piper_kernels._triton.runtime",
         "piper_kernels._triton.targets",
+        "piper_kernels._tuning",
         "piper_kernels._tuning_io",
         "piper_kernels._validation",
     }

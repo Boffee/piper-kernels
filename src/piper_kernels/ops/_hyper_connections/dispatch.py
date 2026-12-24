@@ -19,7 +19,7 @@ from piper_kernels._triton.runtime import (
     device_context,
     supports_device,
 )
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from ._amd.backend import BACKEND as _AMD_VENDOR
@@ -521,7 +521,7 @@ def hc_prepare_triton(  # noqa: PLR0913
     target = _resolve_target(device, op_name="hc_prepare")
     active_backend = resolve_backend(target, backend)
     is_dynamic = torch.compiler.is_compiling() or isinstance(total_rows, torch.SymInt)
-    num_sms = 0 if is_dynamic else device_sm_count(device)
+    num_sms = 0 if is_dynamic else device_multiprocessor_count(device)
     concrete_rows: int | None = None if is_dynamic else int(total_rows)
 
     operands = _HcOperands(

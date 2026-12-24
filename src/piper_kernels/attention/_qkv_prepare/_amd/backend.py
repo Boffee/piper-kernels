@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import clamp_pow2_block_size
 
-from ..contracts import QKVPreparePlan
-from .tuning import AmdArchTuning, match_prepare_config, resolve_arch_tuning
+from ..contracts import QKVPreparePlan, head_dim_bucket
+from .tuning import AmdArchTuning, resolve_arch_tuning
 
 
 class AmdBackend:
@@ -25,17 +26,15 @@ class AmdBackend:
         total_tokens: int,
         total_heads: int,
         head_dim: int,
-        num_sms: int = 0,
+        num_multiprocessors: int = 0,
     ) -> QKVPreparePlan:
         """Resolve wave32 warp count and token grouping for ``target``."""
-        _ = (total_heads, num_sms)
+        del total_heads, num_multiprocessors
         arch = self._resolve_arch(target)
         if arch is None:
             raise ValueError(f"prepare_attention_qkv has no AMD RDNA4 tuning for {target}")
-        cfg = match_prepare_config(arch.prepare.rules, head_dim=head_dim, total_tokens=total_tokens)
-        tpc = cfg.tokens_per_cta
-        while tpc > 1 and tpc > total_tokens:
-            tpc //= 2
+        cfg = arch.prepare.select(head_dim=head_dim_bucket(head_dim))
+        tpc = clamp_pow2_block_size(cfg.block_size, items=total_tokens)
         return QKVPreparePlan(num_warps=cfg.num_warps, tokens_per_cta=tpc, use_pdl=False)
 
 

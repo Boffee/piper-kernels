@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from piper_kernels._triton.runtime import device_sm_count
+from piper_kernels._triton.runtime import device_multiprocessor_count
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._trellis_kv._nvidia import backend as nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as nv_kernels
@@ -274,7 +274,7 @@ def _prepare_encoder(
     make_be = _NV.rules_backend(
         target, "encoder", lambda bpw, cfg: nv_tuning.NvidiaEncoderRule(bpw=bpw, cfg=cfg)
     )
-    sms = max(1, device_sm_count(dev))
+    sms = max(1, device_multiprocessor_count(dev))
 
     def _pages_for_pps(pps: int, floor: int) -> int:
         return max(floor, (pps * sms + 127) // 128)

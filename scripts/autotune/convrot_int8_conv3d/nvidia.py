@@ -1,313 +1,68 @@
-"""NVIDIA SM8x/SM12x Model C autotuning stages for ConvRot INT8 Conv3D."""
+"""NVIDIA SM8x/SM12x V2 autotune stages for ConvRot INT8 Conv3D."""
 
 from __future__ import annotations
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import BlockConfig, TileConfig
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import backend as nv_backend
 from piper_kernels.ops._conv3d.convrot.int8._nvidia import tuning as nv_tuning
 
-from ..engine import (
-    CandidateFamily,
-    Guard,
-    Refine,
-    StageDefinition,
-    StageHarness,
-    StageReport,
-    collapse_runs,
-    prune_identical_tiers,
-    register_stage,
-    resolve_prod_tuning,
-    smooth_monotonic_tier,
-)
-from ._harness import (
-    ConvolutionShape,
-    build_convolution_harness,
-    build_preparation_harness,
-    compress_convolution_tiers,
-    probe_outputs,
+from .._v2 import register_fixed_stage, register_wave_schedule_stage
+from ..engine import StageHarness
+from ._harness import TileShape, build_convolution_wave_harness, build_preparation_harness
+
+_NV_CONV_TILE_SHAPES: tuple[TileShape, ...] = (
+    (32, 32),
+    (64, 32),
+    (64, 64),
+    (64, 128),
+    (128, 64),
+    (128, 128),
 )
 
-# (channels_tier, max_rows_tier, group_norm):
-# - channels_tier=None probes the 4096-channel catch-all tier
-# - max_rows_tier=None probes the large-volume regime for that channel tier
-type NvidiaPreparationShape = tuple[int | None, int | None, bool]
-type _PreparationRun = tuple[int | None, nv_tuning.NvidiaPreparationConfig]
-type _PreparationEntry = tuple[int | None, bool | None, nv_tuning.NvidiaPreparationConfig]
 
-_NVIDIA_PREPARATION_SHAPES: tuple[NvidiaPreparationShape, ...] = (
-    (128, None, False),
-    (128, None, True),
-    (256, 81920, False),
-    (256, 81920, True),
-    (256, None, False),
-    (256, None, True),
-    (512, 4096, False),
-    (512, 4096, True),
-    (512, None, False),
-    (512, None, True),
-    (1024, None, False),
-    (1024, None, True),
-    (2048, None, False),
-    (2048, None, True),
-    (None, None, False),
-    (None, None, True),
-)
-
-_NVIDIA_CONVOLUTION_ROW_TIERS: tuple[int, ...] = (96, 1280, 5040, 20160, 40800, 80640)
-_NVIDIA_CONVOLUTION_OUT_TIERS: tuple[int | None, ...] = (64, 256, 512, None)
-_NVIDIA_CONVOLUTION_SHAPES: tuple[ConvolutionShape, ...] = tuple(
-    (rows, out_tier)
-    for out_tier in _NVIDIA_CONVOLUTION_OUT_TIERS
-    for rows in _NVIDIA_CONVOLUTION_ROW_TIERS
-)
-
-_NVIDIA_PREPARATION_DEFAULT_ROWS: dict[int, int] = {
-    64: 40800,
-    128: 40800,
-    256: 293760,
-    512: 20160,
-    1024: 5120,
-    2048: 2048,
-}
-
-_NVIDIA_CONVOLUTION_WORKLOADS: dict[int | None, tuple[tuple[int, int], ...]] = {
-    None: ((1024, 512),),
-    512: ((512, 256), (512, 512)),
-    256: ((256, 128), (256, 256)),
-    64: ((64, 64), (64, 128)),
-}
-
-
-def _nvidia_preparation_probe_dims(shape: NvidiaPreparationShape) -> tuple[int, int]:
-    channels_tier, max_rows, _ = shape
-    channels = 4096 if channels_tier is None else channels_tier
-    rows = (
-        max_rows if max_rows is not None else _NVIDIA_PREPARATION_DEFAULT_ROWS.get(channels, 1024)
-    )
-    return channels, rows
-
-
-def _nvidia_preparation_workloads(shape: NvidiaPreparationShape) -> tuple[tuple[int, int], ...]:
-    channels_tier, max_rows, _ = shape
-    if channels_tier == 128:
-        return ((64, 40800), (128, 40800))
-    if channels_tier == 256 and max_rows == 81920:
-        return ((256, 40800), (256, 80640))
-    return (_nvidia_preparation_probe_dims(shape),)
-
-
-def _match_nvidia_preparation_prod(
-    arch: nv_tuning.NvidiaArchTuning, shape: NvidiaPreparationShape
-) -> nv_tuning.NvidiaPreparationConfig:
-    channels, rows = _nvidia_preparation_probe_dims(shape)
-    return nv_tuning.match_preparation_config(
-        arch, channels=channels, rows=rows, group_norm=shape[2]
-    )
-
-
-def build_nvidia_preparation_rules(
-    report: StageReport[NvidiaPreparationShape, nv_tuning.NvidiaPreparationConfig],
-) -> tuple[nv_tuning.NvidiaPreparationRule, ...]:
-    """Compress ``(channels_tier, max_rows, group_norm)`` winners into minimal rules."""
-    by_ch_gn: dict[int | None, dict[bool, list[_PreparationRun]]] = {}
-    for res in report.results:
-        ch_tier, max_rows, group_norm = res.shape
-        by_ch_gn.setdefault(ch_tier, {}).setdefault(group_norm, []).append((max_rows, res.winner))
-
-    per_channel: dict[int | None, list[_PreparationEntry]] = {}
-    for ch_tier, gn_map in by_ch_gn.items():
-        collapsed = {gn: collapse_runs(entries) for gn, entries in gn_map.items()}
-        if True in collapsed and False in collapsed and collapsed[True] == collapsed[False]:
-            per_channel[ch_tier] = [(mr, None, cfg) for mr, cfg in collapsed[False]]
-        elif True in collapsed and False in collapsed:
-            per_channel[ch_tier] = [
-                *[(mr, True, cfg) for mr, cfg in collapsed[True]],
-                *[(mr, None, cfg) for mr, cfg in collapsed[False]],
-            ]
-        else:
-            only_runs = next(iter(collapsed.values()))
-            per_channel[ch_tier] = [(mr, None, cfg) for mr, cfg in only_runs]
-
-    rules: list[nv_tuning.NvidiaPreparationRule] = []
-    for tier in prune_identical_tiers(per_channel):
-        for max_rows, gn_flag, cfg in per_channel[tier]:
-            rules.append(
-                nv_tuning.NvidiaPreparationRule(
-                    max_channels=tier,
-                    max_rows=max_rows,
-                    group_norm=gn_flag,
-                    cfg=cfg,
-                )
-            )
-    if not rules:
-        raise ValueError("build_nvidia_preparation_rules received empty results")
-    rules[-1] = nv_tuning.NvidiaPreparationRule(cfg=rules[-1].cfg)
-    return tuple(rules)
-
-
-def _prepare_nvidia_preparation(
+def _prepare_nv_prep(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[NvidiaPreparationShape, nv_tuning.NvidiaPreparationConfig]:
-    resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
-    return build_preparation_harness(
-        dev,
-        target,
-        spill_specs=lambda s: ((_nvidia_preparation_probe_dims(s)[0], s[2]),),
-        workload_specs=lambda s: [
-            (ch, rows, s[2]) for ch, rows in _nvidia_preparation_workloads(s)
-        ],
-        seed_base=100,
-    )
+) -> StageHarness[str, BlockConfig]:
+    return build_preparation_harness(dev, target, seed_base=110)
 
 
-def _smooth_nvidia_convolution_tier(
-    entries: list[tuple[int, nv_tuning.NvidiaConvolutionConfig]],
-) -> list[tuple[int, nv_tuning.NvidiaConvolutionConfig]]:
-    """Enforce monotonic ``block_m`` (<=3 tiles) and remove 1-point tie flip-flops."""
-    rows = [r for r, _ in entries]
-    cfgs = smooth_monotonic_tier(
-        rows,
-        [c for _, c in entries],
-        key=lambda c: c.block_m,
-        limit=3,
-        can_promote=lambda r, _cur, nxt: r >= nxt.block_m,
-    )
-    return list(zip(rows, cfgs, strict=True))
-
-
-def build_nvidia_convolution_rules(
-    report: StageReport[ConvolutionShape, nv_tuning.NvidiaConvolutionConfig],
-) -> tuple[nv_tuning.NvidiaConvolutionRule, ...]:
-    """Compress 2-D ``(rows, outputs_tier)`` winners into minimal first-match rules."""
-    _raw_by_tier, by_tier, tiers = compress_convolution_tiers(
-        report, smooth_tier=_smooth_nvidia_convolution_tier
-    )
-    rules = [
-        nv_tuning.NvidiaConvolutionRule(max_rows=max_rows, max_outputs=tier, cfg=cfg)
-        for tier in tiers
-        for max_rows, cfg in by_tier[tier]
-    ]
-    if not rules:
-        raise ValueError("build_nvidia_convolution_rules received empty results")
-    rules[-1] = nv_tuning.NvidiaConvolutionRule(cfg=rules[-1].cfg)
-    return tuple(rules)
-
-
-def _prepare_nvidia_convolution(
+def _prepare_nv_conv(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[ConvolutionShape, nv_tuning.NvidiaConvolutionConfig]:
-    prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
-
-    def spill_specs(
-        cfg: nv_tuning.NvidiaConvolutionConfig,
-    ) -> list[tuple[int, int, int, int, int]]:
-        out_width = max(256, cfg.block_n)
-        # Non-power-of-two spatial dims prevent constexpr division strength reduction.
-        specs = [(512, out_width, 3, 17, 19)]
-        if prod.convolution.descriptor_channels:
-            specs.append((256, out_width, 1, 257, 19))
-        return specs
-
-    return build_convolution_harness(
+) -> StageHarness[TileShape, TileConfig]:
+    return build_convolution_wave_harness(
         dev,
         target,
         backend=nv_backend.BACKEND,
-        spill_probe_specs=spill_specs,
-        workloads_for_tier=lambda tier: _NVIDIA_CONVOLUTION_WORKLOADS.get(
-            tier, ((64, 64), (64, 128))
-        ),
-        seed_base=200,
+        tile_shapes=_NV_CONV_TILE_SHAPES,
+        spill_probe_specs=lambda _cfg: ((512, 256, 3, 17, 19),),
+        seed_base=210,
     )
 
 
-PREPARATION = register_stage(
-    StageDefinition[NvidiaPreparationShape, nv_tuning.NvidiaPreparationConfig](
-        stage_id="convrot_int8_conv3d.preparation",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA ConvRot INT8 Conv3D preparation.rules across channel widths, "
-            "volume regimes, and fused GroupNorm+SiLU with zero-spill verification."
-        ),
-        tuning=nv_tuning,
-        rules_field="preparation",
-        shapes=_NVIDIA_PREPARATION_SHAPES,
-        space=(
-            CandidateFamily(
-                nv_tuning.NvidiaPreparationConfig,
-                axes={
-                    "block_m": (2, 4, 8, 16, 32, 64),
-                    "num_warps": (4, 8),
-                },
-            ),
-        ),
-        spill_key=lambda s, c: (_nvidia_preparation_probe_dims(s)[0], s[2], c),
-        prod_cfg=_match_nvidia_preparation_prod,
-        build_rules=build_nvidia_preparation_rules,
-        candidate_rule=lambda s, c: nv_tuning.NvidiaPreparationRule(
-            max_channels=s[0], max_rows=s[1], group_norm=s[2], cfg=c
-        ),
-        prepare=_prepare_nvidia_preparation,
-    )
+PREPARATION = register_fixed_stage(
+    stage_id="convrot_int8_conv3d.preparation",
+    backends=("cuda",),
+    description="Tune NVIDIA SM8x/SM12x fixed 2-D channel-tiled Conv3D preparation BlockConfig.",
+    tuning=nv_tuning,
+    stage_field="preparation",
+    prepare=_prepare_nv_prep,
 )
 
-CONVOLUTION = register_stage(
-    StageDefinition[ConvolutionShape, nv_tuning.NvidiaConvolutionConfig](
-        stage_id="convrot_int8_conv3d.convolution",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA ConvRot INT8 Conv3D convolution.rules across (rows, outputs) regimes "
-            "with TMA-descriptor and pointer-load spill verification."
-        ),
-        tuning=nv_tuning,
-        rules_field="convolution",
-        shapes=_NVIDIA_CONVOLUTION_SHAPES,
-        space=(
-            CandidateFamily(
-                nv_tuning.NvidiaConvolutionConfig,
-                axes={
-                    "block_m": (32, 64, 128),
-                    "block_n": (32, 64, 128),
-                    "block_k": (32, 64, 128),
-                    "num_warps": (2, 4, 8),
-                    "num_stages": Refine((2, 3, 4), coarse=3),
-                },
-                where=(
-                    Guard(
-                        "narrow outputs<=64 use block_n<=64",
-                        lambda _t, s, c: s[1] != 64 or c.block_n <= 64,
-                    ),
-                    Guard(
-                        "short rows<128 use block_m<=64",
-                        lambda _t, s, c: s[0] >= 128 or c.block_m <= 64,
-                    ),
-                    Guard(
-                        "32x32 tiles use <=4 warps; >=128x128 tiles use >=4 warps",
-                        lambda _t, _s, c: (
-                            (c.block_m * c.block_n > 1024 or c.num_warps <= 4)
-                            and (c.block_m * c.block_n < 16384 or c.num_warps >= 4)
-                        ),
-                    ),
-                ),
-            ),
-        ),
-        spill_key=lambda _s, c: c,
-        prod_cfg=lambda arch, s: nv_tuning.match_convolution_config(
-            arch, rows=s[0], outputs=probe_outputs(s[1])
-        ),
-        build_rules=build_nvidia_convolution_rules,
-        candidate_rule=lambda s, c: nv_tuning.NvidiaConvolutionRule(
-            max_rows=s[0], max_outputs=s[1], cfg=c
-        ),
-        prepare=_prepare_nvidia_convolution,
-        smooths_rules=True,
-    )
+CONVOLUTION = register_wave_schedule_stage(
+    stage_id="convrot_int8_conv3d.convolution",
+    backends=("cuda",),
+    description=(
+        "Tune NVIDIA SM8x/SM12x Conv3D WaveSchedule across zero-spill 2-D tiles with "
+        "exact-wave cold-L2 CUDA-Graph wave_cost calibration."
+    ),
+    tuning=nv_tuning,
+    stage_field="convolution",
+    tile_shapes=_NV_CONV_TILE_SHAPES,
+    prepare=_prepare_nv_conv,
+    cold_l2=False,
 )
 
-__all__ = [
-    "CONVOLUTION",
-    "PREPARATION",
-    "build_nvidia_convolution_rules",
-    "build_nvidia_preparation_rules",
-]
+__all__ = ["CONVOLUTION", "PREPARATION"]

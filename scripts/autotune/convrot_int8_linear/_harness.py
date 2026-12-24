@@ -9,7 +9,7 @@ from typing import Protocol
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.ops._linear._splitk import select_int8_split_k
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8.contracts import (
@@ -106,7 +106,7 @@ def build_gemm_spill_probe[CfgT: GemmConfigLike](
     spill_seed_base: int = 700,
 ) -> Callable[[object, CfgT], int]:
     """Build a shared zero-spill probe (including Split-K) for ConvRot INT8 GEMM configs."""
-    resolved_sms = device_sm_count(dev) if num_sms is None else num_sms
+    resolved_sms = device_multiprocessor_count(dev) if num_sms is None else num_sms
 
     @cache
     def resolve_plan(cfg: CfgT, in_features: int) -> LinearExecutionPlan:

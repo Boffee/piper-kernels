@@ -2,20 +2,16 @@
   "sm80": {
     "provenance": {"source": "manual"},
     "prepare": {
-      "pdl_max_tokens": 0,
-      "min_ctas_per_sm": 14,
-      "default_sm_count": 64,
-      "rules": [
-        {"max_head_dim": 64, "max_tokens": 16, "cfg": {"num_warps": 1}},
-        {"max_head_dim": 64, "cfg": {"num_warps": 1, "tokens_per_cta": 8}},
-        {"max_head_dim": 128, "max_tokens": 16, "cfg": {"num_warps": 1}},
-        {"max_head_dim": 128, "cfg": {"num_warps": 1, "tokens_per_cta": 4}},
-        {"max_head_dim": 256, "max_tokens": 16, "cfg": {"num_warps": 1}},
-        {"max_head_dim": 256, "cfg": {"num_warps": 1, "tokens_per_cta": 2}},
-        {"max_head_dim": 512, "cfg": {"num_warps": 2}},
-        {"cfg": {"num_warps": 4}}
-      ]
-    }
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_size": 8, "num_warps": 1},
+        "head_dim=128": {"block_size": 4, "num_warps": 1},
+        "head_dim=256": {"block_size": 2, "num_warps": 1},
+        "head_dim=512": {"block_size": 1, "num_warps": 2},
+        "head_dim=1024": {"block_size": 1, "num_warps": 4}
+      }
+    },
+    "pdl_max_tokens": {"limit": 0}
   },
   "sm86": {
     "inherits": "sm80",
@@ -35,37 +31,33 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "6a9e1a83",
-        "src_hash": "52a0b00b2e93",
-        "zero_spill": true
+        "git": "b47dfa2b",
+        "src_hash": "ab5c0f61c615",
+        "zero_spill": true,
+        "cuda_graph": true
       },
-      "prepare_pdl": {
+      "pdl_max_tokens": {
         "source": "autotuned",
         "gpu": "NVIDIA GeForce RTX 5090",
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "9e40af89",
-        "src_hash": "52a0b00b2e93",
+        "git": "b47dfa2b",
+        "src_hash": "ab5c0f61c615",
         "zero_spill": true,
         "cuda_graph": true
       }
     },
+    "pdl_max_tokens": {"limit": 16},
     "prepare": {
-      "pdl_max_tokens": 16,
-      "rules": [
-        {"max_head_dim": 64, "max_tokens": 64, "cfg": {"num_warps": 1}},
-        {"max_head_dim": 64, "max_tokens": 256, "cfg": {"num_warps": 1, "tokens_per_cta": 2}},
-        {"max_head_dim": 64, "cfg": {"num_warps": 1, "tokens_per_cta": 8}},
-        {"max_head_dim": 128, "max_tokens": 16, "cfg": {"num_warps": 1}},
-        {"max_head_dim": 128, "max_tokens": 64, "cfg": {"num_warps": 2, "tokens_per_cta": 2}},
-        {"max_head_dim": 128, "cfg": {"num_warps": 1, "tokens_per_cta": 4}},
-        {"max_head_dim": 256, "max_tokens": 16, "cfg": {"num_warps": 1}},
-        {"max_head_dim": 256, "cfg": {"num_warps": 1, "tokens_per_cta": 2}},
-        {"max_head_dim": 512, "max_tokens": 1, "cfg": {"num_warps": 1}},
-        {"max_head_dim": 512, "cfg": {"num_warps": 2}},
-        {"cfg": {"num_warps": 4}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_size": 8, "num_warps": 1},
+        "head_dim=128": {"block_size": 4, "num_warps": 1},
+        "head_dim=256": {"block_size": 2, "num_warps": 1},
+        "head_dim=512": {"block_size": 1, "num_warps": 2},
+        "head_dim=1024": {"block_size": 1, "num_warps": 4}
+      }
     }
   },
   "sm121": {

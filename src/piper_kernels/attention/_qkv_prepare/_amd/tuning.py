@@ -1,8 +1,4 @@
-"""AMD RDNA4 tuning schema, invariants, and JSON loader for ``prepare_attention_qkv``.
-
-Per-GPU tuning data lives in sibling ``tuning.json`` (loaded once at import time into frozen
-typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
-"""
+"""AMD RDNA4 V2 closed-vocabulary tuning schema and loader for ``prepare_attention_qkv``."""
 
 from __future__ import annotations
 
@@ -10,42 +6,52 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
-
-from .._tuning import (
-    NUM_WARPS_VALUES,
-    TOKENS_PER_CTA_VALUES,
-    PrepareConfig,
-    PrepareRule,
-    match_prepare_config,
-    validate_prepare_config,
-    validate_prepare_rules,
+from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._tuning import (
+    BlockConfig,
+    BlockSpec,
+    TraitTable,
+    TraitTableSpec,
+    TuningSchema,
 )
 
+from ..contracts import HEAD_DIM_BUCKETS
 
-@dataclass(frozen=True, slots=True)
-class AmdPrepareTuning:
-    """Per-GPU AMD RDNA4 ``prepare_attention_qkv`` rule table."""
-
-    rules: tuple[PrepareRule, ...]
+NUM_WARPS_VALUES: tuple[int, ...] = (1, 2, 4, 8)
+TOKENS_PER_CTA_VALUES: tuple[int, ...] = (1, 2, 4, 8)
 
 
 @dataclass(frozen=True, slots=True)
 class AmdArchTuning:
     """Complete per-GPU AMD RDNA4 tuning table for ``prepare_attention_qkv``."""
 
-    prepare: AmdPrepareTuning
+    prepare: TraitTable[BlockConfig]
+
+
+SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
+    arch_type=AmdArchTuning,
+    supported_archs=SUPPORTED_AMD_ARCHITECTURES,
+    stages={
+        "prepare": TraitTableSpec(
+            traits=("head_dim",),
+            keys=tuple((d,) for d in HEAD_DIM_BUCKETS),
+            leaf=BlockSpec(
+                block_size_values=TOKENS_PER_CTA_VALUES,
+                num_warps_values=NUM_WARPS_VALUES,
+            ),
+        ),
+    },
+)
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and completeness invariants for an AMD ``qkv_prepare`` table."""
-    validate_prepare_rules(tuning.prepare.rules, label=arch or "amd")
+    SCHEMA.validate(tuning, arch=arch)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset()
-ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
+ARCH_TUNINGS: Mapping[str, AmdArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
@@ -56,15 +62,11 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
 __all__ = [
     "ARCH_TUNINGS",
     "NUM_WARPS_VALUES",
+    "SCHEMA",
     "TOKENS_PER_CTA_VALUES",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "AmdArchTuning",
-    "AmdPrepareTuning",
-    "PrepareConfig",
-    "PrepareRule",
-    "match_prepare_config",
     "resolve_arch_tuning",
-    "validate_prepare_config",
     "validate_tuning",
 ]

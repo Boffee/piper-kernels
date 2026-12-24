@@ -153,7 +153,7 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
         seen_specs.append(plan.kernel.config)
         return lambda _cfg: torch.zeros(1)
 
-    monkeypatch.setattr(amd_linear_stages, "device_sm_count", lambda _dev: 32)
+    monkeypatch.setattr(amd_linear_stages, "device_multiprocessor_count", lambda _dev: 32)
     monkeypatch.setattr(amd_linear_stages, "make_prepared_fixture", _fake_fixture)
     monkeypatch.setattr(amd_linear_stages.amd_launch, "launch_gemm", _fake_launch_gemm)
     monkeypatch.setattr(
@@ -433,7 +433,7 @@ def test_nvidia_convrot_int8_gemm_exact_wave_runner_and_spill_probes(
     monkeypatch.setattr(
         nv_int8_stages.nv_backend.NvidiaBackend, "launch_prepared_linear", _fake_launch
     )
-    monkeypatch.setattr(nv_int8_stages, "device_sm_count", lambda _dev: 32)
+    monkeypatch.setattr(nv_int8_stages, "device_multiprocessor_count", lambda _dev: 32)
 
     h120 = nv_int8_stages.GEMM.prepare(cpu, sm120)
     assert h120.spills is not None
@@ -665,7 +665,7 @@ def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
         seen_specs.append(plan.kernel.config)
         return lambda _cfg: torch.zeros(1)
 
-    monkeypatch.setattr(nv_linear_stages, "device_sm_count", lambda _dev: 170)
+    monkeypatch.setattr(nv_linear_stages, "device_multiprocessor_count", lambda _dev: 170)
     monkeypatch.setattr(nv_linear_stages, "make_prepared_fixture", _fake_fixture)
     monkeypatch.setattr(nv_linear_stages.nv_launch, "launch_gemm", _fake_launch_gemm)
     monkeypatch.setattr(

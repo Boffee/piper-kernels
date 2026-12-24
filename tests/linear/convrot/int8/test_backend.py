@@ -20,7 +20,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels import _residual
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.ops import Activation, linear_projections
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import ops as int8_ops
@@ -143,7 +143,7 @@ def test_nvidia_planner_needs_no_device_properties_with_explicit_target(
 
 
 def test_linear_backend_default_plan_passes_live_sm_count_when_target_is_none(monkeypatch):
-    """Live callers with target=None must forward device_sm_count instead of falling back to 128."""
+    """Live callers with target=None must forward live MP count instead of falling back to 128."""
     recorded_sms: list[int | None] = []
     real_vendor = nvidia_backend_mod.BACKEND
 
@@ -195,7 +195,7 @@ def test_linear_backend_default_plan_passes_live_sm_count_when_target_is_none(mo
     assert spy_backend.supports_prepared_swiglu(weight, weight, torch.bfloat16, rows=1024)  # type: ignore[arg-type]
     assert recorded_sms == [170, 170]
 
-    # Explicit target must bypass device_sm_count so offline planning stays device-independent.
+    # Explicit target must bypass live MP probing so offline planning stays device-independent.
     plan_explicit = spy_backend.default_execution_plan(
         weight,  # type: ignore[arg-type]
         target=AcceleratorTarget("cuda", "sm120"),
@@ -209,7 +209,7 @@ def test_linear_backend_default_plan_passes_live_sm_count_when_target_is_none(mo
 @pytest.mark.gpu
 @pytest.mark.skipif(not sm80_plus_available(), reason="requires NVIDIA SM80 or newer")
 def test_gpu_linear_backend_entry_points_pass_live_sm_count_when_target_is_none():
-    """All live LinearBackend entry points forward device_sm_count when target is None."""
+    """All live LinearBackend entry points forward live MP count when target is None."""
     recorded_sms: list[int | None] = []
     real_vendor = nvidia_backend_mod.BACKEND
 
@@ -238,7 +238,7 @@ def test_gpu_linear_backend_entry_points_pass_live_sm_count_when_target_is_none(
             )
 
     spy_backend = int8_dispatch.LinearBackend(_SpyVendor())  # type: ignore[arg-type]
-    expected_sms = device_sm_count(torch.device("cuda"))
+    expected_sms = device_multiprocessor_count(torch.device("cuda"))
     assert expected_sms > 0
     rows, n, k = 32, 64, 128
     x = torch.randn((rows, k), device="cuda", dtype=torch.bfloat16)

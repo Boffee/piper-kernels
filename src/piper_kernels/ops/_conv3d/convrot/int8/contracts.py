@@ -26,15 +26,12 @@ def _validate_positive_ints(obj: PreparationPlan | ConvolutionPlan, label: str) 
 
 @dataclass(frozen=True, slots=True)
 class Conv3dPlanInputs:
-    """Pure-CPU workload geometry and alignment facts for 1-shot Conv3D backend planning."""
+    """Pure-CPU workload geometry for 1-shot Conv3D backend planning."""
 
     channels: int
     outputs: int
-    input_rows: int
     output_rows: int
-    output_height: int
-    weight_aligned: bool
-    group_norm: bool
+    num_multiprocessors: int = 0
 
     @classmethod
     def from_shapes(
@@ -44,20 +41,16 @@ class Conv3dPlanInputs:
         stride: Sequence[int],
         padding: Padding,
         *,
-        weight_aligned: bool,
-        group_norm: bool,
+        num_multiprocessors: int = 0,
     ) -> Conv3dPlanInputs:
         """Build planner inputs from NCTHW input shape, output channels, stride, and padding."""
-        batch, channels, frames, height, width = input_shape
+        batch, channels, *_ = input_shape
         shape = output_shape(input_shape, outputs, stride, padding)
         return cls(
             channels=channels,
             outputs=outputs,
-            input_rows=batch * frames * height * width,
             output_rows=batch * math.prod(shape[2:]),
-            output_height=shape[3],
-            weight_aligned=weight_aligned,
-            group_norm=group_norm,
+            num_multiprocessors=num_multiprocessors,
         )
 
 
@@ -102,11 +95,10 @@ class ConvolutionPlan:
 
 @dataclass(frozen=True, slots=True)
 class ConvolutionExecutionPlan:
-    """Concrete preparation, convolution, and weight-load choices for one operation."""
+    """Concrete preparation and convolution launch choices for one operation."""
 
     preparation: PreparationPlan
     convolution: ConvolutionPlan
-    use_weight_descriptor: bool
     # Fence only LDS at barriers; an RDNA workaround in _triton.amd_compiler_workarounds.
     lds_only_fences: bool = False
     accumulator_seed: int = 0
@@ -122,6 +114,11 @@ class Int8Conv3dBackend(Protocol):
         *,
         convolution_plan: ConvolutionPlan | None = None,
     ) -> ConvolutionExecutionPlan: ...
+
+
+def prepare_block_c(group_size: int) -> int:
+    """Return the per-CTA channel tile width (``64`` or ``256``) for Conv3D preparation."""
+    return max(64, group_size)
 
 
 def tile_count(rows: int, outputs: int, block_m: int, block_n: int) -> int:
@@ -156,5 +153,6 @@ __all__ = [
     "Padding",
     "PreparationPlan",
     "output_shape",
+    "prepare_block_c",
     "tile_count",
 ]
