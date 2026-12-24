@@ -28,7 +28,9 @@ from piper_kernels._tuning import (
     clamp_pow2_block_size,
     format_trait_key,
     parse_trait_key,
+    plan_split_k,
     read_raw_tuning_tables,
+    select_splitk_tile,
     select_tile,
     serialize_tuning_value,
 )
@@ -233,3 +235,185 @@ def test_schema_json_inherits_serialization_and_provenance_wave_cost_wall(tmp_pa
     }
     with pytest.raises(ValueError, match="inherited WaveSchedule"):
         schema.validate_raw_provenance(inherited_autotuned, arch="sm120")
+
+
+def test_plan_split_k_wave_completion_and_bounds() -> None:
+    """Verify analytical Split-K fills idle waves, avoids tail waves, and respects bounds."""
+    # Already saturated GPU (170 CTAs on 170 SMs, target_waves=1) must not split.
+    assert (
+        plan_split_k(
+            TileConfig(1, 16, 128),
+            rows=170,
+            cols=16,
+            k=4096,
+            num_multiprocessors=170,
+            max_splits=16,
+        )
+        == 1
+    )
+    # Multi-wave saturated problem (3584 base CTAs > 108 * 4 wave slots) must stay at split_k=1.
+    assert (
+        plan_split_k(
+            TileConfig(16, 16, 64),
+            rows=896,
+            cols=1024,
+            k=4096,
+            num_multiprocessors=108,
+            target_waves=4,
+            max_splits=16,
+            pow2=True,
+        )
+        == 1
+    )
+    # Half-full GPU (80 CTAs on 170 SMs) splits by 2 to fill the first wave without spilling to 2.
+    assert (
+        plan_split_k(
+            (1, 16, 128),
+            rows=80,
+            cols=16,
+            k=4096,
+            num_multiprocessors=170,
+            max_splits=16,
+        )
+        == 2
+    )
+    # Pow2 mode on small-M router TC (16 base CTAs, 170 SMs, target_waves=4) fills up to 16.
+    assert (
+        plan_split_k(
+            TileConfig(16, 16, 128),
+            rows=16,
+            cols=256,
+            k=4096,
+            num_multiprocessors=170,
+            target_waves=4,
+            max_splits=16,
+            pow2=True,
+        )
+        == 16
+    )
+    # SM-wave tail smoothing: 256 base CTAs on 170 SMs with target_waves=4 splits past 2
+    # (512 % 170 = 2 tail) and is block_k-invariant across block_k=64 and block_k=128 at K=4096.
+    sk_bk64 = plan_split_k(
+        (16, 1, 64),
+        rows=16,
+        cols=256,
+        k=4096,
+        num_multiprocessors=170,
+        target_waves=4,
+        max_splits=8,
+        pow2=True,
+    )
+    sk_bk128 = plan_split_k(
+        (16, 1, 128),
+        rows=16,
+        cols=256,
+        k=4096,
+        num_multiprocessors=170,
+        target_waves=4,
+        max_splits=8,
+        pow2=True,
+    )
+    assert sk_bk64 == sk_bk128 == 4
+    # min_k_per_split and total_k_tiles cap split_k cleanly.
+    assert (
+        plan_split_k(
+            (1, 16, 128),
+            rows=1,
+            cols=16,
+            k=512,
+            num_multiprocessors=170,
+            min_k_per_split=256,
+            max_splits=16,
+            pow2=True,
+        )
+        == 2
+    )
+    # Degenerate zero-work inputs return 1 without raising; invalid geometry raises ValueError.
+    assert plan_split_k((16, 16, 128), rows=0, cols=256, k=4096, num_multiprocessors=170) == 1
+    with pytest.raises(ValueError, match="positive"):
+        plan_split_k((0, 16, 128), rows=16, cols=256, k=4096, num_multiprocessors=170)
+    with pytest.raises(ValueError, match="positive"):
+        plan_split_k(
+            (16, 16, 128),
+            rows=16,
+            cols=256,
+            k=4096,
+            num_multiprocessors=170,
+            target_waves=0,
+        )
+
+
+def test_select_splitk_tile_joint_wave_and_splitk_selection() -> None:
+    """Verify select_splitk_tile picks fine tiles at small M and wider tiles once Split-K fills."""
+    sched = WaveSchedule(
+        tiles=(
+            WaveTile(TileConfig(16, 16, 128, num_warps=4, num_stages=1), wave_cost=1.0),
+            WaveTile(TileConfig(32, 32, 64, num_warps=4, num_stages=2), wave_cost=2.04),
+            WaveTile(TileConfig(64, 32, 128, num_warps=8, num_stages=2), wave_cost=3.18),
+        )
+    )
+    # Small M=16, E=256: both hit max_splits=16 -> lower wave_cost (16, 16) wins.
+    t_small, sk_small = select_splitk_tile(
+        sched,
+        rows=16,
+        cols=256,
+        k=4096,
+        num_multiprocessors=170,
+        target_warps_per_mp=16,
+        max_splits=16,
+        pow2=True,
+    )
+    assert (t_small.block_m, t_small.block_n, sk_small) == (16, 16, 16)
+    # Medium M=128, E=256: (32, 32) uses split_k=16 (4-warp -> 4 CTAs/SM) beating (16, 16).
+    t_med, sk_med = select_splitk_tile(
+        sched,
+        rows=128,
+        cols=256,
+        k=4096,
+        num_multiprocessors=170,
+        target_warps_per_mp=16,
+        max_splits=16,
+        pow2=True,
+    )
+    assert (t_med.block_m, t_med.block_n, sk_med) == (32, 32, 16)
+    # Predicate filtering + warp-scaled occupancy: forcing the 8-warp (64, 32) tile targets
+    # 16 // 8 = 2 CTAs/SM (340 wave slots) rather than 4 CTAs/SM, so M=128 E=512 splits by 8.
+    t_w8, sk_w8 = select_splitk_tile(
+        sched,
+        rows=128,
+        cols=512,
+        k=4096,
+        num_multiprocessors=170,
+        target_warps_per_mp=16,
+        max_splits=16,
+        pow2=True,
+        predicate=lambda cfg: cfg.num_warps == 8,
+    )
+    assert (t_w8.block_m, t_w8.block_n, sk_w8) == (64, 32, 8)
+
+    # Analytical wave_cost=None fallback + exact equivalence with select_tile when max_splits=1.
+    unmeasured = WaveSchedule(
+        tiles=(
+            WaveTile(TileConfig(16, 16, 128)),
+            WaveTile(TileConfig(32, 32, 64)),
+            WaveTile(TileConfig(64, 32, 64)),
+        )
+    )
+    for rows, cols in ((32, 256), (128, 512), (512, 1024)):
+        t_sk, sk = select_splitk_tile(
+            unmeasured, rows=rows, cols=cols, k=4096, num_multiprocessors=170, max_splits=1
+        )
+        assert sk == 1
+        assert t_sk == select_tile(unmeasured, rows=rows, cols=cols, num_multiprocessors=170)
+
+    # Upfront validation for invalid target_warps_per_mp, max_splits, and empty schedules.
+    with pytest.raises(ValueError, match="non-negative"):
+        select_splitk_tile(
+            sched, rows=16, cols=256, k=4096, num_multiprocessors=170, target_warps_per_mp=-1
+        )
+    with pytest.raises(ValueError, match="positive"):
+        select_splitk_tile(sched, rows=16, cols=256, k=4096, num_multiprocessors=170, max_splits=0)
+    with pytest.raises(ValueError, match="No eligible tile"):
+        select_splitk_tile(
+            WaveSchedule(tiles=()), rows=16, cols=256, k=4096, num_multiprocessors=170
+        )
