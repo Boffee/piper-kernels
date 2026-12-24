@@ -253,14 +253,12 @@ def test_every_target_uses_gluon_only_for_supported_projections(
     gluon_eligible = supported or (
         operation == "value" and head_dim == 128 and input_features % 64 == 0
     )
-    expected_cfg = nv_tuning.match_projection_rule(
-        getattr(nv_tuning.ARCH_TUNINGS[arch_name], operation),
-        head_dim=head_dim,
-        gluon_eligible=gluon_eligible,
+    expected_kernel = (
+        nv_tuning.gluon_kernel_variant(AcceleratorTarget("cuda", arch_name))
+        if gluon_eligible
+        else "triton"
     )
-    assert plan.kernel == expected_cfg.kernel
-    if not gluon_eligible:
-        assert plan.kernel == "triton"
+    assert plan.kernel == expected_kernel
 
 
 @pytest.mark.gpu

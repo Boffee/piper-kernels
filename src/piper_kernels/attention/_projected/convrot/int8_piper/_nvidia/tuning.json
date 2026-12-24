@@ -2,82 +2,25 @@
   "sm80": {
     "provenance": {"source": "manual"},
     "query": {
-      "rules": [
-        {
-          "head_dim": 128,
-          "gluon_eligible": true,
-          "cfg": {
-            "kernel": "gluon_async_copy",
-            "block_m": 128,
-            "block_k": 64,
-            "heads_per_program": 1,
-            "num_warps": 4,
-            "num_stages": 3,
-            "group_m": 0,
-            "round_rsqrt_to_nearest": true
-          }
-        },
-        {
-          "head_dim": 128,
-          "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 1, "num_warps": 4, "num_stages": 3, "group_m": 8, "round_rsqrt_to_nearest": true}
-        },
-        {
-          "head_dim": 64,
-          "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 1, "num_warps": 4, "num_stages": 3, "group_m": 8, "round_rsqrt_to_nearest": true}
-        }
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 3, "group_size_m": 8},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 3, "group_size_m": 8}
+      }
     },
     "key": {
-      "rules": [
-        {
-          "head_dim": 128,
-          "gluon_eligible": true,
-          "cfg": {
-            "kernel": "gluon_async_copy",
-            "block_m": 128,
-            "block_k": 64,
-            "heads_per_program": 1,
-            "num_warps": 4,
-            "num_stages": 3,
-            "group_m": 0,
-            "round_rsqrt_to_nearest": true
-          }
-        },
-        {
-          "head_dim": 128,
-          "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 1, "num_warps": 4, "num_stages": 3, "group_m": 8, "round_rsqrt_to_nearest": true}
-        },
-        {
-          "head_dim": 64,
-          "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 1, "num_warps": 4, "num_stages": 3, "group_m": 8, "round_rsqrt_to_nearest": true}
-        }
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 3, "group_size_m": 8},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 3, "group_size_m": 8}
+      }
     },
     "value": {
-      "rules": [
-        {
-          "head_dim": 128,
-          "gluon_eligible": true,
-          "cfg": {
-            "kernel": "gluon_async_copy",
-            "block_m": 128,
-            "block_k": 64,
-            "heads_per_program": 1,
-            "num_warps": 4,
-            "num_stages": 3,
-            "group_m": 0,
-            "round_rsqrt_to_nearest": true
-          }
-        },
-        {
-          "head_dim": 128,
-          "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 1, "num_warps": 4, "num_stages": 3, "group_m": 8, "round_rsqrt_to_nearest": true}
-        },
-        {
-          "head_dim": 64,
-          "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 1, "num_warps": 4, "num_stages": 3, "group_m": 8, "round_rsqrt_to_nearest": true}
-        }
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 3, "group_size_m": 8},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 4, "num_stages": 3, "group_size_m": 8}
+      }
     }
   },
   "sm86": {
@@ -97,8 +40,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "c7b365ce",
-        "src_hash": "2e72ac0663bc",
+        "git": "9cc3b308",
+        "src_hash": "f044b04a1e68",
         "zero_spill": true
       },
       "key": {
@@ -107,8 +50,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "c7b365ce",
-        "src_hash": "2e72ac0663bc",
+        "git": "9cc3b308",
+        "src_hash": "f044b04a1e68",
         "zero_spill": true
       },
       "value": {
@@ -117,43 +60,31 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "c7b365ce",
-        "src_hash": "2e72ac0663bc",
+        "git": "9cc3b308",
+        "src_hash": "f044b04a1e68",
         "zero_spill": true
       }
     },
     "query": {
-      "rules": [
-        {
-          "head_dim": 128,
-          "gluon_eligible": true,
-          "cfg": {"kernel": "gluon_tma", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 4, "num_stages": 3}
-        },
-        {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 1, "num_warps": 4, "num_stages": 3, "group_m": 8}},
-        {"head_dim": 64, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 2, "num_warps": 8, "num_stages": 3}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 3},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 128, "num_stages": 3, "group_size_m": 8}
+      }
     },
     "key": {
-      "rules": [
-        {
-          "head_dim": 128,
-          "gluon_eligible": true,
-          "cfg": {"kernel": "gluon_tma", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 4, "num_stages": 3}
-        },
-        {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 4, "group_m": 8}},
-        {"head_dim": 64, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 2, "num_warps": 4, "num_stages": 3}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 128, "block_k": 128, "num_stages": 3},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 128, "num_stages": 3, "group_size_m": 8}
+      }
     },
     "value": {
-      "rules": [
-        {
-          "head_dim": 128,
-          "gluon_eligible": true,
-          "cfg": {"kernel": "triton", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 4, "num_stages": 4, "group_m": 8}
-        },
-        {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 4, "group_m": 8}},
-        {"head_dim": 64, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 2, "num_warps": 4, "num_stages": 3, "group_m": 8}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 128, "block_k": 128, "num_stages": 3, "group_size_m": 8},
+        "head_dim=128": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 4, "group_size_m": 8}
+      }
     }
   },
   "sm121": {

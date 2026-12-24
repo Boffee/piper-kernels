@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
-from typing import Any, Protocol
+from types import ModuleType
+from typing import Any
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import TileConfig, TraitTable, TraitValue
 from piper_kernels.attention._piper.contracts import MINMAX_ROUTING
 from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
     KeyOutput,
@@ -33,42 +35,8 @@ from piper_kernels.attention._projected.convrot.int8_piper.validation import (
     allocate_value_storage,
 )
 
-from ..engine import (
-    RulesBuilder,
-    SpaceEntry,
-    StageDefinition,
-    StageHarness,
-    VendorPlugin,
-    all_launched_spills,
-    register_stage,
-)
-
-type SparseProjectionShape = tuple[int, bool]
-
-
-class _SparseProjectionConfig(Protocol):
-    @property
-    def kernel(self) -> str: ...
-
-
-@dataclass(frozen=True, slots=True)
-class SparseProjectionVendor[
-    ArchT,
-    BackendT: SparseProjectionBackend,
-    CfgT: _SparseProjectionConfig,
-]:
-    """Vendor-specific hooks shared across sparse ConvRot INT8 Q/K/V projection stages."""
-
-    plugin: VendorPlugin[ArchT, BackendT]
-    packed_amd: bool
-    shapes: tuple[SparseProjectionShape, ...]
-    space: Callable[[ProjectionOperation], tuple[SpaceEntry[CfgT], ...]]
-    match_rule: Callable[[Any, int, bool], CfgT]
-    make_rules: Callable[[CfgT], object]
-    build_rules: RulesBuilder
-    candidate_rule: Callable[[SparseProjectionShape, CfgT], object]
-    description: Callable[[ProjectionOperation], str]
-
+from .._v2 import register_trait_stage
+from ..engine import StageDefinition, StageHarness, all_launched_spills, resolve_prod_tuning
 
 _NORM_EPSILON = 1e-5
 _REF_PARITY_MAX_SEQ = 2048
@@ -111,21 +79,15 @@ class ProjectionFixture:
         return self.out[0]
 
 
-def workloads_for_shape(
+def workloads_for_head_dim(
     operation: ProjectionOperation,
-    shape: SparseProjectionShape,
+    head_dim: int,
     *,
     packed_amd: bool,
 ) -> tuple[ProjectionWorkloadSpec, ...]:
-    """Return representative aligned or unaligned workloads for ``(head_dim, gluon_eligible)``.
-
-    Mirrors H3/transformer grids so block_m=128 Gluon and block_m=64 Triton
-    schedules are compared at realistic GPU occupancy.
-    """
-    head_dim, gluon_eligible = shape
+    """Return representative Triton fallback workloads (non-K64-aligned) for ``head_dim``."""
     rotary_dim = 0 if operation == "value" else (48 if head_dim == 64 else 96)
     if head_dim == 64:
-        input_features = 2048 if gluon_eligible else 2080
         base = (
             ProjectionWorkloadSpec(
                 operation=operation,
@@ -133,7 +95,7 @@ def workloads_for_shape(
                 seq=2048,
                 heads=32,
                 head_dim=64,
-                input_features=input_features,
+                input_features=2080,
                 rotary_dim=rotary_dim,
                 packed_amd=packed_amd,
             ),
@@ -143,7 +105,7 @@ def workloads_for_shape(
                 seq=4096,
                 heads=32,
                 head_dim=64,
-                input_features=input_features,
+                input_features=2080,
                 rotary_dim=rotary_dim,
                 packed_amd=packed_amd,
             ),
@@ -158,14 +120,12 @@ def workloads_for_shape(
                 seq=2048,
                 heads=32,
                 head_dim=64,
-                input_features=input_features,
+                input_features=2080,
                 rotary_dim=rotary_dim,
                 packed_amd=packed_amd,
                 emit_summaries=False,
             ),
         )
-    in_short = 4096 if gluon_eligible else 4128
-    in_wide = 5376 if gluon_eligible else 5408
     base = (
         ProjectionWorkloadSpec(
             operation=operation,
@@ -173,7 +133,7 @@ def workloads_for_shape(
             seq=2048,
             heads=28,
             head_dim=128,
-            input_features=in_short,
+            input_features=4128,
             rotary_dim=rotary_dim,
             packed_amd=packed_amd,
         ),
@@ -183,7 +143,7 @@ def workloads_for_shape(
             seq=4096,
             heads=56,
             head_dim=128,
-            input_features=in_wide,
+            input_features=5408,
             rotary_dim=rotary_dim,
             packed_amd=packed_amd,
         ),
@@ -198,7 +158,7 @@ def workloads_for_shape(
             seq=2048,
             heads=56,
             head_dim=128,
-            input_features=in_wide,
+            input_features=5408,
             rotary_dim=rotary_dim,
             packed_amd=packed_amd,
             emit_summaries=False,
@@ -496,17 +456,16 @@ def projection_outputs_match_reference(
     )
 
 
-def build_projection_harness[CfgT](
+def build_projection_trait_harness(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
     operation: ProjectionOperation,
     packed_amd: bool,
-    uses_gluon: Callable[[CfgT], bool],
-    make_be: Callable[[CfgT], SparseProjectionBackend],
+    make_be: Callable[[int, TileConfig], SparseProjectionBackend],
     seed_base: int = 100,
-) -> StageHarness[SparseProjectionShape, CfgT]:
-    """Build a Model C harness timing sparse projections with spill and reference parity checks."""
+) -> StageHarness[tuple[TraitValue, ...], TileConfig]:
+    """Build a V2 ``TraitTable`` harness timing Triton projections with spill + parity checks."""
     fixtures_by_ptr: dict[int, ProjectionFixture] = {}
     ref_cache: dict[int, QueryOutput | KeyOutput | ValueOutput] = {}
 
@@ -547,31 +506,29 @@ def build_projection_harness[CfgT](
             out=fix.out,
         )
 
-    def _workloads(shape: SparseProjectionShape) -> tuple[ProjectionWorkloadSpec, ...]:
-        return workloads_for_shape(operation, shape, packed_amd=packed_amd)
+    def _workloads(head_dim: int) -> tuple[ProjectionWorkloadSpec, ...]:
+        return workloads_for_head_dim(operation, head_dim, packed_amd=packed_amd)
 
-    def spills(shape: SparseProjectionShape, cfg: CfgT) -> int:
-        be = make_be(cfg)
-        is_gluon = uses_gluon(cfg)
-        spill_fixtures = [_fixture(spec) for spec in _workloads(shape)]
-        if not is_gluon and not shape[1]:
-            # Fallback rules also serve operands_aligned=False with aligned K, which
-            # compiles aligned_projection=True without pointer divisibility=16 hints.
-            head_dim = shape[0]
-            spill_fixtures.append(
-                _unaligned_fixture(
-                    ProjectionWorkloadSpec(
-                        operation=operation,
-                        batch=1,
-                        seq=256,
-                        heads=4,
-                        head_dim=head_dim,
-                        input_features=256,
-                        rotary_dim=0 if operation == "value" else (48 if head_dim == 64 else 96),
-                        packed_amd=packed_amd,
-                    )
+    def spills(key: tuple[TraitValue, ...], cfg: TileConfig) -> int:
+        head_dim = int(key[0])
+        be = make_be(head_dim, cfg)
+        spill_fixtures = [_fixture(spec) for spec in _workloads(head_dim)]
+        # Also serve operands_aligned=False with K64-aligned width, which compiles
+        # aligned_projection=True without pointer divisibility=16 hints.
+        spill_fixtures.append(
+            _unaligned_fixture(
+                ProjectionWorkloadSpec(
+                    operation=operation,
+                    batch=1,
+                    seq=256,
+                    heads=4,
+                    head_dim=head_dim,
+                    input_features=256,
+                    rotary_dim=0 if operation == "value" else (48 if head_dim == 64 else 96),
+                    packed_amd=packed_amd,
                 )
             )
+        )
         probes: list[Callable[[], object]] = [
             (lambda _fix=fix, _be=be: run_projection_fixture(_fix, _be, target=target))
             for fix in spill_fixtures
@@ -602,13 +559,16 @@ def build_projection_harness[CfgT](
                 return False
         return True
 
-    def runners(shape: SparseProjectionShape) -> Sequence[Callable[[CfgT], torch.Tensor]]:
-        out: list[Callable[[CfgT], torch.Tensor]] = []
-        for spec in _workloads(shape):
+    def runners(key: tuple[TraitValue, ...]) -> Sequence[Callable[[TileConfig], torch.Tensor]]:
+        head_dim = int(key[0])
+        out: list[Callable[[TileConfig], torch.Tensor]] = []
+        for spec in _workloads(head_dim):
             fix = _fixture(spec)
 
-            def _run(cfg: CfgT, _fix: ProjectionFixture = fix) -> torch.Tensor:
-                return run_projection_fixture(_fix, make_be(cfg), target=target)
+            def _run(
+                cfg: TileConfig, _fix: ProjectionFixture = fix, _hd: int = head_dim
+            ) -> torch.Tensor:
+                return run_projection_fixture(_fix, make_be(_hd, cfg), target=target)
 
             out.append(_run)
         return out
@@ -616,70 +576,61 @@ def build_projection_harness[CfgT](
     return StageHarness(runners=runners, spills=spills, check=check)
 
 
-def register_projection_stage[
-    ArchT,
-    BackendT: SparseProjectionBackend,
-    CfgT: _SparseProjectionConfig,
-](
+def register_projection_stage(
     operation: ProjectionOperation,
     *,
-    vendor: SparseProjectionVendor[ArchT, BackendT, CfgT],
+    backends: tuple[str, ...],
+    tuning: ModuleType,
+    make_backend: Callable[[Any], SparseProjectionBackend],
+    packed_amd: bool,
+    description: str,
     seed_base: int,
-    max_spill_bytes: int = 0,
-) -> StageDefinition[SparseProjectionShape, CfgT]:
-    """Register one sparse ConvRot INT8 projection stage (query, key, or value)."""
+) -> StageDefinition[tuple[TraitValue, ...], TileConfig]:
+    """Register one V2 ``TraitTable[TileConfig]`` stage for ConvRot INT8 sparse Q/K/V."""
 
     def _prepare(
         dev: torch.device,
         target: AcceleratorTarget,
-    ) -> StageHarness[SparseProjectionShape, CfgT]:
-        make_be = vendor.plugin.rules_backend(
-            target,
-            operation,
-            vendor.make_rules,
-            prepend=True,
-        )
-        return build_projection_harness(
+    ) -> StageHarness[tuple[TraitValue, ...], TileConfig]:
+        prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+
+        @cache
+        def _make_be(head_dim: int, cfg: TileConfig) -> SparseProjectionBackend:
+            table: TraitTable[TileConfig] = getattr(prod, operation)
+            entries = {**table.entries, (head_dim,): cfg}
+            return make_backend(
+                replace(prod, **{operation: TraitTable(traits=("head_dim",), entries=entries)})
+            )
+
+        return build_projection_trait_harness(
             dev,
             target,
             operation=operation,
-            packed_amd=vendor.packed_amd,
-            uses_gluon=lambda cfg: cfg.kernel != "triton",
-            make_be=make_be,
+            packed_amd=packed_amd,
+            make_be=_make_be,
             seed_base=seed_base,
         )
 
-    return register_stage(
-        StageDefinition[SparseProjectionShape, CfgT](
-            stage_id=f"convrot_int8_piper.{operation}",
-            backends=vendor.plugin.backends,
-            description=vendor.description(operation),
-            tuning=vendor.plugin.tuning,
-            rules_field=operation,
-            shapes=vendor.shapes,
-            space=vendor.space(operation),
-            spill_key=lambda s, c: (s, c),
-            prod_cfg=lambda arch, s, op=operation: vendor.match_rule(getattr(arch, op), s[0], s[1]),
-            build_rules=vendor.build_rules,
-            candidate_rule=vendor.candidate_rule,
-            prepare=_prepare,
-            coarse_anchor_only=False,
-            max_spill_bytes=max_spill_bytes,
-        )
+    return register_trait_stage(
+        stage_id=f"convrot_int8_piper.{operation}",
+        backends=backends,
+        description=description,
+        tuning=tuning,
+        stage_field=operation,
+        prepare=_prepare,
+        use_cuda_graph=False,
     )
 
 
 __all__ = [
     "ProjectionFixture",
     "ProjectionWorkloadSpec",
-    "SparseProjectionShape",
-    "SparseProjectionVendor",
-    "build_projection_harness",
+    "build_projection_trait_harness",
     "compute_reference_projection",
     "make_projection_fixture",
     "projection_outputs_match_reference",
     "reconstruct_value",
     "register_projection_stage",
     "run_projection_fixture",
-    "workloads_for_shape",
+    "workloads_for_head_dim",
 ]

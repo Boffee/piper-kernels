@@ -363,29 +363,30 @@ def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay():
 
 
 @pytest.mark.parametrize(
-    ("arch", "dtype", "block_n", "block_k", "rows", "width", "features", "expected"),
+    ("arch", "dtype", "block_m", "block_n", "block_k", "rows", "width", "features", "expected"),
     [
-        ("gfx1201", torch.float16, 256, 64, 65, 256, 512, True),
-        ("gfx1201", torch.bfloat16, 256, 64, 129, 256, 512, True),
-        ("gfx1201", torch.bfloat16, 128, 128, 1025, 8192, 2048, True),
-        ("gfx1200", torch.bfloat16, 256, 64, 129, 256, 512, False),
-        ("gfx1201", torch.float32, 256, 64, 129, 256, 512, False),
-        ("gfx1201", torch.bfloat16, 256, 64, 64, 256, 512, False),
-        ("gfx1201", torch.bfloat16, 256, 64, 129, 256, 335, False),
-        ("gfx1201", torch.bfloat16, 256, 64, 129, 224, 512, False),
-        ("gfx1201", torch.bfloat16, 64, 64, 129, 256, 512, False),
-        ("gfx1201", torch.bfloat16, 128, 128, 300000, 8192, 2048, False),
+        ("gfx1201", torch.float16, 128, 256, 64, 64, 256, 512, True),
+        ("gfx1201", torch.float16, 128, 256, 64, 65, 256, 512, True),
+        ("gfx1201", torch.bfloat16, 128, 256, 64, 129, 256, 512, True),
+        ("gfx1201", torch.bfloat16, 128, 128, 128, 1025, 8192, 2048, True),
+        ("gfx1200", torch.bfloat16, 128, 256, 64, 129, 256, 512, False),
+        ("gfx1201", torch.float32, 128, 256, 64, 129, 256, 512, False),
+        ("gfx1201", torch.bfloat16, 64, 256, 64, 64, 256, 512, False),
+        ("gfx1201", torch.bfloat16, 128, 256, 64, 129, 256, 335, False),
+        ("gfx1201", torch.bfloat16, 128, 256, 64, 129, 224, 512, False),
+        ("gfx1201", torch.bfloat16, 128, 64, 64, 129, 256, 512, False),
+        ("gfx1201", torch.bfloat16, 128, 128, 128, 300000, 8192, 2048, False),
     ],
 )
 def test_gfx1201_residual_epilogue_selection_boundaries(
-    arch, dtype, block_n, block_k, rows, width, features, expected
+    arch, dtype, block_m, block_n, block_k, rows, width, features, expected
 ):
     target = AcceleratorTarget("hip", arch)
     plan = replace(
         amd_backend.select_execution_plan(
             target, in_features=width, rows=rows, out_features=features
         ),
-        gemm_block_m=128,
+        gemm_block_m=block_m,
         gemm_block_n=block_n,
         gemm_block_k=block_k,
         gemm_num_warps=8,

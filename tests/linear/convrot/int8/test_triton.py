@@ -142,16 +142,16 @@ def _baseline_plan(k: int, *, grouped: bool = False) -> Any:
         _select_plan(_SM120, in_features=k),
         gemm_kernel="triton",
         gemm_block_m=128,
-        gemm_block_n=256,
+        gemm_block_n=64 if grouped else 256,
         gemm_block_k=128,
-        gemm_num_warps=8,
+        gemm_num_warps=4 if grouped else 8,
         gemm_num_stages=3,
         gemm_group_m=16,
-        triton_specialize_m=True,
-        triton_explicit_bias_fma=False,
+        triton_specialize_m=not grouped,
+        triton_explicit_bias_fma=grouped,
         allow_dp4a_gemv=False,
     )
-    return nvidia_backend.BACKEND.grouped_triton_plan(plan) if grouped else plan
+    return plan
 
 
 def _assert_strided_out(
@@ -607,9 +607,9 @@ def test_sm120_tma_gemm_matches_baseline_across_tails_dtypes_and_paired(
 @_sm120
 def test_sm120_tma_gemm_compiles_once_across_row_counts() -> None:
     torch.manual_seed(701)
-    w, s = _rand_int8_weight(1024, 512)
+    w, s = _rand_int8_weight(2048, 512)
     with capture_triton_launch_metadata() as records:
-        for rows in (3200, 3201, 4096, 7937, 8192):
+        for rows in (2048, 4096, 4097, 5120, 7937):
             plan = _default_plan(w, target=_SM120, rows=rows)
             assert plan.gemm_kernel == "gluon_tma"
             _exec(_rand_i8((rows, 512)), _rand_scales(rows), w, s, None, _BF16, plan)
@@ -622,7 +622,7 @@ def test_sm120_tma_gemm_compiles_once_across_row_counts() -> None:
 @pytest.mark.parametrize("case", ["aligned", "offset", "k_tail", "non_contiguous", "second_weight"])
 def test_sm120_tma_gemm_falls_back_for_unaligned_operands(case: str) -> None:
     torch.manual_seed(702)
-    rows, n, k = 3200, 1024, 520 if case == "k_tail" else 512
+    rows, n, k = 4096, 1024, 520 if case == "k_tail" else 512
     val = _rand_i8((rows, k), offset=8 if case == "offset" else 0)
     w = _rand_i8((n, k + 16))[:, :k] if case == "non_contiguous" else _rand_i8((n, k))
     sec = (
@@ -652,7 +652,7 @@ def test_sm120_tma_gemm_falls_back_for_unaligned_operands(case: str) -> None:
 @_sm120
 def test_sm120_tma_gemm_supports_cuda_graph_capture_and_replay() -> None:
     torch.manual_seed(703)
-    rows, k, n = 3200, 512, 1024
+    rows, k, n = 4096, 512, 1024
     val, rs, w, s, b, sec = _rand_prepared(
         (rows,), k, n, paired=True, bias_dtypes=(_BF16, None), scale_mult=0.02
     )
@@ -1313,3 +1313,30 @@ def test_triton_underflowing_float16_scales_in_addmm_and_linear() -> None:
     scale = torch.ones(1, 1, dtype=_FP32, device="cuda")
     weight = ConvRotInt8Tensor.from_quantized(qdata, scale, group_size=16, logical_dtype=_FP16)
     assert torch.equal(F.linear(m2, weight), linear(m2, qdata, scale, 16))
+
+
+@_nvidia
+def test_nvidia_dp4a_gemv_unit_stride_and_min_k_compile_once() -> None:
+    """``N=1`` (stride 1) and ``K=16`` (``k_vec=1``) run on dp4a without recompiling."""
+    torch.manual_seed(777)
+    target = AcceleratorTarget.from_device(torch.device("cuda"))
+    with capture_triton_launch_metadata() as records:
+        for m, n, k in ((1, 1, 16), (2, 1, 48), (1, 7, 16), (2, 15, 80)):
+            val, rs, w, s, b, _ = _rand_prepared((m,), k, n, bias_dtypes=(_BF16, None))
+            plan = _default_plan(w, target=target, rows=m)
+            actual = _exec(val, rs, w, s, b, _BF16, plan, target=target)
+            expected = linear_prepared(val, rs, w, s, _BF16, b)
+            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+    gemv = [r for r in records if r.get("name") == "int8_dp4a_gemv_nvidia_kernel"]
+    assert len(gemv) == 4
+    assert len({r["function"] for r in gemv}) == 1
+
+    # Multi-GEMV also handles N=1 and K=16 cleanly on the dp4a kernel.
+    x = torch.randn(1, 16, dtype=_BF16, device="cuda")
+    w0, q0, s0 = _make_convrot_int8(1, 16, 16)
+    w1, q1, s1 = _make_convrot_int8(1, 16, 16)
+    with capture_triton_launches() as launched:
+        y0, y1 = linear_projections(x, (w0, w1))
+    assert launched.count("int8_dp4a_multi_gemv_nvidia_kernel") == 1
+    assert torch.equal(y0, linear(x, q0, s0, 16))
+    assert torch.equal(y1, linear(x, q1, s1, 16))

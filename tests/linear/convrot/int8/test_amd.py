@@ -23,7 +23,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
 from piper_kernels.ops import Activation, linear_projections
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference
@@ -191,72 +191,47 @@ def test_rdna4_preparation_matmul_and_seed_policies() -> None:
         assert min(p.gemm_block_m, p.gemm_block_n, p.gemm_block_k) > 0
         assert p.gemm_num_stages >= 1
 
-    # Wide-K selection for aligned strides.
-    for arch, r, n, w, nk in (
-        ("gfx1201", 4096, 6144, 16384, (128, 128)),
-        ("gfx1201", 4096, 6144, 16448, (256, 64)),
-        ("gfx1201", 2048, 2048, 8192, (128, 128)),
-        ("gfx1201", 4096, 16384, 8192, (128, 128)),
-        ("gfx1201", 4096, 2048, 24576, (128, 128)),
-        ("gfx1201", 1024, 1024, 16384, (256, 64)),
-        ("gfx1200", 4096, 6144, 16384, (256, 64)),
-    ):
-        p = sel(AcceleratorTarget("hip", arch), in_features=w, rows=r, out_features=n)
-        assert (p.gemm_block_n, p.gemm_block_k, p.gemm_group_m) == (*nk, 8)
-
-    # Short-batch ungrouped M tiles and accumulator seed overflow bounds.
-    short = {
-        r: sel(t1, in_features=5376, rows=r, out_features=14336) for r in (1, 16, 17, 32, 33, 64)
-    }
-    for r, p in short.items():
-        assert p.gemm_block_m >= r
-        assert p.gemm_group_m == 0
-    wide = sel(t1, in_features=5376, rows=65, out_features=14336)
-    assert (wide.gemm_block_m, wide.gemm_group_m) == (128, 8)
-    assert short[16].gemm_block_m < short[17].gemm_block_m == short[32].gemm_block_m
-    assert (
-        short[32].gemm_block_m
-        < short[33].gemm_block_m
-        == short[64].gemm_block_m
-        < wide.gemm_block_m
-    )
-    for r, n in ((128, 5376), (128, 8192), (129, 5376)):
-        p = sel(t1, in_features=8192, rows=r, out_features=n)
-        assert (p.gemm_block_m, p.gemm_group_m) == (128, 8)
+    # Wave-occupancy tile selection scales smoothly from short ungrouped batches to 128x256.
+    small = sel(t1, in_features=5376, rows=1, out_features=2048)
+    assert (small.gemm_block_m, small.gemm_block_n, small.gemm_group_m) == (16, 64, 0)
+    medium = sel(t1, in_features=5376, rows=512, out_features=1024)
+    assert medium.gemm_block_m == 128
+    assert medium.gemm_group_m == 8
+    large = sel(t1, in_features=5376, rows=4096, out_features=14336)
+    assert (large.gemm_block_m, large.gemm_block_n, large.gemm_group_m) == (128, 256, 8)
     assert sel(t0, in_features=5376, rows=32, out_features=5376) == sel(t0, in_features=5376)
 
-    a1, a0 = amd_tuning.ARCH_TUNINGS["gfx1201"], amd_tuning.ARCH_TUNINGS["gfx1200"]
-    seed = amd_tuning.accumulator_seed(a1, 4096, 64)
+    seed = gfx1201_int8_accumulator_seed(t1, 4096, 64)
     last_safe = (2**31 - 1 - seed) // (128 * 128)
     assert seed > 0
     assert (
-        amd_tuning.accumulator_seed(a1, 4096, 63),
-        amd_tuning.accumulator_seed(a1, last_safe, 64),
-        amd_tuning.accumulator_seed(a1, last_safe + 1, 64),
-        amd_tuning.accumulator_seed(a0, 4096, 64),
+        gfx1201_int8_accumulator_seed(t1, 4096, 63),
+        gfx1201_int8_accumulator_seed(t1, last_safe, 64),
+        gfx1201_int8_accumulator_seed(t1, last_safe + 1, 64),
+        gfx1201_int8_accumulator_seed(t0, 4096, 64),
     ) == (0, seed, 0, 0)
 
 
 def test_gfx1201_paired_and_swiglu_selection_boundaries() -> None:
     sel = amd_backend.select_execution_plan
-    for arch, dt, r, n, k, stride, custom_n128, exp in (
-        ("gfx1201", _BF16, 4096, 14336, 5376, 28672, False, True),
-        ("gfx1201", _FP32, 4096, 14336, 5376, 28672, False, True),
-        ("gfx1201", _BF16, 2816, 16384, 6144, 32768, False, True),
-        ("gfx1201", _BF16, 20480, 8192, 2048, 16384, False, True),
-        ("gfx1201", _BF16, 20480, 14336, 5376, 28672, False, True),
-        ("gfx1201", _BF16, 40960, 14336, 5376, 28672, False, False),
-        ("gfx1201", _FP32, 20480, 14336, 5376, 28672, False, False),
-        ("gfx1200", _BF16, 4096, 14336, 5376, 28672, False, False),
-        ("gfx1201", _BF16, 4096, 6144, 8192, 12288, False, False),
-        ("gfx1201", _BF16, 4096, 320, 512, 640, False, False),
-        ("gfx1201", _BF16, 4096, 512, 224, 1024, False, False),
-        ("gfx1201", _BF16, 100000, 14336, 5376, 28672, False, False),
-        ("gfx1201", _BF16, 4096, 14336, 5376, 28672, True, False),
+    for arch, dt, r, n, k, stride, override_plan, exp in (
+        ("gfx1201", _BF16, 4096, 14336, 5376, 28672, None, True),
+        ("gfx1201", _FP32, 4096, 14336, 5376, 28672, None, True),
+        ("gfx1201", _BF16, 2816, 16384, 6144, 32768, None, True),
+        ("gfx1201", _BF16, 20480, 8192, 2048, 16384, None, True),
+        ("gfx1201", _BF16, 20480, 14336, 5376, 28672, None, True),
+        ("gfx1201", _BF16, 4096, 14336, 5376, 28672, {"gemm_block_n": 128}, True),
+        ("gfx1201", _BF16, 40960, 14336, 5376, 28672, None, False),
+        ("gfx1201", _FP32, 20480, 14336, 5376, 28672, None, False),
+        ("gfx1200", _BF16, 4096, 14336, 5376, 28672, None, False),
+        ("gfx1201", _BF16, 4096, 320, 512, 640, None, False),
+        ("gfx1201", _BF16, 4096, 512, 224, 1024, None, False),
+        ("gfx1201", _BF16, 100000, 14336, 5376, 28672, None, False),
+        ("gfx1201", _BF16, 4096, 14336, 5376, 28672, {"gemm_block_m": 64}, False),
     ):
         t = AcceleratorTarget("hip", arch)
         p = sel(t, in_features=k, rows=r, out_features=n)
-        p = replace(p, gemm_block_n=128) if custom_n128 else p
+        p = replace(p, **override_plan) if override_plan else p
         w = torch.empty((n, k), device="meta", dtype=torch.int8)
         ws = torch.empty((n, 1), device="meta", dtype=_FP32)
         operands = GemmOperands(
@@ -288,12 +263,9 @@ def test_gfx1201_paired_and_swiglu_selection_boundaries() -> None:
     swiglu_cases: tuple[tuple[str, torch.dtype, int | None, int, int, bool], ...] = (
         ("gfx1201", _BF16, None, 14336, 5376, True),
         ("gfx1201", _FP16, None, 16384, 6144, True),
-        ("gfx1201", _BF16, 65, 14336, 5376, True),
-        ("gfx1201", _BF16, 64, 14336, 5376, False),
         ("gfx1201", _BF16, 200000, 14336, 5376, False),
         ("gfx1201", _FP32, None, 14336, 5376, False),
         ("gfx1200", _BF16, None, 14336, 5376, False),
-        ("gfx1201", _BF16, 4096, 6144, 8192, False),
         ("gfx1201", _BF16, 4096, 320, 512, False),
         ("gfx1201", _BF16, 4096, 512, 224, False),
     )

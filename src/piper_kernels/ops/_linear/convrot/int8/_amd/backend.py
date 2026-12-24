@@ -5,7 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    gfx1201_int8_accumulator_seed,
+    resolve_multiprocessor_count,
+)
+from piper_kernels._tuning import select_tile
 from piper_kernels.weights._convrot.int8._packing import (
     fused_preparation_chunks,
     fused_preparation_warps,
@@ -24,14 +29,18 @@ from . import launch
 from .launch import AmdPairedLaunch, AmdResidualLaunch, AmdSharedLaunch
 from .tuning import (
     AmdArchTuning,
-    accumulator_seed,
     is_full_vgpr_gemm_tile,
-    match_gemm_config,
     resolve_arch_tuning,
+    supports_128m_fast_path,
 )
 
 if TYPE_CHECKING:
     import torch
+
+_SRD_INT32_LIMIT = 2**31
+# Fused 128x256 paired SwiGLU uses half the CTAs of unfused 128x128; once fused CTAs reach
+# half the GPU's CUs, unfused Triton spills past 1 wave and loses to fusion.
+_SWIGLU_MIN_CU_FILL_DENOM = 2
 
 
 def _is_fp16_or_bf16(dtype: torch.dtype) -> bool:
@@ -39,7 +48,7 @@ def _is_fp16_or_bf16(dtype: torch.dtype) -> bool:
 
 
 def _supports_rdna4_128m_fast_path(
-    arch: AmdArchTuning | None,
+    target: AcceleratorTarget,
     plan: LinearExecutionPlan,
     *,
     in_features: int,
@@ -47,30 +56,27 @@ def _supports_rdna4_128m_fast_path(
     rows: int | None = None,
     output_row_bytes: int | None = None,
 ) -> bool:
-    """Check shared RDNA4 128-row schedule and signed-INT32 SRD byte bounds."""
+    """Check shared RDNA4 128-row schedule eligibility and signed-INT32 SRD byte bounds."""
     if (
-        arch is None
-        or not arch.gemm.enable_128m_fast_path
+        not supports_128m_fast_path(target)
         or plan.gemm_block_m != 128
-        or plan.gemm_num_warps != 8
-        or plan.gemm_num_stages != 2
         or out_features <= 0
         or in_features <= 0
-        or in_features * out_features >= 2**31
+        or in_features * out_features >= _SRD_INT32_LIMIT
     ):
         return False
     if rows is None:
         return True
-    if rows <= 64 or output_row_bytes is None:
+    if rows <= 0 or output_row_bytes is None:
         return False
     padded_rows = (rows + 127) // 128 * 128
     # Keep input, weight, and output byte/element offsets within signed INT32
     # so AMDGPU lowers memory ops to SRD buffer instructions.
-    return padded_rows * max(in_features, output_row_bytes) < 2**31
+    return padded_rows * max(in_features, output_row_bytes) < _SRD_INT32_LIMIT
 
 
 def _supports_paired_tile(
-    arch: AmdArchTuning | None,
+    target: AcceleratorTarget,
     plan: LinearExecutionPlan,
     *,
     in_features: int,
@@ -79,11 +85,10 @@ def _supports_paired_tile(
     output_row_bytes: int,
 ) -> bool:
     return (
-        (plan.gemm_block_n, plan.gemm_block_k) == (256, 64)
-        and out_features % 128 == 0
+        out_features % 128 == 0
         and in_features % 64 == 0
         and _supports_rdna4_128m_fast_path(
-            arch,
+            target,
             plan,
             rows=rows,
             in_features=in_features,
@@ -94,7 +99,7 @@ def _supports_paired_tile(
 
 
 def _supports_residual_tile(
-    arch: AmdArchTuning | None,
+    target: AcceleratorTarget,
     plan: LinearExecutionPlan,
     logical_dtype: torch.dtype,
     *,
@@ -104,11 +109,13 @@ def _supports_residual_tile(
 ) -> bool:
     return (
         _is_fp16_or_bf16(logical_dtype)
+        and plan.gemm_num_warps == 8
+        and plan.gemm_num_stages == 2
         and (plan.gemm_block_n, plan.gemm_block_k) in ((128, 128), (256, 64))
         and out_features % plan.gemm_block_n == 0
         and in_features % plan.gemm_block_k == 0
         and _supports_rdna4_128m_fast_path(
-            arch,
+            target,
             plan,
             rows=rows,
             in_features=in_features,
@@ -138,8 +145,7 @@ class AmdBackend:
         num_sms: int | None = None,
         swiglu: bool = False,
     ) -> LinearExecutionPlan:
-        """Select preparation by input width and GEMM tiling by operand shape."""
-        del num_sms, swiglu
+        """Select preparation by input width and GEMM tile via wave-occupancy cost."""
         arch = self._resolve_arch(target)
         if arch is None:
             raise ValueError(f"ConvRot INT8 execution has no optimized tuning for {target}")
@@ -147,7 +153,32 @@ class AmdBackend:
             raise ValueError("ConvRot preparation row width must be positive")
         fused_chunks = fused_preparation_chunks(in_features)
         fused_num_warps = 4 if fused_chunks is None else fused_preparation_warps(fused_chunks[1])
-        cfg = match_gemm_config(arch, in_features=in_features, rows=rows, out_features=out_features)
+        if not rows or not out_features:
+            cfg = max(
+                arch.gemm.tiles,
+                key=lambda e: (e.config.block_m * e.config.block_n, e.wave_cost or 0.0),
+            ).config
+        else:
+            mps = resolve_multiprocessor_count(target, num_sms or 0)
+            cfg = None
+            if (
+                swiglu
+                and supports_128m_fast_path(target)
+                and any(e.config.block_m == 128 for e in arch.gemm.tiles)
+            ):
+                # Paired SwiGLU passes out_features = 2*I; int8_paired_gemm_amd_kernel launches
+                # 128x128 dual tiles (cdiv(M, 128) * (I // 128) == cdiv(M, 128) * (2*I // 256)).
+                fused_ctas = ((rows + 127) // 128) * (out_features // 256)
+                if fused_ctas * _SWIGLU_MIN_CU_FILL_DENOM >= mps:
+                    cfg = select_tile(
+                        arch.gemm,
+                        rows=rows,
+                        cols=out_features,
+                        num_multiprocessors=mps,
+                        predicate=lambda t: t.block_m == 128,
+                    )
+            if cfg is None:
+                cfg = select_tile(arch.gemm, rows=rows, cols=out_features, num_multiprocessors=mps)
         return LinearExecutionPlan(
             fuse_rotation_quantization=fused_chunks is not None,
             fused_num_warps=fused_num_warps,
@@ -158,7 +189,7 @@ class AmdBackend:
             gemm_block_k=cfg.block_k,
             gemm_num_warps=cfg.num_warps,
             gemm_num_stages=cfg.num_stages,
-            gemm_group_m=cfg.group_m,
+            gemm_group_m=cfg.group_size_m,
         )
 
     def supports_swiglu_epilogue(
@@ -173,11 +204,11 @@ class AmdBackend:
         output_row_stride: int | None = None,
     ) -> bool:
         """Return whether aligned RDNA4 16-bit paired GEMMs fuse the SwiGLU epilogue."""
-        if not _is_fp16_or_bf16(logical_dtype):
+        if not _is_fp16_or_bf16(logical_dtype) or self._resolve_arch(target) is None:
             return False
         stride = out_features if output_row_stride is None else output_row_stride
         return _supports_paired_tile(
-            self._resolve_arch(target),
+            target,
             plan,
             rows=rows,
             in_features=in_features,
@@ -199,12 +230,11 @@ class AmdBackend:
         resolved = (
             AcceleratorTarget.from_device(operands.input_qdata.device) if target is None else target
         )
-        arch = self._resolve_arch(resolved)
         if (
             operands.paired
-            and arch is not None
+            and self._resolve_arch(resolved) is not None
             and _supports_paired_tile(
-                arch,
+                resolved,
                 execution_plan,
                 rows=m,
                 in_features=k,
@@ -216,7 +246,7 @@ class AmdBackend:
             launch.launch_paired_gemm(
                 operands,
                 AmdPairedLaunch(
-                    accumulator_seed=accumulator_seed(arch, k, output_tiles),
+                    accumulator_seed=gfx1201_int8_accumulator_seed(resolved, k, output_tiles),
                     fuse_swiglu=False,
                 ),
             )
@@ -282,9 +312,8 @@ class AmdBackend:
             return False
         m, k = operands.input_qdata.shape
         n = operands.weight_qdata.shape[0]
-        arch = self._resolve_arch(target)
-        if arch is None or not _supports_paired_tile(
-            arch,
+        if self._resolve_arch(target) is None or not _supports_paired_tile(
+            target,
             execution_plan,
             rows=m,
             in_features=k,
@@ -296,7 +325,7 @@ class AmdBackend:
         launch.launch_paired_gemm(
             operands,
             AmdPairedLaunch(
-                accumulator_seed=accumulator_seed(arch, k, output_tiles),
+                accumulator_seed=gfx1201_int8_accumulator_seed(target, k, output_tiles),
                 fuse_swiglu=True,
             ),
         )
@@ -312,9 +341,8 @@ class AmdBackend:
         """Launch the RDNA4 fused residual GEMM when supported; return False for fallback."""
         m, k = operands.input_qdata.shape
         n = operands.weight_qdata.shape[0]
-        arch = self._resolve_arch(target)
-        if arch is None or not _supports_residual_tile(
-            arch,
+        if self._resolve_arch(target) is None or not _supports_residual_tile(
+            target,
             execution_plan,
             operands.residual_add.base.dtype,
             rows=m,
@@ -328,7 +356,9 @@ class AmdBackend:
             AmdResidualLaunch(
                 block_n=execution_plan.gemm_block_n,
                 block_k=execution_plan.gemm_block_k,
-                accumulator_seed=accumulator_seed(arch, k, output_tiles),
+                num_warps=execution_plan.gemm_num_warps,
+                num_stages=execution_plan.gemm_num_stages,
+                accumulator_seed=gfx1201_int8_accumulator_seed(target, k, output_tiles),
             ),
         )
         return True
@@ -370,8 +400,8 @@ class AmdBackend:
             block_k=mg.block_k,
             num_warps=mg.num_warps,
             num_stages=mg.num_stages,
-            explicit_bias_fma=mg.explicit_bias_fma,
-            accumulator_seed=accumulator_seed(arch, in_features, output_tiles),
+            explicit_bias_fma=False,
+            accumulator_seed=gfx1201_int8_accumulator_seed(target, in_features, output_tiles),
             gemm_llvm_fn_attrs=launch.gemm_llvm_fn_attrs(),
             gemv_llvm_fn_attrs=launch.gemv_llvm_fn_attrs(),
         )

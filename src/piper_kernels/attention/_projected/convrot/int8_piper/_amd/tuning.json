@@ -34,36 +34,25 @@
       }
     },
     "query": {
-      "rules": [
-        {"head_dim": 64, "gluon_eligible": true, "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 2, "num_warps": 8, "num_stages": 2}},
-        {"head_dim": 64, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 1, "num_warps": 4, "num_stages": 2}},
-        {"head_dim": 128, "gluon_eligible": true, "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2}},
-        {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 128, "heads_per_program": 1, "num_warps": 8, "num_stages": 2, "lds_only_fences": false}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 2, "group_size_m": 8},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 2, "group_size_m": 8}
+      }
     },
     "key": {
-      "rules": [
-        {
-          "head_dim": 64,
-          "gluon_eligible": true,
-          "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 2, "num_warps": 8, "num_stages": 2, "waves_per_eu": "6,8"}
-        },
-        {"head_dim": 64, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 64, "heads_per_program": 2, "num_warps": 8, "num_stages": 2}},
-        {
-          "head_dim": 128,
-          "gluon_eligible": true,
-          "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2, "waves_per_eu": "6,8"}
-        },
-        {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 64, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2, "group_m": 0}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2, "group_size_m": 8},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}
+      }
     },
     "value": {
-      "rules": [
-        {"head_dim": 64, "gluon_eligible": true, "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 2, "num_warps": 8, "num_stages": 2}},
-        {"head_dim": 64, "cfg": {"kernel": "triton", "block_m": 128, "block_k": 64, "heads_per_program": 2, "num_warps": 8, "num_stages": 2}},
-        {"head_dim": 128, "gluon_eligible": true, "cfg": {"kernel": "gluon", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 2}},
-        {"head_dim": 128, "cfg": {"kernel": "triton", "block_m": 128, "block_k": 64, "heads_per_program": 1, "num_warps": 8, "num_stages": 3}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2, "group_size_m": 8},
+        "head_dim=128": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 3, "group_size_m": 8}
+      }
     }
   },
   "gfx1200": {

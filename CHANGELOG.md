@@ -32,6 +32,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   `grid=(1,)` planners: `slot_cache.ewma` 17.1 µs vs 17.6 µs, `slot_cache.s3_fifo` 19.6 µs vs
   25.8 µs, `slot_cache.transfer` 7.7 µs vs 9.4 µs on RTX 5090, 0 B spills across all offline
   `sm80`/`sm120`/`gfx1201` compile matrices).
+- `piper_kernels.attention`, `piper_kernels.ops`: migrated Wave 3A operators
+  (`attention/_projected/convrot/int8_piper` and `ops/_linear/convrot/int8`, NVIDIA + AMD in
+  tandem) onto V2 closed-vocabulary tuning schemas, shrinking `_LEGACY_TUNING_FEATURES` (8 → 6)
+  and pruning 4 retired invariant fields (`enable_128m_fast_path`, `fallback`, `residual_kernels`,
+  `swiglu_kernels`) from `scripts/autotune/_registry.py`. Simplified `int8_piper` to three
+  `TraitTable[TileConfig]` Triton fallback stages (`query`, `key`, `value` over `head_dim`) with
+  unconditional fixed-tile vendor Gluon fast paths (eliminating an 8 B spill on RTX 5090 `key`
+  D128 Triton fallback and gaining up to `1.18×` on `value` D128 TMA); migrated both NVIDIA and
+  AMD `convrot/int8` GEMM onto `WaveSchedule[TileConfig]` (removing NVIDIA's `gemm.fallback`,
+  `use_pdl`, and static capability flags plus AMD's `AmdGemmRule`/`wide_k_8192` rules and
+  `int8_multi_gemv_kernel`'s conditional warp heuristic), and replaced 3-knob `NvidiaGemvTuning`
+  with one allowlisted `DispatchThreshold` (`dp4a_gemv_max_rows=3` on `sm120`) plus analytical
+  Split-K occupancy yielding (`1.033×` geomean across 35 RTX 5090 benchmarks vs. `main`, with
+  `1.63×` on narrow `M=1` GEMV, `1.27×` on `M=4` single GEMM, and `1.13×–1.42×` on `M=4..16`
+  multi-projections, 0 B spills across offline `sm80`/`sm89`/`sm120`/`gfx1201` compile matrices).
 - `piper_kernels._tuning`, `piper_kernels.ops`: added Layer 0 analytical Split-K planners
   (`plan_split_k` and joint `select_splitk_tile` using a unified `block_k`-invariant wave-time
   cost model with warp-scaled occupancy and SM-wave tail quantization) and migrated Wave 2B

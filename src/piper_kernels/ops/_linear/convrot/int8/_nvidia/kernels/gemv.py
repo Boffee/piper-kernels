@@ -1,4 +1,4 @@
-"""Pure GPU zero-SMEM Gluon ``dp4a`` decode GEMV kernels for non-TMA NVIDIA ConvRot INT8."""
+"""Pure GPU zero-SMEM Gluon ``dp4a`` decode GEMV kernels for NVIDIA ConvRot INT8."""
 
 # Gluon exposes low-level layouts and inline PTX signatures not modeled by static type checkers.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportCallIssue=false
@@ -75,7 +75,7 @@ def _dp4a_gemv_accum_4rows(
     tile_n,
     m,
     n,
-    k_u32,
+    k_vec,
     layout_acc: gl.constexpr,
     n_masked: gl.constexpr,
     k_masked: gl.constexpr,
@@ -86,7 +86,9 @@ def _dp4a_gemv_accum_4rows(
     n_idx = tile_n * _GL_WARPS_N + gl.arange(0, _GL_WARPS_N, gl.SliceLayout(1, layout_w))
     n_ok = n_idx < n
     k_offs = gl.arange(0, _GL_STEP_U32, gl.SliceLayout(0, layout_w))
-    k64 = k_u32.to(gl.int64)
+    # Scaling by constexpr _GL_VEC_U32 preserves 16-byte alignment proof despite do_not_specialize.
+    k_u32 = k_vec * _GL_VEC_U32
+    k64 = k_vec.to(gl.int64) * _GL_VEC_U32
     z_w = gl.zeros([_GL_WARPS_N, _GL_STEP_U32], gl.int64, layout_w) + k_offs.to(gl.int64)[None, :]
     w_base = w_u32_ptr + n_idx.to(gl.int64)[:, None] * k64 + k_offs.to(gl.int64)[None, :]
 
@@ -158,7 +160,7 @@ def _store_dp4a_4rows(
             gl.store(output_ptr + r_i * out_stride64 + out_col64, val, mask=n_ok)
 
 
-@gluon.jit(do_not_specialize=["m"])
+@gluon.jit(do_not_specialize=["m", "n", "k_vec", "output_row_stride"])
 def int8_dp4a_gemv_nvidia_kernel(
     x_u32_ptr,
     w_u32_ptr,
@@ -171,7 +173,7 @@ def int8_dp4a_gemv_nvidia_kernel(
     second_bias_ptr,
     m,
     n,
-    k_u32,
+    k_vec,
     output_row_stride,
     has_bias: gl.constexpr,
     paired: gl.constexpr,
@@ -191,7 +193,7 @@ def int8_dp4a_gemv_nvidia_kernel(
 
     layout_acc: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [_GL_WARPS_N, 1], [1, 0])
     s0, s1, s2, s3 = _dp4a_gemv_accum_4rows(
-        x_u32_ptr, w_u32_ptr, pid_n, m, n, k_u32, layout_acc, n_masked, k_masked, pdl_wait
+        x_u32_ptr, w_u32_ptr, pid_n, m, n, k_vec, layout_acc, n_masked, k_masked, pdl_wait
     )
     n_1d = pid_n * _GL_WARPS_N + gl.arange(0, _GL_WARPS_N, gl.SliceLayout(1, layout_acc))
     n_ok = n_1d < n
@@ -229,7 +231,7 @@ def int8_dp4a_gemv_nvidia_kernel(
     )
 
 
-@gluon.jit(do_not_specialize=["m", "n0", "n1", "n2", "n3"])
+@gluon.jit(do_not_specialize=["m", "n0", "n1", "n2", "n3", "k_vec"])
 def int8_dp4a_multi_gemv_nvidia_kernel(
     x_u32_ptr,
     x_scale_ptr,
@@ -254,7 +256,7 @@ def int8_dp4a_multi_gemv_nvidia_kernel(
     o3_ptr,
     n3,
     m,
-    k_u32,
+    k_vec,
     num_projs: gl.constexpr,
     bias_mask: gl.constexpr,
     k_masked: gl.constexpr,
@@ -290,7 +292,7 @@ def int8_dp4a_multi_gemv_nvidia_kernel(
 
     layout_acc: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [_GL_WARPS_N, 1], [1, 0])
     s0, s1, s2, s3 = _dp4a_gemv_accum_4rows(
-        x_u32_ptr, w_ptr, local_pid, m, n, k_u32, layout_acc, True, k_masked, pdl_wait
+        x_u32_ptr, w_ptr, local_pid, m, n, k_vec, layout_acc, True, k_masked, pdl_wait
     )
     n_1d = local_pid * _GL_WARPS_N + gl.arange(0, _GL_WARPS_N, gl.SliceLayout(1, layout_acc))
     n_ok = n_1d < n

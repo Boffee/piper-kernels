@@ -1772,7 +1772,7 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
         (nv_linear_stages.GEMM, False),
         (nv_linear_stages.GEMV, False),
         (nv_int8_linear_stages.GEMM, False),
-        (nv_int8_linear_stages.GEMV, False),
+        (nv_int8_linear_stages.DP4A_GEMV_MAX_ROWS, False),
         (nv_moe_stages.TRELLIS_GEMV, True),
         (nv_moe_stages.INT8_GEMV, True),
         (amd_moe_stages.TRELLIS_GEMV, True),

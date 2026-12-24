@@ -83,7 +83,7 @@ def compile_int8_multi_kernel(
             "bias_mask": bias_mask,
             "explicit_bias_fma": explicit_bias_fma,
         }
-        opts: dict[str, object] = {"num_warps": 2 if rows == 1 else 1}
+        opts: dict[str, object] = {"num_warps": 1}
         if plan.gemv_llvm_fn_attrs:
             opts["llvm_fn_attrs"] = plan.gemv_llvm_fn_attrs
         return compile_fn(ASTSource(int8_multi_gemv_kernel, sig, consts, attrs), target, opts)

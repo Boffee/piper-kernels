@@ -1002,14 +1002,10 @@ _INVARIANT_LEAF_FIELDS: frozenset[str] = frozenset(
         "bitonic_max_pad",
         "boundaries",
         "default_target_ctas",
-        "enable_128m_fast_path",
-        "fallback",
         "hash_max_ratio",
         "hash_max_ucap",
         "max_warps",
-        "residual_kernels",
         "shared_min_rows",
-        "swiglu_kernels",
         "use_int8_accumulator_seed",
     }
 )

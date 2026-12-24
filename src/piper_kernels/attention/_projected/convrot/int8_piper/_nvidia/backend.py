@@ -5,10 +5,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import TileConfig, TraitTable
 
 from ..._nvidia import _isa as nvidia_isa
 from .._launch import launch_triton_key, launch_triton_query, launch_triton_value
 from ..contracts import (
+    HEAD_DIM_VALUES,
     ProjectionOperation,
     SparseKeyOperands,
     SparseProjectionInputs,
@@ -25,8 +27,7 @@ from .launch import (
 )
 from .tuning import (
     NvidiaArchTuning,
-    NvidiaProjectionTuning,
-    match_projection_rule,
+    gluon_kernel_variant,
     resolve_arch_tuning,
 )
 
@@ -34,10 +35,10 @@ if TYPE_CHECKING:
     import torch
 
 
-def _stage_tuning(
+def _stage_table(
     arch: NvidiaArchTuning,
     operation: ProjectionOperation,
-) -> NvidiaProjectionTuning:
+) -> TraitTable[TileConfig]:
     if operation == "query":
         return arch.query
     if operation == "key":
@@ -59,44 +60,57 @@ class NvidiaSparseProjectionBackend:
             raise ValueError(f"Unsupported NVIDIA sparse projection target: {target}")
         return arch
 
-    def _arch_for_device(
+    def _resolve_target_and_arch(
         self,
         device: torch.device,
         *,
         target: AcceleratorTarget | None = None,
-    ) -> NvidiaArchTuning:
-        if self._arch is not None:
-            return self._arch
+    ) -> tuple[AcceleratorTarget, NvidiaArchTuning]:
         resolved = AcceleratorTarget.from_device(device) if target is None else target
-        return self._arch_for_target(resolved)
+        return resolved, self._arch_for_target(resolved)
 
     @staticmethod
     def _plan_for_arch(
+        target: AcceleratorTarget,
         arch: NvidiaArchTuning,
         inputs: SparseProjectionInputs,
     ) -> SparseProjectionPlan:
-        gluon_eligible = nvidia_isa.supports_gluon(
+        if inputs.head_dim not in HEAD_DIM_VALUES:
+            raise ValueError(
+                f"Unsupported NVIDIA sparse projection head_dim={inputs.head_dim} "
+                f"(expected one of {HEAD_DIM_VALUES})"
+            )
+        if nvidia_isa.supports_gluon(
             inputs.operation,
             input_features=inputs.input_features,
             head_dim=inputs.head_dim,
             rotary_dim=inputs.rotary_dim,
             operands_aligned=inputs.operands_aligned,
-        )
-        cfg = match_projection_rule(
-            _stage_tuning(arch, inputs.operation),
-            head_dim=inputs.head_dim,
-            gluon_eligible=gluon_eligible,
-        )
+        ):
+            return SparseProjectionPlan(
+                accel_backend="cuda",
+                kernel=gluon_kernel_variant(target),
+                block_m=nvidia_isa.GLUON_BLOCK_M,
+                block_k=nvidia_isa.GLUON_BLOCK_K,
+                heads_per_program=1,
+                num_warps=nvidia_isa.GLUON_NUM_WARPS,
+                num_stages=nvidia_isa.GLUON_NUM_STAGES,
+                group_m=0,
+                round_rsqrt_to_nearest=True,
+                lds_only_fences=False,
+                waves_per_eu=None,
+            )
+        cfg = _stage_table(arch, inputs.operation).select(head_dim=inputs.head_dim)
         return SparseProjectionPlan(
             accel_backend="cuda",
-            kernel=cfg.kernel,
+            kernel="triton",
             block_m=cfg.block_m,
             block_k=cfg.block_k,
-            heads_per_program=cfg.heads_per_program,
+            heads_per_program=cfg.block_n // inputs.head_dim,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
-            group_m=cfg.group_m,
-            round_rsqrt_to_nearest=cfg.round_rsqrt_to_nearest,
+            group_m=cfg.group_size_m,
+            round_rsqrt_to_nearest=True,
             lds_only_fences=False,
             waves_per_eu=None,
         )
@@ -108,7 +122,7 @@ class NvidiaSparseProjectionBackend:
     ) -> SparseProjectionPlan:
         """Resolve ``inputs`` into a complete NVIDIA ``SparseProjectionPlan``."""
         arch = self._arch_for_target(target)
-        return self._plan_for_arch(arch, inputs)
+        return self._plan_for_arch(target, arch, inputs)
 
     def _resolve_plan(
         self,
@@ -120,7 +134,7 @@ class NvidiaSparseProjectionBackend:
         rotary_dim: int = 0,
         target: AcceleratorTarget | None = None,
     ) -> SparseProjectionPlan:
-        arch = self._arch_for_device(input_qdata.device, target=target)
+        resolved_target, arch = self._resolve_target_and_arch(input_qdata.device, target=target)
         heads = (
             weight_qdata.shape[0] // head_dim
             if head_dim > 0 and weight_qdata.shape[0] % head_dim == 0
@@ -134,7 +148,7 @@ class NvidiaSparseProjectionBackend:
             rotary_dim=rotary_dim,
             operands_aligned=check_operands_aligned(input_qdata, weight_qdata),
         )
-        return self._plan_for_arch(arch, inputs)
+        return self._plan_for_arch(resolved_target, arch, inputs)
 
     def project_query(
         self,

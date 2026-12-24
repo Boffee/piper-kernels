@@ -42,6 +42,8 @@ class AmdResidualLaunch:
 
     block_n: int
     block_k: int
+    num_warps: int
+    num_stages: int
     accumulator_seed: int
 
 
@@ -156,8 +158,8 @@ def launch_residual_gemm(operands: ResidualOperands, spec: AmdResidualLaunch) ->
             python_indexing=residual_add.python_indexing,
             accumulator_seed=spec.accumulator_seed,
             **gemm_compiler_options(),
-            num_stages=2,
-            num_warps=8,
+            num_stages=spec.num_stages,
+            num_warps=spec.num_warps,
         )
 
 

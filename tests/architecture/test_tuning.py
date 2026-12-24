@@ -22,11 +22,9 @@ _EXPECTED_SUBSET_ARCHS: dict[str, frozenset[str]] = {}
 # Every new or migrated V2 feature MUST pass both Side A (data) and Side B (code) walls.
 _LEGACY_TUNING_FEATURES: frozenset[str] = frozenset(
     {
-        "attention/_projected/convrot/int8_piper",
         "attention/_sparse_indexer",
         "attention/_trellis_kv",
         "ops/_hyper_connections",
-        "ops/_linear/convrot/int8",
         "ops/_linear/convrot/trellis",
         "ops/_moe",
         "ops/_recurrent",
@@ -39,6 +37,10 @@ _ALLOWED_DISPATCH_THRESHOLDS: dict[tuple[str, str], str] = {
         "attention/_qkv_prepare",
         "pdl_max_tokens",
     ): "Blackwell PDL producer-tail overlap threshold (0 disables PDL on non-PDL GPUs)",
+    (
+        "ops/_linear/convrot/int8",
+        "dp4a_gemv_max_rows",
+    ): "Zero-SMEM Gluon dp4a SIMT decode GEMV vs Tensor Core Triton GEMM row crossover",
     (
         "ops/_moe_router",
         "tc_max_rows",
@@ -608,7 +610,7 @@ def test_tuning_pdl_capability_and_no_hardcoded_arch_sets() -> None:
                     ):
                         hardcoded_sets.append(f"{mod_name}:{node.lineno}: {elts!r}")
 
-    assert pdl_checked >= 6
+    assert pdl_checked >= 5
     assert not hardcoded_sets, (
         "Use AcceleratorTarget capability predicates / SUPPORTED_*_ARCHITECTURES instead of "
         f"hardcoded architecture sets: {hardcoded_sets}"

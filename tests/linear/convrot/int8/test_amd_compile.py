@@ -22,7 +22,8 @@ from triton.compiler import ASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.grid import warp32_launch_config
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
+from piper_kernels._tuning import TileConfig
 from piper_kernels.ops._linear.convrot.int8 import _compile, kernels
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._amd import kernels as amd_kernels
@@ -111,7 +112,7 @@ def _compile_proj(
         aligned_nk=aligned_nk,
         group_m=group_m,
         per_tile_tail=bool(group_m),
-        accumulator_seed=amd_tuning.accumulator_seed(amd_tuning.ARCH_TUNINGS[arch], 8192, 64),
+        accumulator_seed=gfx1201_int8_accumulator_seed(AcceleratorTarget("hip", arch), 8192, 64),
     )
     return triton.compile(
         src,
@@ -270,7 +271,7 @@ def test_amd_paired_projection_compiles_to_matrix_instructions(arch: str, aligne
         aligned_nk=aligned_nk,
         group_m=plan.gemm_group_m,
         per_tile_tail=bool(plan.gemm_group_m),
-        accumulator_seed=amd_tuning.accumulator_seed(amd_tuning.ARCH_TUNINGS[arch], 8_192, 64),
+        accumulator_seed=gfx1201_int8_accumulator_seed(target, 8_192, 64),
     )
     compiled = triton.compile(
         src,
@@ -327,19 +328,19 @@ _GFX1201_GEMM_CASES = [
         nk,
         id=(
             f"{c.block_m}x{c.block_n}x{c.block_k}-w{c.num_warps}"
-            f"-s{c.num_stages}-g{c.group_m}-{'aligned' if nk else 'tail'}"
+            f"-s{c.num_stages}-g{c.group_size_m}-{'aligned' if nk else 'tail'}"
         ),
     )
-    for c in dict.fromkeys(r.cfg for r in amd_tuning.ARCH_TUNINGS["gfx1201"].gemm.rules)
+    for c in dict.fromkeys(e.config for e in amd_tuning.ARCH_TUNINGS["gfx1201"].gemm.tiles)
     for nk in (True, False)
 ]
 
 
 @pytest.mark.parametrize(("cfg", "aligned_nk"), _GFX1201_GEMM_CASES)
 def test_gfx1201_production_gemm_rules_compile_without_spills(
-    cfg: amd_tuning.AmdGemmConfig, aligned_nk: bool
+    cfg: TileConfig, aligned_nk: bool
 ) -> None:
-    """Verify every gfx1201 production GEMM rule compiles with zero VGPR/SGPR/scratch spills."""
+    """Verify every gfx1201 production GEMM tile compiles with zero VGPR/SGPR/scratch spills."""
     ptr_attrs: dict[tuple[int, ...], list[list[object]]] = {
         (i,): [["tt.divisibility", 16]] for i in (*range(9), 11, *([10] if aligned_nk else []))
     }
@@ -351,9 +352,11 @@ def test_gfx1201_production_gemm_rules_compile_without_spills(
         has_bias=True,
         aligned_m=False if full_vgpr else aligned_nk,
         aligned_nk=aligned_nk,
-        group_m=cfg.group_m,
-        per_tile_tail=False if full_vgpr else bool(cfg.group_m),
-        accumulator_seed=amd_tuning.accumulator_seed(amd_tuning.ARCH_TUNINGS["gfx1201"], 4096, 64),
+        group_m=cfg.group_size_m,
+        per_tile_tail=False if full_vgpr else bool(cfg.group_size_m),
+        accumulator_seed=gfx1201_int8_accumulator_seed(
+            AcceleratorTarget("hip", "gfx1201"), 4096, 64
+        ),
         attrs=ptr_attrs,
     )
     compiled = compile_and_assert_zero_spills(
@@ -608,7 +611,7 @@ def test_amd_splitk_kernels_compile_to_matrix_instructions(
     plan = amd_backend.select_execution_plan(
         target, in_features=in_f, rows=rows, out_features=out_f
     )
-    seed = amd_tuning.accumulator_seed(amd_tuning.ARCH_TUNINGS[arch], seed_k, 64) if seed_k else 0
+    seed = gfx1201_int8_accumulator_seed(target, seed_k, 64) if seed_k else 0
     if seed_k == 8192:
         assert seed > 0
     b2_on = paired and b2_ty is not None

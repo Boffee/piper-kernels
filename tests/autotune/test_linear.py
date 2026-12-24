@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
+from piper_kernels._tuning import DispatchThreshold, WaveSchedule, WaveTile
 from scripts.autotune import engine
 from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
@@ -240,29 +241,24 @@ def test_amd_trellis_gemm_tile_palette_roundtrip() -> None:
         }
 
 
-def test_convrot_int8_linear_rule_compression() -> None:
-    """Verify ConvRot INT8 autotune AMD rule compression."""
-    amd_s = amd_int8_stages.amd_tuning.AmdGemmConfig(16, 64, 256, 4, 2, 0)
-    amd_wide = amd_int8_stages.amd_tuning.AmdGemmConfig(128, 128, 128, 8, 2, 8)
-    amd_base = amd_int8_stages.amd_tuning.AmdGemmConfig(128, 256, 64, 8, 2, 8)
-    amd_report = engine.StageReport(
-        name="convrot_int8_linear.gemm",
-        results=(
-            engine.ShapeResult((16, False), amd_s, 1.0, 0, amd_s, 1.0, 1),
-            engine.ShapeResult((128, False), amd_base, 1.0, 0, amd_base, 1.0, 1),
-            engine.ShapeResult((1024, False), amd_base, 1.0, 0, amd_base, 1.0, 1),
-            engine.ShapeResult((1024, True), amd_wide, 1.0, 0, amd_wide, 1.0, 1),
-        ),
-        prep_s=0.0,
-        coarse_s=0.0,
-        fine_s=0.0,
+def test_amd_convrot_int8_gemm_wave_schedule_roundtrip() -> None:
+    """Verify AMD ConvRot INT8 GEMM V2 WaveSchedule + wave_cost roundtrip."""
+    amd_t = amd_int8_stages.amd_tuning
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    desc = engine.describe_stage_space(amd_int8_stages.GEMM, gfx1201)
+    assert "convrot_int8_linear.gemm" in desc
+    base = amd_t.ARCH_TUNINGS["gfx1201"]
+    results = tuple(
+        engine.ShapeResult((e.config.block_m, e.config.block_n), e.config, 1.0, 0, e.config, 1.0, 1)
+        for e in base.gemm.tiles
     )
-    amd_rules = amd_int8_stages.build_amd_gemm_rules(amd_report)
-    assert amd_rules == (
-        amd_int8_stages.amd_tuning.AmdGemmRule(max_rows=16, cfg=amd_s),
-        amd_int8_stages.amd_tuning.AmdGemmRule(wide_k_8192=True, cfg=amd_wide),
-        amd_int8_stages.amd_tuning.AmdGemmRule(cfg=amd_base),
+    patch = engine.build_stage_patch(
+        amd_int8_stages.GEMM,
+        engine.StageReport(amd_int8_stages.GEMM.stage_id, results, 0.0, 0.0, 0.0),
     )
+    engine.validate_stage_patch(amd_int8_stages.GEMM, gfx1201, patch)
+    assert isinstance(patch, WaveSchedule)
+    assert len(patch.tiles) == len(base.gemm.tiles)
 
 
 def test_amd_gemv_rule_builder_preserves_all_winners_without_shadowing() -> None:
@@ -374,7 +370,7 @@ def test_default_int8_parity() -> None:
 
 
 def test_nvidia_convrot_int8_gemm_tile_palette_roundtrip() -> None:
-    """Verify NVIDIA ConvRot INT8 GEMM single-stage tile palette + cta_cost normalization."""
+    """Verify NVIDIA ConvRot INT8 GEMM V2 WaveSchedule + wave_cost normalization."""
     nv_t = nv_int8_stages.nv_tuning
     prod_cfg = nv_int8_stages.GEMM.prod_cfg
     assert prod_cfg is not None
@@ -397,12 +393,12 @@ def test_nvidia_convrot_int8_gemm_tile_palette_roundtrip() -> None:
             engine.StageReport(nv_int8_stages.GEMM.stage_id, results, 0.0, 0.0, 0.0),
         )
         engine.validate_stage_patch(nv_int8_stages.GEMM, target, patch)
-        assert patch == {
-            "tiles": tuple(
-                engine.replace(t, cta_cost=cost)
-                for t, cost in zip(base.gemm.tiles, expected_costs, strict=True)
+        assert patch == WaveSchedule(
+            tiles=tuple(
+                WaveTile(config=e.config, wave_cost=cost)
+                for e, cost in zip(base.gemm.tiles, expected_costs, strict=True)
             )
-        }
+        )
 
 
 def test_nvidia_convrot_int8_gemm_exact_wave_runner_and_spill_probes(
@@ -438,14 +434,14 @@ def test_nvidia_convrot_int8_gemm_exact_wave_runner_and_spill_probes(
     h120 = nv_int8_stages.GEMM.prepare(cpu, sm120)
     assert h120.spills is not None
     # Runner executes the exact-wave (512 x 256*num_sms x 2048) matrix.
-    tr_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm120"].gemm.tiles[0]
-    tma_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm120"].gemm.tiles[-1]
+    tr_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm120"].gemm.tiles[0].config
+    tma_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm120"].gemm.tiles[-1].config
     launched.clear()
     h120.runners(("triton", 16, 32))[0](tr_cfg)
     assert launched
     assert all(k == "triton" and x == (512, 2048) and w == (8192, 2048) for k, x, w in launched)
 
-    # Spill probes cover Triton aligned/tail + Split-K (for block_m<=16, group_m=0) and TMA.
+    # Spill probes cover Triton aligned/tail + Split-K (for block_m<=16, group_size_m=0) and TMA.
     launched.clear()
     assert h120.spills(("triton", 16, 32), tr_cfg) == 0
     assert any(x == (1, 16384) for _, x, _ in launched)
@@ -457,7 +453,7 @@ def test_nvidia_convrot_int8_gemm_exact_wave_runner_and_spill_probes(
     # SM89 wide tile probes gluon_async_copy.
     h89 = nv_int8_stages.GEMM.prepare(cpu, sm89)
     assert h89.spills is not None
-    async_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm89"].gemm.tiles[-1]
+    async_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm89"].gemm.tiles[-1].config
     launched.clear()
     assert h89.spills(("gluon_async_copy", 128, 256), async_cfg) == 0
     assert launched
@@ -467,11 +463,11 @@ def test_nvidia_convrot_int8_gemm_exact_wave_runner_and_spill_probes(
 def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify GEMV spill probes launch dp4a directly and multi_gemm disables GEMV interception."""
+    """Verify dp4a threshold spill probes launch dp4a and multi_gemm disables GEMV interception."""
     sm80 = AcceleratorTarget("cuda", "sm80")
     cpu = torch.device("cpu")
 
-    # 1. GEMV spill probes must launch int8_dp4a_gemv_nvidia_kernel even for max_rows=1 candidates.
+    # 1. Threshold spill probes launch int8_dp4a_gemv_nvidia_kernel only when enabled.
     gemv_launches: list[object] = []
     monkeypatch.setattr(
         engine,
@@ -484,18 +480,12 @@ def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
         lambda ops, **_kw: gemv_launches.append(ops),
     )
 
-    gemv_harness = nv_int8_stages.GEMV.prepare(cpu, sm80)
+    gemv_harness = nv_int8_stages.DP4A_GEMV_MAX_ROWS.prepare(cpu, sm80)
     assert gemv_harness.spills is not None
-    disabled_cfg = nv_int8_stages.nv_tuning.NvidiaGemvTuning(
-        max_rows=0, min_out_features=2048, min_weight_bytes=8 * 1024 * 1024
-    )
-    assert gemv_harness.spills("gemv", disabled_cfg) == 0
+    assert gemv_harness.spills(1, False) == 0
     assert gemv_launches == []
 
-    strict_cfg = nv_int8_stages.nv_tuning.NvidiaGemvTuning(
-        max_rows=1, min_out_features=4096, min_weight_bytes=16 * 1024 * 1024
-    )
-    assert gemv_harness.spills("gemv", strict_cfg) == 0
+    assert gemv_harness.spills(1, True) == 0
     assert len(gemv_launches) == 2
 
     # 2. multi_gemm benchmark runners must disable dp4a multi-GEMV interception on non-TMA GPUs.
@@ -519,6 +509,25 @@ def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
     for runner in runners:
         runner(prod.multi_gemm)
     assert multi_launches == [4, 8, 16, 4, 16]
+
+    # 3. Threshold patch roundtrip validates against DispatchThreshold.
+    patch = engine.build_stage_patch(
+        nv_int8_stages.DP4A_GEMV_MAX_ROWS,
+        engine.StageReport(
+            nv_int8_stages.DP4A_GEMV_MAX_ROWS.stage_id,
+            (
+                engine.ShapeResult(1, True, 1.0, 0, True, 1.0, 2),
+                engine.ShapeResult(2, True, 1.0, 0, True, 1.0, 2),
+                engine.ShapeResult(3, False, 1.0, 0, False, 1.0, 2),
+                engine.ShapeResult(4, False, 1.0, 0, False, 1.0, 2),
+            ),
+            0.0,
+            0.0,
+            0.0,
+        ),
+    )
+    engine.validate_stage_patch(nv_int8_stages.DP4A_GEMV_MAX_ROWS, sm80, patch)
+    assert patch == DispatchThreshold(limit=2)
 
 
 def test_nvidia_trellis_gemv_rules_lossless_roundtrip_and_pruning() -> None:

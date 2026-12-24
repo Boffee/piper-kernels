@@ -32,6 +32,7 @@ from .kernels import (
     ASYNC_COPY_SWIGLU_WIDE_WARPS_N,
     ASYNC_COPY_WARPS_N,
     GEMV_STEP_U32,
+    GEMV_VEC_U32,
     GEMV_WARPS_N,
     TMA_BLOCK_K,
     TMA_BLOCK_M,
@@ -414,6 +415,7 @@ def launch_dp4a_gemv(operands: GemmOperands, *, use_pdl: bool = False) -> None:
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     k_u32 = k // 4
+    k_vec = k_u32 // GEMV_VEC_U32
     grid = (triton.cdiv(n, GEMV_WARPS_N) * (2 if operands.paired else 1),)
     pdl_kw = {"launch_pdl": True} if use_pdl else {}
     with device_context(operands.input_qdata.device):
@@ -429,7 +431,7 @@ def launch_dp4a_gemv(operands: GemmOperands, *, use_pdl: bool = False) -> None:
             operands.second_bias if operands.second_bias is not None else operands.output,
             m,
             n,
-            k_u32,
+            k_vec,
             operands.output.stride(0),
             operands.bias is not None,
             operands.paired,
@@ -446,6 +448,7 @@ def launch_dp4a_multi_gemv(operands: MultiGemmOperands, *, use_pdl: bool = False
     """Launch NVIDIA zero-SMEM Gluon ``dp4a`` multi-projection GEMV for ``M = 1..4``."""
     m, k = operands.input_qdata.shape
     k_u32 = k // 4
+    k_vec = k_u32 // GEMV_VEC_U32
     total_tiles = sum(triton.cdiv(n, GEMV_WARPS_N) for n in operands.ns[: operands.num_projs])
     u32_packed = tuple((w.view(torch.uint32), s, b, o, n) for w, s, b, o, n in operands.packed)
     p0, p1, p2, p3 = u32_packed
@@ -459,7 +462,7 @@ def launch_dp4a_multi_gemv(operands: MultiGemmOperands, *, use_pdl: bool = False
             *p2,
             *p3,
             m,
-            k_u32,
+            k_vec,
             operands.num_projs,
             operands.bias_mask,
             k_u32 % GEMV_STEP_U32 != 0,
