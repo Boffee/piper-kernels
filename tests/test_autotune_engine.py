@@ -1973,3 +1973,57 @@ def test_v2_builders_frontier_truncation_variants_and_nonzero_min_limit() -> Non
             prepare=_default_prepare,
         ),
     )
+
+
+def test_absent_wave_schedule_tile_still_enforces_parity_without_prod_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tiles absent from a shipped WaveSchedule still verify parity against a shipped baseline."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    stage = nv_piper_stages.MINMAX_SCORE
+    assert stage.tuning is not None
+    assert stage.prod_cfg is not None
+    sm120_arch = stage.tuning.ARCH_TUNINGS["sm120"]
+    shipped_shapes = {(t.config.block_m, t.config.block_n) for t in sm120_arch.minmax_score.tiles}
+    absent_shape = (128, 64)
+    assert absent_shape not in shipped_shapes
+    assert absent_shape in stage.resolve_shapes(_SM120)
+    raw_prod = stage.prod_cfg(sm120_arch, absent_shape)
+    assert isinstance(raw_prod, engine.ParityBaseline)
+    assert raw_prod.cfg in {t.config for t in sm120_arch.minmax_score.tiles}
+
+    cands = engine.expand_coarse_space(
+        stage.space,
+        _SM120,
+        absent_shape,
+        validator=engine.make_candidate_validator(stage, _SM120),
+    )[0]
+    assert len(cands) >= 2
+    c_bad, c_good = cands[0], cands[1]
+    last_cfg: list[TileConfig] = []
+
+    def _runner(cfg: TileConfig) -> torch.Tensor:
+        last_cfg.append(cfg)
+        return torch.full((4,), 999.0 if cfg == c_bad else 1.0, dtype=torch.float32)
+
+    def _bench(fn: Callable[[], object], _w: int, _r: int) -> float:
+        fn()
+        cfg = last_cfg[-1]
+        if cfg == c_bad:
+            return 0.1
+        if cfg == c_good:
+            return 1.0
+        return 5.0
+
+    harness = engine.StageHarness(
+        runners=lambda _s: _runner,
+        spills=lambda _s, _c: 0,
+    )
+    report = engine.tune_stage(stage, harness, _SM120, bench_fn=_bench)
+    by_shape = {r.shape: r for r in report.results}
+    res = by_shape[absent_shape]
+    assert res.winner == c_good
+    assert res.prod_cfg is None
+    assert res.prod_ms is None
+    assert res.prod_rejected is None
+    assert res.rejected.get("parity", 0) == 1

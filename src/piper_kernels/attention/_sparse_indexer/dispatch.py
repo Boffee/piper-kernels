@@ -11,7 +11,7 @@ import triton
 from piper_kernels._rms_norm.validation import Norm
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context, supports_device
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 
 from . import kernels
 from ._amd.backend import BACKEND as _AMD_VENDOR
@@ -210,7 +210,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
             top_k=top_k,
             q_chunk=q_chunk_size,
         ),
-        num_sms=device_sm_count(device),
+        num_sms=device_multiprocessor_count(device),
         backend=backend,
     )
 

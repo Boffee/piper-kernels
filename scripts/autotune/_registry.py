@@ -52,7 +52,13 @@ type RulesBuilder = Callable[[StageReport[Any, Any]], tuple[Any, ...]]
 type PatchBuilder = Callable[[StageReport[Any, Any]], object]
 
 _CACHE_MISS = object()
-PROD_ABSENT: Any = object()
+
+
+@dataclass(frozen=True, slots=True)
+class ParityBaseline[CfgT]:
+    """Parity-only baseline config for a searched shape absent from production."""
+
+    cfg: CfgT
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +68,7 @@ class StageHarness[ShapeT, CfgT]:
     runners: Callable[[ShapeT], CandidateRunner[CfgT] | Sequence[CandidateRunner[CfgT]]]
     spills: Callable[[ShapeT, CfgT], int | None] | None = None
     check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None
-    prod_cfg: Callable[[ShapeT], CfgT] | None = None
+    prod_cfg: Callable[[ShapeT], CfgT | ParityBaseline[CfgT]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +81,7 @@ class StageDefinition[ShapeT, CfgT]:
     shapes: Sequence[ShapeT] | Callable[[AcceleratorTarget], Sequence[ShapeT]]
     space: tuple[SpaceEntry[Any], ...]
     prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[ShapeT, CfgT]]
-    prod_cfg: Callable[[Any, ShapeT], CfgT] | None = None
+    prod_cfg: Callable[[Any, ShapeT], CfgT | ParityBaseline[CfgT]] | None = None
     spill_key: Callable[[ShapeT, CfgT], Hashable] | None = None
     tuning: ModuleType | None = None
     rules_field: str | None = None
@@ -867,7 +873,7 @@ def _validate_shape_space(
             full_set.update(fam_refined)
     if defn.prod_cfg is not None:
         prod = defn.prod_cfg(base_table, shape)
-        if prod is not PROD_ABSENT:
+        if not isinstance(prod, ParityBaseline):
             if validator is not None:
                 validator(target, shape, prod)
             if defn.is_writable and prod not in full_set:
@@ -905,11 +911,11 @@ def validate_stage_space(defn: StageDefinition[Any, Any]) -> None:
                     ShapeResult(s, prod, 1.0, 0, prod, 1.0, 1)
                     for s in shapes
                     for prod in (defn.prod_cfg(base_table, s),)
-                    if prod is not PROD_ABSENT
+                    if not isinstance(prod, ParityBaseline)
                 )
                 if not prod_results:
                     raise ValueError(
-                        f"{defn.stage_id} ({arch_name}): prod_cfg returned PROD_ABSENT "
+                        f"{defn.stage_id} ({arch_name}): prod_cfg returned ParityBaseline "
                         "for all shapes"
                     )
                 prod_patch = build_stage_patch(
@@ -936,7 +942,9 @@ def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTar
         mod: Any = defn.tuning
         arch_tuning = mod.resolve_arch_tuning(target)
         prod_by_shape = {
-            s: prod for s in shapes if (prod := defn.prod_cfg(arch_tuning, s)) is not PROD_ABSENT
+            s: prod
+            for s in shapes
+            if not isinstance((prod := defn.prod_cfg(arch_tuning, s)), ParityBaseline)
         }
     dest_label = (
         f" -> {defn.rules_field}.rules"
@@ -1463,8 +1471,8 @@ def select_stages(
 
 __all__ = [
     "PDL_SUPPORT_GUARD",
-    "PROD_ABSENT",
     "CandidateRunner",
+    "ParityBaseline",
     "PatchBuilder",
     "RulesBuilder",
     "StageDefinition",

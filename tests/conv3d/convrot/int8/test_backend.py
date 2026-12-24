@@ -156,7 +156,7 @@ def test_nvidia_preparation_plan_contracts():
     assert sm121().preparation == SM120().preparation
 
 
-def test_default_execution_plan_uses_live_device_sm_count_when_target_is_implicit(
+def test_default_execution_plan_uses_live_device_multiprocessor_count_when_target_is_implicit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify implicit-target planning uses live device SM count, not arch defaults."""

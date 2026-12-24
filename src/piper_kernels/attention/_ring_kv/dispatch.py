@@ -20,7 +20,7 @@ from piper_kernels._triton.compiler import (
     opt_ptr,
 )
 from piper_kernels._triton.runtime import cdiv, device_context
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.weights._convrot.int8.dispatch import (
     ConvRotHeadEpilogue,
     plan_convrot_head_epilogue,
@@ -223,7 +223,7 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
         cache_cap=cache_cap,
         seq_extra=seq_extra,
         eff_left=eff_left,
-        num_sms=device_sm_count(dev),
+        num_sms=device_multiprocessor_count(dev),
     )
 
     has_sinks = sinks is not None

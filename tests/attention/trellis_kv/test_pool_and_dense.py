@@ -15,7 +15,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-from piper_kernels._triton.runtime import device_sm_count
+from piper_kernels._triton.runtime import device_multiprocessor_count
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import (
     TrellisKVPagePool,
@@ -1520,7 +1520,7 @@ def test_trellis_decode_pdl_separate_tail_no_temp_aliasing() -> None:
     tail_cap = 256 if target.is_amd_hip else 64
     pool, raw_k, _ = _make_frozen_pool(num_pages, kv_heads, head_dim, device=dev, seed=940)
     base_pt = torch.arange(num_pages, dtype=_I32, device=dev)
-    backend, num_sms = _active_trellis_backend(dev), device_sm_count(dev)
+    backend, num_sms = _active_trellis_backend(dev), device_multiprocessor_count(dev)
     seen_two_stage: set[bool] = set()
 
     # Cover both 2-stage (batch=1) and 1-stage (total_rows > SMs // 2) Split-KV reduce on SM12x.

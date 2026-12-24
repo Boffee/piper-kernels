@@ -11,7 +11,7 @@ import torch
 from piper_kernels._triton.targets import (
     GFX1201_INT8_ACCUMULATOR_SEED,
     AcceleratorTarget,
-    device_sm_count,
+    device_multiprocessor_count,
 )
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import kernels as amd_kernels
@@ -128,7 +128,7 @@ def _prepare_amd_gemm(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], amd_tuning.AmdGemmTileConfig]:
     prod = _AMD.resolve_prod(target)
-    num_sms = max(1, device_sm_count(dev))
+    num_sms = max(1, device_multiprocessor_count(dev))
     # Derive exact-wave output width directly from the widest palette tile (no wave-tail bias).
     n_wide = _GEMM_CALIB_WAVES * max(bn for _, bn in _AMD_GEMM_TILE_SHAPES) * num_sms
 
@@ -554,7 +554,7 @@ def _prepare_amd_gemv(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[_AmdGemvShape, amd_tuning.AmdGemvConfig]:
     make_be = _AMD.rules_backend(target, "gemv", _amd_gemv_rules)
-    num_sms = max(1, device_sm_count(dev))
+    num_sms = max(1, device_multiprocessor_count(dev))
 
     @cache
     def _spill_fixture(bs: int, rows: int, k: int) -> tuple[PreparedLinearFixture, torch.Tensor]:

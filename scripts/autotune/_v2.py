@@ -36,7 +36,7 @@ from piper_kernels._tuning import (
 
 from ._io import StageReport
 from ._registry import (
-    PROD_ABSENT,
+    ParityBaseline,
     StageDefinition,
     StageHarness,
     compress_crossover_threshold,
@@ -328,7 +328,7 @@ def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: Wa
         else tile_shapes
     )
 
-    def _prod_tile(arch: object, shape: WaveTileShape) -> TileT:
+    def _prod_tile(arch: object, shape: ShapeT) -> TileT | ParityBaseline[TileT]:
         schedule: WaveSchedule[TileT] = getattr(arch, stage_field)
         for entry in schedule.tiles:
             if len(shape) == 3:
@@ -336,7 +336,12 @@ def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: Wa
                     return entry.config
             elif (entry.config.block_m, entry.config.block_n) == shape:
                 return entry.config
-        return cast(TileT, PROD_ABSENT)
+        # Use the smallest-area shipped tile as a guaranteed-legal parity baseline.
+        ref_tile = min(
+            schedule.tiles,
+            key=lambda t: (t.config.block_m * t.config.block_n, t.wave_cost),
+        ).config
+        return ParityBaseline(ref_tile)
 
     return register_stage(
         StageDefinition[ShapeT, TileT](
@@ -348,7 +353,7 @@ def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: Wa
             shapes=shapes_arg,
             space=_wave_tile_space(tile_spec, multi_variant=multi_variant),
             spill_key=lambda _s, cfg: cfg,
-            prod_cfg=cast(Callable[[Any, ShapeT], TileT], _prod_tile),
+            prod_cfg=_prod_tile,
             build_patch=lambda rep: build_wave_schedule(
                 rep,
                 work_scale=work_scale,

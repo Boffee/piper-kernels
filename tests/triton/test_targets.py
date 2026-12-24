@@ -16,7 +16,6 @@ from piper_kernels._triton.targets import (
     SUPPORTED_NVIDIA_ARCHITECTURES,
     AcceleratorTarget,
     device_multiprocessor_count,
-    device_sm_count,
     gfx1201_int8_accumulator_seed,
     int8_accumulator_seed_for_width,
     resolve_multiprocessor_count,
@@ -249,9 +248,13 @@ def test_gfx1201_int8_accumulator_seed_thresholds() -> None:
     )
 
 
-def test_device_sm_count_cpu_and_meta_avoid_cuda_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_device_multiprocessor_count_cpu_and_meta_avoid_cuda_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def unexpected_probe(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("CPU/meta/FakeTensor device_sm_count must not probe torch.cuda")
+        raise AssertionError(
+            "CPU/meta/FakeTensor device_multiprocessor_count must not probe torch.cuda"
+        )
 
     with FakeTensorMode():
         monkeypatch.setattr(torch.cuda, "is_available", unexpected_probe)
@@ -260,11 +263,11 @@ def test_device_sm_count_cpu_and_meta_avoid_cuda_probes(monkeypatch: pytest.Monk
 
         assert device_multiprocessor_count(torch.device("cuda:1")) == 0
         assert device_multiprocessor_count(torch.device("cuda")) == 0
-    assert device_sm_count(torch.device("cpu")) == 0
-    assert device_sm_count(torch.device("meta")) == 0
+    assert device_multiprocessor_count(torch.device("cpu")) == 0
+    assert device_multiprocessor_count(torch.device("meta")) == 0
 
 
-def test_device_sm_count_caches_eager_only(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_device_multiprocessor_count_caches_eager_only(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[int] = []
     synthetic_index = 127
 
@@ -276,14 +279,13 @@ def test_device_sm_count_caches_eager_only(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(torch.cuda, "get_device_properties", fake_props)
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    assert device_sm_count(torch.device("cuda", synthetic_index)) == 128
-    assert device_sm_count(torch.device("cuda", synthetic_index)) == 128
+    assert device_multiprocessor_count(torch.device("cuda", synthetic_index)) == 128
+    assert device_multiprocessor_count(torch.device("cuda", synthetic_index)) == 128
     assert calls == [synthetic_index, synthetic_index]
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
-    assert device_sm_count(torch.device("cuda", synthetic_index)) == 128
-    assert device_sm_count(synthetic_index) == 128
-    assert device_multiprocessor_count is device_sm_count
+    assert device_multiprocessor_count(torch.device("cuda", synthetic_index)) == 128
+    assert device_multiprocessor_count(synthetic_index) == 128
     assert calls == [synthetic_index, synthetic_index, synthetic_index]
 
 

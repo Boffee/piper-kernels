@@ -14,7 +14,7 @@ from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.attention import prepare_attention_qkv, ring_kv_attention
 from piper_kernels.attention._ring_kv import dispatch as _ring_kv_dispatch
 from piper_kernels.attention._ring_kv.reference import ring_kv_attention_reference
@@ -548,7 +548,7 @@ def test_gpu_sinks_attn_gate_and_empty_windows(force_split: bool, gate_mode: str
         cache_cap=cache_cap,
         seq_extra=0,
         eff_left=window_left,
-        num_sms=device_sm_count(q.device),
+        num_sms=device_multiprocessor_count(q.device),
     )
     if force_split:
         assert sched.split_k > sched.reduce_block_s

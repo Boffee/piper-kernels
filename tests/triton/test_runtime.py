@@ -173,8 +173,8 @@ def test_triton_version_matches_installed_triton() -> None:
     assert runtime.triton_version() == runtime.parse_triton_version(triton.__version__)
 
 
-def test_runtime_reexports_triton_free_device_sm_count() -> None:
-    assert runtime.device_sm_count is targets.device_sm_count
+def test_runtime_reexports_triton_free_device_multiprocessor_count() -> None:
+    assert runtime.device_multiprocessor_count is targets.device_multiprocessor_count
 
 
 # ---------------------------------------------------------------------------

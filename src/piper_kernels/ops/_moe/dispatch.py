@@ -11,7 +11,7 @@ import triton
 
 from piper_kernels._input_activations import Activation
 from piper_kernels._triton import runtime
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
@@ -509,7 +509,7 @@ def _run_int8_prefill_chunk(
                     and _is_trellis_qdata_u32_aligned(w.gate_up_qdata)
                 ),
                 down_eligible=_is_trellis_qdata_u32_aligned(w.down_qdata),
-                num_sms=device_sm_count(device),
+                num_sms=device_multiprocessor_count(device),
             )
         )
         if gluon_plan is not None:
@@ -713,7 +713,7 @@ def _dispatch_w8a8_gemv_chunks(  # noqa: PLR0913 - shared GEMV input-prep and ch
     """Shared ConvRot INT8 / Trellis W8A8 GEMV input-prep and chunk dispatch loop."""
     rows = input_2d.shape[0]
     top_k = ids_2d.shape[1]
-    num_sms = device_sm_count(input_2d.device)
+    num_sms = device_multiprocessor_count(input_2d.device)
     up_n_tiles, up_k_iters, up_tile_bytes = up_geom
     down_n_tiles, down_k_iters, down_tile_bytes = down_geom
     up_prep_plan = (

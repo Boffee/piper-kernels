@@ -15,7 +15,7 @@ from _accelerators import (
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 
 from piper_kernels import _residual
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8.contracts import ResidualOperands
@@ -238,7 +238,7 @@ def test_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
 @pytest.mark.parametrize("case", ["offset", "width_tail", "non_contiguous"])
 def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, case):
     features = 2560
-    rows = 128 * max(2, device_sm_count(torch.device("cuda")) // 10)
+    rows = 128 * max(2, device_multiprocessor_count(torch.device("cuda")) // 10)
     width = 264 if case == "width_tail" else 256
     args, residual, start = _case(dtype, rows, width, features, "two", torch.float32)
     qdata, scales, weight, weight_scales, bias, _ = args
@@ -280,7 +280,7 @@ def test_sm120_tma_residual_falls_back_to_triton_for_unaligned_operands(dtype, c
 @_gpu_nvidia
 def test_sm120_tma_residual_compiles_once_across_row_counts_and_offsets():
     width, features = 256, 2560
-    m1 = max(2, device_sm_count(torch.device("cuda")) // 10)
+    m1 = max(2, device_multiprocessor_count(torch.device("cuda")) // 10)
     torch.manual_seed(704)
     weight = torch.randint(-127, 128, (features, width), device="cuda", dtype=torch.int8)
     weight_scales = torch.rand(features, 1, device="cuda") * 0.03
@@ -326,7 +326,7 @@ def test_sm120_tma_residual_compiles_once_across_row_counts_and_offsets():
 @_gpu_nvidia
 def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay():
     width, features = 256, 2560
-    rows = 128 * max(2, device_sm_count(torch.device("cuda")) // 10)
+    rows = 128 * max(2, device_multiprocessor_count(torch.device("cuda")) // 10)
     args, residual, start = _case(torch.bfloat16, rows, width, features, "two", torch.float32)
     qdata, scales, weight, weight_scales, bias, dtype = args
     dispatch = int8_dispatch.require_linear_backend(qdata)

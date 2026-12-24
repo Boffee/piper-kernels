@@ -8,7 +8,7 @@ from dataclasses import replace
 import torch
 
 from piper_kernels._input_activations import InputActivation
-from piper_kernels._triton.targets import AcceleratorTarget, device_sm_count
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.ops._moe._nvidia import backend as nv_backend
 from piper_kernels.ops._moe._nvidia import tuning as nv_tuning
 from piper_kernels.ops._moe._tuning import Int8PrefillConfig
@@ -408,7 +408,7 @@ def _prepare_nv_trellis_gluon(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], nv_tuning.NvidiaTrellisGluonTileConfig]:
     prod = _NV.resolve_prod(target)
-    num_sms = max(1, device_sm_count(dev))
+    num_sms = max(1, device_multiprocessor_count(dev))
     # Derive exact-wave output width directly from the widest palette tile (no wave-tail bias).
     n_wide = max(bn for _, bn in _NV_TRELLIS_GLUON_SHAPES) * num_sms
 

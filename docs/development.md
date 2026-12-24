@@ -51,7 +51,7 @@ moves included):
   before mutating.
 - Reuse Layer 0 [`_validation.py`](../src/piper_kernels/_validation.py) (SymFloat-safe scalar
   finiteness checks, `reject_autograd`, `is_fake_or_compiling`, `PrevalidationSlot`) and
-  `device_sm_count` from [`_triton/targets.py`](../src/piper_kernels/_triton/targets.py).
+  `device_multiprocessor_count` from [`_triton/targets.py`](../src/piper_kernels/_triton/targets.py).
 - Tensor contents (finite positive static scales, `block_lengths`, `row_offsets`,
   `slot_offsets`, forced route indices) are caller preconditions: zero host readbacks
   (`.item()`, `.cpu()`, `bool(tensor)`), syncs, scans, or extra allocations on inference,

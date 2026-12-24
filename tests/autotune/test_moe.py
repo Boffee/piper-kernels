@@ -932,7 +932,7 @@ def test_build_nvidia_trellis_rules_lossless_roundtrip_and_pruning() -> None:
 def test_nvidia_moe_trellis_gluon_exact_wave_runner(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify TRELLIS_GLUON benchmarks exact-wave geometry and rotates ColdWeightRing views."""
     calls: list[tuple[tuple[int, ...], tuple[int, ...], int, bool, int, int | None, int]] = []
-    monkeypatch.setattr(nv_moe_stages, "device_sm_count", lambda _dev: 170)
+    monkeypatch.setattr(nv_moe_stages, "device_multiprocessor_count", lambda _dev: 170)
     monkeypatch.setattr(
         nv_moe_stages,
         "ColdWeightRing",

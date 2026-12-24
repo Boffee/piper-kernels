@@ -232,7 +232,3 @@ def device_multiprocessor_count(device: torch.device | int) -> int:
     if not torch.compiler.is_compiling():
         _SM_COUNT_CACHE[device_index] = count
     return count
-
-
-# Legacy alias kept during V2 strangler migration; prefer ``device_multiprocessor_count``.
-device_sm_count = device_multiprocessor_count
