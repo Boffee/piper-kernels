@@ -1433,6 +1433,40 @@ def test_nvidia_qkv_prepare_planner_preserves_pdl_and_occupancy_clamp() -> None:
         assert (plan.num_warps, plan.tokens_per_cta) == expected
 
 
+def test_amd_qkv_prepare_planner_clamps_tokens_per_cta_by_cu_occupancy() -> None:
+    """Verify AMD RDNA4 planner scales occupancy clamping by CUs (2 per WGP) when block_size > 1."""
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    gfx1200 = AcceleratorTarget("hip", "gfx1200")
+    base = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    grouped = amd_backend.make_backend(
+        replace(
+            base,
+            prepare=TraitTable(
+                traits=("head_dim",),
+                entries={
+                    **base.prepare.entries,
+                    (64,): BlockConfig(block_size=8, num_warps=1),
+                },
+            ),
+        )
+    )
+    # RX 9070 XT: 32 WGPs * 2 CUs/WGP * 14 CTAs/CU = 896 target CTAs.
+    # With 48 heads: 16*48=768 < 896 -> tpc=1; 64*48=3072 -> tpc=2; 256*48=12288 -> tpc=8.
+    amd_cases = [
+        (gfx1201, 16, 48, 32, 1),
+        (gfx1201, 64, 48, 32, 2),
+        (gfx1201, 128, 48, 32, 4),
+        (gfx1201, 256, 48, 32, 8),
+        # RX 9060 XT: 16 WGPs * 2 CUs/WGP * 14 CTAs/CU = 448 target CTAs -> hits tpc=4 at 64 tokens.
+        (gfx1200, 64, 48, 16, 4),
+    ]
+    for tgt, tokens, heads, mps, expected_tpc in amd_cases:
+        plan = grouped.select_plan(
+            tgt, total_tokens=tokens, total_heads=heads, head_dim=64, num_multiprocessors=mps
+        )
+        assert (plan.num_warps, plan.tokens_per_cta, plan.use_pdl) == (1, expected_tpc, False)
+
+
 def test_qkv_prepare_validate_tuning_rejects_invalid_tables() -> None:
     """Verify both NVIDIA and AMD validate_tuning reject physical, ABI, and PDL errors."""
     sm89 = nvidia_tuning.ARCH_TUNINGS["sm89"]

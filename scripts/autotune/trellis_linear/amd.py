@@ -33,7 +33,6 @@ from ..engine import (
     normalize_tile_cta_costs,
     prune_subsumed_rules,
     register_stage,
-    triton_spills,
 )
 from ._harness import (
     PreparedLinearFixture,
@@ -466,6 +465,7 @@ def _make_prepared_probe(
 
 
 def _probe_amd_gemv_spills(
+    target: AcceleratorTarget,
     fixture_fn: Callable[[int, int, int], tuple[PreparedLinearFixture, torch.Tensor]],
     shape: _AmdGemvShape,
     cfg: amd_tuning.AmdGemvConfig,
@@ -492,8 +492,8 @@ def _probe_amd_gemv_spills(
                 _make_prepared_probe(amd_launch.launch_gemv_multiwarp_splitk, fix, pb, spec)
                 for pb in (None, bias)
             )
-        return triton_spills(
-            amd_kernels.trellis_int8_dot4_splitk_gemv_amd_kernel, probes, include_amd_sgpr=True
+        return all_launched_spills(
+            target, probes, kernels=(amd_kernels.trellis_int8_dot4_splitk_gemv_amd_kernel,)
         )
 
     if isinstance(cfg, amd_tuning.AmdGemvLdsConfig):
@@ -517,8 +517,8 @@ def _probe_amd_gemv_spills(
                 _make_prepared_probe(amd_launch.launch_gemv_multiwarp_lds, fix, pb, spec)
                 for pb in (None, bias)
             )
-        return triton_spills(
-            amd_kernels.trellis_int8_dot4_lds_gemv_amd_kernel, probes, include_amd_sgpr=True
+        return all_launched_spills(
+            target, probes, kernels=(amd_kernels.trellis_int8_dot4_lds_gemv_amd_kernel,)
         )
 
     fix, bias = fixture_fn(bs, rows, max(4096, 32 * bs))
@@ -534,8 +534,8 @@ def _probe_amd_gemv_spills(
     probes = [
         _make_prepared_probe(amd_launch.launch_gemv, fix, pb, spec) for pb, spec in wave_cases
     ]
-    return triton_spills(
-        amd_kernels.trellis_int8_dot4_gemv_amd_kernel, probes, include_amd_sgpr=True
+    return all_launched_spills(
+        target, probes, kernels=(amd_kernels.trellis_int8_dot4_gemv_amd_kernel,)
     )
 
 
@@ -581,7 +581,7 @@ def _prepare_amd_gemv(
 
     return StageHarness(
         runners=runners,
-        spills=lambda s, c: _probe_amd_gemv_spills(_spill_fixture, s, c),
+        spills=lambda s, c: _probe_amd_gemv_spills(target, _spill_fixture, s, c),
     )
 
 

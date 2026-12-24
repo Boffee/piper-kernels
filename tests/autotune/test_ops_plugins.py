@@ -9,10 +9,13 @@ import torch
 from _accelerators import rdna4_available
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import BlockConfig
+from piper_kernels.attention._qkv_prepare.contracts import QKVPrepareOperands
 from piper_kernels.ops._conv3d.convrot.int8.contracts import Conv3dPlanInputs
 from piper_kernels.ops._sampling.contracts import SamplingInputs
 from scripts.autotune import engine
 from scripts.autotune.convrot_int8_conv3d import amd as amd_conv3d_stages
+from scripts.autotune.qkv_prepare import _harness as qkv_harness
 from scripts.autotune.qkv_prepare import amd as amd_qkv_stages
 from scripts.autotune.qkv_prepare import nvidia as nv_qkv_stages
 from scripts.autotune.sampling import _harness as sampling_harness
@@ -67,8 +70,8 @@ def test_convrot_int8_conv3d_amd_boundaries_and_zero_spill() -> None:
                 )
 
 
-def test_qkv_prepare_autotune_v2_stages() -> None:
-    """Verify qkv_prepare V2 TraitTable round-trip, PDL hardware guard, and zero-spill probes."""
+def test_qkv_prepare_autotune_v2_stages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify qkv_prepare V2 TraitTable round-trip, candidate coverage, PDL guard, and spills."""
     pdl_sm89 = engine.describe_stage_space(
         nv_qkv_stages.PDL_MAX_TOKENS, AcceleratorTarget("cuda", "sm89")
     )
@@ -77,6 +80,93 @@ def test_qkv_prepare_autotune_v2_stages() -> None:
     assert_stage_roundtrip(nv_qkv_stages.PREPARE, AcceleratorTarget("cuda", "sm120"))
     assert_stage_roundtrip(nv_qkv_stages.PDL_MAX_TOKENS, AcceleratorTarget("cuda", "sm120"))
     assert_stage_roundtrip(amd_qkv_stages.PREPARE, AcceleratorTarget("hip", "gfx1201"))
+
+    cpu = torch.device("cpu")
+    with monkeypatch.context() as mp:
+        captured: list[tuple[int, int, int, bool]] = []
+
+        def _light_qkv_fixture(
+            _dev: torch.device,
+            *,
+            tokens: int,
+            q_heads: int,
+            kv_heads: int,
+            head_dim: int,
+            rope_dim: int | None,
+            seed: int,
+        ) -> qkv_harness.QkvFixture:
+            del rope_dim, seed
+            q = torch.empty((1, 1, 1, 1), dtype=torch.bfloat16).expand(1, tokens, q_heads, head_dim)
+            k = torch.empty((1, 1, 1, 1), dtype=torch.bfloat16).expand(
+                1, tokens, kv_heads, head_dim
+            )
+            return qkv_harness.QkvFixture(
+                operands=QKVPrepareOperands(
+                    query=q,
+                    key=k,
+                    cos=None,
+                    sin=None,
+                    value=None,
+                    q_norm=None,
+                    k_norm=None,
+                    positions=None,
+                    q_out=torch.empty((1,)),
+                    k_out=torch.empty((0,)),
+                    k_cache=None,
+                    v_cache=None,
+                    slot_indices=None,
+                    paged=True,
+                    return_k=False,
+                )
+            )
+
+        def _capture_launch(operands: QKVPrepareOperands, plan: Any) -> None:
+            assert operands.query is not None
+            captured.append(
+                (int(operands.query.shape[1]), plan.tokens_per_cta, plan.num_warps, plan.use_pdl)
+            )
+
+        mp.setattr(qkv_harness, "make_qkv_fixture", _light_qkv_fixture)
+        mp.setattr(qkv_harness, "launch_prepare_attention_qkv", _capture_launch)
+
+        def _qkv_sig(
+            rows: list[tuple[int, int, int, bool]],
+        ) -> tuple[tuple[int, int, int], ...]:
+            assert all(not pdl for _, _, _, pdl in rows)
+            return tuple((toks, tpc, warps) for toks, tpc, warps, _ in rows)
+
+        for target, stage_defn, exp_pdl_modes in (
+            (AcceleratorTarget("cuda", "sm89"), nv_qkv_stages.PREPARE, False),
+            (AcceleratorTarget("cuda", "sm120"), nv_qkv_stages.PREPARE, True),
+            (AcceleratorTarget("hip", "gfx1201"), amd_qkv_stages.PREPARE, False),
+        ):
+            assert_stage_distinguishes_all_candidates(
+                stage_defn,
+                target,
+                captured,
+                device=cpu,
+                expected_count=16,
+                transform=_qkv_sig,
+            )
+            probed: list[tuple[str, bool, int]] = []
+            mp.setattr(
+                engine,
+                "triton_spills",
+                make_fake_triton_spills(expected_include_amd_sgpr=target.is_amd_hip, log=probed),
+            )
+            harness = stage_defn.prepare(cpu, target)
+            assert harness.spills is not None
+            captured.clear()
+            cfg = BlockConfig(block_size=4, num_warps=2)
+            assert harness.spills((64,), cfg) == 0
+            n_wl = len(qkv_harness.qkv_workloads(64))
+            exp_modes = 3 if exp_pdl_modes else 2
+            assert probed == [("None", target.is_amd_hip, exp_modes * n_wl)]
+            assert any(tpc == 4 and not pdl for _, tpc, _, pdl in captured)
+            assert any(
+                toks == 1 and tpc == 1 and pdl is exp_pdl_modes for toks, tpc, _, pdl in captured
+            )
+            assert any(tpc == 4 and pdl for _, tpc, _, pdl in captured) is exp_pdl_modes
 
     if rdna4_available():
         dev = torch.device("cuda:0")
@@ -274,16 +364,24 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
             transform=_fallback_sig,
         )
 
-        # Verify AMD SGPR spill policy: pipeline requires 0 SGPR spills; fallback permits them.
-        for stage_defn, exp_sgpr, exp_probes in (
-            (mod.STATS, target.is_amd_hip, 5),
-            (mod.FALLBACK, False, 4),
+        # Verify AMD SGPR spill policy & kernel scoping: pipeline stages strictly check their
+        # own kernels with 0 SGPR spills; fallback permits zero-scratch SGPR-to-VGPR spills.
+        for stage_defn, exp_sgpr, exp_probes, exp_kernels in (
+            (mod.STATS, target.is_amd_hip, 5, sampling_harness._STATS_KERNELS),
+            (mod.COMPACT, target.is_amd_hip, 4, sampling_harness._COMPACT_KERNELS),
+            (mod.REDUCE, target.is_amd_hip, 5, sampling_harness._REDUCE_KERNELS),
+            (mod.FALLBACK, False, 4, sampling_harness._FALLBACK_KERNELS),
         ):
             probed: list[tuple[str, bool, int]] = []
             monkeypatch.setattr(
                 engine,
                 "triton_spills",
-                make_fake_triton_spills(expected_include_amd_sgpr=exp_sgpr, log=probed),
+                make_fake_triton_spills(
+                    expected_kernel=exp_kernels,
+                    expected_require_kernels=exp_kernels,
+                    expected_include_amd_sgpr=exp_sgpr,
+                    log=probed,
+                ),
             )
             harness = stage_defn.prepare(cpu, target)
             assert harness.spills is not None
@@ -292,4 +390,5 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
             arch_tbl = stage_defn.tuning.resolve_arch_tuning(target)
             shape = stage_defn.resolve_shapes(target)[0]
             assert harness.spills(shape, stage_defn.prod_cfg(arch_tbl, shape)) == 0
-            assert probed == [("None", exp_sgpr, exp_probes)]
+            exp_label = ",".join(getattr(k, "__name__", str(k)) for k in exp_kernels)
+            assert probed == [(exp_label, exp_sgpr, exp_probes)]

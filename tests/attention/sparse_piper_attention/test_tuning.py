@@ -188,6 +188,24 @@ def test_amd_validate_tuning_rejects_illegal_configs() -> None:
             replace(gfx1201, minmax_score=WaveSchedule(tiles=())),
             arch="gfx1201",
         )
+    # Boundary: 64x64/8w uses 32 paired FP32 accum VGPRs/lane (legal);
+    # 64x64/4w and 128x64/8w use 64 (illegal).
+    amd_tuning.validate_tuning(
+        replace(
+            gfx1201,
+            minmax_score=WaveSchedule(tiles=(WaveTile(TileConfig(64, 64, 16, 8, 1)),)),
+        ),
+        arch="gfx1201",
+    )
+    for bad_tile in (TileConfig(64, 64, 16, 4, 1), TileConfig(128, 64, 16, 8, 1)):
+        with pytest.raises(ValueError, match="needs 64 FP32 accumulator VGPRs/lane \\(max 32\\)"):
+            amd_tuning.validate_tuning(
+                replace(
+                    gfx1201,
+                    minmax_score=WaveSchedule(tiles=(WaveTile(bad_tile),)),
+                ),
+                arch="gfx1201",
+            )
     with pytest.raises(ValueError, match="variant"):
         amd_tuning.validate_tuning(
             replace(

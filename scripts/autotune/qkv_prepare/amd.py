@@ -2,22 +2,11 @@
 
 from __future__ import annotations
 
-import torch
-
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning import BlockConfig, TraitValue
+from piper_kernels.attention._qkv_prepare._amd import backend as amd_backend
 from piper_kernels.attention._qkv_prepare._amd import tuning as amd_tuning
 
-from .._v2 import register_trait_stage
-from ..engine import StageHarness
+from .._v2 import prepare_trait_field, register_trait_stage
 from ._harness import build_prepare_trait_harness
-
-
-def _prepare_amd_trait(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
-    return build_prepare_trait_harness(dev, target)
-
 
 PREPARE = register_trait_stage(
     stage_id="qkv_prepare.prepare",
@@ -28,7 +17,12 @@ PREPARE = register_trait_stage(
     ),
     tuning=amd_tuning,
     stage_field="prepare",
-    prepare=_prepare_amd_trait,
+    prepare=prepare_trait_field(
+        tuning=amd_tuning,
+        make_backend=amd_backend.make_backend,
+        stage_field="prepare",
+        build_harness=build_prepare_trait_harness,
+    ),
 )
 
 __all__ = ["PREPARE"]

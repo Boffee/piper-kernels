@@ -7,19 +7,11 @@ from dataclasses import replace
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning import (
-    BlockConfig,
-    TileConfig,
-    TraitTable,
-    TraitValue,
-    WarpTileConfig,
-    WaveSchedule,
-    WaveTile,
-)
+from piper_kernels._tuning import TileConfig, WaveSchedule, WaveTile
 from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
 
-from .._v2 import register_trait_stage, register_wave_schedule_stage
+from .._v2 import prepare_trait_field, register_trait_stage, register_wave_schedule_stage
 from ..engine import StageHarness, resolve_prod_tuning
 from ._harness import (
     AttentionWorkloadSpec,
@@ -72,41 +64,6 @@ def _prepare_nv_minmax(
     return build_minmax_wave_harness(dev, target, make_be=_make_be, seed_base=110)
 
 
-def _prepare_nv_attention(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[TraitValue, ...], WarpTileConfig]:
-    prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
-
-    def _make_be(head_dim: int, cfg: WarpTileConfig) -> nv_backend.NvidiaBackend:
-        entries = {**prod.attention.entries, (head_dim,): cfg}
-        return nv_backend.make_backend(
-            replace(prod, attention=TraitTable(traits=("head_dim",), entries=entries))
-        )
-
-    return build_attention_trait_harness(
-        dev,
-        target,
-        base_backend=nv_backend.BACKEND,
-        workloads_for_head_dim=_attention_workloads,
-        make_be=_make_be,
-        seed_base=210,
-    )
-
-
-def _prepare_nv_prep(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
-    prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
-
-    def _make_be(head_dim: int, cfg: BlockConfig) -> nv_backend.NvidiaBackend:
-        entries = {**prod.prep.entries, (head_dim,): cfg}
-        return nv_backend.make_backend(
-            replace(prod, prep=TraitTable(traits=("head_dim",), entries=entries))
-        )
-
-    return build_prep_trait_harness(dev, target, make_be=_make_be, seed_base=310)
-
-
 MINMAX_SCORE = register_wave_schedule_stage(
     stage_id="piper_attention.minmax_score",
     backends=("cuda",),
@@ -128,7 +85,19 @@ ATTENTION = register_trait_stage(
     ),
     tuning=nv_tuning,
     stage_field="attention",
-    prepare=_prepare_nv_attention,
+    prepare=prepare_trait_field(
+        tuning=nv_tuning,
+        make_backend=nv_backend.make_backend,
+        stage_field="attention",
+        build_harness=lambda dev, target, make_be: build_attention_trait_harness(
+            dev,
+            target,
+            base_backend=nv_backend.BACKEND,
+            workloads_for_head_dim=_attention_workloads,
+            make_be=make_be,
+            seed_base=210,
+        ),
+    ),
     use_cuda_graph=False,
 )
 
@@ -141,7 +110,14 @@ PREP = register_trait_stage(
     ),
     tuning=nv_tuning,
     stage_field="prep",
-    prepare=_prepare_nv_prep,
+    prepare=prepare_trait_field(
+        tuning=nv_tuning,
+        make_backend=nv_backend.make_backend,
+        stage_field="prep",
+        build_harness=lambda dev, target, make_be: build_prep_trait_harness(
+            dev, target, make_be=make_be, seed_base=310
+        ),
+    ),
     use_cuda_graph=False,
 )
 

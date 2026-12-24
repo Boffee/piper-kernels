@@ -7,18 +7,11 @@ from dataclasses import replace
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning import (
-    TileConfig,
-    TraitTable,
-    TraitValue,
-    WarpTileConfig,
-    WaveSchedule,
-    WaveTile,
-)
+from piper_kernels._tuning import TileConfig, WaveSchedule, WaveTile
 from piper_kernels.attention._piper._amd import backend as amd_backend
 from piper_kernels.attention._piper._amd import tuning as amd_tuning
 
-from .._v2 import register_trait_stage, register_wave_schedule_stage
+from .._v2 import prepare_trait_field, register_trait_stage, register_wave_schedule_stage
 from ..engine import StageHarness, resolve_prod_tuning
 from ._harness import (
     AttentionWorkloadSpec,
@@ -64,27 +57,6 @@ def _prepare_amd_minmax(
     return build_minmax_wave_harness(dev, target, make_be=_make_be, seed_base=160)
 
 
-def _prepare_amd_attention(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[TraitValue, ...], WarpTileConfig]:
-    prod = resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
-
-    def _make_be(head_dim: int, cfg: WarpTileConfig) -> amd_backend.AmdBackend:
-        entries = {**prod.attention.entries, (head_dim,): cfg}
-        return amd_backend.make_backend(
-            replace(prod, attention=TraitTable(traits=("head_dim",), entries=entries))
-        )
-
-    return build_attention_trait_harness(
-        dev,
-        target,
-        base_backend=amd_backend.BACKEND,
-        workloads_for_head_dim=_amd_attention_workloads,
-        make_be=_make_be,
-        seed_base=260,
-    )
-
-
 MINMAX_SCORE = register_wave_schedule_stage(
     stage_id="piper_attention.minmax_score",
     backends=("hip",),
@@ -107,7 +79,19 @@ ATTENTION = register_trait_stage(
     ),
     tuning=amd_tuning,
     stage_field="attention",
-    prepare=_prepare_amd_attention,
+    prepare=prepare_trait_field(
+        tuning=amd_tuning,
+        make_backend=amd_backend.make_backend,
+        stage_field="attention",
+        build_harness=lambda dev, target, make_be: build_attention_trait_harness(
+            dev,
+            target,
+            base_backend=amd_backend.BACKEND,
+            workloads_for_head_dim=_amd_attention_workloads,
+            make_be=make_be,
+            seed_base=260,
+        ),
+    ),
     use_cuda_graph=False,
 )
 

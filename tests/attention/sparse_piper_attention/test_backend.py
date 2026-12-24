@@ -255,6 +255,7 @@ def test_score_selection_is_independent_and_uses_operand_target(target, supporte
 def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_head):
     primary = torch.empty(1, 2, 256, 128)
     tile_areas = []
+    block_ms = []
     for query_blocks in (1, 32, 65, 128, 384, 385):
         query = torch.empty(1, 2 * query_heads_per_kv_head, query_blocks, 128)
         selected = dispatch.select_minmax_scores(query, primary, primary, target=target)
@@ -264,8 +265,9 @@ def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_h
         assert isinstance(plan, contracts.MinmaxScorePlan)
         assert plan.lds_only_fences is target.is_amd_hip
         tile_areas.append(plan.block_m * plan.block_n)
+        block_ms.append(plan.block_m)
     assert tile_areas == sorted(tile_areas)
-    assert tile_areas[-1] > tile_areas[0]
+    assert max(block_ms) > block_ms[0]
 
 
 @pytest.mark.parametrize(

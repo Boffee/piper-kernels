@@ -525,7 +525,12 @@ def test_select_moe_router_plan_fused_simt_policy() -> None:
             p_big = select_moe_router_plan(tgt, big_m1)
             assert p_big.splitk is not None
             assert p_big.topk is not None
-            assert (p_big.fuse_topk, p_big.splitk.num_warps, p_big.topk.num_warps) == (False, 4, 8)
+            exp_topk_warps = 4 if arch == "gfx1201" else 8
+            assert (p_big.fuse_topk, p_big.splitk.num_warps, p_big.topk.num_warps) == (
+                False,
+                4,
+                exp_topk_warps,
+            )
 
 
 # ---------------------------------------------------------------------------

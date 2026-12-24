@@ -25,10 +25,14 @@ from typing import Any
 import torch
 from triton import knobs
 
-from piper_kernels._triton.targets import AcceleratorTarget
+_SRC_DIR = str(Path(__file__).resolve().parents[2] / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 
-from ._io import to_json_data
-from .engine import (
+from piper_kernels._triton.targets import AcceleratorTarget  # noqa: E402
+
+from ._io import to_json_data  # noqa: E402
+from .engine import (  # noqa: E402
     PrecompilePool,
     StageDefinition,
     StageReport,

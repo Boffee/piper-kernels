@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from _accelerators import rocm_fences_only_lds
 from _compile_resources import (
     REQUIRES_LINUX_HIP,
     compile_and_assert_zero_spills,
@@ -227,7 +228,6 @@ def test_offline_fused_simt_amd_compile_zero_spills(
         max_sgpr_spills=0,
         max_private_scratch_bytes=0,
         check_global_scratch=True,
-        check_lds_only_fences=True,
         context=f"gfx1201-e{block_e}-w{num_warps}",
     )
     amdgcn = compiled.asm["amdgcn"]
@@ -235,6 +235,10 @@ def test_offline_fused_simt_amd_compile_zero_spills(
     assert "global_atomic_add_u32" in amdgcn
     assert "global_atomic_swap_b32" in amdgcn
     assert "s_wait_storecnt 0x0" in amdgcn
+    assert "global_inv scope:SCOPE_DEV" in amdgcn
+    # Only the arrive-last device-scope acq_rel atomic emits global_inv; LDS barriers stay local.
+    if rocm_fences_only_lds():
+        assert amdgcn.count("global_inv") == 1
 
 
 @pytest.mark.parametrize(

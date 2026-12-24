@@ -107,6 +107,7 @@ def assert_stage_roundtrip[ShapeT, CfgT](
 def make_fake_triton_spills(
     *,
     expected_kernel: object | None = None,
+    expected_require_kernels: Sequence[object] | None = None,
     expected_include_amd_sgpr: bool | None = None,
     log: list[tuple[str, bool, int]] | None = None,
 ) -> Callable[..., int]:
@@ -117,9 +118,14 @@ def make_fake_triton_spills(
         probes: Any,
         *,
         include_amd_sgpr: bool = False,
+        require_kernels: Sequence[object] = (),
+        allow_empty: bool = False,
     ) -> int:
+        del allow_empty
         if expected_kernel is not None:
-            assert kernel is expected_kernel
+            assert kernel == expected_kernel
+        if expected_require_kernels is not None:
+            assert tuple(require_kernels) == tuple(expected_require_kernels)
         if expected_include_amd_sgpr is not None:
             assert include_amd_sgpr is expected_include_amd_sgpr
         probe_list = [probes] if callable(probes) else list(probes)
@@ -127,9 +133,12 @@ def make_fake_triton_spills(
         for probe in probe_list:
             probe()
         if log is not None:
-            log.append(
-                (getattr(kernel, "__name__", str(kernel)), include_amd_sgpr, len(probe_list))
+            label = (
+                ",".join(getattr(k, "__name__", str(k)) for k in kernel)
+                if isinstance(kernel, (tuple, list))
+                else getattr(kernel, "__name__", str(kernel))
             )
+            log.append((label, include_amd_sgpr, len(probe_list)))
         return 0
 
     return _fake_triton_spills

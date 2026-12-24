@@ -14,6 +14,29 @@
   },
   "gfx1201": {
     "inherits": "gfx1200",
-    "provenance": {"source": "manual"}
+    "provenance": {
+      "source": "manual",
+      "prepare": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "9cc3b308",
+        "src_hash": "157123f1ed21",
+        "zero_spill": true,
+        "cuda_graph": true
+      }
+    },
+    "prepare": {
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_size": 1, "num_warps": 1},
+        "head_dim=128": {"block_size": 1, "num_warps": 1},
+        "head_dim=256": {"block_size": 1, "num_warps": 1},
+        "head_dim=512": {"block_size": 1, "num_warps": 2},
+        "head_dim=1024": {"block_size": 1, "num_warps": 4}
+      }
+    }
   }
 }

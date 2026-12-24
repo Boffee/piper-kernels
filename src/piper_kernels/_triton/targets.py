@@ -176,6 +176,11 @@ def resolve_multiprocessor_count(target: AcceleratorTarget, count: int = 0) -> i
     return target.default_multiprocessor_count or 1
 
 
+def resolve_compute_unit_count(target: AcceleratorTarget, count: int = 0) -> int:
+    """Return physical compute units: SMs on NVIDIA CUDA, CUs (2 per WGP) on AMD RDNA4."""
+    return resolve_multiprocessor_count(target, count) * (target.cus_per_multiprocessor or 1)
+
+
 def int8_accumulator_seed_for_width(
     reduction_width: int,
     output_tiles: int,

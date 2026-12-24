@@ -27,6 +27,9 @@ MINMAX_BLOCK_N_VALUES: tuple[int, ...] = (32, 64)
 MINMAX_BLOCK_K_VALUES: tuple[int, ...] = (16, 32)
 MINMAX_NUM_WARPS_VALUES: tuple[int, ...] = (4, 8)
 MINMAX_NUM_STAGES_VALUES: tuple[int, ...] = (1, 2)
+# sparse_piper_minmax_scores_kernel accumulates paired primary/auxiliary keys into
+# (block_m, 2 * block_n) FP32 tiles.
+MINMAX_MAX_ACCUM_VGPRS_PER_LANE = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +38,17 @@ class AmdArchTuning:
 
     minmax_score: WaveSchedule[TileConfig]
     attention: TraitTable[WarpTileConfig]
+
+
+def _check_amd_minmax_score(cfg: TileConfig, arch: str | None) -> None:
+    warp_size = AcceleratorTarget("hip", arch or "gfx1201").warp_size or 32
+    accum_vgprs = (cfg.block_m * 2 * cfg.block_n) // (warp_size * cfg.num_warps)
+    if accum_vgprs > MINMAX_MAX_ACCUM_VGPRS_PER_LANE:
+        raise ValueError(
+            f"{arch or 'amd'}.minmax_score tile {cfg.block_m}x{cfg.block_n}/{cfg.num_warps}w "
+            f"needs {accum_vgprs} FP32 accumulator VGPRs/lane "
+            f"(max {MINMAX_MAX_ACCUM_VGPRS_PER_LANE})"
+        )
 
 
 def _check_amd_attention_key(
@@ -58,6 +72,7 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
                 block_k_values=MINMAX_BLOCK_K_VALUES,
                 num_warps_values=MINMAX_NUM_WARPS_VALUES,
                 num_stages_values=MINMAX_NUM_STAGES_VALUES,
+                extra_check=_check_amd_minmax_score,
             ),
         ),
         "attention": TraitTableSpec(
@@ -98,6 +113,7 @@ __all__ = [
     "MINMAX_BLOCK_K_VALUES",
     "MINMAX_BLOCK_M_VALUES",
     "MINMAX_BLOCK_N_VALUES",
+    "MINMAX_MAX_ACCUM_VGPRS_PER_LANE",
     "MINMAX_NUM_STAGES_VALUES",
     "MINMAX_NUM_WARPS_VALUES",
     "SCHEMA",

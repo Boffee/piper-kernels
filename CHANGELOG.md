@@ -7,6 +7,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`, `piper_kernels.attention`, `piper_kernels.cache`: validated and autotuned
+  all 18 AMD RDNA4 (`gfx1201` / RX 9070 XT) V2 tuning stages across Waves 1–2B (`convrot_int8_conv3d`,
+  `qkv_prepare`, `piper_attention`, `sampling`, `slot_cache`, `moe_router`) on ROCm 10.2.0 /
+  PyTorch 2.15 / Triton 3.9 with zero spills and HIP Graph timing on all 12 graph-enabled stages
+  (`sampling.fallback` `1.17×`, `moe_router` `M=8..256` `1.04–1.16×`, and parity or faster across
+  all 6 features vs. `v0.11.0`); added CU-scaled occupancy clamping to `attention/_qkv_prepare`'s
+  AMD planner, added RDNA4's `<= 32` paired FP32 accumulator-VGPR/lane invariant to
+  `attention/_piper` `minmax_score` validation, and added kernel-scoped spill filtering to
+  `scripts/autotune`.
 - `piper_kernels._tuning`, `piper_kernels.ops`, `piper_kernels.attention`: introduced the Layer 0
   closed-vocabulary V2 tuning foundation (`BlockConfig`, `TileConfig`, `WarpTileConfig`,
   `TraitTable`, `WaveSchedule`/`WaveTile`, `DispatchThreshold`, single-source `TuningSchema`,

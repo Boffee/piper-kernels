@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache, partial
+from typing import Protocol
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._tuning import BlockConfig, TraitValue
 from piper_kernels.attention._qkv_prepare.contracts import (
     HEAD_DIM_BUCKETS,
@@ -21,7 +22,7 @@ from piper_kernels.ops import Norm
 from ..engine import StageHarness, all_launched_spills
 
 HEAD_DIMS: tuple[int, ...] = HEAD_DIM_BUCKETS
-_SATURATED_TOKENS = 4096
+_BENCH_TOKENS: tuple[int, ...] = (256, 4096)
 _PAGE_TOKENS = 16
 
 
@@ -102,13 +103,32 @@ def make_qkv_fixture(
     )
 
 
+class _QkvPlanner(Protocol):
+    def select_plan(
+        self,
+        target: AcceleratorTarget,
+        *,
+        total_tokens: int,
+        total_heads: int,
+        head_dim: int,
+        num_multiprocessors: int = 0,
+    ) -> QKVPreparePlan: ...
+
+
 def build_prepare_trait_harness(
     dev: torch.device,
     target: AcceleratorTarget,
+    make_be: Callable[[tuple[TraitValue, ...], BlockConfig], _QkvPlanner],
     *,
     pdl_max_tokens: int = 0,
 ) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
-    """Build a V2 TraitTable harness tuning saturated ``BlockConfig`` per ``head_dim`` bucket."""
+    """Build a V2 TraitTable harness tuning ``BlockConfig`` per ``head_dim`` bucket.
+
+    Timed runners route through the vendor planner's ``select_plan`` so mid-prefill (256 tokens)
+    and long-prefill (4096 tokens) measure the actual CU/SM occupancy-clamped ``tokens_per_cta``;
+    spill probes still compile the raw unclamped candidate ``cfg.block_size``.
+    """
+    mps = device_multiprocessor_count(dev)
 
     @cache
     def _spill_fixture(
@@ -124,22 +144,25 @@ def build_prepare_trait_harness(
             seed=700 + tokens + head_dim + (rope_dim or 0),
         )
 
-    def _run(
-        fix: QkvFixture,
-        cfg: BlockConfig,
-        *,
-        use_pdl: bool,
-        tokens_per_cta: int | None = None,
-    ) -> torch.Tensor:
-        launch_prepare_attention_qkv(
-            fix.operands,
-            QKVPreparePlan(
-                num_warps=cfg.num_warps,
-                tokens_per_cta=cfg.block_size if tokens_per_cta is None else tokens_per_cta,
-                use_pdl=use_pdl,
-            ),
-        )
+    def _launch(fix: QkvFixture, plan: QKVPreparePlan) -> torch.Tensor:
+        launch_prepare_attention_qkv(fix.operands, plan)
         return fix.operands.q_out
+
+    def _run_planned(
+        fix: QkvFixture,
+        tokens: int,
+        total_heads: int,
+        trait_key: tuple[TraitValue, ...],
+        cfg: BlockConfig,
+    ) -> torch.Tensor:
+        plan = make_be(trait_key, cfg).select_plan(
+            target,
+            total_tokens=tokens,
+            total_heads=total_heads,
+            head_dim=int(trait_key[0]),
+            num_multiprocessors=mps,
+        )
+        return _launch(fix, replace(plan, use_pdl=False))
 
     def spills(trait_key: tuple[TraitValue, ...], cfg: BlockConfig) -> int:
         head_dim = int(trait_key[0])
@@ -155,11 +178,9 @@ def build_prepare_trait_harness(
             modes.append((prefill_tokens, cfg.block_size, True))
         probes = [
             partial(
-                _run,
+                _launch,
                 _spill_fixture(toks, qh, kvh, head_dim, rope_dim),
-                cfg,
-                use_pdl=use_pdl,
-                tokens_per_cta=tpc,
+                QKVPreparePlan(num_warps=cfg.num_warps, tokens_per_cta=tpc, use_pdl=use_pdl),
             )
             for toks, tpc, use_pdl in modes
             for qh, kvh, rope_dim in qkv_workloads(head_dim)
@@ -170,18 +191,21 @@ def build_prepare_trait_harness(
         head_dim = int(trait_key[0])
         return [
             partial(
-                _run,
+                _run_planned,
                 make_qkv_fixture(
                     dev,
-                    tokens=_SATURATED_TOKENS,
+                    tokens=toks,
                     q_heads=qh,
                     kv_heads=kvh,
                     head_dim=head_dim,
                     rope_dim=rope_dim,
-                    seed=100 + _SATURATED_TOKENS + head_dim + idx,
+                    seed=100 + toks + head_dim + idx,
                 ),
-                use_pdl=False,
+                toks,
+                qh + 2 * kvh,
+                trait_key,
             )
+            for toks in _BENCH_TOKENS
             for idx, (qh, kvh, rope_dim) in enumerate(qkv_workloads(head_dim))
         ]
 
