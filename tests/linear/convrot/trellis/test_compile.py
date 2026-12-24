@@ -25,9 +25,18 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import (
+    DispatchThreshold,
+    TraitTable,
+    WarpTileConfig,
+    WaveSchedule,
+    WaveTile,
+)
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.trellis._compile import compile_trellis_kernels
+from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nvidia_backend
+from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nvidia_tuning
 from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
 
 from ._helpers import plan_nvidia_gemv
@@ -166,16 +175,23 @@ def test_rdna4_trellis_policy_contract() -> None:
                         )
 
     gfx1201 = hip_target()
-    # Deep-K bs=256 shapes stay on GEMV through M = 8 (including N >= K) and switch at M = 9.
-    for out_f, in_f in ((4096, 4096), (14336, 4096), (5120, 2048), (151936, 2048)):
+    # All block sizes route through GEMV up to gemv_max_rows (8) and switch to WMMA at M = 9.
+    for out_f, in_f, bs in (
+        (4096, 4096, 256),
+        (14336, 4096, 256),
+        (5120, 2048, 256),
+        (151936, 2048, 256),
+        (4096, 14336, 128),
+        (4096, 4096, 64),
+    ):
         assert "gemv" in _capture_compile_asts(
-            gfx1201, rows=8, out_features=out_f, input_features=in_f, block_size=256
+            gfx1201, rows=8, out_features=out_f, input_features=in_f, block_size=bs
         )
         assert "gemm" in _capture_compile_asts(
-            gfx1201, rows=9, out_features=out_f, input_features=in_f, block_size=256
+            gfx1201, rows=9, out_features=out_f, input_features=in_f, block_size=bs
         )
 
-    # Shallow-K wide-N bs=256: fast_bpr2 at M=1, GEMV at M=4, WMMA at M=5; bs=128 M=5, bs=64 M=2.
+    # Shallow-K wide-N bs=256: fast_bpr2 at M=1, regular wave GEMV at M=4.
     for rows, expect_fast_bpr2 in ((1, True), (4, False)):
         ks = _capture_compile_asts(
             gfx1201, rows=rows, out_features=2048, input_features=512, block_size=256
@@ -183,74 +199,76 @@ def test_rdna4_trellis_policy_contract() -> None:
         assert "gemv" in ks
         fast_idx = (ks["gemv"].fn.arg_names.index("fast_bpr2"),)
         assert ks["gemv"].constants[fast_idx] is expect_fast_bpr2
-    for rows, out_f, in_f, bs in ((5, 2048, 512, 256), (5, 4096, 14336, 128), (2, 4096, 4096, 64)):
-        assert "gemm" in _capture_compile_asts(
-            gfx1201, rows=rows, out_features=out_f, input_features=in_f, block_size=bs
-        )
 
-    # Validate AMD tuning invariants reject invalid WMMA/LDS/GEMV tiles, rules, or catch-alls.
+    # Validate AMD V2 tuning invariants reject invalid WMMA/LDS/GEMV tiles or missing fallbacks.
     tbl = amd_tuning.ARCH_TUNINGS["gfx1201"]
-    base_tile = tbl.gemm.tiles[0]
-    wave_catchall = tbl.gemv.rules[-1]
+    base_tile = tbl.gemm.tiles[0].config
+    wave_entry = next(e for e in tbl.gemv.tiles if e.config.variant == "wave")
     bad_gemm_tiles = (
         replace(base_tile, block_m=48),
         replace(base_tile, block_n=48),
-        replace(base_tile, block_m=64, block_n=64, warps_m=2, num_warps=16),
-        replace(base_tile, block_m=16, block_n=64, warps_m=2, num_warps=4),
-        replace(base_tile, block_m=16, block_n=32, warps_m=1, num_warps=4),
-        replace(base_tile, block_m=16, block_n=64, warps_m=1, num_warps=8),
-        replace(base_tile, block_m=32, block_n=32, warps_m=2, num_warps=8),
-        replace(base_tile, block_m=64, block_n=32, warps_m=4, num_warps=16),
+        replace(base_tile, block_m=64, block_n=64, warps_m=2, warps_n=8),
+        replace(base_tile, block_m=16, block_n=64, warps_m=2, warps_n=2),
+        replace(base_tile, block_m=16, block_n=32, warps_m=1, warps_n=4),
+        replace(base_tile, block_m=16, block_n=64, warps_m=1, warps_n=8),
+        replace(base_tile, block_m=32, block_n=32, warps_m=2, warps_n=4),
+        replace(base_tile, block_m=64, block_n=32, warps_m=4, warps_n=4),
         replace(base_tile, num_stages=3),
-        replace(base_tile, block_m=512, block_n=128, warps_m=8, num_warps=32, num_stages=2),
-        replace(base_tile, block_m=256, block_n=64, warps_m=4, num_warps=8, num_stages=2),
-        replace(base_tile, cta_cost=0.0),
-        replace(base_tile, cta_cost=float("nan")),
-        replace(base_tile, cta_cost=float("inf")),
-        replace(base_tile, cta_cost=True),  # type: ignore[arg-type]
+        replace(
+            base_tile, block_m=512, block_n=128, block_k=64, warps_m=8, warps_n=4, num_stages=2
+        ),
+        replace(
+            base_tile, block_m=256, block_n=64, block_k=128, warps_m=4, warps_n=2, num_stages=2
+        ),
     )
-    bad_gemv_rules = (
-        amd_tuning.AmdGemvRule(
-            block_size=128, max_rows=1, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=8)
+    bad_gemv_tiles = (
+        WarpTileConfig(
+            block_m=8, block_n=2, block_k=256, warps_m=1, warps_n=1, warps_k=8, variant="splitk"
         ),
-        amd_tuning.AmdGemvRule(
-            block_size=256, max_rows=9, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=8)
+        WarpTileConfig(
+            block_m=8, block_n=1, block_k=256, warps_m=1, warps_n=1, warps_k=6, variant="splitk"
         ),
-        amd_tuning.AmdGemvRule(
-            block_size=256, max_rows=1, cfg=amd_tuning.AmdGemvSplitkConfig(warps_k=6)
+        WarpTileConfig(
+            block_m=8, block_n=64, block_k=256, warps_m=1, warps_n=8, warps_k=1, variant="lds"
         ),
-        amd_tuning.AmdGemvRule(
-            block_size=256, max_rows=None, cfg=amd_tuning.AmdGemvLdsConfig(num_warps=8)
-        ),
-        amd_tuning.AmdGemvRule(
-            block_size=256,
-            max_rows=2,
-            cfg=amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=8),
-        ),
-        amd_tuning.AmdGemvRule(
-            block_size=256,
-            max_rows=6,
-            cfg=amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=1),
-        ),
-        amd_tuning.AmdGemvRule(
-            block_size=256, cfg=amd_tuning.AmdGemvWaveConfig(unroll_k=8, max_split_k=1)
+        WarpTileConfig(
+            block_m=8,
+            block_n=1,
+            block_k=64,
+            warps_m=1,
+            warps_n=1,
+            warps_k=1,
+            num_stages=8,
+            variant="wave",
         ),
     )
     invalid_tables = [
-        ("invalid gemm bounds", replace(tbl, gemm=replace(tbl.gemm, tiles=()))),
+        ("non-empty", replace(tbl, gemm=WaveSchedule(tiles=()))),
         (
-            "AmdGemmTileConfig",
-            replace(tbl, gemm=replace(tbl.gemm, tiles=(base_tile, base_tile))),
+            "duplicate WaveSchedule tile shape",
+            replace(tbl, gemm=WaveSchedule(tiles=(tbl.gemm.tiles[0],) * 2)),
         ),
-        ("gemv", replace(tbl, gemv=replace(tbl.gemv, wave_grid_pad_offset=-1))),
-        ("catch-all", replace(tbl, gemv=replace(tbl.gemv, rules=tbl.gemv.rules[:-1]))),
+        ("wave_cost", replace(tbl, gemm=WaveSchedule(tiles=(WaveTile(base_tile, wave_cost=0.0),)))),
+        (
+            "wave",
+            replace(
+                tbl,
+                gemv=WaveSchedule(
+                    tiles=tuple(e for e in tbl.gemv.tiles if e.config.variant != "wave")
+                ),
+            ),
+        ),
+        ("gemm_max_rows", replace(tbl, gemm_max_rows=DispatchThreshold(limit=8))),
         *(
-            ("AmdGemmTileConfig", replace(tbl, gemm=replace(tbl.gemm, tiles=(bad,))))
+            ("invalid|AMD GEMM", replace(tbl, gemm=WaveSchedule(tiles=(WaveTile(bad),))))
             for bad in bad_gemm_tiles
         ),
         *(
-            ("AmdGemv", replace(tbl, gemv=replace(tbl.gemv, rules=(bad, wave_catchall))))
-            for bad in bad_gemv_rules
+            (
+                "invalid|AMD .* GEMV",
+                replace(tbl, gemv=WaveSchedule(tiles=(WaveTile(bad), wave_entry))),
+            )
+            for bad in bad_gemv_tiles
         ),
     ]
     for pattern, bad_tbl in invalid_tables:
@@ -268,9 +286,9 @@ def test_rdna4_trellis_policy_contract() -> None:
             num_sms=32,
         )
     )
-    assert amd_plan.kernel is not None
-    assert amd_plan.kernel.name == "gemv"
-    amd_cfg: Any = amd_plan.kernel.config
+    assert amd_plan is not None
+    assert amd_plan.name == "gemv"
+    amd_cfg: Any = amd_plan.config
     assert type(amd_cfg).__name__ == "AmdGemvLaunch"
     assert amd_cfg.grid_n == 2304
     pinned_amd = amd_backend.make_backend(amd_tuning.ARCH_TUNINGS["gfx1200"]).plan_prepared(
@@ -283,8 +301,8 @@ def test_rdna4_trellis_policy_contract() -> None:
             num_sms=32,
         )
     )
-    assert pinned_amd.kernel is not None
-    assert type(pinned_amd.kernel.config).__name__ == "AmdGemvLdsLaunch"
+    assert pinned_amd is not None
+    assert type(pinned_amd.config).__name__ == "AmdGemvLdsLaunch"
 
 
 # ---------------------------------------------------------------------------
@@ -502,9 +520,9 @@ _RDNA4_GLUON_BASE_CASES = (
 )
 
 _RDNA4_GLUON_SPLITK_HIGHCTA_CASES = (
-    ("gfx1201-m8-shallow-k-bs256-bf16", "gfx1201", 8, 2048, 512, 256, _BF16, _BF16, False),
-    ("gfx1201-m8-k4096-splitk-bs128-bf16", "gfx1201", 8, 4096, 4096, 128, _BF16, _BF16, True),
-    ("gfx1201-m8-wide-n-bs128-bf16", "gfx1201", 8, 16384, 4096, 128, _BF16, _BF16, False),
+    ("gfx1201-m9-shallow-k-bs256-bf16", "gfx1201", 9, 2048, 512, 256, _BF16, _BF16, False),
+    ("gfx1201-m9-k4096-splitk-bs128-bf16", "gfx1201", 9, 2048, 4096, 128, _BF16, _BF16, True),
+    ("gfx1201-m9-wide-n-bs128-bf16", "gfx1201", 9, 16384, 4096, 128, _BF16, _BF16, False),
     ("gfx1201-m16-splitk-bk256-bf16", "gfx1201", 16, 2048, 14336, 256, _BF16, _BF16, True),
     ("gfx1201-m16-splitk-bk256-fp16-nobias", "gfx1201", 16, 2048, 14336, 256, _FP16, None, True),
     ("gfx1201-m32-splitk-bk128-bf16", "gfx1201", 32, 2048, 14336, 128, _BF16, _BF16, True),
@@ -593,10 +611,10 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
         _target_param("gfx1201", 513, 256, "gemm", cid="gemm-m513"),
         _target_param("gfx1201", 16, 32, "gemm", cid="gemm-bs32"),
         _target_param(120, 8, 256, "gemm", cid="gemm-m8"),
-        _target_param(120, 257, 256, "gemm", cid="gemm-m257"),
+        _target_param(120, 769, 256, "gemm", cid="gemm-over-max"),
         _target_param(120, 16, 32, "gemm", cid="gemm-bs32"),
-        _target_param(120, 257, 64, "gemm", cid="gemm-m257-bs64"),
-        _target_param(120, 257, 128, "gemm", cid="gemm-m257-bs128"),
+        _target_param(120, 769, 64, "gemm", cid="gemm-over-max-bs64"),
+        _target_param(120, 769, 128, "gemm", cid="gemm-over-max-bs128"),
         _target_param("gfx1201", 9, 256, "gemv", cid="gemv-m9"),
         _target_param(120, 2, 32, "gemv", cid="gemv-bs32"),
         _target_param(120, 9, 256, "gemv", cid="gemv-m9"),
@@ -696,18 +714,18 @@ _SM12X_GEMV_CASES = (
     ("sm120-m1-bs256-warps_k16-unsplit", 120, 1, 64, 65536, 256, _BF16, None, False, 16),
     ("sm120-m2-bs256-warps_k8-splitk", 120, 2, 64, 65536, 256, _BF16, None, True, 8),
     (
-        "sm120-m4-bs256-warps_k8-splitk-bias-maxnreg64",
+        "sm120-m4-bs256-warps_k16-splitk-bias",
         120,
         4,
-        256,
+        64,
         32768,
         256,
         _BF16,
         _BF16,
         True,
-        8,
+        16,
     ),
-    ("sm120-m8-bs128-splitk-bias-maxnreg96", 120, 8, 256, 16384, 128, _BF16, _BF16, True, 4),
+    ("sm120-m8-bs128-splitk-bias", 120, 8, 64, 16384, 128, _BF16, _BF16, True, 16),
     ("sm120-m2-bs256-warps_k4-fp16", 120, 2, 1024, 8192, 256, _FP16, _FP16, False, 4),
     ("sm120-m4-bs256-warps_k4-fp32", 120, 4, 1024, 8192, 256, _FP32, _FP32, False, 4),
     ("sm120-m8-bs256-warps_k2", 120, 8, 1024, 8192, 256, _BF16, _FP32, False, 2),
@@ -774,6 +792,52 @@ def test_trellis_sm12x_w8a8_gemv_compiles_without_spills(
     assert ("griddepcontrol.wait" in ptx) is (arch >= 100)
     if bs == 256:
         _assert_instrs(ptx, required=("ld.global.cs.v2.u32",), forbidden=("ld.global.cs.u32",))
+
+
+def test_nvidia_gemv_warp_broadcast_shares_x_loads_without_spills() -> None:
+    """Verify rows_per_warp > 1 broadcasts warp-shared x loads instead of duplicating per row."""
+    accel = AcceleratorTarget("cuda", "sm120")
+    arch = nvidia_tuning.resolve_arch_tuning(accel)
+    assert arch is not None
+    gpu_target = cuda_target(120)
+    inp = LinearPlanInputs(
+        target=accel,
+        num_sms=170,
+        rows=8,
+        out_features=14336,
+        in_features=4096,
+        block_size=64,
+        has_bias=False,
+    )
+
+    def _compile_rpw(rpw: int, maxnreg: int | None) -> triton.compiler.CompiledKernel:
+        entries = dict(arch.gemv.entries)
+        entries[(64,)] = WarpTileConfig(
+            block_m=8,
+            block_n=rpw,
+            block_k=128,
+            warps_m=1,
+            warps_n=1,
+            maxnreg=maxnreg,
+        )
+        be = nvidia_backend.make_backend(
+            replace(arch, gemv=TraitTable(traits=arch.gemv.traits, entries=entries))
+        )
+        cands = {c.name: c for c in be.plan_compile_candidates(inp)}
+        return cands["gemv"].compile(gpu_target, _BF16, None, compile_and_assert_zero_spills)
+
+    rpw1 = _compile_rpw(1, None)
+    rpw4 = _compile_rpw(4, 96)
+    assert rpw4.metadata.shared == 0
+    # Weight bitstreams use ld.global.cs; non-cs loads cover scales + x. With warp-broadcast x,
+    # rpw=4 adds only 3 extra row/block-scale loads per row instead of 4x duplicating 8 rows of x.
+    non_cs_rpw1 = sum(
+        1 for ln in rpw1.asm["ptx"].splitlines() if "ld.global" in ln and "ld.global.cs" not in ln
+    )
+    non_cs_rpw4 = sum(
+        1 for ln in rpw4.asm["ptx"].splitlines() if "ld.global" in ln and "ld.global.cs" not in ln
+    )
+    assert non_cs_rpw4 < 2 * non_cs_rpw1, (non_cs_rpw1, non_cs_rpw4)
 
 
 @REQUIRES_LINUX_HIP
@@ -996,18 +1060,18 @@ def test_rdna4_gemv_policy_exclusions_and_sku_tiers() -> None:
         )
         assert expected_key in ks, (rows, out_f, in_f, num_projs)
 
-    # Multi-warp N/SM rule tiers scale with WGP count across RDNA4 SKUs.
+    # Multi-warp N/SM crossover scales with WGP count across RDNA4 SKUs.
     lds_name = "trellis_int8_dot4_lds_gemv_amd_kernel"
     splitk_name = "trellis_int8_dot4_splitk_gemv_amd_kernel"
     for arch, num_wgps, out_f, in_f, expected_name in (
         ("gfx1200", 16, 256, 4096, lds_name),
-        ("gfx1200", 16, 128, 4096, splitk_name),
-        ("gfx1200", 14, 128, 4096, lds_name),
+        ("gfx1200", 16, 176, 4096, splitk_name),
+        ("gfx1200", 14, 176, 4096, lds_name),
         ("gfx1201", 32, 512, 4096, lds_name),
         ("gfx1201", 32, 256, 4096, splitk_name),
         ("gfx1201", 32, 2048, 2048, lds_name),
-        ("gfx1201", 32, 256, 2048, splitk_name),
-        ("gfx1201", 28, 256, 2048, lds_name),
+        ("gfx1201", 32, 352, 2048, splitk_name),
+        ("gfx1201", 28, 352, 2048, lds_name),
     ):
         ks = _capture_compile_asts(
             hip_target(arch),

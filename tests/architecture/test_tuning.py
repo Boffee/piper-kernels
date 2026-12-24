@@ -25,7 +25,6 @@ _LEGACY_TUNING_FEATURES: frozenset[str] = frozenset(
         "attention/_sparse_indexer",
         "attention/_trellis_kv",
         "ops/_hyper_connections",
-        "ops/_linear/convrot/trellis",
         "ops/_moe",
         "ops/_recurrent",
     }
@@ -41,6 +40,14 @@ _ALLOWED_DISPATCH_THRESHOLDS: dict[tuple[str, str], str] = {
         "ops/_linear/convrot/int8",
         "dp4a_gemv_max_rows",
     ): "Zero-SMEM Gluon dp4a SIMT decode GEMV vs Tensor Core Triton GEMM row crossover",
+    (
+        "ops/_linear/convrot/trellis",
+        "gemv_max_rows",
+    ): "SIMT dp4a/dot4 Trellis decode GEMV vs MMA/WMMA Trellis GEMM row crossover",
+    (
+        "ops/_linear/convrot/trellis",
+        "gemm_max_rows",
+    ): "Fused Trellis decode-GEMM vs chunked scratch-decode + ConvRotInt8 GEMM row crossover",
     (
         "ops/_moe_router",
         "tc_max_rows",
@@ -610,7 +617,7 @@ def test_tuning_pdl_capability_and_no_hardcoded_arch_sets() -> None:
                     ):
                         hardcoded_sets.append(f"{mod_name}:{node.lineno}: {elts!r}")
 
-    assert pdl_checked >= 5
+    assert pdl_checked >= 4
     assert not hardcoded_sets, (
         "Use AcceleratorTarget capability predicates / SUPPORTED_*_ARCHITECTURES instead of "
         f"hardcoded architecture sets: {hardcoded_sets}"

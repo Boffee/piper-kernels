@@ -518,9 +518,7 @@ def _run_sm80_trellis_kernel_case(
     if gemm:
         nv_arch = nvidia_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(x.device))
         assert nv_arch is not None
-        expect_k = rows <= nvidia_tuning.gemm_max_rows(
-            nv_arch, out_features=out_f, in_features=in_f
-        )
+        expect_k = rows <= nv_arch.gemm_max_rows.limit
 
     for b in biases:
         actual, launched = record_triton_launches(lambda b_=b: F.linear(x, w_t, b_))
@@ -660,10 +658,10 @@ def _fb(
     [
         _fb("gemm-m16-bs32-variable", (16, 160, 512, 32), _GEMM_KERNEL, gs=16, var=True),
         _fb("gemm-m16-bs32", (16, 128, 512, 32), _GEMM_KERNEL, gs=16),
-        _fb("gemm-m257-over-max", (257, 2048, 8448, 256), _GEMM_KERNEL, bpb=144),
-        _fb("gemm-m257-over-max-var", (257, 2048, 8448, 256), _GEMM_KERNEL, var=True),
-        _fb("gemm-m257-bs64", (257, 4096, 4096, 64), _GEMM_KERNEL, gs=64, bpb=40),
-        _fb("gemm-m257-bs128", (257, 4096, 4096, 128), _GEMM_KERNEL, gs=64, bpb=96),
+        _fb("gemm-over-max", (-1, 2048, 8448, 256), _GEMM_KERNEL, bpb=144),
+        _fb("gemm-over-max-var", (-1, 2048, 8448, 256), _GEMM_KERNEL, var=True),
+        _fb("gemm-over-max-bs64", (-1, 4096, 4096, 64), _GEMM_KERNEL, gs=64, bpb=40),
+        _fb("gemm-over-max-bs128", (-1, 4096, 4096, 128), _GEMM_KERNEL, gs=64, bpb=96),
         _fb("gemv-variable-bs32", (2, 64, 512, 32), _GEMV_KERNEL, gs=16, var=True, bias=True),
         _fb("gemv-bs32", (2, 64, 512, 32), _GEMV_KERNEL, gs=16, bias=True),
         _fb("gemv-m9-handoff", (9, 64, 512, 256), _GEMV_KERNEL, bpb=144, req=_GEMM_KERNEL),
@@ -673,6 +671,12 @@ def test_gpu_sm120_ineligible_fallbacks(
     spec: tuple[int, int, int, int, int, int | None, bool, bool, str, str | None],
 ) -> None:
     rows, out_f, in_f, bs, gs, bpb, use_var, use_bias, forbidden, required = spec
+    if rows < 0:
+        nv_arch = nvidia_tuning.resolve_arch_tuning(
+            AcceleratorTarget.from_device(torch.device("cuda"))
+        )
+        assert nv_arch is not None
+        rows = nv_arch.gemm_max_rows.limit + 1
     w = _gpu_weight(out_f, in_f, bs=bs, gs=gs, bpb=bpb, var=use_var, seed=930 + rows + bs)
     x = torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.05
     bias = torch.randn(out_f, dtype=_BF16, device="cuda") * 0.05 if use_bias else None

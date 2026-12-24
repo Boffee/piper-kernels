@@ -44,6 +44,20 @@ _DEFAULT_MULTIPROCESSOR_COUNT: Mapping[str, int] = MappingProxyType(
         "gfx1201": 32,
     }
 )
+# Typical last-level cache sizes in bytes (L2 cache on NVIDIA CUDA, Infinity Cache on AMD RDNA4).
+# Live CUDA queries exact ``L2_cache_size``; HIP/CPU/meta fall back to these hardware sizes
+# because HIP's ``L2_cache_size`` reports the per-SE L2 rather than the 32/64 MiB Infinity Cache.
+_DEFAULT_LAST_LEVEL_CACHE_BYTES: Mapping[str, int] = MappingProxyType(
+    {
+        "sm80": 40 * 1024 * 1024,
+        "sm86": 6 * 1024 * 1024,
+        "sm89": 48 * 1024 * 1024,
+        "sm120": 96 * 1024 * 1024,
+        "sm121": 24 * 1024 * 1024,
+        "gfx1200": 32 * 1024 * 1024,
+        "gfx1201": 64 * 1024 * 1024,
+    }
+)
 _WARP_SIZE = 32
 
 
@@ -155,6 +169,13 @@ class AcceleratorTarget:
         return _DEFAULT_MULTIPROCESSOR_COUNT[self.architecture]
 
     @property
+    def default_last_level_cache_bytes(self) -> int | None:
+        """Return typical LLC size in bytes (L2 on CUDA, Infinity Cache on RDNA4), or ``None``."""
+        if not self.is_known_architecture or self.architecture is None:
+            return None
+        return _DEFAULT_LAST_LEVEL_CACHE_BYTES[self.architecture]
+
+    @property
     def cus_per_multiprocessor(self) -> int | None:
         """Return compute units per multiprocessor (1 per NVIDIA SM, 2 per RDNA4 WGP)."""
         if not self.is_known_architecture:
@@ -179,6 +200,13 @@ def resolve_multiprocessor_count(target: AcceleratorTarget, count: int = 0) -> i
 def resolve_compute_unit_count(target: AcceleratorTarget, count: int = 0) -> int:
     """Return physical compute units: SMs on NVIDIA CUDA, CUs (2 per WGP) on AMD RDNA4."""
     return resolve_multiprocessor_count(target, count) * (target.cus_per_multiprocessor or 1)
+
+
+def resolve_last_level_cache_bytes(target: AcceleratorTarget, cache_bytes: int = 0) -> int:
+    """Return ``cache_bytes`` when positive, else ``target.default_last_level_cache_bytes``."""
+    if cache_bytes > 0:
+        return cache_bytes
+    return target.default_last_level_cache_bytes or 0
 
 
 def int8_accumulator_seed_for_width(
@@ -216,23 +244,28 @@ def gfx1201_int8_accumulator_seed(
 
 
 _SM_COUNT_CACHE: dict[int, int] = {}
+_LLC_BYTES_CACHE: dict[int, int] = {}
+
+
+def _resolve_cuda_device_index(device: torch.device | int) -> int | None:
+    if detect_fake_mode() is not None or (
+        isinstance(device, torch.device) and device.type != "cuda"
+    ):
+        return None
+    if isinstance(device, torch.device):
+        if device.index is not None:
+            return int(device.index)
+        if not torch.cuda.is_available():
+            return None
+        return torch.cuda.current_device()
+    return int(device)
 
 
 def device_multiprocessor_count(device: torch.device | int) -> int:
     """Return cached multiprocessor count (SMs on CUDA, WGPs on RDNA4) or ``0``."""
-    if detect_fake_mode() is not None or (
-        isinstance(device, torch.device) and device.type != "cuda"
-    ):
+    device_index = _resolve_cuda_device_index(device)
+    if device_index is None:
         return 0
-    if isinstance(device, torch.device):
-        if device.index is not None:
-            device_index = int(device.index)
-        elif not torch.cuda.is_available():
-            return 0
-        else:
-            device_index = torch.cuda.current_device()
-    else:
-        device_index = int(device)
     cached = _SM_COUNT_CACHE.get(device_index)
     if cached is not None:
         return cached
@@ -244,3 +277,27 @@ def device_multiprocessor_count(device: torch.device | int) -> int:
     if not torch.compiler.is_compiling():
         _SM_COUNT_CACHE[device_index] = count
     return count
+
+
+def device_last_level_cache_bytes(device: torch.device | int) -> int:
+    """Return cached CUDA L2 cache size in bytes, or ``0`` on HIP/CPU/meta/fake devices.
+
+    HIP's ``L2_cache_size`` reports the per-SE L2 rather than RDNA4's Infinity Cache, so HIP
+    returns ``0`` and callers resolve via :func:`resolve_last_level_cache_bytes`.
+    """
+    if getattr(torch.version, "hip", None) is not None:
+        return 0
+    device_index = _resolve_cuda_device_index(device)
+    if device_index is None:
+        return 0
+    cached = _LLC_BYTES_CACHE.get(device_index)
+    if cached is not None:
+        return cached
+    if not torch.cuda.is_available():
+        return 0
+    size = getattr(torch.cuda.get_device_properties(device_index), "L2_cache_size", None)
+    if type(size) is not int or size <= 0:
+        return 0
+    if not torch.compiler.is_compiling():
+        _LLC_BYTES_CACHE[device_index] = size
+    return size

@@ -26,36 +26,77 @@ from .isa import (
 
 
 @gluon.jit
+def _broadcast_warp_x(xv, zero_b, zero_b3, per_warp: gl.constexpr, per_row: gl.constexpr):
+    if per_warp:
+        res = gl.reshape(xv[:, None, :] + zero_b3, zero_b.shape)
+    elif per_row:
+        res = xv
+    else:
+        res = xv[None, :] + zero_b
+    return res
+
+
+@gluon.jit
 def _dp4a_row(
-    acc, p0, p1, x_u32_ptr, x_row, x_base_i64, x_mask, zero_b,
+    acc, p0, p1, x_u32_ptr, x_off, x_mask, zero_b, zero_b3,
     is_pair: gl.constexpr, has_mask: gl.constexpr,
+    per_warp: gl.constexpr, per_row: gl.constexpr,
 ):  # fmt: skip
-    per_row: gl.constexpr = isinstance(x_row, gl.tensor) and len(x_row.shape) == 2
-    x_off = x_row + (x_base_i64[None, :] if per_row else x_base_i64)
     if is_pair:
         x0, x1 = gluon_load_x_pair_u32(x_u32_ptr, x_off)
-        acc = ptx_dp4a_s32(p0, x0 if per_row else (x0[None, :] + zero_b), acc)
-        return ptx_dp4a_s32(p1, x1 if per_row else (x1[None, :] + zero_b), acc)
+        acc = ptx_dp4a_s32(p0, _broadcast_warp_x(x0, zero_b, zero_b3, per_warp, per_row), acc)
+        return ptx_dp4a_s32(p1, _broadcast_warp_x(x1, zero_b, zero_b3, per_warp, per_row), acc)
     if has_mask:
-        mask = (x_mask[None, :] & (zero_b == 0)) if per_row else x_mask
-        xv = gl.load(x_u32_ptr + x_off, mask=mask, other=0)
+        xv = gl.load(x_u32_ptr + x_off, mask=x_mask, other=0)
     else:
         xv = gl.load(x_u32_ptr + x_off)
-    return ptx_dp4a_s32(p0, xv if per_row else (xv[None, :] + zero_b), acc)
+    return ptx_dp4a_s32(p0, _broadcast_warp_x(xv, zero_b, zero_b3, per_warp, per_row), acc)
 
 
 @gluon.jit
 def _dp4a_subtile(
     accs, p0, p1, x_u32_ptr, x_base_i64, x_mask, zero_b, x_rows,
     block_m: gl.constexpr, is_pair: gl.constexpr, has_mask: gl.constexpr,
+    x_row_stride=0,
 ):  # fmt: skip
+    x_row0 = x_rows[0]
+    per_row: gl.constexpr = isinstance(x_row0, gl.tensor) and len(x_row0.shape) == 2
+    per_warp: gl.constexpr = per_row and (x_row0.shape[0] < zero_b.shape[0])
+    contiguous_m: gl.constexpr = len(x_rows) == 1 and block_m > 1
+    if per_warp:
+        warps_k: gl.constexpr = x_row0.shape[0]
+        rpw: gl.constexpr = zero_b.shape[0] // warps_k
+        k_u32: gl.constexpr = zero_b.shape[1]
+        b3_layout: gl.constexpr = gl.BlockedLayout(
+            [1, rpw, 1], [1, 1, k_u32], [warps_k, 1, 1], [2, 1, 0]
+        )
+        x2_layout: gl.constexpr = gl.SliceLayout(1, b3_layout)
+        zero_b3 = gl.zeros([warps_k, rpw, k_u32], gl.uint32, layout=b3_layout)
+        x_lane = gl.convert_layout(x_base_i64, gl.SliceLayout(0, x2_layout))[None, :]
+        eff_mask = (
+            gl.convert_layout(x_mask, gl.SliceLayout(0, x2_layout))[None, :]
+            & (gl.zeros([warps_k, k_u32], gl.uint32, layout=x2_layout) == 0)
+            if has_mask
+            else True
+        )
+    else:
+        zero_b3 = zero_b
+        x_lane = x_base_i64[None, :] if per_row else x_base_i64
+        eff_mask = ((x_mask[None, :] & (zero_b == 0)) if per_row else x_mask) if has_mask else True
+
     out = ()
+    x_off = x_row0 + x_lane
     for i in gl.static_range(block_m):
+        if (not contiguous_m) and i > 0:
+            x_off = x_rows[i] + x_lane
         out += (
             _dp4a_row(
-                accs[i], p0, p1, x_u32_ptr, x_rows[i], x_base_i64, x_mask, zero_b, is_pair, has_mask
+                accs[i], p0, p1, x_u32_ptr, x_off, eff_mask, zero_b, zero_b3,
+                is_pair, has_mask, per_warp, per_row,
             ),
-        )
+        )  # fmt: skip
+        if contiguous_m and i + 1 < block_m:
+            x_off = x_off + x_row_stride
     return out
 
 
@@ -74,6 +115,7 @@ def _step_whole(
     row_bscale_base, row_safe_1d, meta, sb_2d, g_u32, zero_b, x_rows,
     block_size: gl.constexpr, block_m: gl.constexpr, win64: gl.constexpr,
     do_prefetch: gl.constexpr, split_bs_pair: gl.constexpr = False,
+    x_row_stride=0,
 ):  # fmt: skip
     """One pipelined whole-block step for ``block_size`` in ``{128, 256}``."""
     is_256: gl.constexpr = block_size == 256
@@ -93,8 +135,9 @@ def _step_whole(
         we_out, wo_out = _load_whole_bs(bs_u32_ptr, next_wi, is_256, split_bs_pair)
         s_out = gl.load(b_scale_ptr + row_bscale_base + cur_blk + 2)
     accs = _dp4a_subtile(
-        accs, p0, p1, x_u32_ptr, x_off, True, zero_b, x_rows, block_m, is_256, False
-    )
+        accs, p0, p1, x_u32_ptr, x_off, True, zero_b, x_rows, block_m, is_256, False,
+        x_row_stride=x_row_stride,
+    )  # fmt: skip
     if do_prefetch:
         return accs, we_out, wo_out, s_out
     else:
@@ -107,6 +150,7 @@ def _loop_whole_short(
     row_bscale_base, wi, wpb, row_safe_1d, meta, sb_2d, g_u32, zero_b, x_rows, b_start,
     block_size: gl.constexpr, block_m: gl.constexpr, win64: gl.constexpr,
     pdl_wait: gl.constexpr, split_bs_pair: gl.constexpr, static_bpr: gl.constexpr,
+    x_row_stride=0,
 ):  # fmt: skip
     """Straight-line short-K ``static_bpr in {1, 2}`` whole-block path (~32-64 regs)."""
     gl.static_assert((static_bpr == 1) | (static_bpr == 2))
@@ -123,14 +167,14 @@ def _loop_whole_short(
         accs, we0, wo0, s0, wi, b_start,
         bs_u32_ptr, b_scale_ptr, x_u32_ptr,
         row_bscale_base, row_safe_1d, meta, sb_2d, g_u32, zero_b, x_rows,
-        block_size, block_m, win64, False, split_bs_pair,
+        block_size, block_m, win64, False, split_bs_pair, x_row_stride=x_row_stride,
     )  # fmt: skip
     if static_bpr == 2:
         accs = _step_whole(
             accs, we1, wo1, s1, wi, b_start + 1,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_safe_1d, meta, sb_2d, g_u32, zero_b, x_rows,
-            block_size, block_m, win64, False, split_bs_pair,
+            block_size, block_m, win64, False, split_bs_pair, x_row_stride=x_row_stride,
         )  # fmt: skip
     return accs
 
@@ -143,6 +187,7 @@ def _loop_whole(
     block_size: gl.constexpr, block_m: gl.constexpr, win64: gl.constexpr,
     pdl_wait: gl.constexpr = False, split_bs_pair: gl.constexpr = False,
     static_bpr: gl.constexpr = 0,
+    x_row_stride=0,
 ):  # fmt: skip
     """Unified 2-stage whole-block GEMV loop for ``block_size`` in ``{128, 256}`` (1..6 bpw)."""
     is_256: gl.constexpr = block_size == 256
@@ -170,6 +215,7 @@ def _loop_whole(
             accs, bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, wi, wpb, row_safe_1d, meta, sb_2d, g_u32, zero_b, x_rows,
             b_start, block_size, block_m, win64, pdl_wait, split_bs_pair, static_bpr,
+            x_row_stride=x_row_stride,
         )  # fmt: skip
 
     n_blks = b_end - b_start
@@ -186,14 +232,14 @@ def _loop_whole(
             accs, we0, wo0, s0, wi, blk,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_safe_1d, meta, sb_2d, g_u32, zero_b, x_rows,
-            block_size, block_m, win64, True, split_bs_pair,
+            block_size, block_m, win64, True, split_bs_pair, x_row_stride=x_row_stride,
         )  # fmt: skip
         wi = wi + wpb
         accs, we1, wo1, s1 = _step_whole(
             accs, we1, wo1, s1, wi, blk + 1,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_safe_1d, meta, sb_2d, g_u32, zero_b, x_rows,
-            block_size, block_m, win64, True, split_bs_pair,
+            block_size, block_m, win64, True, split_bs_pair, x_row_stride=x_row_stride,
         )  # fmt: skip
 
     # Compact 1-step epilogue drains the final 1, 2 (even), or 3 (odd) blocks (keeps cubin in L1I).
@@ -211,7 +257,7 @@ def _loop_whole(
             accs, ce, co, cs, wi, rem_base + r,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_safe_1d, meta, sb_2d, g_u32, zero_b, x_rows,
-            block_size, block_m, win64, False, split_bs_pair,
+            block_size, block_m, win64, False, split_bs_pair, x_row_stride=x_row_stride,
         )  # fmt: skip
     return accs
 
@@ -223,6 +269,7 @@ def _step_bs64(
     row_bscale_base, half, is_hi, row_safe_2d, meta0, g_u32, zero_b, x_rows,
     block_m: gl.constexpr, do_prefetch: gl.constexpr,
     has_next_mask: gl.constexpr, has_cur_mask: gl.constexpr,
+    x_row_stride=0,
 ):  # fmt: skip
     mb_x4 = gluon_prep_mb_dp4a(sc, row_safe_2d)
     p0 = ptx_shfl_decode_v2_4w_packed(wc, meta0, mb_x4, 0x101F)
@@ -243,7 +290,7 @@ def _step_bs64(
             s_out = gl.load(b_scale_ptr + row_bscale_base[:, None] + (cur_blk + 4 + half)[None, :])
     accs = _dp4a_subtile(
         accs, p0, p0, x_u32_ptr, cur_blk.to(gl.int64) * 16 + g_u32, cur_mask, zero_b, x_rows,
-        block_m, False, has_cur_mask,
+        block_m, False, has_cur_mask, x_row_stride=x_row_stride,
     )  # fmt: skip
     if do_prefetch:
         return accs, w_out, s_out
@@ -257,6 +304,7 @@ def _loop_bs64(
     row_bscale_base, row_wb, wpb, row_safe_2d, g_u32, step_bits, zero_b, x_rows,
     b_start, b_end,
     block_m: gl.constexpr, pdl_wait: gl.constexpr = False,
+    x_row_stride=0,
 ):  # fmt: skip
     """Two-stage half-warp pair ``block_size == 64`` GEMV loop (4 blocks in flight)."""
     half = g_u32 >> 4
@@ -284,6 +332,7 @@ def _loop_bs64(
             accs, w0, s0, wi0, b_start, b_end, m0,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base, half, is_hi,
             row_safe_2d, meta0, g_u32, zero_b, x_rows, block_m, False, False, True,
+            x_row_stride=x_row_stride,
         )  # fmt: skip
     else:
         b1 = b_start + 2
@@ -306,12 +355,14 @@ def _loop_bs64(
                 accs, w0, s0, wi, blk0, b_end, True,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base, half, is_hi,
                 row_safe_2d, meta0, g_u32, zero_b, x_rows, block_m, True, False, False,
+                x_row_stride=x_row_stride,
             )  # fmt: skip
             wi = wi + 2 * wpb
             accs, w1, s1 = _step_bs64(
                 accs, w1, s1, wi, blk0 + 2, b_end, True,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base, half, is_hi,
                 row_safe_2d, meta0, g_u32, zero_b, x_rows, block_m, True, True, False,
+                x_row_stride=x_row_stride,
             )  # fmt: skip
 
         if (n_pairs & 1) == 1:
@@ -321,6 +372,7 @@ def _loop_bs64(
                 accs, w0, s0, wi, blk_m3, b_end, True,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base, half, is_hi,
                 row_safe_2d, meta0, g_u32, zero_b, x_rows, block_m, True, True, False,
+                x_row_stride=x_row_stride,
             )  # fmt: skip
             w0, s0, w1, s1 = w1, s1, w2, s2
 
@@ -331,6 +383,7 @@ def _loop_bs64(
                 accs, w0 if j == 0 else w1, s0 if j == 0 else s1, wi, blk_d, b_end, md,
                 bs_u32_ptr, b_scale_ptr, x_u32_ptr, row_bscale_base, half, is_hi,
                 row_safe_2d, meta0, g_u32, zero_b, x_rows, block_m, False, False, True,
+                x_row_stride=x_row_stride,
             )  # fmt: skip
 
     return accs
@@ -344,6 +397,7 @@ def dp4a_w8a8_gemv_accumulate(
     block_size: gl.constexpr, block_m: gl.constexpr, cta_win64=False,
     pdl_wait: gl.constexpr = False, split_bs_pair: gl.constexpr = False,
     static_bpr: gl.constexpr = 0,
+    x_row_stride=0,
 ):  # fmt: skip
     """Run SM80+ zero-SMEM Gluon ``dp4a`` W8A8 GEMV loop for ``block_size`` in 64/128/256."""
     gl.static_assert((block_size == 64) | (block_size == 128) | (block_size == 256))
@@ -351,13 +405,14 @@ def dp4a_w8a8_gemv_accumulate(
         res = _loop_bs64(
             accs, bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_2d, g_u32, step_bits, zero_b, x_rows,
-            b_start, b_end, block_m, pdl_wait,
+            b_start, b_end, block_m, pdl_wait, x_row_stride=x_row_stride,
         )  # fmt: skip
     elif block_size == 128:
         res = _loop_whole(
             accs, bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, step_bits, zero_b,
             x_rows, b_start, b_end, 128, block_m, False, pdl_wait, False, static_bpr,
+            x_row_stride=x_row_stride,
         )  # fmt: skip
     else:
         dynamic_win64: gl.constexpr = isinstance(cta_win64, gl.tensor)
@@ -367,21 +422,21 @@ def dp4a_w8a8_gemv_accumulate(
                     accs, bs_u32_ptr, b_scale_ptr, x_u32_ptr,
                     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, step_bits,
                     zero_b, x_rows, b_start, b_end, 256, block_m, True, pdl_wait, split_bs_pair,
-                    static_bpr,
+                    static_bpr, x_row_stride=x_row_stride,
                 )  # fmt: skip
             else:
                 res = _loop_whole(
                     accs, bs_u32_ptr, b_scale_ptr, x_u32_ptr,
                     row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, step_bits,
                     zero_b, x_rows, b_start, b_end, 256, block_m, False, pdl_wait, split_bs_pair,
-                    static_bpr,
+                    static_bpr, x_row_stride=x_row_stride,
                 )  # fmt: skip
         else:
             res = _loop_whole(
                 accs, bs_u32_ptr, b_scale_ptr, x_u32_ptr,
                 row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32, step_bits, zero_b,
                 x_rows, b_start, b_end, 256, block_m, cta_win64, pdl_wait, split_bs_pair,
-                static_bpr,
+                static_bpr, x_row_stride=x_row_stride,
             )  # fmt: skip
     return res
 

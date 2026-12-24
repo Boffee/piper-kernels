@@ -154,24 +154,30 @@ def _run_w8a8_gemv_tile(
             blk_off = b_start + (flat_id // rows_per_warp) * q
             row_wb = gl.where(row_safe_2d, row_wb + blk_off[:, None] * wpb, 0)
             row_bscale_base = row_bscale_base + gl.where(row_safe_1d, blk_off.to(gl.int64), 0)
-            x_base = (blk_off.to(gl.int64) * block_u32)[:, None]
+            if rows_per_warp > 1:
+                b3_layout: gl.constexpr = gl.BlockedLayout(
+                    [1, rows_per_warp, 1], [1, 1, k_u32], [num_warps_cfg, 1, 1], [2, 1, 0]
+                )
+                w_row_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(1, b3_layout))
+                w_blk_off = b_start + gl.arange(0, warps_k, layout=w_row_layout) * q
+                x_base = (w_blk_off.to(gl.int64) * block_u32)[:, None]
+            else:
+                x_base = (blk_off.to(gl.int64) * block_u32)[:, None]
             k_start, k_end = gl.full((), 0, gl.int32), q
         else:
             x_base = 0
             k_start, k_end = b_start, b_end
-        x_rows = ()
-        for mi in gl.static_range(block_m):
-            x_rows += (x_base if mi == 0 else (x_base + mi * k_u32_stride),)
         accs = dp4a_w8a8_gemv_accumulate(
             accs,
             bs_u32_ptr, b_scale_ptr, x_u32_ptr,
             row_bscale_base, row_wb, wpb, row_safe_1d, row_safe_2d, g_u32,
-            eff_step_bits, zero_b, x_rows,
+            eff_step_bits, zero_b, (x_base,),
             k_start, k_end,
             block_size=block_size,
             block_m=block_m,
             cta_win64=cta_win64,
             pdl_wait=pdl_wait,
+            x_row_stride=k_u32_stride,
         )  # fmt: skip
     else:
         gdc_wait(pdl_wait)

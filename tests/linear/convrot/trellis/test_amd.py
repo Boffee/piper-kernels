@@ -18,7 +18,8 @@ from torch.nn import functional as F  # noqa: N812
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
-from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
+from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
+from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 from ._helpers import (
@@ -587,15 +588,22 @@ def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
     prepared = prepare_input(x, w)
 
     num_wgps = torch.cuda.get_device_properties(x.device).multi_processor_count
-    arch = amd_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(x.device))
-    assert arch is not None
-    matched = amd_tuning.match_gemv_config(
-        arch, block_size=256, rows=rows, out_features=out_f, in_features=in_f, num_sms=num_wgps
+    plan = amd_backend.BACKEND.plan_prepared(
+        LinearPlanInputs(
+            target=AcceleratorTarget.from_device(x.device),
+            rows=rows,
+            out_features=out_f,
+            in_features=in_f,
+            block_size=256,
+            num_sms=num_wgps,
+        )
     )
+    assert plan is not None
+    cfg_name = type(plan.config).__name__
     resolved_k = (
         _K_SPLITK
-        if isinstance(matched, amd_tuning.AmdGemvSplitkConfig)
-        else (_K_LDS if isinstance(matched, amd_tuning.AmdGemvLdsConfig) else _K_GEMV)
+        if cfg_name == "AmdGemvSplitkLaunch"
+        else (_K_LDS if cfg_name == "AmdGemvLdsLaunch" else _K_GEMV)
     )
     for bias in _bias_variants(out_f, dtype, scale=0.05):
         actual, launched = record_triton_launches(lambda b=bias: linear(prepared, w, b))

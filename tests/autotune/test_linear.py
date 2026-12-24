@@ -10,14 +10,20 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
-from piper_kernels._tuning import DispatchThreshold, WaveSchedule, WaveTile
+from piper_kernels._tuning import (
+    DispatchThreshold,
+    TraitTable,
+    WarpTileConfig,
+    WaveSchedule,
+    WaveTile,
+)
 from scripts.autotune import engine
 from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
 from scripts.autotune.trellis_linear import amd as amd_linear_stages
 from scripts.autotune.trellis_linear import nvidia as nv_linear_stages
 
-from ._helpers import assert_stage_roundtrip, make_fake_triton_spills
+from ._helpers import make_fake_triton_spills
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,15 +85,19 @@ def test_harness_prod_cfg_override_and_nv_gemv_sm_baseline(
     assert report.results[0].prod_cfg == c_live_prod
     assert report.results[0].winner == c_live_prod
 
-    # Declarative NVIDIA GEMV rules scale cleanly with live SM count via max_n_per_sm.
-    sm120_arch = nv_linear_stages.nv_tuning.ARCH_TUNINGS["sm120"]
-    cfg_170 = nv_linear_stages.nv_tuning.match_gemv_config(
-        sm120_arch, block_size=256, rows=1, out_features=1024, num_sms=170
+    # Analytical NVIDIA GEMV occupancy scales cleanly with live SM count.
+    inp_170 = nv_linear_stages.nv_backend.LinearPlanInputs(
+        target=sm120, rows=1, out_features=1024, in_features=4096, block_size=256, num_sms=170
     )
-    cfg_32 = nv_linear_stages.nv_tuning.match_gemv_config(
-        sm120_arch, block_size=256, rows=1, out_features=1024, num_sms=32
+    inp_32 = nv_linear_stages.nv_backend.LinearPlanInputs(
+        target=sm120, rows=1, out_features=1024, in_features=4096, block_size=256, num_sms=32
     )
-    assert cfg_170 != cfg_32
+    plan_170 = nv_linear_stages.nv_backend.BACKEND.plan_prepared(inp_170)
+    plan_32 = nv_linear_stages.nv_backend.BACKEND.plan_prepared(inp_32)
+    assert plan_170 is not None
+    assert plan_32 is not None
+    cfg_170: Any = plan_170.config
+    cfg_32: Any = plan_32.config
     assert cfg_170.warps_k > 1
     assert cfg_32.warps_k == 1
 
@@ -148,10 +158,10 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
     seen_specs: list[Any] = []
 
     def _fake_runner(make_be: Any, _fix: Any, inp: Any, **_kwargs: object) -> Any:
-        tile = amd_linear_stages.amd_tuning.AmdGemmTileConfig(64, 64, 4, 8, num_stages=2)
+        tile = WarpTileConfig(64, 64, 128, warps_m=4, warps_n=2, num_stages=2)
         plan = make_be(tile).plan_prepared(inp)
-        assert plan.kernel is not None
-        seen_specs.append(plan.kernel.config)
+        assert plan is not None
+        seen_specs.append(plan.config)
         return lambda _cfg: torch.zeros(1)
 
     monkeypatch.setattr(amd_linear_stages, "device_multiprocessor_count", lambda _dev: 32)
@@ -178,7 +188,7 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
     assert (seen_specs[0].block_m, seen_specs[0].block_n, seen_specs[0].split_k) == (64, 64, 1)
 
     assert h_1201.spills is not None
-    small_tile = amd_linear_stages.amd_tuning.AmdGemmTileConfig(32, 32, 2, 4, num_stages=2)
+    small_tile = WarpTileConfig(32, 32, 128, warps_m=2, warps_n=2, num_stages=2)
     h_1201.spills((32, 32), small_tile)
     assert len(launched) == 48  # 3 block_sizes x 2 split_ks x 2 seeds x 2 row_offsets x 2 bias
     assert (
@@ -194,7 +204,7 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
     )
 
     launched.clear()
-    h_1201.spills((512, 128), amd_linear_stages.amd_tuning.AmdGemmTileConfig(512, 128, 8, 32))
+    h_1201.spills((512, 128), WarpTileConfig(512, 128, 64, warps_m=8, warps_n=4))
     assert (
         len(launched),
         {bk for bk, _, _, _, _ in launched},
@@ -204,7 +214,7 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
     launched.clear()
     h_1200 = amd_linear_stages.GEMM.prepare(cpu, AcceleratorTarget("hip", "gfx1200"))
     assert h_1200.spills is not None
-    h_1200.spills((64, 64), amd_linear_stages.amd_tuning.AmdGemmTileConfig(64, 64, 2, 4))
+    h_1200.spills((64, 64), WarpTileConfig(64, 64, 128, warps_m=2, warps_n=2))
     assert (
         len(launched),
         {sk for _, sk, _, _, _ in launched},
@@ -213,32 +223,73 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
     ) == (12, {1}, {0}, [True, True, True])
 
 
-def test_amd_trellis_gemm_tile_palette_roundtrip() -> None:
-    """Verify AMD Trellis GEMM single-stage tile palette + cta_cost normalization."""
+def test_amd_trellis_gemm_and_gemv_wave_schedule_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AMD Trellis GEMM/GEMV WaveSchedule roundtrip and single-tile GEMV autotune runners."""
     amd_t = amd_linear_stages.amd_tuning
-    prod_cfg = amd_linear_stages.GEMM.prod_cfg
-    assert prod_cfg is not None
-    assert amd_linear_stages.GEMM.build_patch is not None
-    sample_ms = (1.0, 1.02, 1.26, 1.20, 1.70, 1.57, 2.42, 4.515)
-    expected_costs = (1.0, 0.51, 0.63, 1.20, 0.85, 1.57, 2.42, 9.03)
     for arch_name in ("gfx1200", "gfx1201"):
         target = AcceleratorTarget("hip", arch_name)
         base = amd_t.ARCH_TUNINGS[arch_name]
-        results = tuple(
-            engine.ShapeResult(sh, prod_cfg(base, sh), ms, 0, prod_cfg(base, sh), ms, 1)
-            for sh, ms in zip(amd_linear_stages.GEMM.resolve_shapes(target), sample_ms, strict=True)
-        )
-        patch = engine.build_stage_patch(
-            amd_linear_stages.GEMM,
-            engine.StageReport(amd_linear_stages.GEMM.stage_id, results, 0.0, 0.0, 0.0),
-        )
-        engine.validate_stage_patch(amd_linear_stages.GEMM, target, patch)
-        assert patch == {
-            "tiles": tuple(
-                engine.replace(t, cta_cost=cost)
-                for t, cost in zip(base.gemm.tiles, expected_costs, strict=True)
+        for stage, tiles in (
+            (amd_linear_stages.GEMM, base.gemm.tiles),
+            (amd_linear_stages.GEMV, base.gemv.tiles),
+        ):
+            shapes = stage.resolve_shapes(target)
+            results = tuple(
+                engine.ShapeResult(sh, e.config, 1.0, 0, e.config, 1.0, 1)
+                for sh, e in zip(shapes, tiles, strict=True)
             )
-        }
+            patch = engine.build_stage_patch(
+                stage,
+                engine.StageReport(stage.stage_id, results, 0.0, 0.0, 0.0),
+            )
+            engine.validate_stage_patch(stage, target, patch)
+            assert isinstance(patch, WaveSchedule)
+            assert len(patch.tiles) == len(tiles)
+            assert min(t.wave_cost for t in patch.tiles if t.wave_cost is not None) == 1.0
+
+    # Exercise AMD GEMV harness runners across every single-tile variant (including splitk).
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    base_gemv = amd_t.ARCH_TUNINGS["gfx1201"].gemv
+    monkeypatch.setattr(amd_linear_stages, "device_multiprocessor_count", lambda _dev: 32)
+    monkeypatch.setattr(
+        amd_linear_stages,
+        "make_prepared_fixture",
+        lambda dev, *, rows, out_features, in_features, block_size, **_kw: SimpleNamespace(
+            input_qdata=torch.zeros((rows, in_features), dtype=torch.int8, device=dev),
+            input_scale=torch.ones(rows, dtype=torch.float32, device=dev),
+            bitstreams=torch.zeros(
+                out_features * (in_features // block_size) * 64, dtype=torch.uint8, device=dev
+            ),
+            block_scales=torch.zeros(
+                (out_features, in_features // block_size), dtype=torch.uint8, device=dev
+            ),
+            scale=torch.ones(out_features, dtype=torch.float32, device=dev),
+            row_offsets=torch.zeros(out_features + 1, dtype=torch.int32, device=dev),
+            output=torch.zeros((rows, out_features), dtype=torch.bfloat16, device=dev),
+            block_size=block_size,
+        ),
+    )
+    planned_variants: list[str] = []
+
+    def _check_runner(make_be: Any, _fix: Any, inp: Any, **_kw: object) -> Any:
+        def _call(cfg: WarpTileConfig) -> torch.Tensor:
+            plan = make_be(cfg).plan_prepared(inp)
+            assert plan is not None
+            planned_variants.append(plan.name)
+            return torch.zeros(1)
+
+        return _call
+
+    monkeypatch.setattr(amd_linear_stages, "make_cached_plan_runner", _check_runner)
+    harness = amd_linear_stages.GEMV.prepare(torch.device("cpu"), gfx1201)
+    for entry in base_gemv.tiles:
+        shape = (entry.config.variant or "", entry.config.block_m, entry.config.block_n)
+        for runner in harness.runners(shape):
+            runner(entry.config)
+    assert "gemv_multiwarp" in planned_variants
+    assert "gemv" in planned_variants
 
 
 def test_amd_convrot_int8_gemm_wave_schedule_roundtrip() -> None:
@@ -259,98 +310,6 @@ def test_amd_convrot_int8_gemm_wave_schedule_roundtrip() -> None:
     engine.validate_stage_patch(amd_int8_stages.GEMM, gfx1201, patch)
     assert isinstance(patch, WaveSchedule)
     assert len(patch.tiles) == len(base.gemm.tiles)
-
-
-def test_amd_gemv_rule_builder_preserves_all_winners_without_shadowing() -> None:
-    """Verify build_amd_gemv_rules round-trips every tier cleanly without shadowing."""
-    amd_tuning = amd_linear_stages.amd_tuning
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-
-    # 1. Prepared GEMV: distinct winners across (bs, rows, n_per_sm, max_k) must not shadow each
-    #    other, deep-K M=1..4 LDS rules cover multi-proj K>4096 (allow_splitk=False), and
-    #    matching wave tiers collapse to catch-all.
-    def _pick_gemv(
-        _base: object, shape: tuple[int, int, int | None, int | None]
-    ) -> amd_tuning.AmdGemvConfig:
-        bs, rows, n_tier, max_k = shape
-        if bs == 256 and rows <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS:
-            if max_k == 4096:
-                return {
-                    1: amd_tuning.AmdGemvLdsConfig(num_warps=16, rows_per_warp=1),
-                    2: amd_tuning.AmdGemvLdsConfig(num_warps=16, rows_per_warp=2),
-                    4: amd_tuning.AmdGemvLdsConfig(num_warps=4, rows_per_warp=1),
-                    6: amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=1),
-                    8: amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2),
-                }[rows]
-            fixed_cfgs: dict[tuple[int, int | None, int | None], amd_tuning.AmdGemvConfig] = {
-                (1, None, 2048): amd_tuning.AmdGemvLdsConfig(num_warps=8, rows_per_warp=2),
-                (6, None, None): amd_tuning.AmdGemvWaveConfig(unroll_k=4, max_split_k=1),
-                (8, None, None): amd_tuning.AmdGemvWaveConfig(unroll_k=1, max_split_k=1),
-                (4, None, None): amd_tuning.AmdGemvLdsConfig(num_warps=16, rows_per_warp=2),
-            }
-            if (rows, n_tier, max_k) in fixed_cfgs:
-                return fixed_cfgs[(rows, n_tier, max_k)]
-            warps_k = (
-                {8: 16, 192: 8}.get(n_tier, 4)
-                if (rows == 1 and max_k is None)
-                else (16 if rows == 8 else 8)
-            )
-            return amd_tuning.AmdGemvSplitkConfig(warps_k=warps_k)
-        return amd_tuning.AmdGemvWaveConfig(
-            unroll_k=4 if bs == 128 else 2, max_split_k=8 if n_tier == 4 else 1
-        )
-
-    rebuilt_arch, built_gemv = assert_stage_roundtrip(amd_linear_stages.GEMV, gfx1201, _pick_gemv)
-    assert len(built_gemv) == 19
-    # Ultra-deep tiny-N bs=256 (K=65536) hits generalized Split-K; bs=64 hits wave Split-K.
-    tiny_deep_mw = amd_tuning.match_gemv_config(
-        rebuilt_arch,
-        block_size=256,
-        rows=4,
-        out_features=65,
-        in_features=65536,
-        num_sms=32,
-    )
-    assert tiny_deep_mw == amd_tuning.AmdGemvSplitkConfig(warps_k=8)
-    tiny_deep_wave = amd_tuning.match_gemv_config(
-        rebuilt_arch,
-        block_size=64,
-        rows=1,
-        out_features=65,
-        in_features=32768,
-        num_sms=32,
-    )
-    assert tiny_deep_wave == amd_tuning.AmdGemvWaveConfig(unroll_k=2, max_split_k=8)
-    # Multi-projection M=1 deep-K (allow_splitk=False, bpr=32) resolves to LDS without a hack rule.
-    multi_deep = amd_tuning.match_gemv_config(
-        rebuilt_arch,
-        block_size=256,
-        rows=1,
-        out_features=4096,
-        in_features=8192,
-        num_sms=32,
-        allow_splitk=False,
-    )
-    assert isinstance(multi_deep, amd_tuning.AmdGemvLdsConfig)
-
-    # 1b. Uniform bs=128 wave winners must not be shadowed by a narrower bs=None (bs=64) rule.
-    def _pick_uniform_bs128(
-        _base: object, shape: tuple[int, int, int | None, int | None]
-    ) -> amd_tuning.AmdGemvConfig:
-        bs, rows, n_tier, _ = shape
-        if bs == 256 and rows <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS:
-            return amd_tuning.AmdGemvSplitkConfig(warps_k=8)
-        if bs == 128:
-            return amd_tuning.AmdGemvWaveConfig(unroll_k=4, max_split_k=1)
-        return amd_tuning.AmdGemvWaveConfig(unroll_k=2, max_split_k=8 if n_tier == 4 else 1)
-
-    assert_stage_roundtrip(amd_linear_stages.GEMV, gfx1201, _pick_uniform_bs128)
-
-    # 1c. Committed gfx1201 gemv.rules is already minimal (fixed-point under build_amd_gemv_rules).
-    gemv_prod_cfg = amd_linear_stages.GEMV.prod_cfg
-    assert gemv_prod_cfg is not None
-    _, built_prod = assert_stage_roundtrip(amd_linear_stages.GEMV, gfx1201, gemv_prod_cfg)
-    assert built_prod == amd_tuning.ARCH_TUNINGS["gfx1201"].gemv.rules
 
 
 def test_default_int8_parity() -> None:
@@ -530,86 +489,64 @@ def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
     assert patch == DispatchThreshold(limit=2)
 
 
-def test_nvidia_trellis_gemv_rules_lossless_roundtrip_and_pruning() -> None:
-    """Verify NVIDIA Trellis GEMV builder round-trips losslessly and collapses default bs."""
+def test_nvidia_trellis_v2_stages_roundtrip() -> None:
+    """Verify NVIDIA Trellis GEMV TraitTable, GEMM WaveSchedule, and threshold stages round-trip."""
     nv_t = nv_linear_stages.nv_tuning
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    sm80 = AcceleratorTarget("cuda", "sm80")
-
-    # 1. Arbitrary distinct winners across (bs, rows, n_per_sm) round-trip with zero shadowing.
-    def _pick_distinct(_base: object, shape: tuple[int, int, int | None]) -> Any:
-        bs, rows, n_tier = shape
-        if n_tier is not None:
-            wk = 2 if bs == 256 else (4 if bs == 128 else 8)
-            rpw = 2 if rows > 1 else 1
-            return nv_t.NvidiaGemvConfig(warps_n=1, rows_per_warp=rpw, warps_k=wk)
-        wn = 2 if bs == 256 else (4 if bs == 128 else 1)
-        rpw = 1 if rows == 1 else (2 if rows == 2 else 4)
-        return nv_t.NvidiaGemvConfig(warps_n=wn, rows_per_warp=rpw, warps_k=1)
-
-    assert_stage_roundtrip(nv_linear_stages.GEMV, sm120, _pick_distinct)
-
-    # 2. Uniform bs=128 must not be shadowed when default bs=64 splits on rows.
-    def _pick_uniform_bs128(_base: object, shape: tuple[int, int, int | None]) -> Any:
-        bs, rows, n_tier = shape
-        if n_tier is not None:
-            return nv_t.NvidiaGemvConfig(warps_n=1, rows_per_warp=1, warps_k=4)
-        if bs == 128:
-            return nv_t.NvidiaGemvConfig(warps_n=4, rows_per_warp=2, warps_k=1)
-        return nv_t.NvidiaGemvConfig(warps_n=2, rows_per_warp=1 if rows == 1 else 4, warps_k=1)
-
-    assert_stage_roundtrip(nv_linear_stages.GEMV, sm120, _pick_uniform_bs128)
-
-    # 3. Uniform winners across all shapes collapse to a single unconditional catch-all rule.
-    c_uni = nv_t.NvidiaGemvConfig(warps_n=2, rows_per_warp=2, warps_k=1)
-    _, uni_rules = assert_stage_roundtrip(nv_linear_stages.GEMV, sm120, lambda _b, _s: c_uni)
-    assert uni_rules == (nv_t.NvidiaGemvRule(cfg=c_uni),)
-
-    # 4. Production sm80 and sm120 tables round-trip identically across all (bs, rows, N, SMs).
-    prod_cfg = nv_linear_stages.GEMV.prod_cfg
-    assert prod_cfg is not None
-    for target, expected_max_len in ((sm80, 8), (sm120, 42)):
-        base = nv_t.ARCH_TUNINGS[target.architecture]
-        rebuilt, built_rules = assert_stage_roundtrip(nv_linear_stages.GEMV, target, prod_cfg)
-        assert len(built_rules) <= expected_max_len
-        assert built_rules[-1].block_size is None
-        for bs in (64, 128, 256):
-            for rows in (1, 2, 3, 4, 8):
-                for out_f in (256, 1024, 2048, 4096, 8192):
-                    for num_sms in (32, 80, 108, 170):
-                        assert nv_t.match_gemv_config(
-                            rebuilt, block_size=bs, rows=rows, out_features=out_f, num_sms=num_sms
-                        ) == nv_t.match_gemv_config(
-                            base, block_size=bs, rows=rows, out_features=out_f, num_sms=num_sms
-                        )
-
-
-def test_nvidia_trellis_gemm_tile_palette_roundtrip() -> None:
-    """Verify NVIDIA Trellis GEMM single-stage tile palette + cta_cost normalization."""
-    nv_t = nv_linear_stages.nv_tuning
-    prod_cfg = nv_linear_stages.GEMM.prod_cfg
-    assert prod_cfg is not None
-    assert nv_linear_stages.GEMM.build_patch is not None
-    sample_ms = (1.0, 1.22, 1.12, 1.505, 2.125, 3.555)
-    expected_costs = (1.0, 1.22, 2.24, 3.01, 4.25, 7.11)
     for arch_name in ("sm80", "sm89", "sm120"):
         target = AcceleratorTarget("cuda", arch_name)
         base = nv_t.ARCH_TUNINGS[arch_name]
-        results = tuple(
-            engine.ShapeResult(sh, prod_cfg(base, sh), ms, 0, prod_cfg(base, sh), ms, 1)
-            for sh, ms in zip(nv_linear_stages.GEMM.resolve_shapes(target), sample_ms, strict=True)
+
+        # 1. GEMV TraitTable[WarpTileConfig]
+        gv_shapes = nv_linear_stages.GEMV.resolve_shapes(target)
+        gv_results = tuple(
+            engine.ShapeResult(sh, base.gemv.entries[sh], 1.0, 0, base.gemv.entries[sh], 1.0, 1)
+            for sh in gv_shapes
         )
-        patch = engine.build_stage_patch(
+        gv_patch = engine.build_stage_patch(
+            nv_linear_stages.GEMV,
+            engine.StageReport(nv_linear_stages.GEMV.stage_id, gv_results, 0.0, 0.0, 0.0),
+        )
+        engine.validate_stage_patch(nv_linear_stages.GEMV, target, gv_patch)
+        assert isinstance(gv_patch, TraitTable)
+        assert gv_patch == base.gemv
+
+        # 2. GEMM WaveSchedule[WarpTileConfig]
+        gm_shapes = nv_linear_stages.GEMM.resolve_shapes(target)
+        gm_results = tuple(
+            engine.ShapeResult(sh, e.config, 1.0, 0, e.config, 1.0, 1)
+            for sh, e in zip(gm_shapes, base.gemm.tiles, strict=True)
+        )
+        gm_patch = engine.build_stage_patch(
             nv_linear_stages.GEMM,
-            engine.StageReport(nv_linear_stages.GEMM.stage_id, results, 0.0, 0.0, 0.0),
+            engine.StageReport(nv_linear_stages.GEMM.stage_id, gm_results, 0.0, 0.0, 0.0),
         )
-        engine.validate_stage_patch(nv_linear_stages.GEMM, target, patch)
-        assert patch == {
-            "tiles": tuple(
-                engine.replace(t, cta_cost=cost)
-                for t, cost in zip(base.gemm.tiles, expected_costs, strict=True)
-            )
-        }
+        engine.validate_stage_patch(nv_linear_stages.GEMM, target, gm_patch)
+        assert isinstance(gm_patch, WaveSchedule)
+        assert len(gm_patch.tiles) == len(base.gemm.tiles)
+        assert min(t.wave_cost for t in gm_patch.tiles if t.wave_cost is not None) == 1.0
+
+        # 3. GEMV/GEMM DispatchThreshold crossovers
+        gv_thr_res = tuple(
+            engine.ShapeResult(pt, pt <= 6, 1.0, 0, pt <= 6, 1.0, 2)
+            for pt in nv_linear_stages.GEMV_MAX_ROWS.resolve_shapes(target)
+        )
+        gv_thr = engine.build_stage_patch(
+            nv_linear_stages.GEMV_MAX_ROWS,
+            engine.StageReport(nv_linear_stages.GEMV_MAX_ROWS.stage_id, gv_thr_res, 0.0, 0.0, 0.0),
+        )
+        engine.validate_stage_patch(nv_linear_stages.GEMV_MAX_ROWS, target, gv_thr)
+        assert gv_thr == DispatchThreshold(limit=6)
+
+        gm_thr_res = tuple(
+            engine.ShapeResult(pt, pt <= 512, 1.0, 0, pt <= 512, 1.0, 2)
+            for pt in nv_linear_stages.GEMM_MAX_ROWS.resolve_shapes(target)
+        )
+        gm_thr = engine.build_stage_patch(
+            nv_linear_stages.GEMM_MAX_ROWS,
+            engine.StageReport(nv_linear_stages.GEMM_MAX_ROWS.stage_id, gm_thr_res, 0.0, 0.0, 0.0),
+        )
+        engine.validate_stage_patch(nv_linear_stages.GEMM_MAX_ROWS, target, gm_thr)
+        assert gm_thr == DispatchThreshold(limit=512)
 
 
 def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
@@ -668,20 +605,15 @@ def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
     seen_specs: list[Any] = []
 
     def _fake_runner(make_be: Any, _fix: Any, inp: Any, **_kwargs: object) -> Any:
-        tile = nv_linear_stages.nv_tuning.NvidiaGemmTileConfig(32, 64, 2, 4)
+        tile = WarpTileConfig(32, 64, 128, warps_m=2, warps_n=4)
         plan = make_be(tile).plan_prepared(inp)
-        assert plan.kernel is not None
-        seen_specs.append(plan.kernel.config)
+        assert plan is not None
+        seen_specs.append(plan.config)
         return lambda _cfg: torch.zeros(1)
 
     monkeypatch.setattr(nv_linear_stages, "device_multiprocessor_count", lambda _dev: 170)
     monkeypatch.setattr(nv_linear_stages, "make_prepared_fixture", _fake_fixture)
     monkeypatch.setattr(nv_linear_stages.nv_launch, "launch_gemm", _fake_launch_gemm)
-    monkeypatch.setattr(
-        nv_linear_stages,
-        "ColdWeightRing",
-        lambda *_a, **_kw: SimpleNamespace(views=lambda *_a, **_kw: ()),
-    )
     monkeypatch.setattr(nv_linear_stages, "make_cached_plan_runner", _fake_runner)
     monkeypatch.setattr(
         engine,
@@ -698,7 +630,7 @@ def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
     assert (seen_specs[0].block_m, seen_specs[0].block_n, seen_specs[0].split_k) == (32, 64, 1)
 
     assert harness.spills is not None
-    unsplit_cfg = nv_linear_stages.nv_tuning.NvidiaGemmTileConfig(256, 64, 4, 4)
+    unsplit_cfg = WarpTileConfig(256, 64, 128, warps_m=4, warps_n=4, maxnreg=128)
     harness.spills((256, 64), unsplit_cfg)
     assert len(launched) == 12  # 3 block_sizes x 1 split_k x 2 row_offsets x 2 bias
     assert {(bk, sk, mr) for bk, sk, mr, _, _ in launched} == {
@@ -714,7 +646,7 @@ def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
     }
 
     launched.clear()
-    splitk_cfg = nv_linear_stages.nv_tuning.NvidiaGemmTileConfig(32, 32, 2, 4)
+    splitk_cfg = WarpTileConfig(32, 32, 128, warps_m=2, warps_n=4)
     harness.spills((32, 32), splitk_cfg)
     assert len(launched) == 24  # 3 block_sizes x 2 split_ks x 2 row_offsets x 2 bias
     assert {sk for _, sk, _, _, _ in launched} == {1, 2}

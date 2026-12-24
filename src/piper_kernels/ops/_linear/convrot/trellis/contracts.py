@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_last_level_cache_bytes
 
 if TYPE_CHECKING:
     import torch
@@ -15,11 +15,12 @@ if TYPE_CHECKING:
     from triton.compiler import ASTSource
 
 MAX_MULTI_GEMV_PROJS = 4
-SHARED_STAGES: frozenset[str] = frozenset({"gemv", "gemm", "scratch"})
+SHARED_STAGES: frozenset[str] = frozenset({"gemv", "gemm", "gemv_max_rows", "gemm_max_rows"})
 TRELLIS_GEMV_MAX_SPLITK_ROWS = 8
 TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES = 32 * 1024 * 1024
 TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES = 64 * 1024 * 1024
 TRELLIS_LARGE_SCRATCH_MIN_ROWS = 1024
+TRELLIS_LARGE_LLC_MIN_BYTES = 64 * 1024 * 1024
 TRELLIS_SPLITK_MIN_WEIGHT_BYTES = 2 * 1024 * 1024
 
 
@@ -34,13 +35,21 @@ def align16(value: int) -> int:
     return 1
 
 
-def default_w8a8_scratch_budget(rows: int) -> int:
-    """Return default bounded INT8 scratch decode budget for ``rows``."""
-    return (
-        TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES
-        if rows >= TRELLIS_LARGE_SCRATCH_MIN_ROWS
-        else TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
+def default_w8a8_scratch_budget(
+    rows: int,
+    *,
+    target: AcceleratorTarget | None = None,
+    last_level_cache_bytes: int = 0,
+) -> int:
+    """Return bounded INT8 scratch decode budget sized to hardware LLC or large-batch rows."""
+    llc = (
+        resolve_last_level_cache_bytes(target, last_level_cache_bytes)
+        if target is not None
+        else max(0, last_level_cache_bytes)
     )
+    if rows >= TRELLIS_LARGE_SCRATCH_MIN_ROWS or llc >= TRELLIS_LARGE_LLC_MIN_BYTES:
+        return TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES
+    return TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
 
 
 def w8a8_chunk_rows(budget: int, out_features: int, in_features: int) -> int:
@@ -133,14 +142,6 @@ class KernelPlan[LaunchFn]:
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedLinearPlan:
-    """1-shot runtime plan for prepared single-projection Trellis linear."""
-
-    kernel: KernelPlan[PreparedLaunchFn] | None
-    scratch_budget: int
-
-
-@dataclass(frozen=True, slots=True)
 class CompileCandidate:
     """Offline ISA compile candidate resolved by a vendor backend."""
 
@@ -152,7 +153,7 @@ class CompileCandidate:
 class TrellisLinearBackend(Protocol):
     """1-shot vendor planner protocol for ConvRot Trellis linear."""
 
-    def plan_prepared(self, inp: LinearPlanInputs) -> PreparedLinearPlan: ...
+    def plan_prepared(self, inp: LinearPlanInputs) -> KernelPlan[PreparedLaunchFn] | None: ...
 
     def plan_multi(self, inp: LinearPlanInputs) -> KernelPlan[MultiLaunchFn] | None: ...
 
@@ -164,6 +165,7 @@ __all__ = [
     "SHARED_STAGES",
     "TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES",
     "TRELLIS_GEMV_MAX_SPLITK_ROWS",
+    "TRELLIS_LARGE_LLC_MIN_BYTES",
     "TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES",
     "TRELLIS_LARGE_SCRATCH_MIN_ROWS",
     "TRELLIS_SPLITK_MIN_WEIGHT_BYTES",
@@ -174,7 +176,6 @@ __all__ = [
     "MultiLaunchFn",
     "OfflineCompileFn",
     "PreparedLaunchFn",
-    "PreparedLinearPlan",
     "TrellisLinearBackend",
     "TrellisMultiGemvOperands",
     "align16",

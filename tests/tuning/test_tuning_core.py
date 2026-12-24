@@ -364,7 +364,8 @@ def test_select_splitk_tile_joint_wave_and_splitk_selection() -> None:
         pow2=True,
     )
     assert (t_small.block_m, t_small.block_n, sk_small) == (16, 16, 16)
-    # Medium M=128, E=256: (32, 32) uses split_k=16 (4-warp -> 4 CTAs/SM) beating (16, 16).
+    # Medium M=128, E=256: 8-warp (64, 32) has lower per-element wave_cost (3.18 / 2048 vs
+    # 2.04 / 1024) and splits to fill its 2 CTAs/SM residency target without a 2x warp distortion.
     t_med, sk_med = select_splitk_tile(
         sched,
         rows=128,
@@ -375,7 +376,31 @@ def test_select_splitk_tile_joint_wave_and_splitk_selection() -> None:
         max_splits=16,
         pow2=True,
     )
-    assert (t_med.block_m, t_med.block_n, sk_med) == (32, 32, 16)
+    assert (t_med.block_m, t_med.block_n, sk_med) == (64, 32, 16)
+    # Saturated M=512, E=2048: 1-SM-wave wave_cost selects the highest-throughput (64, 32) tile
+    # even though its 8-warp residency target (2 CTAs/SM) is half of 4-warp (32, 32)'s (4 CTAs/SM).
+    t_sat, sk_sat = select_splitk_tile(
+        sched,
+        rows=512,
+        cols=2048,
+        k=4096,
+        num_multiprocessors=170,
+        target_warps_per_mp=16,
+        max_splits=1,
+    )
+    assert (t_sat.block_m, t_sat.block_n, sk_sat) == (64, 32, 1)
+    # Per-tile max_splits keeps oversized tiles eligible at split_k=1 instead of discarding them.
+    t_no_sk, sk_no_sk = select_splitk_tile(
+        sched,
+        rows=512,
+        cols=2048,
+        k=4096,
+        num_multiprocessors=170,
+        target_warps_per_mp=16,
+        max_splits=lambda cfg: 8 if cfg.block_m <= 32 else 1,
+        pow2=True,
+    )
+    assert (t_no_sk.block_m, t_no_sk.block_n, sk_no_sk) == (64, 32, 1)
     # Predicate filtering + warp-scaled occupancy: forcing the 8-warp (64, 32) tile targets
     # 16 // 8 = 2 CTAs/SM (340 wave slots) rather than 4 CTAs/SM, so M=128 E=512 splits by 8.
     t_w8, sk_w8 = select_splitk_tile(

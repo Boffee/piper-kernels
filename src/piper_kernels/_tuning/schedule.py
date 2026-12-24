@@ -113,7 +113,7 @@ def _splitk_wave_cost(
     reduction/partials overhead in fractional 1-wave units.
     """
     sm_waves = (base_ctas * split_k + num_mps - 1) // num_mps
-    eff_waves = max(target_waves, sm_waves) / target_waves
+    eff_waves = max(target_waves, sm_waves)
     k_tiles_per_cta = (total_k_tiles + split_k - 1) // split_k
     k_frac = k_tiles_per_cta / total_k_tiles
     split_overhead = 0.0 if split_k == 1 else _SPLIT_K_WAVE_OVERHEAD * (split_k - 1)
@@ -216,7 +216,7 @@ def select_splitk_tile[TileT: (TileConfig, WarpTileConfig)](
     num_multiprocessors: int,
     target_warps_per_mp: int = 0,
     batch: int = 1,
-    max_splits: int = 8,
+    max_splits: int | Callable[[TileT], int] = 8,
     pow2: bool = False,
     predicate: Callable[[TileT], bool] | None = None,
 ) -> tuple[TileT, int]:
@@ -225,10 +225,12 @@ def select_splitk_tile[TileT: (TileConfig, WarpTileConfig)](
     Uses the exact same dimensionless wave-time objective as :func:`plan_split_k` across every
     eligible tile in ``schedule``. When ``target_warps_per_mp > 0``, derives each tile's
     latency-hiding CTA target as ``max(1, target_warps_per_mp // tile.num_warps)`` so 8-warp
-    tiles target half as many resident CTAs/CU as 4-warp tiles. Reduces identically to
-    :func:`select_tile` when ``max_splits == 1`` and ``target_warps_per_mp == 0``.
+    tiles target half as many resident CTAs/CU as 4-warp tiles. ``max_splits`` may be a positive
+    integer or a per-tile callable returning a positive Split-K cap (e.g. ``1`` for tiles that
+    only run unsplit). Reduces identically to :func:`select_tile` when ``max_splits == 1`` and
+    ``target_warps_per_mp == 0``.
     """
-    if target_warps_per_mp < 0 or max_splits <= 0:
+    if target_warps_per_mp < 0 or (isinstance(max_splits, int) and max_splits <= 0):
         raise ValueError(
             "target_warps_per_mp must be non-negative and max_splits positive, got "
             f"{(target_warps_per_mp, max_splits)!r}"
@@ -261,10 +263,13 @@ def select_splitk_tile[TileT: (TileConfig, WarpTileConfig)](
             if entry.wave_cost is not None
             else analytical_wave_cost(cfg, min_area)
         )
+        tile_max_splits = max_splits if isinstance(max_splits, int) else max_splits(cfg)
+        if tile_max_splits <= 0:
+            raise ValueError(f"max_splits must be positive for {cfg!r}, got {tile_max_splits!r}")
         split_k, total_time = _best_split_k(
             base_ctas=base_ctas,
             total_k_tiles=total_k_tiles,
-            limit=min(max_splits, total_k_tiles),
+            limit=min(tile_max_splits, total_k_tiles),
             num_mps=num_mps,
             target_waves=tile_target_waves,
             wave_cost=cost,
