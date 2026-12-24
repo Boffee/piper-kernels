@@ -1,25 +1,20 @@
-"""NVIDIA SM80+ 1-shot planner backend bridging ``tuning.json`` to ``launch.py``."""
+"""NVIDIA SM80+ 1-shot planner backend bridging V2 ``tuning.json`` to ``launch.py``."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
 
-from piper_kernels.ops._linear._splitk import select_split_k
+from piper_kernels._triton.targets import resolve_multiprocessor_count
+from piper_kernels._tuning import WarpTileConfig, plan_split_k, select_splitk_tile
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from ..contracts import (
-    TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES,
-    TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES,
-    TRELLIS_LARGE_SCRATCH_MIN_ROWS,
-    TRELLIS_SPLITK_MIN_WEIGHT_BYTES,
     CompileCandidate,
     KernelPlan,
     LinearPlanInputs,
     MultiLaunchFn,
-    PreparedLinearPlan,
-    default_w8a8_scratch_budget,
-    w8a8_chunk_rows,
+    PreparedLaunchFn,
 )
 from .launch import (
     NvidiaGemmLaunch,
@@ -33,61 +28,21 @@ from .launch import (
 from .tuning import (
     GEMM_SPLITK_MAX_BLOCK_M,
     NvidiaArchTuning,
-    NvidiaGemmTileConfig,
-    gemm_max_rows,
-    match_gemv_config,
     resolve_arch_tuning,
+    target_supports_pdl,
 )
 
 # Fixed NVIDIA kernel ABI and mechanical Split-K safety bounds (shared across SM80..SM121).
-_GEMV_BLOCK_K = 128
-_GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES = 512 * 1024
-_GEMV_SPLITK_CTA_MULT = 16
-_GEMV_SPLITK_MIN_K_TILES = 16
-_GEMV_SPLITK_MIN_TILES_PER_SPLIT = 4
+_GEMV_TARGET_WARPS_PER_SM = 24
+_GEMV_MAX_WARPS_K = 16
+_GEMV_SPLITK_MAX = 4
+_GEMV_MAX_PART_BYTES = 32 * 1024 * 1024
+_GEMV_MIN_K_GROUPS_PER_SPLIT = 4
 _GEMM_SPLITK_TARGET_WARPS_PER_SM = 16
 _GEMM_SPLITK_MAX = 8
 _GEMM_SPLITK_MAX_PART_BYTES = 16 * 1024 * 1024
 _GEMM_MIN_K_PER_SPLIT = 1024
 _GEMM_SPLITK_MIN_WEIGHT_BYTES = 256 * 1024
-
-
-def _chunk_uses_gluon_tma(rows: int, chunk_rows: int, *, min_row_tile_product: int) -> bool:
-    return (
-        rows > 32 and chunk_rows > 64 and rows * ((chunk_rows + 255) // 256) >= min_row_tile_product
-    )
-
-
-def _scratch_budget(arch: NvidiaArchTuning | None, inp: LinearPlanInputs) -> int:
-    if arch is None or inp.rows >= TRELLIS_LARGE_SCRATCH_MIN_ROWS:
-        return default_w8a8_scratch_budget(inp.rows)
-    sc = arch.scratch
-    tma_threshold = sc.tma_large_weight_decoded_bytes
-    if (
-        tma_threshold is None
-        or sc.tma_large_weight_max_small_batch is None
-        or sc.tma_min_row_tile_product is None
-        or inp.in_features <= 0
-        or inp.out_features <= 0
-    ):
-        return TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
-    decoded_bytes = inp.out_features * inp.in_features
-    if decoded_bytes > tma_threshold and inp.rows <= sc.tma_large_weight_max_small_batch:
-        return TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES
-    if decoded_bytes <= TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES or decoded_bytes > tma_threshold:
-        chunk_default = w8a8_chunk_rows(
-            TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES, inp.out_features, inp.in_features
-        )
-        chunk_large = w8a8_chunk_rows(
-            TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES, inp.out_features, inp.in_features
-        )
-        if not _chunk_uses_gluon_tma(
-            inp.rows, chunk_default, min_row_tile_product=sc.tma_min_row_tile_product
-        ) and _chunk_uses_gluon_tma(
-            inp.rows, chunk_large, min_row_tile_product=sc.tma_min_row_tile_product
-        ):
-            return TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES
-    return TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES
 
 
 def _stream_bounds_ok(inp: LinearPlanInputs, blocks_per_row: int, *, check_min: bool) -> bool:
@@ -105,10 +60,8 @@ def _select_gemv_launch(
     arch: NvidiaArchTuning,
     inp: LinearPlanInputs,
 ) -> NvidiaGemvLaunch | None:
-    gv = arch.gemv
     if (
-        not 1 <= inp.rows <= gv.max_rows
-        or inp.num_sms <= 0
+        not 1 <= inp.rows <= arch.gemv_max_rows.limit
         or inp.out_features <= 0
         or inp.in_features <= 0
         or inp.block_size not in (64, 128, 256)
@@ -121,61 +74,63 @@ def _select_gemv_launch(
     if not _stream_bounds_ok(inp, blocks_per_row, check_min=False):
         return None
 
-    cfg = match_gemv_config(
-        arch,
-        block_size=inp.block_size,
-        rows=inp.rows,
-        out_features=inp.out_features,
-        num_sms=inp.num_sms,
-    )
-    # Mechanically clamp warps_k to the largest power-of-2 divisor of blocks_per_row.
-    warps_k = min(cfg.warps_k, blocks_per_row & -blocks_per_row)
-    num_warps = warps_k if warps_k > 1 else cfg.warps_n
-    # Drop tuned rpw/maxnreg if warps_k had to clamp down from the certified rule config
-    # (avoids register spills on reduced warps_k lowerings and recovers CTA parallelism).
-    clamped_wk = warps_k != cfg.warps_k
-    rows_per_warp = 1 if clamped_wk else cfg.rows_per_warp
-    maxnreg = None if clamped_wk else cfg.maxnreg
+    cfg = arch.gemv.select(block_size=inp.block_size)
+    sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
+    target_warps = sms * _GEMV_TARGET_WARPS_PER_SM
 
-    block_n = (1 if warps_k > 1 else cfg.warps_n) * rows_per_warp
-    n_tiles = (inp.out_features + block_n - 1) // block_n
-    k_tiles = blocks_per_row // warps_k
+    # Keep rows_per_warp=4 only when 1-warp CTAs fill >= 2/3 of the SM warp target (rpw=4 with
+    # warps_k>1 spills on 4-proj multi-GEMV); rpw=2 holds down to 1/2 target and pairs cleanly
+    # with warps_k=2 before stepping down to rpw=1 for narrow-N warps_k=4..16.
+    rows_per_warp = cfg.block_n // cfg.warps_n
+    while rows_per_warp > 1:
+        ctas = (inp.out_features + rows_per_warp - 1) // rows_per_warp
+        need = target_warps * 2 if rows_per_warp > 2 else target_warps
+        scale = 3 if rows_per_warp > 2 else 2
+        if ctas * scale >= need:
+            break
+        rows_per_warp //= 2
+    ctas = (inp.out_features + rows_per_warp - 1) // rows_per_warp
+    max_wk = min(_GEMV_MAX_WARPS_K, blocks_per_row & -blocks_per_row)
+    warps_k = 1
+    while (warps_k << 1) <= max_wk and ctas * warps_k * 3 < target_warps * 2:
+        warps_k <<= 1
+    num_warps = warps_k
+
+    # Global Split-K activates only after intra-CTA warps_k has hit its hardware/divisor ceiling.
+    k_groups = blocks_per_row // warps_k
     max_sk_safe = min(
-        cfg.max_split_k,
-        max(1, (32 * 1024 * 1024) // max(1, inp.rows * inp.out_features * 4)),
+        _GEMV_SPLITK_MAX,
+        max(1, _GEMV_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)),
         max(1, (2**31 - 1) // max(1, inp.rows * inp.out_features)),
     )
-    if max_sk_safe <= 1:
-        split_k = 1
-    else:
-        sms = max(1, inp.num_sms)
-        raw_sk = select_split_k(
-            sms,
-            output_tiles=n_tiles,
-            k_tiles=k_tiles,
-            weight_bytes=inp.out_features * blocks_per_row * (inp.block_size // 2),
-            min_weight_bytes=(
-                _GEMV_TINY_N_SPLITK_MIN_WEIGHT_BYTES
-                if (warps_k > 1 or n_tiles < sms * 2)
-                else TRELLIS_SPLITK_MIN_WEIGHT_BYTES
-            ),
-            max_split_k=max_sk_safe,
-            cta_multiplier=_GEMV_SPLITK_CTA_MULT,
-            min_k_tiles=_GEMV_SPLITK_MIN_K_TILES,
-            min_tiles_per_split=_GEMV_SPLITK_MIN_TILES_PER_SPLIT,
-            round_up=False,
+    split_k = 1
+    if (
+        warps_k == max_wk
+        and ctas * num_warps < target_warps
+        and max_sk_safe > 1
+        and k_groups >= 2 * _GEMV_MIN_K_GROUPS_PER_SPLIT
+    ):
+        split_k = plan_split_k(
+            (inp.rows, rows_per_warp, 1),
+            rows=inp.rows,
+            cols=inp.out_features,
+            k=k_groups,
+            num_multiprocessors=sms,
+            target_waves=max(1, _GEMV_TARGET_WARPS_PER_SM // num_warps),
+            min_k_per_split=_GEMV_MIN_K_GROUPS_PER_SPLIT,
+            max_splits=max_sk_safe,
+            pow2=True,
         )
-        split_k = 1 << (max(1, raw_sk).bit_length() - 1)
 
     return NvidiaGemvLaunch(
         block_m=inp.rows,
-        block_k=_GEMV_BLOCK_K,
+        block_k=cfg.block_k,
         num_warps=num_warps,
         rows_per_warp=rows_per_warp,
         split_k=split_k,
         warps_k=warps_k,
-        maxnreg=maxnreg,
-        use_pdl=arch.use_pdl,
+        maxnreg=cfg.maxnreg,
+        use_pdl=target_supports_pdl(inp.target),
     )
 
 
@@ -193,58 +148,28 @@ def _gemv_aligned(inp: LinearPlanInputs, spec: NvidiaGemvLaunch) -> bool:
     )
 
 
-def _gemm_tile_split_k(
-    tile: NvidiaGemmTileConfig,
+def _gemm_max_split_k(
     inp: LinearPlanInputs,
     *,
     blocks_per_row: int,
     weight_bytes: int,
-    padded_rows: int,
-    output_tiles: int,
-    ctas_per_sm: int,
 ) -> int:
-    """Compute power-of-2 Split-K from SM warp occupancy, L2 partial budget, and int32 bounds."""
-    if tile.block_m > GEMM_SPLITK_MAX_BLOCK_M or inp.num_sms <= 0:
-        return 1
-    max_sk_i32 = 1 + max(
-        0,
-        (2**31 - 1 - padded_rows * inp.out_features) // max(1, inp.rows * inp.out_features),
-    )
-    max_sk = min(
-        _GEMM_SPLITK_MAX,
-        _GEMM_SPLITK_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4),
-        max_sk_i32,
-    )
-    if max_sk <= 1:
+    """Compute safe Split-K ceiling from partial-buffer budget, int32 bounds, and K depth."""
+    if weight_bytes < _GEMM_SPLITK_MIN_WEIGHT_BYTES:
         return 1
     min_blocks_per_split = max(2, (_GEMM_MIN_K_PER_SPLIT + inp.block_size - 1) // inp.block_size)
-    raw_sk = select_split_k(
-        inp.num_sms,
-        output_tiles=output_tiles,
-        k_tiles=blocks_per_row,
-        weight_bytes=weight_bytes,
-        min_weight_bytes=_GEMM_SPLITK_MIN_WEIGHT_BYTES,
-        max_split_k=max_sk,
-        cta_multiplier=ctas_per_sm,
-        min_k_tiles=min_blocks_per_split * 2,
-        min_tiles_per_split=min_blocks_per_split,
-        round_up=False,
-    )
-    return 1 << (raw_sk.bit_length() - 1)
+    if blocks_per_row < 2 * min_blocks_per_split:
+        return 1
+    max_sk_part = _GEMM_SPLITK_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)
+    return max(1, min(_GEMM_SPLITK_MAX, max_sk_part, blocks_per_row // min_blocks_per_split))
 
 
 def _select_gemm_launch(
     arch: NvidiaArchTuning,
     inp: LinearPlanInputs,
 ) -> NvidiaGemmLaunch | None:
-    gm = arch.gemm
-    max_rows = gemm_max_rows(
-        arch,
-        out_features=inp.out_features,
-        in_features=inp.in_features,
-    )
     if (
-        not arch.gemv.max_rows < inp.rows <= max_rows
+        not arch.gemv_max_rows.limit < inp.rows <= arch.gemm_max_rows.limit
         or inp.block_size not in (64, 128, 256)
         or inp.out_features <= 0
         or inp.in_features <= 0
@@ -260,47 +185,36 @@ def _select_gemm_launch(
         if inp.stream_bytes is not None
         else inp.out_features * blocks_per_row * (inp.block_size // 2)
     )
-    max_bm = max(16, 1 << (inp.rows - 1).bit_length())
-    candidates = [t for t in gm.tiles if t.block_m <= max_bm]
-    if not candidates:
-        min_bm = min(t.block_m for t in gm.tiles)
-        candidates = [t for t in gm.tiles if t.block_m == min_bm]
 
-    sms = max(1, inp.num_sms)
-    best: tuple[float, NvidiaGemmTileConfig, int] | None = None
-    for tile in candidates:
-        m_tiles = (inp.rows + tile.block_m - 1) // tile.block_m
-        padded_rows = m_tiles * tile.block_m
-        if padded_rows * inp.in_features >= 2**31 or padded_rows * inp.out_features >= 2**31:
-            continue
-        output_tiles = m_tiles * ((inp.out_features + tile.block_n - 1) // tile.block_n)
-        ctas_per_sm = max(1, _GEMM_SPLITK_TARGET_WARPS_PER_SM // tile.num_warps)
-        split_k = _gemm_tile_split_k(
-            tile,
-            inp,
-            blocks_per_row=blocks_per_row,
-            weight_bytes=weight_bytes,
-            padded_rows=padded_rows,
-            output_tiles=output_tiles,
-            ctas_per_sm=ctas_per_sm,
-        )
-        wave_cap = sms * ctas_per_sm
-        waves = (output_tiles * split_k + wave_cap - 1) // wave_cap
-        cost = waves * ctas_per_sm * tile.cta_cost / split_k
-        if best is None or cost < best[0]:
-            best = (cost, tile, split_k)
+    def _tile_fits_i32(tile: WarpTileConfig) -> bool:
+        padded_rows = ((inp.rows + tile.block_m - 1) // tile.block_m) * tile.block_m
+        return padded_rows * inp.in_features < 2**31 and padded_rows * inp.out_features < 2**31
 
-    if best is None:
+    if not any(_tile_fits_i32(entry.config) for entry in arch.gemm.tiles):
         return None
-    _, chosen, split_k = best
+
+    sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
+    max_sk = _gemm_max_split_k(inp, blocks_per_row=blocks_per_row, weight_bytes=weight_bytes)
+    chosen, split_k = select_splitk_tile(
+        arch.gemm,
+        rows=inp.rows,
+        cols=inp.out_features,
+        k=inp.in_features,
+        num_multiprocessors=sms,
+        target_warps_per_mp=_GEMM_SPLITK_TARGET_WARPS_PER_SM,
+        max_splits=lambda t: max_sk if t.block_m <= GEMM_SPLITK_MAX_BLOCK_M else 1,
+        pow2=True,
+        predicate=_tile_fits_i32,
+    )
+
     return NvidiaGemmLaunch(
         block_m=chosen.block_m,
         block_n=chosen.block_n,
-        block_k=128 if inp.block_size in (128, 256) else 64,
+        block_k=min(chosen.block_k, inp.block_size),
         warps_m=chosen.warps_m,
         warps_n=chosen.warps_n,
         split_k=split_k,
-        maxnreg=gm.bs256_maxnreg if inp.block_size == 256 else None,
+        maxnreg=chosen.maxnreg if inp.block_size == 256 else None,
     )
 
 
@@ -309,9 +223,10 @@ def _with_maxnreg(spec: NvidiaGemvLaunch, maxnreg: int | None) -> NvidiaGemvLaun
 
 
 def _gemv_effective_spec(spec: NvidiaGemvLaunch, *, has_bias: bool) -> NvidiaGemvLaunch:
-    # Split-K loads bias only in the last-CTA reduction path after the K-loop and accumulators
-    # are dead, so preserving spec.maxnreg keeps K-loop scheduling/occupancy intact with 0 spills.
-    return _with_maxnreg(spec, spec.maxnreg if (spec.split_k > 1 or not has_bias) else None)
+    # Preserve tuned maxnreg only on the single-warp unsplit bias-free fast path; bias, warps_k>1,
+    # and Split-K add SMEM/partial/bias pointers where an aggressive register cap causes spills.
+    keep_maxnreg = spec.split_k == 1 and spec.warps_k == 1 and not has_bias
+    return _with_maxnreg(spec, spec.maxnreg if keep_maxnreg else None)
 
 
 def _multi_gemv_effective_spec(spec: NvidiaGemvLaunch) -> NvidiaGemvLaunch:
@@ -328,19 +243,15 @@ class NvidiaBackend:
     def _resolve_arch(self, inp: LinearPlanInputs) -> NvidiaArchTuning | None:
         return self._arch if self._arch is not None else resolve_arch_tuning(inp.target)
 
-    def plan_prepared(self, inp: LinearPlanInputs) -> PreparedLinearPlan:
+    def plan_prepared(self, inp: LinearPlanInputs) -> KernelPlan[PreparedLaunchFn] | None:
         arch = self._resolve_arch(inp)
-        budget = _scratch_budget(arch, inp)
         if arch is None:
-            return PreparedLinearPlan(kernel=None, scratch_budget=budget)
+            return None
 
         gemv = _select_gemv_launch(arch, inp)
         if gemv is not None and _gemv_aligned(inp, gemv):
             spec = _gemv_effective_spec(gemv, has_bias=inp.has_bias)
-            return PreparedLinearPlan(
-                KernelPlan("gemv", partial(launch_gemv, spec=spec), spec),
-                budget,
-            )
+            return KernelPlan("gemv", partial(launch_gemv, spec=spec), spec)
 
         gemm = _select_gemm_launch(arch, inp)
         if (
@@ -350,12 +261,9 @@ class NvidiaBackend:
             and inp.bs_len_align >= 4
             and (inp.min_stream_bytes is None or inp.min_stream_bytes >= 4)
         ):
-            return PreparedLinearPlan(
-                KernelPlan("gemm", partial(launch_gemm, spec=gemm), gemm),
-                budget,
-            )
+            return KernelPlan("gemm", partial(launch_gemm, spec=gemm), gemm)
 
-        return PreparedLinearPlan(kernel=None, scratch_budget=budget)
+        return None
 
     def plan_multi(self, inp: LinearPlanInputs) -> KernelPlan[MultiLaunchFn] | None:
         arch = self._resolve_arch(inp)

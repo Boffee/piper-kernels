@@ -1,145 +1,45 @@
-"""AMD gfx1200/gfx1201 ConvRot Trellis linear tuning schema, invariants, and JSON loader.
-
-Per-GPU tuning data lives in sibling ``tuning.json`` (loaded once at import time into frozen
-typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
-"""
+"""AMD RDNA4 V2 closed-vocabulary tuning schema and loader for ConvRot Trellis linear."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
+from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._tuning import (
+    DispatchThreshold,
+    ThresholdSpec,
+    TuningSchema,
+    WarpTileConfig,
+    WarpTileSpec,
+    WaveSchedule,
+    WaveScheduleSpec,
+)
 
-VENDOR_STAGES: frozenset[str] = frozenset()
-
-_VALID_BLOCK_SIZES = (16, 32, 64, 128, 256)
 _RDNA4_LDS_CAP_BYTES = 65_536
 _VALID_WMMA_WARP_SHAPES: frozenset[tuple[int, int]] = frozenset(
     {(4, 1), (4, 2), (8, 1), (8, 2), (8, 4), (16, 4), (16, 8), (32, 8), (32, 16)}
 )
-_MULTIWARP_LDS_MIN_BPR = 3
 _MULTIWARP_SPLITK_WARPS: tuple[int, ...] = (2, 4, 8, 16)
 _MULTIWARP_SPLITK_BPW: tuple[int, ...] = (2, 3, 4)
 
 # Shared RDNA4 GEMV/GEMM kernel ABI limits imported by planner and autotuner.
 GEMV_MULTIWARP_MAX_ROWS = 8
+GEMV_MULTIWARP_LDS_MIN_BPR = 3
 # Split-K partial-buffer overhead outweighs gains at block_m >= 64 on 32-WGP RDNA4;
 # narrow-N M=48..128 still uses Split-K via the 32x32 palette tile.
 GEMM_SPLITK_MAX_BLOCK_M = 32
 
 
 @dataclass(frozen=True, slots=True)
-class AmdGemvMaxRowsRule:
-    """First-match rule narrowing the AMD W8A8 GEMV vs WMMA GEMM batch crossover."""
-
-    block_size: int
-    max_rows: int
-    max_in_features: int | None = None
-    min_out_features: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class AmdGemvSplitkConfig:
-    """Intra-CTA Split-K multi-warp GEMV leaf (``bs=256, M<=8``, single-projection)."""
-
-    warps_k: int
-
-
-@dataclass(frozen=True, slots=True)
-class AmdGemvLdsConfig:
-    """LDS-cached ``x_q`` multi-warp GEMV leaf (``bs=256, M<=8``, single & multi-proj)."""
-
-    num_warps: int
-    rows_per_warp: int = 1
-
-
-@dataclass(frozen=True, slots=True)
-class AmdGemvWaveConfig:
-    """Single-warp wave32 ``v_dot4`` GEMV leaf (universal fallback, ``bs!=256``, ``bpr<3``)."""
-
-    unroll_k: int = 2
-    max_split_k: int = 8
-
-
-type AmdGemvConfig = AmdGemvSplitkConfig | AmdGemvLdsConfig | AmdGemvWaveConfig
-
-TAG_TYPES: Mapping[str, type] = MappingProxyType(
-    {
-        "splitk": AmdGemvSplitkConfig,
-        "lds": AmdGemvLdsConfig,
-        "wave": AmdGemvWaveConfig,
-    }
-)
-
-
-@dataclass(frozen=True, slots=True)
-class AmdGemvRule:
-    """First-match workload rule selecting the prepared AMD W8A8 GEMV kernel & knobs."""
-
-    cfg: AmdGemvConfig
-    block_size: int | None = None
-    max_rows: int | None = None
-    max_n_per_sm: int | None = None
-    max_in_features: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class AmdGemvTuning:
-    """Static parameters, crossover boundaries, and kernel rule table for AMD W8A8 GEMV."""
-
-    rules: tuple[AmdGemvRule, ...]
-    boundaries: tuple[AmdGemvMaxRowsRule, ...] = ()
-    max_rows: int = 8
-    wave_grid_pad_offset: int = 256
-    wide_m_max_pad_n: int = 4352
-
-
-@dataclass(frozen=True, slots=True)
-class AmdGemmTileConfig:
-    """Static tile leaf in the AMD LDS W8A8 WMMA GEMM palette."""
-
-    block_m: int
-    block_n: int
-    warps_m: int
-    num_warps: int
-    num_stages: int = 1
-    cta_cost: float = 1.0
-
-
-@dataclass(frozen=True, slots=True)
-class AmdGemmTuning:
-    """Per-GPU parameters and tile palette for AMD LDS W8A8 WMMA GEMM."""
-
-    tiles: tuple[AmdGemmTileConfig, ...]
-    use_int8_accumulator_seed: bool = False
-    max_rows: int = 512
-
-
-@dataclass(frozen=True, slots=True)
-class AmdScratchTuning:
-    """Static scratch-decode cache budget for AMD Infinity Cache sizing."""
-
-    default_bytes: int
-    large_bytes: int
-    large_min_rows: int | None = None
-    large_min_in_features: int = 0
-
-
-@dataclass(frozen=True, slots=True)
 class AmdArchTuning:
-    """Complete per-GPU AMD tuning table for ConvRot Trellis linear."""
+    """Complete per-GPU AMD RDNA4 V2 tuning table for ConvRot Trellis linear."""
 
-    gemv: AmdGemvTuning
-    gemm: AmdGemmTuning
-    scratch: AmdScratchTuning
-
-
-def _is_power_of_2(n: int) -> bool:
-    return n > 0 and (n & (n - 1)) == 0
+    gemv: WaveSchedule[WarpTileConfig]
+    gemm: WaveSchedule[WarpTileConfig]
+    gemv_max_rows: DispatchThreshold
+    gemm_max_rows: DispatchThreshold
 
 
 def resolve_splitk_warps(blocks_per_row: int, target_warps_k: int) -> int:
@@ -166,6 +66,15 @@ def resolve_splitk_bpw(blocks_per_row: int, warps_k: int) -> int:
     return 0
 
 
+def lds_gemv_supported(blocks_per_row: int, rows: int) -> bool:
+    """Return whether ``(blocks_per_row, rows)`` fits the RDNA4 multi-warp LDS GEMV ABI."""
+    return (
+        1 <= rows <= GEMV_MULTIWARP_MAX_ROWS
+        and blocks_per_row >= GEMV_MULTIWARP_LDS_MIN_BPR
+        and (rows <= 4 or blocks_per_row <= 16)
+    )
+
+
 def resolve_lds_tile_b(blocks_per_row: int, rows: int) -> int:
     """Return K-tile width: ``0`` for whole-``x_q`` LDS (``<= 32 KiB``), else ``16`` or ``32``."""
     if blocks_per_row <= 16 or (blocks_per_row <= 32 and rows <= 4):
@@ -183,119 +92,140 @@ def clamp_lds_warps(blocks_per_row: int, num_warps: int) -> int:
     return min(num_warps, smem_bpr)
 
 
-def _validate_gemv(gv: AmdGemvTuning, label: str) -> None:
-    if (
-        not 1 <= gv.max_rows <= 8
-        or gv.wave_grid_pad_offset < 0
-        or gv.wide_m_max_pad_n < 0
-        or not gv.rules
-    ):
-        raise ValueError(f"{label}: invalid gemv bounds or empty rules: {gv}")
-    for b_rule in gv.boundaries:
-        if (
-            b_rule.block_size not in _VALID_BLOCK_SIZES
-            or not 1 <= b_rule.max_rows <= gv.max_rows
-            or b_rule.min_out_features < 0
-            or (b_rule.max_in_features is not None and b_rule.max_in_features <= 0)
-        ):
-            raise ValueError(f"{label}: gemv.boundaries entry out of bounds: {b_rule}")
-
-    for rule in gv.rules:
-        if (
-            (rule.block_size is not None and rule.block_size not in _VALID_BLOCK_SIZES)
-            or (rule.max_rows is not None and not 1 <= rule.max_rows <= gv.max_rows)
-            or (rule.max_n_per_sm is not None and rule.max_n_per_sm <= 0)
-            or (rule.max_in_features is not None and rule.max_in_features <= 0)
-        ):
-            raise ValueError(f"{label}: invalid AmdGemvRule bounds: {rule}")
-        cfg = rule.cfg
-        if isinstance(cfg, AmdGemvSplitkConfig):
-            if (
-                cfg.warps_k not in _MULTIWARP_SPLITK_WARPS
-                or rule.block_size != 256
-                or rule.max_rows is None
-                or rule.max_rows > GEMV_MULTIWARP_MAX_ROWS
-            ):
-                raise ValueError(f"{label}: invalid AmdGemvSplitkConfig rule: {rule}")
-        elif isinstance(cfg, AmdGemvLdsConfig):
-            if (
-                cfg.num_warps not in (4, 8, 16)
-                or cfg.rows_per_warp not in (1, 2, 4)
-                or rule.block_size != 256
-                or rule.max_rows is None
-                or rule.max_rows > GEMV_MULTIWARP_MAX_ROWS
-                or (
-                    rule.max_rows > 4
-                    and (rule.max_in_features is None or rule.max_in_features > 4096)
-                )
-            ):
-                raise ValueError(f"{label}: invalid AmdGemvLdsConfig rule: {rule}")
-        elif cfg.unroll_k not in (1, 2, 4) or cfg.max_split_k not in (1, 2, 4, 8):
-            raise ValueError(f"{label}: invalid AmdGemvWaveConfig rule: {rule}")
-    last_gv = gv.rules[-1]
-    if (
-        not isinstance(last_gv.cfg, AmdGemvWaveConfig)
-        or last_gv.block_size is not None
-        or last_gv.max_rows is not None
-        or last_gv.max_n_per_sm is not None
-        or last_gv.max_in_features is not None
-    ):
-        raise ValueError(f"{label}: gemv.rules must end with an unconditional wave catch-all rule")
-
-
-def gemm_tile_block_k(tile: AmdGemmTileConfig, block_size: int) -> int:
+def gemm_tile_block_k(cfg: WarpTileConfig, block_size: int) -> int:
     """Derive ``block_k`` mechanically from ``block_size`` and the 64 KiB RDNA4 LDS cap."""
     if (
         block_size in (128, 256)
-        and tile.num_stages * (tile.block_m + tile.block_n) * 128 <= _RDNA4_LDS_CAP_BYTES
+        and cfg.num_stages * (cfg.block_m + cfg.block_n) * 128 <= _RDNA4_LDS_CAP_BYTES
     ):
         return 128
     return 64
 
 
-def _validate_gemm(gm: AmdGemmTuning, *, gemv_max_rows: int, label: str) -> None:
-    if gm.max_rows <= gemv_max_rows or not gm.tiles:
-        raise ValueError(f"{label}: invalid gemm bounds or empty tiles: {gm}")
-    seen_shapes: set[tuple[int, int]] = set()
-    for tile in gm.tiles:
-        shape = (tile.block_m, tile.block_n)
-        lds_bytes_64 = tile.num_stages * (tile.block_m + tile.block_n) * 64
+def _check_amd_gemv_tile(cfg: WarpTileConfig, arch: str | None) -> None:
+    label = arch or "amd"
+    if cfg.variant == "splitk":
         if (
-            shape in seen_shapes
-            or not _is_power_of_2(tile.block_m)
-            or not _is_power_of_2(tile.block_n)
-            or (tile.num_warps, tile.warps_m) not in _VALID_WMMA_WARP_SHAPES
-            or tile.block_m < 16 * tile.warps_m
-            or tile.block_n < max(16 * (tile.num_warps // tile.warps_m), 4 * tile.num_warps)
-            or tile.num_stages not in (1, 2)
-            or lds_bytes_64 > _RDNA4_LDS_CAP_BYTES
-            or (gemm_tile_block_k(tile, 256) == 64 and tile.num_stages > 1)
-            or isinstance(tile.cta_cost, bool)
-            or not (0.0 < tile.cta_cost < float("inf"))
+            cfg.block_m != GEMV_MULTIWARP_MAX_ROWS
+            or cfg.block_n != 1
+            or cfg.block_k != 256
+            or cfg.warps_m != 1
+            or cfg.warps_n != 1
+            or cfg.warps_k not in _MULTIWARP_SPLITK_WARPS
+            or cfg.num_stages != 1
         ):
-            raise ValueError(f"{label}: invalid AmdGemmTileConfig {tile}")
-        seen_shapes.add(shape)
+            raise ValueError(f"{label}: invalid AMD splitk GEMV tile {cfg}")
+        return
+    if cfg.variant == "lds":
+        if (
+            cfg.block_m != GEMV_MULTIWARP_MAX_ROWS
+            or cfg.block_k != 256
+            or cfg.warps_m != 1
+            or cfg.warps_n not in (4, 8, 16)
+            or cfg.warps_k != 1
+            or cfg.block_n % cfg.warps_n != 0
+            or (cfg.block_n // cfg.warps_n) not in (1, 2, 4)
+            or cfg.num_stages != 1
+        ):
+            raise ValueError(f"{label}: invalid AMD lds GEMV tile {cfg}")
+        return
+    if cfg.variant == "wave":
+        if (
+            cfg.block_m != GEMV_MULTIWARP_MAX_ROWS
+            or cfg.block_n != 1
+            or cfg.block_k != 64
+            or cfg.warps_m != 1
+            or cfg.warps_n != 1
+            or cfg.warps_k != 1
+            or cfg.num_stages not in (1, 2, 4)
+        ):
+            raise ValueError(f"{label}: invalid AMD wave GEMV tile {cfg}")
+        return
+    raise ValueError(f"{label}: unknown AMD GEMV variant {cfg.variant!r}")
+
+
+def _check_amd_gemm_tile(cfg: WarpTileConfig, arch: str | None) -> None:
+    label = arch or "amd"
+    num_warps = cfg.num_warps
+    lds_bytes_64 = cfg.num_stages * (cfg.block_m + cfg.block_n) * 64
+    expected_bk = gemm_tile_block_k(cfg, 256)
+    if (
+        (num_warps, cfg.warps_m) not in _VALID_WMMA_WARP_SHAPES
+        or cfg.block_m < 16 * cfg.warps_m
+        or cfg.block_n < max(16 * cfg.warps_n, 4 * num_warps)
+        or cfg.block_k != expected_bk
+        or lds_bytes_64 > _RDNA4_LDS_CAP_BYTES
+        or (expected_bk == 64 and cfg.num_stages > 1)
+    ):
+        raise ValueError(f"{label}: invalid AMD GEMM tile {cfg}")
+
+
+SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
+    arch_type=AmdArchTuning,
+    supported_archs=SUPPORTED_AMD_ARCHITECTURES,
+    stages={
+        "gemv": WaveScheduleSpec(
+            tile=WarpTileSpec(
+                block_m_values=(GEMV_MULTIWARP_MAX_ROWS,),
+                block_n_values=(1, 4, 8, 16, 32, 64),
+                block_k_values=(64, 256),
+                warps_m_values=(1,),
+                warps_n_values=(1, 4, 8, 16),
+                warps_k_values=(1, 2, 4, 8, 16),
+                num_stages_values=(1, 2, 4),
+                variant_values=("splitk", "lds", "wave"),
+                extra_check=_check_amd_gemv_tile,
+            ),
+        ),
+        "gemm": WaveScheduleSpec(
+            tile=WarpTileSpec(
+                block_m_values=(16, 32, 64, 128, 256, 512),
+                block_n_values=(32, 64, 128),
+                block_k_values=(64, 128),
+                warps_m_values=(1, 2, 4, 8, 16),
+                warps_n_values=(2, 4),
+                warps_k_values=(1,),
+                num_stages_values=(1, 2),
+                extra_check=_check_amd_gemm_tile,
+            ),
+        ),
+        "gemv_max_rows": ThresholdSpec(
+            min_limit=0,
+            max_limit=GEMV_MULTIWARP_MAX_ROWS,
+            candidate_limits=(1, 2, 4, 6, 8),
+        ),
+        "gemm_max_rows": ThresholdSpec(
+            min_limit=0,
+            max_limit=768,
+            candidate_limits=(128, 256, 384, 512, 768),
+        ),
+    },
+)
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
-    """Validate physical, ABI, and table-completeness invariants for an AMD tuning table."""
+    """Validate physical, ABI, and cross-stage invariants for an AMD Trellis linear table."""
+    SCHEMA.validate(tuning, arch=arch)
     label = arch or "amd"
-    _validate_gemv(tuning.gemv, label)
-    _validate_gemm(tuning.gemm, gemv_max_rows=tuning.gemv.max_rows, label=label)
-    sc = tuning.scratch
-    if (
-        sc.default_bytes <= 0
-        or sc.large_bytes < sc.default_bytes
-        or sc.large_min_in_features < 0
-        or (sc.large_min_rows is not None and sc.large_min_rows <= 0)
-    ):
-        raise ValueError(f"{label}: invalid scratch budget {sc}")
+    if not any(entry.config.variant == "wave" for entry in tuning.gemv.tiles):
+        raise ValueError(f"{label}: gemv WaveSchedule must include a 'wave' fallback tile")
+    if tuning.gemm_max_rows.limit != 0 and tuning.gemm_max_rows.limit <= tuning.gemv_max_rows.limit:
+        raise ValueError(
+            f"{label}: gemm_max_rows ({tuning.gemm_max_rows.limit}) must exceed "
+            f"gemv_max_rows ({tuning.gemv_max_rows.limit})"
+        )
+    if not any(entry.config.block_m <= GEMM_SPLITK_MAX_BLOCK_M for entry in tuning.gemm.tiles):
+        raise ValueError(
+            f"{label}: gemm WaveSchedule must include at least one Split-K-eligible tile "
+            f"(block_m <= {GEMM_SPLITK_MAX_BLOCK_M})"
+        )
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(
-    TUNING_DATA_PATH, AmdArchTuning, tag_types=TAG_TYPES
-)
+VENDOR_STAGES: frozenset[str] = frozenset()
+ARCH_TUNINGS: Mapping[str, AmdArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
+for _arch_name, _arch_tuning in ARCH_TUNINGS.items():
+    validate_tuning(_arch_tuning, arch=_arch_name)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
@@ -303,110 +233,18 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
-def match_gemv_max_rows(
-    tuning: AmdArchTuning,
-    *,
-    out_features: int,
-    in_features: int,
-    block_size: int,
-) -> int:
-    """Resolve the AMD W8A8 GEMV vs WMMA GEMM batch-size boundary."""
-    for rule in tuning.gemv.boundaries:
-        if (
-            rule.block_size == block_size
-            and out_features >= rule.min_out_features
-            and (rule.max_in_features is None or in_features <= rule.max_in_features)
-        ):
-            return rule.max_rows
-    return tuning.gemv.max_rows
-
-
-def _gemv_cfg_eligible(
-    cfg: AmdGemvConfig,
-    *,
-    block_size: int,
-    rows: int,
-    out_features: int,
-    blocks_per_row: int,
-    allow_splitk: bool,
-    allow_lds: bool,
-) -> bool:
-    if isinstance(cfg, AmdGemvSplitkConfig):
-        return (
-            allow_splitk
-            and block_size == 256
-            and 1 <= rows <= GEMV_MULTIWARP_MAX_ROWS
-            and out_features >= 1
-            and resolve_splitk_warps(blocks_per_row, cfg.warps_k) > 0
-        )
-    if isinstance(cfg, AmdGemvLdsConfig):
-        return (
-            allow_lds
-            and block_size == 256
-            and 1 <= rows <= GEMV_MULTIWARP_MAX_ROWS
-            and out_features >= 1
-            and blocks_per_row >= _MULTIWARP_LDS_MIN_BPR
-            and (rows <= 4 or blocks_per_row <= 16)
-        )
-    return True
-
-
-def match_gemv_config(
-    tuning: AmdArchTuning,
-    *,
-    block_size: int,
-    rows: int,
-    out_features: int,
-    in_features: int,
-    num_sms: int,
-    allow_splitk: bool = True,
-    allow_lds: bool = True,
-) -> AmdGemvConfig:
-    """Match the first ABI-eligible AMD prepared W8A8 GEMV config for a workload."""
-    sms = max(1, num_sms)
-    blocks_per_row = in_features // block_size if block_size > 0 else 0
-    for rule in tuning.gemv.rules:
-        if (
-            (rule.block_size is None or rule.block_size == block_size)
-            and (rule.max_rows is None or rows <= rule.max_rows)
-            and (rule.max_n_per_sm is None or out_features <= rule.max_n_per_sm * sms)
-            and (rule.max_in_features is None or in_features <= rule.max_in_features)
-            and _gemv_cfg_eligible(
-                rule.cfg,
-                block_size=block_size,
-                rows=rows,
-                out_features=out_features,
-                blocks_per_row=blocks_per_row,
-                allow_splitk=allow_splitk,
-                allow_lds=allow_lds,
-            )
-        ):
-            return rule.cfg
-    return tuning.gemv.rules[-1].cfg
-
-
 __all__ = [
     "ARCH_TUNINGS",
     "GEMM_SPLITK_MAX_BLOCK_M",
+    "GEMV_MULTIWARP_LDS_MIN_BPR",
     "GEMV_MULTIWARP_MAX_ROWS",
-    "TAG_TYPES",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "AmdArchTuning",
-    "AmdGemmTileConfig",
-    "AmdGemmTuning",
-    "AmdGemvConfig",
-    "AmdGemvLdsConfig",
-    "AmdGemvMaxRowsRule",
-    "AmdGemvRule",
-    "AmdGemvSplitkConfig",
-    "AmdGemvTuning",
-    "AmdGemvWaveConfig",
-    "AmdScratchTuning",
     "clamp_lds_warps",
     "gemm_tile_block_k",
-    "match_gemv_config",
-    "match_gemv_max_rows",
+    "lds_gemv_supported",
     "resolve_arch_tuning",
     "resolve_lds_tile_b",
     "resolve_splitk_bpw",

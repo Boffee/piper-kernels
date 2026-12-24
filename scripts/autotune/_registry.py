@@ -1000,13 +1000,11 @@ def stage_coverage_summary() -> list[tuple[str, str, str]]:
 _INVARIANT_LEAF_FIELDS: frozenset[str] = frozenset(
     {
         "bitonic_max_pad",
-        "boundaries",
         "default_target_ctas",
         "hash_max_ratio",
         "hash_max_ucap",
         "max_warps",
         "shared_min_rows",
-        "use_int8_accumulator_seed",
     }
 )
 

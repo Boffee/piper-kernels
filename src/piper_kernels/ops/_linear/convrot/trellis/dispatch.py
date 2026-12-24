@@ -14,7 +14,11 @@ from collections.abc import Sequence
 import torch
 
 from piper_kernels._triton.runtime import supports_device
-from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    device_last_level_cache_bytes,
+    device_multiprocessor_count,
+)
 from piper_kernels.ops._linear._common import (
     empty_linear_output,
     group_multi_projection_chunks,
@@ -188,7 +192,6 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     output = torch.empty((rows, out_features), device=input_qdata.device, dtype=logical_dtype)
 
     resolved_backend = select_backend(resolved_target) if backend is None else backend
-    scratch_budget = default_w8a8_scratch_budget(rows)
     if resolved_backend is not None:
         plan = resolved_backend.plan_prepared(
             _single_plan_inputs(
@@ -201,9 +204,8 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
                 has_row_offsets=row_offsets is not None,
             )
         )
-        scratch_budget = plan.scratch_budget
         if (
-            plan.kernel is not None
+            plan is not None
             and logical_dtype in _SUPPORTED_OUTPUT_DTYPES
             and _is_valid_w8a8_input(q_2d, s_1d)
             and _is_valid_w8a8_proj(
@@ -216,7 +218,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
                 block_size=block_size,
             )
         ):
-            plan.kernel.launch(
+            plan.launch(
                 q_2d,
                 s_1d,
                 bitstreams,
@@ -228,6 +230,11 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
             )
             return output.reshape(*leading_shape, out_features)
 
+    scratch_budget = default_w8a8_scratch_budget(
+        rows,
+        target=resolved_target,
+        last_level_cache_bytes=device_last_level_cache_bytes(input_qdata.device),
+    )
     chunk_rows = w8a8_chunk_rows(scratch_budget, out_features, in_features)
     q_scratch = torch.empty((chunk_rows, in_features), device=input_qdata.device, dtype=torch.int8)
 

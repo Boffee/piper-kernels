@@ -15,10 +15,12 @@ from piper_kernels._triton.targets import (
     SUPPORTED_AMD_ARCHITECTURES,
     SUPPORTED_NVIDIA_ARCHITECTURES,
     AcceleratorTarget,
+    device_last_level_cache_bytes,
     device_multiprocessor_count,
     gfx1201_int8_accumulator_seed,
     int8_accumulator_seed_for_width,
     resolve_compute_unit_count,
+    resolve_last_level_cache_bytes,
     resolve_multiprocessor_count,
 )
 
@@ -312,3 +314,48 @@ def test_default_multiprocessor_count_warp_size_and_resolver() -> None:
     assert resolve_compute_unit_count(gfx1201, 16) == 32
     assert resolve_compute_unit_count(gfx1201) == 64
     assert resolve_compute_unit_count(cpu) == 1
+
+
+def test_last_level_cache_bytes_defaults_and_device_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm121 = AcceleratorTarget("cuda", "sm121")
+    gfx1200 = AcceleratorTarget("hip", "gfx1200")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    cpu = AcceleratorTarget("cpu")
+
+    assert sm120.default_last_level_cache_bytes == 96 * 1024 * 1024
+    assert sm121.default_last_level_cache_bytes == 24 * 1024 * 1024
+    assert gfx1200.default_last_level_cache_bytes == 32 * 1024 * 1024
+    assert gfx1201.default_last_level_cache_bytes == 64 * 1024 * 1024
+    assert cpu.default_last_level_cache_bytes is None
+
+    assert resolve_last_level_cache_bytes(sm120, 64 * 1024 * 1024) == 64 * 1024 * 1024
+    assert resolve_last_level_cache_bytes(sm120, 0) == 96 * 1024 * 1024
+    assert resolve_last_level_cache_bytes(gfx1201) == 64 * 1024 * 1024
+    assert resolve_last_level_cache_bytes(cpu) == 0
+
+    with FakeTensorMode():
+        assert device_last_level_cache_bytes(torch.device("cuda")) == 0
+    assert device_last_level_cache_bytes(torch.device("cpu")) == 0
+    assert device_last_level_cache_bytes(torch.device("meta")) == 0
+
+    calls: list[int] = []
+    synthetic_index = 126
+
+    def fake_props(device_index: int) -> SimpleNamespace:
+        calls.append(device_index)
+        return SimpleNamespace(L2_cache_size=64 * 1024 * 1024)
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", fake_props)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    assert device_last_level_cache_bytes(torch.device("cuda", synthetic_index)) == 64 * 1024 * 1024
+    assert device_last_level_cache_bytes(synthetic_index) == 64 * 1024 * 1024
+    assert calls == [synthetic_index]
+
+    # HIP returns 0 so callers fall back to RDNA4's Infinity Cache size, not per-SE L2.
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    assert device_last_level_cache_bytes(torch.device("cuda", synthetic_index)) == 0

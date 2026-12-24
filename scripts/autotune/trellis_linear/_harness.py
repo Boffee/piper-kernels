@@ -1,14 +1,15 @@
-"""Shared synthetic W8A8 GPU workload builders for ConvRot Trellis linear autotuning."""
+"""Shared synthetic W8A8 GPU workload builders for V2 ConvRot Trellis linear autotuning."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from functools import cache
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._tuning import DispatchThreshold
 from piper_kernels.ops._linear.convrot.trellis import dispatch as trellis_dispatch
 from piper_kernels.ops._linear.convrot.trellis.contracts import (
     LinearPlanInputs,
@@ -19,10 +20,9 @@ from piper_kernels.ops._linear.convrot.trellis.contracts import (
 from piper_kernels.weights.trellis import TrellisLayout
 
 from ..engine import (
-    SpaceEntry,
-    StageDefinition,
+    ColdWeightRing,
     StageHarness,
-    VendorPlugin,
+    resolve_prod_tuning,
     run_cold_weight_ring,
 )
 
@@ -42,6 +42,22 @@ class PreparedLinearFixture:
 
 
 _DEFAULT_CODE_BITS = 4.0
+
+# Decode-to-prefill crossover workloads (N, K, block_size) shared across vendors.
+GEMV_MAX_ROWS_WORKLOADS: tuple[tuple[int, int, int], ...] = (
+    (1024, 4096, 256),
+    (4096, 4096, 256),
+    (14336, 5376, 256),
+    (4096, 4096, 128),
+)
+
+# Fused-GEMM-to-scratch crossover workloads (N, K, block_size) shared across vendors.
+GEMM_MAX_ROWS_WORKLOADS: tuple[tuple[int, int, int], ...] = (
+    (4096, 4096, 256),
+    (4096, 2048, 256),
+    (12288, 4096, 256),
+    (14336, 5376, 256),
+)
 
 
 def make_prepared_fixture(
@@ -117,21 +133,22 @@ def make_cached_plan_runner[CfgT](
     inp: LinearPlanInputs,
     *,
     label: str,
+    expected_plan: str | None = None,
     bitstream_ring: tuple[torch.Tensor, ...] | None = None,
 ) -> Callable[[CfgT], torch.Tensor]:
-    """Return a runner that caches ``plan_prepared`` outside timed ``do_bench`` loops.
-
-    When ``bitstream_ring`` is provided, parity/capture calls execute only slot 0 while
-    timed CUDA-Graph benchmarks iterate over the full cold-weight ring with one hot
-    shared activation tensor.
-    """
+    """Return a runner that caches ``plan_prepared`` outside timed ``do_bench`` loops."""
 
     @cache
     def _resolve_launch(cfg: CfgT) -> PreparedLaunchFn:
         plan = make_be(cfg).plan_prepared(inp)
-        if plan.kernel is None:
+        if plan is None:
             raise RuntimeError(f"{label} candidate {cfg} did not plan for {inp}")
-        return plan.kernel.launch
+        if expected_plan is not None and plan.name != expected_plan:
+            raise RuntimeError(
+                f"{label} candidate {cfg} expected plan {expected_plan!r}, got {plan.name!r} "
+                f"for {inp}"
+            )
+        return plan.launch
 
     def _run(cfg: CfgT) -> torch.Tensor:
         launch = _resolve_launch(cfg)
@@ -156,65 +173,114 @@ def make_cached_plan_runner[CfgT](
     return _run
 
 
-def register_scratch_stage[ArchT, BackendT: TrellisLinearBackend, CfgT: Hashable](
-    vendor: VendorPlugin[ArchT, BackendT],
+def build_gemv_max_rows_harness[ArchT, BackendT: TrellisLinearBackend](
+    dev: torch.device,
+    target: AcceleratorTarget,
     *,
-    description: str,
-    space: tuple[SpaceEntry[CfgT], ...],
-    workloads: Sequence[tuple[int, int, int, int]],
-    seed_base: int,
-) -> StageDefinition[str, CfgT]:
-    """Register a vendor ``trellis_linear.scratch`` stage backed by ``vendor.field_backend``."""
+    resolve: Callable[[AcceleratorTarget], ArchT | None],
+    make_backend: Callable[[ArchT], BackendT],
+    label: str,
+    workloads: Sequence[tuple[int, int, int]] = GEMV_MAX_ROWS_WORKLOADS,
+    seed_base: int = 520,
+) -> StageHarness[int, bool]:
+    """Build cold-L2 CUDA-Graph crossover harness comparing GEMV (True) vs GEMM (False)."""
+    prod = resolve_prod_tuning(resolve, target)
+    num_sms = max(1, device_multiprocessor_count(dev))
 
-    def _prepare(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, CfgT]:
-        make_be = vendor.field_backend(target, "scratch")
+    @cache
+    def make_be(limit: int) -> BackendT:
+        return make_backend(replace(prod, gemv_max_rows=DispatchThreshold(limit=limit)))  # type: ignore[type-var]
 
-        def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
-            out: list[Callable[[CfgT], torch.Tensor]] = []
-            for idx, (rows, n, k, bs) in enumerate(workloads):
-                fix = make_prepared_fixture(
-                    dev,
-                    rows=rows,
-                    out_features=n,
-                    in_features=k,
-                    block_size=bs,
-                    seed=seed_base + idx,
+    ring = ColdWeightRing(dev, dtype=torch.uint8, seed=seed_base)
+
+    def runners(rows: int) -> list[Callable[[bool], torch.Tensor]]:
+        out: list[Callable[[bool], torch.Tensor]] = []
+        for idx, (n, k, bs) in enumerate(workloads):
+            fix = make_prepared_fixture(
+                dev,
+                rows=rows,
+                out_features=n,
+                in_features=k,
+                block_size=bs,
+                seed=seed_base + rows * 16 + idx,
+            )
+            inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
+            out.append(
+                make_cached_plan_runner(
+                    lambda enabled, m=rows: make_be(m if enabled else 0),
+                    fix,
+                    inp,
+                    label=label,
+                    bitstream_ring=ring.views(fix.bitstreams, max_slots=48),
+                )
+            )
+        return out
+
+    return StageHarness(runners=runners)
+
+
+def build_gemm_max_rows_harness[ArchT, BackendT: TrellisLinearBackend](
+    dev: torch.device,
+    target: AcceleratorTarget,
+    *,
+    resolve: Callable[[AcceleratorTarget], ArchT | None],
+    make_backend: Callable[[ArchT], BackendT],
+    workloads: Sequence[tuple[int, int, int]] = GEMM_MAX_ROWS_WORKLOADS,
+    seed_base: int = 620,
+) -> StageHarness[int, bool]:
+    """Build crossover harness comparing fused GEMM (True) vs scratch-decode fallback (False)."""
+    prod = resolve_prod_tuning(resolve, target)
+    gemv_limit: int = prod.gemv_max_rows.limit  # type: ignore[attr-defined]
+
+    @cache
+    def make_be(rows: int, use_fused: bool) -> BackendT:
+        limit = rows if use_fused else gemv_limit
+        return make_backend(replace(prod, gemm_max_rows=DispatchThreshold(limit=limit)))  # type: ignore[type-var]
+
+    def runners(rows: int) -> list[Callable[[bool], torch.Tensor]]:
+        out: list[Callable[[bool], torch.Tensor]] = []
+        for idx, (n, k, bs) in enumerate(workloads):
+            fix = make_prepared_fixture(
+                dev,
+                rows=rows,
+                out_features=n,
+                in_features=k,
+                block_size=bs,
+                seed=seed_base + rows + idx,
+            )
+
+            def _run(
+                use_fused: bool,
+                f: PreparedLinearFixture = fix,
+                m: int = rows,
+            ) -> torch.Tensor:
+                return trellis_dispatch.linear_prepared(
+                    f.input_qdata,
+                    f.input_scale,
+                    f.bitstreams,
+                    f.block_scales,
+                    f.scale,
+                    f.row_offsets,
+                    None,
+                    f.block_size,
+                    f.output.dtype,
+                    target=target,
+                    backend=make_be(m, use_fused),
                 )
 
-                def _run(cfg: CfgT, f: PreparedLinearFixture = fix) -> torch.Tensor:
-                    return trellis_dispatch.linear_prepared(
-                        f.input_qdata,
-                        f.input_scale,
-                        f.bitstreams,
-                        f.block_scales,
-                        f.scale,
-                        f.row_offsets,
-                        None,
-                        f.block_size,
-                        f.output.dtype,
-                        target=target,
-                        backend=make_be(cfg),
-                    )
+            out.append(_run)
+        return out
 
-                out.append(_run)
-            return out
-
-        return StageHarness(runners=runners)
-
-    return vendor.register_field_stage(
-        stage_id="trellis_linear.scratch",
-        description=description,
-        patch_field="scratch",
-        space=space,
-        spill_key=None,
-        prepare=_prepare,
-    )
+    return StageHarness(runners=runners)
 
 
 __all__ = [
+    "GEMM_MAX_ROWS_WORKLOADS",
+    "GEMV_MAX_ROWS_WORKLOADS",
     "PreparedLinearFixture",
+    "build_gemm_max_rows_harness",
+    "build_gemv_max_rows_harness",
     "fixture_plan_inputs",
     "make_cached_plan_runner",
     "make_prepared_fixture",
-    "register_scratch_stage",
 ]

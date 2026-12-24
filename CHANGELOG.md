@@ -7,6 +7,23 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning`, `piper_kernels._triton`, `piper_kernels.ops`,
+  `piper_kernels.weights`: migrated Wave 3B (`ops/_linear/convrot/trellis`, NVIDIA + AMD in
+  tandem) onto V2 closed-vocabulary tuning schemas (`TraitTable[WarpTileConfig]` for NVIDIA
+  GEMV, `WaveSchedule[WarpTileConfig]` for NVIDIA/AMD GEMM and AMD GEMV, plus two shared
+  allowlisted `DispatchThreshold` stages `gemv_max_rows` and `gemm_max_rows`), shrinking
+  `_LEGACY_TUNING_FEATURES` (6 → 5) and pruning `boundaries`/`use_int8_accumulator_seed` from
+  `_INVARIANT_LEAF_FIELDS`. Replaced `NvidiaScratchTuning`/`AmdScratchTuning`/`PreparedLinearPlan`
+  with hardware Last-Level Cache sizing (`AcceleratorTarget.default_last_level_cache_bytes` /
+  `device_last_level_cache_bytes` / `resolve_last_level_cache_bytes`), fixed `select_splitk_tile`'s
+  `wave_cost` unit scaling across mixed `num_warps` tiles, and fixed NVIDIA `dp4a` GEMV's
+  `x_rows` broadcast in `weights/trellis/_nvidia/gemv_w8a8.py` to share warp-level `x` loads
+  instead of duplicating them per `rows_per_warp` (cutting `x` global loads 2×–3× and saving
+  20–52 regs/thread so all 42 legacy NVIDIA GEMV rules collapse to a 3-entry `TraitTable` plus
+  analytical SM warp-occupancy scaling: `1.013×` cold-L2 CUDA-Graph geomean across 72 GEMV
+  shapes, `1.000×` across 42 GEMM shapes up to `1.42×` at `M=512`, `1.000×` across scratch
+  fallback on RTX 5090, 0 B spills across offline `sm80`–`sm121`/`gfx1200`–`gfx1201` compile
+  matrices).
 - `piper_kernels.ops`, `piper_kernels.attention`, `piper_kernels.cache`: validated and autotuned
   all 18 AMD RDNA4 (`gfx1201` / RX 9070 XT) V2 tuning stages across Waves 1–2B (`convrot_int8_conv3d`,
   `qkv_prepare`, `piper_attention`, `sampling`, `slot_cache`, `moe_router`) on ROCm 10.2.0 /

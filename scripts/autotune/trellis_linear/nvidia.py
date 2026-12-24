@@ -1,8 +1,7 @@
-"""NVIDIA SM80+ Model C autotuning stage definitions for ConvRot Trellis W8A8 linear."""
+"""NVIDIA SM80+ V2 autotuning stage definitions for ConvRot Trellis W8A8 linear."""
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from functools import cache
@@ -11,48 +10,37 @@ import torch
 from triton.backends.compiler import GPUTarget
 
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
-from piper_kernels.ops._linear.convrot.int8 import dispatch as convrot_int8_dispatch
-from piper_kernels.ops._linear.convrot.trellis import dispatch as trellis_dispatch
+from piper_kernels._tuning import (
+    DispatchThreshold,
+    TraitTable,
+    TraitValue,
+    WarpTileConfig,
+    WaveSchedule,
+    WaveTile,
+)
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nv_backend
 from piper_kernels.ops._linear.convrot.trellis._nvidia import launch as nv_launch
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nv_tuning
 
 from .._precompile import is_capturing
+from .._v2 import register_threshold_stage, register_trait_stage, register_wave_schedule_stage
 from ..engine import (
-    CandidateFamily,
     ColdWeightRing,
-    FixedCandidate,
-    Guard,
-    Refine,
-    StageDefinition,
     StageHarness,
-    StageReport,
-    VendorPlugin,
     all_launched_spills,
-    bound_sort_key,
     compiled_spills,
-    compress_crossover_threshold,
-    normalize_tile_cta_costs,
-    prune_subsumed_rules,
-    register_stage,
+    resolve_prod_tuning,
 )
 from ._harness import (
     PreparedLinearFixture,
+    build_gemm_max_rows_harness,
+    build_gemv_max_rows_harness,
     fixture_plan_inputs,
     make_cached_plan_runner,
     make_prepared_fixture,
-    register_scratch_stage,
 )
 
-_NV = VendorPlugin(
-    backends=("cuda",),
-    tuning=nv_tuning,
-    resolve=nv_tuning.resolve_arch_tuning,
-    make_backend=nv_backend.make_backend,
-)
-
-# Canonical SMEM W8A8 GEMM tile geometries; the wave-cost selector picks among them at runtime.
-_NVIDIA_GEMM_ROW_TIERS: tuple[int, ...] = (16, 32, 64, 128, 256)
+# Canonical SMEM W8A8 GEMM tile geometries; select_splitk_tile picks among them at runtime.
 _NVIDIA_GEMM_TILE_SHAPES: tuple[tuple[int, int], ...] = (
     (16, 32),
     (32, 32),
@@ -64,82 +52,61 @@ _NVIDIA_GEMM_TILE_SHAPES: tuple[tuple[int, int], ...] = (
 _GEMM_CALIB_WAVES = 4
 _GEMM_CALIB_K = 4096
 _GEMM_CALIB_BLOCK_SIZE = 256
-_GEMM_SPILL_DIMS = (64, 1024, 2048)  # (rows, out_features, in_features)
+_GEMM_SPILL_DIMS = (64, 1024, 2048)
 _GEMM_SPILL_BLOCK_SIZES = (256, 128, 64)
-_GEMM_BLOCK_K_BY_BS: dict[int, int] = {64: 64, 128: 128, 256: 128}
 
-# Decode GEMV rule buckets: (block_size, rows, max_n_per_sm) covering all 3 block sizes,
-# batch regimes 1..8, and tiny/low/mid/high-N output parallelism tiers (None = catch-all).
-_NVIDIA_GEMV_N_PER_SM_TIERS: tuple[int | None, ...] = (2, 8, 32, None)
-_NVIDIA_GEMV_SHAPES: tuple[tuple[int, int, int | None], ...] = tuple(
-    (bs, rows, n_per_sm)
-    for bs in (256, 128, 64)
-    for n_per_sm in _NVIDIA_GEMV_N_PER_SM_TIERS
-    for rows in (1, 2, 4, 8)
+# Representative decode workloads (rows, out_features, in_features) spanning narrow..wide N.
+_NVIDIA_GEMV_WORKLOADS: tuple[tuple[int, int, int], ...] = (
+    (1, 256, 4096),
+    (4, 1024, 4096),
+    (1, 4096, 4096),
+    (4, 4096, 4096),
+    (8, 4096, 4096),
+    (1, 12288, 4096),
+    (4, 12288, 4096),
+    (8, 12288, 4096),
+    (4, 14336, 5376),
 )
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA SMEM W8A8 mma_v2 GEMM tile palette (writable -> gemm.tiles)
+# NVIDIA SMEM W8A8 mma_v2 GEMM (writable -> gemm)
 # ---------------------------------------------------------------------------
-
-
-def _match_nv_gemm_tile_prod(
-    arch: nv_tuning.NvidiaArchTuning, shape: tuple[int, int]
-) -> nv_tuning.NvidiaGemmTileConfig:
-    bm, bn = shape
-    for tile in arch.gemm.tiles:
-        if (tile.block_m, tile.block_n) == (bm, bn):
-            return replace(tile, cta_cost=1.0)
-    raise ValueError(f"NVIDIA gemm.tiles is missing canonical shape {(bm, bn)}")
-
-
-def _build_nv_gemm_tiles_patch(
-    report: StageReport[tuple[int, int], nv_tuning.NvidiaGemmTileConfig],
-) -> dict[str, tuple[nv_tuning.NvidiaGemmTileConfig, ...]]:
-    """Attach normalized per-CTA relative costs measured on exact-wave wide-N workloads."""
-    # Every shape runs M=block_m (m_tiles=1) on the same wide-N matrix, so per-CTA time scales
-    # directly with winner_ms * block_n with zero wave-tail bias.
-    return normalize_tile_cta_costs(
-        report,
-        work_scale=lambda t: t.block_n,
-        label="_build_nv_gemm_tiles_patch",
-    )
 
 
 def _prepare_nv_gemm(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int], nv_tuning.NvidiaGemmTileConfig]:
-    prod = _NV.resolve_prod(target)
+) -> StageHarness[tuple[int, int], WarpTileConfig]:
+    prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
     num_sms = max(1, device_multiprocessor_count(dev))
-    # Derive exact-wave output width directly from the widest palette tile (no wave-tail bias).
-    n_wide = _GEMM_CALIB_WAVES * max(bn for _, bn in _NVIDIA_GEMM_TILE_SHAPES) * num_sms
+
+    max_gemm_bm = max(bm for bm, _ in _NVIDIA_GEMM_TILE_SHAPES)
 
     @cache
-    def make_be(cfg: nv_tuning.NvidiaGemmTileConfig) -> nv_backend.NvidiaBackend:
+    def make_be(cfg: WarpTileConfig) -> nv_backend.NvidiaBackend:
         return nv_backend.make_backend(
-            replace(prod, gemm=replace(prod.gemm, tiles=(cfg,), l2_small_weight_max_rows=None))
+            replace(
+                prod,
+                gemm=WaveSchedule(tiles=(WaveTile(cfg),)),
+                gemv_max_rows=DispatchThreshold(limit=0),
+                gemm_max_rows=DispatchThreshold(limit=max(prod.gemm_max_rows.limit, max_gemm_bm)),
+            )
         )
 
     spill_rows, spill_out, spill_in = _GEMM_SPILL_DIMS
     spill_fixtures: dict[int, PreparedLinearFixture] = {
         bs: make_prepared_fixture(
-            dev,
-            rows=spill_rows,
-            out_features=spill_out,
-            in_features=spill_in,
-            block_size=bs,
+            dev, rows=spill_rows, out_features=spill_out, in_features=spill_in, block_size=bs
         )
         for bs in _GEMM_SPILL_BLOCK_SIZES
     }
     spill_bias = torch.zeros(spill_out, device=dev, dtype=torch.bfloat16)
 
-    def spills(_shape: tuple[int, int], cfg: nv_tuning.NvidiaGemmTileConfig) -> int:
+    def spills(_shape: tuple[int, int], cfg: WarpTileConfig) -> int:
         probes: list[Callable[[], object]] = []
         split_ks = (1, 2) if cfg.block_m <= nv_tuning.GEMM_SPLITK_MAX_BLOCK_M else (1,)
         for bs, fix in spill_fixtures.items():
-            maxnreg = prod.gemm.bs256_maxnreg if bs == _GEMM_CALIB_BLOCK_SIZE else None
-            block_k = _GEMM_BLOCK_K_BY_BS[bs]
+            block_k = min(cfg.block_k, bs)
             uniform_bs = fix.bitstreams.view(fix.block_scales.shape[0], -1)
             for sk in split_ks:
                 spec = nv_launch.NvidiaGemmLaunch(
@@ -149,7 +116,7 @@ def _prepare_nv_gemm(
                     warps_m=cfg.warps_m,
                     warps_n=cfg.warps_n,
                     split_k=sk,
-                    maxnreg=maxnreg,
+                    maxnreg=cfg.maxnreg if bs == 256 else None,
                 )
                 for bs_arg, roff_arg in ((fix.bitstreams, fix.row_offsets), (uniform_bs, None)):
                     for b in (None, spill_bias):
@@ -170,163 +137,49 @@ def _prepare_nv_gemm(
                         )
         return all_launched_spills(target, probes)
 
-    ring = ColdWeightRing(dev, dtype=torch.uint8)
-
     def runners(
         shape: tuple[int, int],
-    ) -> list[Callable[[nv_tuning.NvidiaGemmTileConfig], torch.Tensor]]:
-        bm, _bn = shape
+    ) -> list[Callable[[WarpTileConfig], torch.Tensor]]:
+        bm, bn = shape
+        # Run exactly _GEMM_CALIB_WAVES SM-waves (4 CTAs/SM) per tile under cold-L2 CUDA Graphs
+        # so winner_ms is directly proportional to 1-SM-wave cost and exposes 4-CTA/SM occupancy
+        # cliffs (e.g. maxnreg=128 on 16x32) without ColdWeightRing slot-count distortion across bn.
         fix = make_prepared_fixture(
             dev,
             rows=bm,
-            out_features=n_wide,
+            out_features=_GEMM_CALIB_WAVES * bn * num_sms,
             in_features=_GEMM_CALIB_K,
             block_size=_GEMM_CALIB_BLOCK_SIZE,
         )
         inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
         return [
-            make_cached_plan_runner(
-                make_be,
-                fix,
-                inp,
-                label="NVIDIA GEMM",
-                bitstream_ring=ring.views(fix.bitstreams),
-            )
+            make_cached_plan_runner(make_be, fix, inp, label="NVIDIA GEMM", expected_plan="gemm")
         ]
 
     return StageHarness(runners=runners, spills=spills)
 
 
-GEMM = register_stage(
-    StageDefinition[tuple[int, int], nv_tuning.NvidiaGemmTileConfig](
-        stage_id="trellis_linear.gemm",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA gemm.tiles warp layout and per-CTA costs under cold-L2 CUDA Graphs."
-        ),
-        tuning=nv_tuning,
-        patch_field="gemm",
-        shapes=_NVIDIA_GEMM_TILE_SHAPES,
-        space=(
-            CandidateFamily(
-                nv_tuning.NvidiaGemmTileConfig,
-                name="NvidiaGemmTileConfig",
-                axes={
-                    "block_m": lambda _t, s: (s[0],),
-                    "block_n": lambda _t, s: (s[1],),
-                    # warps_m in {1,2,4} x warps_n=4 spans 4..16 warps with <=16 rows/warp.
-                    "warps_m": (1, 2, 4),
-                    "warps_n": (4,),
-                },
-            ),
-        ),
-        spill_key=lambda _s, c: (c.block_m, c.block_n, c.warps_m, c.warps_n),
-        prod_cfg=_match_nv_gemm_tile_prod,
-        build_patch=_build_nv_gemm_tiles_patch,
-        candidate_patch=lambda _s, c: {"tiles": (c,)},
-        prepare=_prepare_nv_gemm,
-        coarse_anchor_only=False,
-        use_cuda_graph=True,
-        cold_l2=False,
-    )
+GEMM = register_wave_schedule_stage(
+    stage_id="trellis_linear.gemm",
+    backends=("cuda",),
+    description=(
+        "Tune NVIDIA Trellis gemm WaveSchedule[WarpTileConfig] and wave_cost "
+        "under cold-L2 CUDA Graphs."
+    ),
+    tuning=nv_tuning,
+    stage_field="gemm",
+    tile_shapes=_NVIDIA_GEMM_TILE_SHAPES,
+    work_scale=lambda _tile: 1.0,
+    prune_dominated=False,
+    prepare=_prepare_nv_gemm,
+    use_cuda_graph=True,
+    cold_l2=True,
 )
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA dp4a W8A8 GEMV (writable -> gemv.rules)
+# NVIDIA dp4a W8A8 GEMV TraitTable (writable -> gemv)
 # ---------------------------------------------------------------------------
-
-
-def _match_nv_gemv_prod(
-    arch: nv_tuning.NvidiaArchTuning, shape: tuple[int, int, int | None]
-) -> nv_tuning.NvidiaGemvConfig:
-    bs, rows, n_per_sm = shape
-    return nv_tuning.match_gemv_config(
-        arch,
-        block_size=bs,
-        rows=rows,
-        out_features=10_000 if n_per_sm is None else n_per_sm,
-        num_sms=1,
-    )
-
-
-def build_nvidia_gemv_rules(
-    report: StageReport[tuple[int, int, int | None], nv_tuning.NvidiaGemvConfig],
-) -> tuple[nv_tuning.NvidiaGemvRule, ...]:
-    """Losslessly compress ``(block_size, rows, max_n_per_sm)`` winners into minimal rules."""
-    if not report.results:
-        raise ValueError("build_nvidia_gemv_rules received empty results")
-    by_shape = {r.shape: r.winner for r in report.results}
-    all_bs = tuple(sorted({bs for bs, _, _ in by_shape}, reverse=True))
-    row_vals = sorted({rows for _, rows, _ in by_shape})
-    max_rows = row_vals[-1]
-    n_tiers = sorted({n for _, _, n in by_shape}, key=bound_sort_key)
-    raw: list[nv_tuning.NvidiaGemvRule] = []
-    for n_per_sm in n_tiers:
-        for rows in row_vals:
-            r_bound = None if rows == max_rows else rows
-            present = [
-                (bs, by_shape[(bs, rows, n_per_sm)])
-                for bs in all_bs
-                if (bs, rows, n_per_sm) in by_shape
-            ]
-            if not present:
-                continue
-            cfgs = {cfg for _, cfg in present}
-            is_last_cell = n_per_sm == n_tiers[-1] and rows == max_rows
-            if len(cfgs) == 1 and len(present) == len(all_bs):
-                raw.append(
-                    nv_tuning.NvidiaGemvRule(
-                        block_size=None,
-                        max_rows=r_bound,
-                        max_n_per_sm=None if is_last_cell else n_per_sm,
-                        cfg=present[0][1],
-                    )
-                )
-            elif is_last_cell:
-                counts = Counter(cfg for _, cfg in present)
-                catch_cfg = max(present, key=lambda item: (counts[item[1]], -item[0]))[1]
-                for bs, cfg in present:
-                    if cfg != catch_cfg:
-                        raw.append(nv_tuning.NvidiaGemvRule(block_size=bs, cfg=cfg))
-                raw.append(nv_tuning.NvidiaGemvRule(cfg=catch_cfg))
-            else:
-                for bs, cfg in present:
-                    raw.append(
-                        nv_tuning.NvidiaGemvRule(
-                            block_size=bs,
-                            max_rows=r_bound,
-                            max_n_per_sm=n_per_sm,
-                            cfg=cfg,
-                        )
-                    )
-    return tuple(
-        prune_subsumed_rules(
-            raw,
-            exact=lambda r: (r.block_size,),
-            bounds=lambda r: (r.max_rows, r.max_n_per_sm),
-            cfg=lambda r: r.cfg,
-        )
-    )
-
-
-def _nv_gemv_out_features(n_per_sm: int | None, num_sms: int) -> int:
-    if n_per_sm is None:
-        return max(4096, ((72 * num_sms + 512) // 1024) * 1024)
-    target_n = int(0.75 * n_per_sm * num_sms)
-    rounded = max(64, ((target_n + 32) // 64) * 64)
-    return min(rounded, n_per_sm * num_sms)
-
-
-def _nv_gemv_ks(block_size: int, n_per_sm: int | None) -> tuple[int, ...]:
-    if n_per_sm == 2:
-        # Include bpr=256 (k_tiles=16 at warps_k=16) so tiny-N actually exercises Split-K.
-        return (32 * block_size, 256 * block_size)
-    if block_size == 256:
-        return (4096, 8192)
-    if block_size == 128:
-        return (4096, 8192)
-    return (2048, 4096)
 
 
 def _make_multi_gemv_spill_probe(
@@ -377,11 +230,25 @@ def _make_multi_gemv_spill_probe(
 
 def _prepare_nv_gemv(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[int, int, int | None], nv_tuning.NvidiaGemvConfig]:
-    prod = _NV.resolve_prod(target)
+) -> StageHarness[tuple[TraitValue, ...], WarpTileConfig]:
+    prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
     num_sms = max(1, device_multiprocessor_count(dev))
-    multi_spills = _make_multi_gemv_spill_probe(target, use_pdl=prod.use_pdl)
-    make_be = _NV.rules_backend(target, "gemv", lambda cfg: nv_tuning.NvidiaGemvRule(cfg=cfg))
+    use_pdl = target.supports_pdl
+    multi_spills = _make_multi_gemv_spill_probe(target, use_pdl=use_pdl)
+
+    max_gemv_rows = max(rows for rows, _, _ in _NVIDIA_GEMV_WORKLOADS)
+
+    @cache
+    def make_be(bs: int, cfg: WarpTileConfig) -> nv_backend.NvidiaBackend:
+        entries = dict(prod.gemv.entries)
+        entries[(bs,)] = cfg
+        return nv_backend.make_backend(
+            replace(
+                prod,
+                gemv=TraitTable(traits=prod.gemv.traits, entries=entries),
+                gemv_max_rows=DispatchThreshold(limit=max(prod.gemv_max_rows.limit, max_gemv_rows)),
+            )
+        )
 
     @cache
     def _spill_fixture(bs: int, rows: int) -> tuple[PreparedLinearFixture, torch.Tensor]:
@@ -393,75 +260,90 @@ def _prepare_nv_gemv(
             block_size=bs,
             seed=900 + bs + rows,
         )
-        bias = torch.zeros(256, device=dev, dtype=torch.bfloat16)
-        return fix, bias
+        return fix, torch.zeros(256, device=dev, dtype=torch.bfloat16)
 
-    def spills(shape: tuple[int, int, int | None], cfg: nv_tuning.NvidiaGemvConfig) -> int:
-        bs, rows, _ = shape
-        fix, bias = _spill_fixture(bs, rows)
-        num_warps = cfg.warps_k if cfg.warps_k > 1 else cfg.warps_n
-        base_spec = nv_launch.NvidiaGemvLaunch(
-            block_m=rows,
-            block_k=128,
-            num_warps=num_warps,
-            rows_per_warp=cfg.rows_per_warp,
-            split_k=1,
-            warps_k=cfg.warps_k,
-            maxnreg=cfg.maxnreg,
-            use_pdl=prod.use_pdl,
-        )
-        # Probe unbiased (with cfg.maxnreg), biased unsplit (maxnreg=None per _gemv_effective_spec),
-        # and split_k=2 (unbiased + biased, both preserving cfg.maxnreg) when max_split_k > 1 so
-        # every compiled GEMV specialization is zero-spill.
-        probe_cases: list[tuple[torch.Tensor | None, nv_launch.NvidiaGemvLaunch]] = [
-            (None, base_spec),
-            (bias, replace(base_spec, maxnreg=None)),
-        ]
-        if cfg.max_split_k > 1:
-            splitk_spec = replace(base_spec, split_k=2)
-            probe_cases.append((None, splitk_spec))
-            probe_cases.append((bias, splitk_spec))
-        probes: list[Callable[[], object]] = [
-            lambda f=fix, b=probe_bias, s=spec: nv_launch.launch_gemv(
-                f.input_qdata,
-                f.input_scale,
-                f.bitstreams,
-                f.block_scales,
-                f.scale,
-                f.row_offsets,
-                b,
-                f.output,
-                spec=s,
-            )
-            for probe_bias, spec in probe_cases
-        ]
-        single_spills = all_launched_spills(target, probes)
-        return max(single_spills, multi_spills(bs, rows, num_warps, cfg.rows_per_warp, cfg.warps_k))
+    def spills(key: tuple[TraitValue, ...], cfg: WarpTileConfig) -> int:
+        bs = int(key[0])
+        base_rpw = cfg.block_n // cfg.warps_n
+        # Cover every runtime-reachable (rows_per_warp, warps_k) pair produced by analytical
+        # occupancy scaling: saturated base_rpw (wk=1), medium-N rpw=2 (wk=1, 2), and narrow-N
+        # rpw=1 (wk=1, 2, 4, 8, 16).
+        regime_pairs: list[tuple[int, int]] = [(base_rpw, 1)]
+        if base_rpw >= 4:
+            regime_pairs.append((2, 1))
+        if base_rpw >= 2:
+            regime_pairs.extend([(2, 2), (1, 1)])
+        regime_pairs.extend([(1, 2), (1, 4), (1, 8), (1, 16)])
+
+        probes: list[Callable[[], object]] = []
+        worst_multi = 0
+        for rows in (1, 4, 8):
+            fix, bias = _spill_fixture(bs, rows)
+            uniform_bs = fix.bitstreams.view(fix.block_scales.shape[0], -1)
+            for rpw, wk in regime_pairs:
+                base_spec = nv_launch.NvidiaGemvLaunch(
+                    block_m=rows,
+                    block_k=cfg.block_k,
+                    num_warps=wk,
+                    rows_per_warp=rpw,
+                    split_k=1,
+                    warps_k=wk,
+                    maxnreg=cfg.maxnreg if wk == 1 else None,
+                    use_pdl=use_pdl,
+                )
+                probe_cases: list[tuple[torch.Tensor | None, nv_launch.NvidiaGemvLaunch]] = [
+                    (None, base_spec),
+                    (bias, replace(base_spec, maxnreg=None)),
+                ]
+                # Cover both saturated-wk=16 Split-K and odd/2x-odd bpr Split-K on wk in {1, 2}.
+                if (rpw, wk) in ((base_rpw, 1), (2, 2), (1, 16)):
+                    sk_spec = replace(base_spec, split_k=2, maxnreg=None)
+                    probe_cases.append((None, sk_spec))
+                    probe_cases.append((bias, sk_spec))
+                for bs_arg, roff_arg in ((fix.bitstreams, fix.row_offsets), (uniform_bs, None)):
+                    for probe_bias, spec in probe_cases:
+                        probes.append(
+                            lambda f=fix, bs_t=bs_arg, roff=roff_arg, b=probe_bias, s=spec: (
+                                nv_launch.launch_gemv(
+                                    f.input_qdata,
+                                    f.input_scale,
+                                    bs_t,
+                                    f.block_scales,
+                                    f.scale,
+                                    roff,
+                                    b,
+                                    f.output,
+                                    spec=s,
+                                )
+                            )
+                        )
+                worst_multi = max(worst_multi, multi_spills(bs, rows, wk, rpw, wk))
+        return max(all_launched_spills(target, probes), worst_multi)
 
     ring = ColdWeightRing(dev, dtype=torch.uint8, seed=399)
 
     def runners(
-        shape: tuple[int, int, int | None],
-    ) -> list[Callable[[nv_tuning.NvidiaGemvConfig], torch.Tensor]]:
-        bs, rows, n_per_sm = shape
-        out_features = _nv_gemv_out_features(n_per_sm, num_sms)
-        out: list[Callable[[nv_tuning.NvidiaGemvConfig], torch.Tensor]] = []
-        for k in _nv_gemv_ks(bs, n_per_sm):
+        key: tuple[TraitValue, ...],
+    ) -> list[Callable[[WarpTileConfig], torch.Tensor]]:
+        bs = int(key[0])
+        out: list[Callable[[WarpTileConfig], torch.Tensor]] = []
+        for idx, (rows, n, k) in enumerate(_NVIDIA_GEMV_WORKLOADS):
             fix = make_prepared_fixture(
                 dev,
                 rows=rows,
-                out_features=out_features,
+                out_features=n,
                 in_features=k,
                 block_size=bs,
-                seed=300 + bs + rows + out_features + k,
+                seed=300 + bs + idx * 17,
             )
             inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
             out.append(
                 make_cached_plan_runner(
-                    make_be,
+                    lambda cfg, _bs=bs: make_be(_bs, cfg),
                     fix,
                     inp,
                     label="NVIDIA GEMV",
+                    expected_plan="gemv",
                     bitstream_ring=ring.views(fix.bitstreams, max_slots=48),
                 )
             )
@@ -470,329 +352,70 @@ def _prepare_nv_gemv(
     return StageHarness(runners=runners, spills=spills)
 
 
-GEMV = register_stage(
-    StageDefinition[tuple[int, int, int | None], nv_tuning.NvidiaGemvConfig](
-        stage_id="trellis_linear.gemv",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA gemv.rules across bs=64/128/256, M=1..8, and n_per_sm tiers with spills."
-        ),
-        tuning=nv_tuning,
-        rules_field="gemv",
-        shapes=_NVIDIA_GEMV_SHAPES,
-        space=(
-            CandidateFamily(
-                nv_tuning.NvidiaGemvConfig,
-                name="NvidiaGemvConfig[row_parallel]",
-                axes={
-                    "warps_n": (1, 2, 4),
-                    "rows_per_warp": (1, 2, 4),
-                    "warps_k": 1,
-                    "max_split_k": (1, 2, 4),
-                    "maxnreg": Refine((None, 64, 80, 96), coarse=None),
-                },
-            ),
-            CandidateFamily(
-                nv_tuning.NvidiaGemvConfig,
-                name="NvidiaGemvConfig[k_parallel]",
-                axes={
-                    "warps_n": 1,
-                    "rows_per_warp": (1, 2, 4),
-                    "warps_k": (2, 4, 8, 16),
-                    "max_split_k": (1, 2, 4),
-                    "maxnreg": Refine((None, 64, 80, 96), coarse=None),
-                },
-            ),
-        ),
-        spill_key=lambda s, c: (
-            s[0],
-            s[1],
-            c.warps_n,
-            c.rows_per_warp,
-            c.warps_k,
-            c.max_split_k > 1,
-            c.maxnreg,
-        ),
-        prod_cfg=_match_nv_gemv_prod,
-        build_rules=build_nvidia_gemv_rules,
-        candidate_rule=lambda s, c: nv_tuning.NvidiaGemvRule(
-            block_size=s[0], max_rows=s[1], max_n_per_sm=s[2], cfg=c
-        ),
-        prepare=_prepare_nv_gemv,
-        # Cold-weight rotating ring + hot activation in unrolled CUDA Graph mirrors LLM decode.
-        use_cuda_graph=True,
-        cold_l2=False,
-    )
-)
-
-
-# ---------------------------------------------------------------------------
-# NVIDIA Decode GEMV PDL Flag (writable -> use_pdl)
-# ---------------------------------------------------------------------------
-
-_NVIDIA_PDL_WORKLOADS: tuple[tuple[int, int, int, int], ...] = (
-    (1, 4096, 4096, 256),
-    (2, 4096, 4096, 256),
-    (4, 4096, 4096, 256),
-    (1, 4096, 4096, 128),
-    (4, 4096, 4096, 128),
-)
-
-
-def _prepare_nv_use_pdl(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, bool]:
-    prod = _NV.resolve_prod(target)
-    num_sms = max(1, device_multiprocessor_count(dev))
-    make_be = _NV.field_backend(target, "use_pdl")
-
-    @cache
-    def _spill_fixture(bs: int, rows: int) -> tuple[PreparedLinearFixture, torch.Tensor]:
-        fix = make_prepared_fixture(
-            dev,
-            rows=rows,
-            out_features=256,
-            in_features=max(4096, 32 * bs),
-            block_size=bs,
-            seed=930 + bs + rows,
-        )
-        return fix, torch.zeros(256, device=dev, dtype=torch.bfloat16)
-
-    def spills(_shape: str, use_pdl: bool) -> int:
-        multi_spills = _make_multi_gemv_spill_probe(target, use_pdl=use_pdl)
-        probes: list[Callable[[], object]] = []
-        worst_multi = 0
-        for bs, rows in ((256, 1), (256, 4), (128, 1), (128, 4)):
-            fix, bias = _spill_fixture(bs, rows)
-            cfg = nv_tuning.match_gemv_config(
-                prod, block_size=bs, rows=rows, out_features=4096, num_sms=num_sms
-            )
-            num_warps = cfg.warps_k if cfg.warps_k > 1 else cfg.warps_n
-            base_spec = nv_launch.NvidiaGemvLaunch(
-                block_m=rows,
-                block_k=128,
-                num_warps=num_warps,
-                rows_per_warp=cfg.rows_per_warp,
-                split_k=1,
-                warps_k=cfg.warps_k,
-                maxnreg=cfg.maxnreg,
-                use_pdl=use_pdl,
-            )
-            for probe_bias, spec in (
-                (None, base_spec),
-                (bias, replace(base_spec, maxnreg=None)),
-            ):
-                probes.append(
-                    lambda f=fix, b=probe_bias, s=spec: nv_launch.launch_gemv(
-                        f.input_qdata,
-                        f.input_scale,
-                        f.bitstreams,
-                        f.block_scales,
-                        f.scale,
-                        f.row_offsets,
-                        b,
-                        f.output,
-                        spec=s,
-                    )
-                )
-            worst_multi = max(
-                worst_multi,
-                multi_spills(bs, rows, num_warps, cfg.rows_per_warp, cfg.warps_k),
-            )
-        single_spills = all_launched_spills(target, probes)
-        return max(single_spills, worst_multi)
-
-    def runners(_shape: str) -> list[Callable[[bool], torch.Tensor]]:
-        out: list[Callable[[bool], torch.Tensor]] = []
-        for idx, (rows, n, k, bs) in enumerate(_NVIDIA_PDL_WORKLOADS):
-            gen = torch.Generator(device=dev).manual_seed(500 + idx)
-            x = torch.randn((rows, k), generator=gen, device=dev, dtype=torch.bfloat16) * 0.1
-            int8_be = convrot_int8_dispatch.select_linear_backend(x, target=target)
-            if int8_be is None:
-                raise ValueError(f"Unsupported NVIDIA ConvRot INT8 target {target}")
-            fix = make_prepared_fixture(
-                dev, rows=rows, out_features=n, in_features=k, block_size=bs, seed=510 + idx
-            )
-
-            def _run(
-                use_pdl: bool,
-                inp_x: torch.Tensor = x,
-                f: PreparedLinearFixture = fix,
-                be_int8: convrot_int8_dispatch.LinearBackend = int8_be,
-                block_size: int = bs,
-            ) -> torch.Tensor:
-                # ConvRot Hadamard rotation group_size is {16, 64, 256}, distinct from Trellis
-                # block_size (128 or 256).
-                q_data, q_scale = be_int8.prepare_input(inp_x, 256, target=target)
-                return trellis_dispatch.linear_prepared(
-                    q_data,
-                    q_scale,
-                    f.bitstreams,
-                    f.block_scales,
-                    f.scale,
-                    f.row_offsets,
-                    None,
-                    block_size,
-                    inp_x.dtype,
-                    target=target,
-                    backend=make_be(use_pdl),
-                )
-
-            out.append(_run)
-        return out
-
-    return StageHarness(runners=runners, spills=spills)
-
-
-USE_PDL = _NV.register_pdl_stage(
-    stage_id="trellis_linear.use_pdl",
+GEMV = register_trait_stage(
+    stage_id="trellis_linear.gemv",
+    backends=("cuda",),
     description=(
-        "Tune NVIDIA top-level use_pdl flag for decode producer->GEMV overlap with spill check."
+        "Tune NVIDIA Trellis gemv TraitTable[WarpTileConfig] per block_size "
+        "under cold-L2 CUDA Graphs with zero-spill verification."
     ),
-    shape="decode",
-    enable_reason="PDL gdc_wait + gdc_launch_dependents",
-    prepare=_prepare_nv_use_pdl,
+    tuning=nv_tuning,
+    stage_field="gemv",
+    prepare=_prepare_nv_gemv,
+    use_cuda_graph=True,
+    cold_l2=False,
 )
 
 
 # ---------------------------------------------------------------------------
-# NVIDIA L2 Small-Weight GEMM Crossover (writable -> gemm.l2_small_weight_max_rows)
+# NVIDIA GEMV -> GEMM & GEMM -> Scratch Row Crossovers
 # ---------------------------------------------------------------------------
 
-_NVIDIA_L2_SMALL_WORKLOADS: tuple[tuple[int, int, int], ...] = (
-    (4096, 4096, 256),
-    (4096, 2048, 256),
-    (4096, 4096, 128),
-)
-
-
-def _build_nv_gemm_l2_crossover_patch(
-    report: StageReport[int, bool],
-) -> dict[str, int | None]:
-    cutoff = compress_crossover_threshold(report.results, key=int)
-    max_m = max(r.shape for r in report.results)
-    return {"l2_small_weight_max_rows": None if cutoff >= max_m else max(9, cutoff)}
-
-
-def _prepare_nv_gemm_l2_crossover(
-    dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[int, bool]:
-    prod = _NV.resolve_prod(target)
-
-    @cache
-    def make_be(rows: int, use_fused: bool) -> nv_backend.NvidiaBackend:
-        limit = None if use_fused else max(9, rows // 2)
-        return nv_backend.make_backend(
-            replace(prod, gemm=replace(prod.gemm, l2_small_weight_max_rows=limit))
-        )
-
-    def runners(rows: int) -> list[Callable[[bool], torch.Tensor]]:
-        out: list[Callable[[bool], torch.Tensor]] = []
-        for idx, (n, k, bs) in enumerate(_NVIDIA_L2_SMALL_WORKLOADS):
-            fix = make_prepared_fixture(
-                dev,
-                rows=rows,
-                out_features=n,
-                in_features=k,
-                block_size=bs,
-                seed=620 + rows + idx,
-            )
-
-            def _run(
-                use_fused: bool,
-                f: PreparedLinearFixture = fix,
-                m: int = rows,
-            ) -> torch.Tensor:
-                return trellis_dispatch.linear_prepared(
-                    f.input_qdata,
-                    f.input_scale,
-                    f.bitstreams,
-                    f.block_scales,
-                    f.scale,
-                    f.row_offsets,
-                    None,
-                    f.block_size,
-                    f.output.dtype,
-                    target=target,
-                    backend=make_be(m, use_fused),
-                )
-
-            out.append(_run)
-        return out
-
-    return StageHarness(runners=runners)
-
-
-GEMM_L2_CROSSOVER = register_stage(
-    StageDefinition[int, bool](
-        stage_id="trellis_linear.gemm_l2_crossover",
-        backends=("cuda",),
-        description=(
-            "Tune NVIDIA gemm.l2_small_weight_max_rows crossover for fused GEMM vs scratch decode."
-        ),
-        tuning=nv_tuning,
-        patch_field="gemm",
-        shapes=_NVIDIA_GEMM_ROW_TIERS,
-        space=(
-            FixedCandidate(True, reason="fused SMEM W8A8 GEMM"),
-            FixedCandidate(False, reason="chunked scratch-decode + ConvRot INT8 fallback"),
-        ),
-        prod_cfg=lambda arch, m: (
-            m <= nv_tuning.gemm_max_rows(arch, out_features=4096, in_features=4096)
-        ),
-        build_patch=_build_nv_gemm_l2_crossover_patch,
-        candidate_patch=lambda m, use_fused: {
-            "l2_small_weight_max_rows": (None if m >= 256 else m) if use_fused else max(9, m // 2)
-        },
-        prepare=_prepare_nv_gemm_l2_crossover,
-        coarse_anchor_only=False,
-    )
-)
-
-
-# ---------------------------------------------------------------------------
-# NVIDIA TMA Scratch-Decode Budget Overrides (writable -> scratch)
-# ---------------------------------------------------------------------------
-
-# 96 MiB (12288x8192) and 192 MiB (16384x12288) weights cross both 64 MiB and 128 MiB TMA
-# thresholds and all tma_min_row_tile_product tiers (4608, 9216, 18432) for rows 384..768,
-# while bs=32 small-batch rows 64..256 bypass fused GEMM to exercise
-# tma_large_weight_max_small_batch (64, 128, 256).
-_NVIDIA_SCRATCH_WORKLOADS: tuple[tuple[int, int, int, int], ...] = (
-    *(
-        (rows, n, k, bs)
-        for rows in (384, 512, 768)
-        for n, k, bs in ((12288, 8192, 256), (16384, 12288, 256))
+GEMV_MAX_ROWS = register_threshold_stage(
+    stage_id="trellis_linear.gemv_max_rows",
+    backends=("cuda",),
+    description=(
+        "Tune NVIDIA dp4a Trellis decode GEMV vs SMEM mma_v2 GEMM row crossover "
+        "under cold-L2 CUDA Graphs."
     ),
-    *((rows, 16384, 12288, 32) for rows in (64, 128, 256)),
+    tuning=nv_tuning,
+    stage_field="gemv_max_rows",
+    enable_reason="use dp4a Trellis decode GEMV",
+    disable_reason="use SMEM mma_v2 Trellis GEMM",
+    prepare=lambda dev, target: build_gemv_max_rows_harness(
+        dev,
+        target,
+        resolve=nv_tuning.resolve_arch_tuning,
+        make_backend=nv_backend.make_backend,
+        label="NVIDIA GEMV/GEMM crossover",
+    ),
+    use_cuda_graph=True,
+    cold_l2=False,
 )
 
-
-SCRATCH = register_scratch_stage(
-    _NV,
-    description="Tune NVIDIA scratch TMA decode-budget overrides on chunked fallback workloads.",
-    space=(
-        FixedCandidate(
-            nv_tuning.NvidiaScratchTuning(),
-            reason="default scratch budget (TMA overrides disabled)",
-        ),
-        CandidateFamily(
-            nv_tuning.NvidiaScratchTuning,
-            when=Guard("requires TMA hardware", lambda t, _s: t.supports_tma),
-            axes={
-                "tma_large_weight_decoded_bytes": (64 * 1024 * 1024, 128 * 1024 * 1024),
-                "tma_large_weight_max_small_batch": (64, 128, 256),
-                "tma_min_row_tile_product": (4608, 9216, 18432),
-            },
-        ),
+GEMM_MAX_ROWS = register_threshold_stage(
+    stage_id="trellis_linear.gemm_max_rows",
+    backends=("cuda",),
+    description=(
+        "Tune NVIDIA fused SMEM mma_v2 Trellis GEMM vs scratch-decode + ConvRotInt8 crossover."
     ),
-    workloads=_NVIDIA_SCRATCH_WORKLOADS,
-    seed_base=740,
+    tuning=nv_tuning,
+    stage_field="gemm_max_rows",
+    enable_reason="use fused SMEM mma_v2 Trellis GEMM",
+    disable_reason="use chunked scratch-decode + ConvRotInt8 GEMM",
+    prepare=lambda dev, target: build_gemm_max_rows_harness(
+        dev,
+        target,
+        resolve=nv_tuning.resolve_arch_tuning,
+        make_backend=nv_backend.make_backend,
+    ),
+    use_cuda_graph=False,
+    cold_l2=True,
 )
 
 __all__ = [
     "GEMM",
-    "GEMM_L2_CROSSOVER",
+    "GEMM_MAX_ROWS",
     "GEMV",
-    "SCRATCH",
-    "USE_PDL",
-    "build_nvidia_gemv_rules",
+    "GEMV_MAX_ROWS",
 ]

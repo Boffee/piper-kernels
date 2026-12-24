@@ -138,10 +138,10 @@ def plan_nvidia_gemv(
             has_bias=has_bias,
         )
     )
-    if plan.kernel is None or plan.kernel.name != "gemv":
+    if plan is None or plan.name != "gemv":
         return None
-    assert type(plan.kernel.config).__name__ == "NvidiaGemvLaunch"
-    return plan.kernel.config
+    assert type(plan.config).__name__ == "NvidiaGemvLaunch"
+    return plan.config
 
 
 def plan_nvidia_gemm(
@@ -166,10 +166,10 @@ def plan_nvidia_gemm(
             min_stream_bytes=stream_bytes,
         )
     )
-    if plan.kernel is None or plan.kernel.name != "gemm":
+    if plan is None or plan.name != "gemm":
         return None
-    assert type(plan.kernel.config).__name__ == "NvidiaGemmLaunch"
-    return plan.kernel.config
+    assert type(plan.config).__name__ == "NvidiaGemmLaunch"
+    return plan.config
 
 
 def plan_amd_gemm(
@@ -194,10 +194,10 @@ def plan_amd_gemm(
             min_stream_bytes=stream_bytes,
         )
     )
-    if plan.kernel is None or plan.kernel.name != "gemm":
+    if plan is None or plan.name != "gemm":
         return None
-    assert type(plan.kernel.config).__name__ == "AmdGemmLaunch"
-    return plan.kernel.config
+    assert type(plan.config).__name__ == "AmdGemmLaunch"
+    return plan.config
 
 
 def assert_gpu_small_batch_matches(
