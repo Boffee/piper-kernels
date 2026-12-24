@@ -195,7 +195,6 @@ def try_launch_int8_multi(operands: MultiGemmOperands, plan: MultiGemmPlan) -> b
     if rows <= MAX_INT8_MULTI_GEMV_ROWS:
         total_n = sum(ns[:num_projs])
         gemv_bk = min(512, max(64, triton.next_power_of_2(in_features)))
-        gemv_warps = 2 if (rows == 1 and total_n > 2048) else 1
         opts: dict[str, Any] = (
             {"llvm_fn_attrs": plan.gemv_llvm_fn_attrs} if plan.gemv_llvm_fn_attrs else {}
         )
@@ -213,7 +212,7 @@ def try_launch_int8_multi(operands: MultiGemmOperands, plan: MultiGemmPlan) -> b
                 block_k=gemv_bk,
                 bias_mask=bias_mask,
                 explicit_bias_fma=plan.explicit_bias_fma,
-                num_warps=gemv_warps,
+                num_warps=1,
                 **opts,
             )
         return True

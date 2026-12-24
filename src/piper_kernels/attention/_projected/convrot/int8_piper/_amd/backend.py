@@ -6,10 +6,12 @@ from typing import TYPE_CHECKING
 
 from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import TileConfig, TraitTable
 
 from ..._amd import _isa as amd_isa
 from .._launch import launch_triton_key, launch_triton_query, launch_triton_value
 from ..contracts import (
+    HEAD_DIM_VALUES,
     MEAN_ROUTING,
     ProjectionOperation,
     SparseKeyOperands,
@@ -27,8 +29,7 @@ from .launch import (
 )
 from .tuning import (
     AmdArchTuning,
-    AmdProjectionTuning,
-    match_projection_rule,
+    gluon_waves_per_eu,
     resolve_arch_tuning,
     resolve_gluon_compile_options,
 )
@@ -37,10 +38,10 @@ if TYPE_CHECKING:
     import torch
 
 
-def _stage_tuning(
+def _stage_table(
     arch: AmdArchTuning,
     operation: ProjectionOperation,
-) -> AmdProjectionTuning:
+) -> TraitTable[TileConfig]:
     if operation == "query":
         return arch.query
     if operation == "key":
@@ -125,31 +126,45 @@ class AmdSparseProjectionBackend:
         arch: AmdArchTuning,
         inputs: SparseProjectionInputs,
     ) -> SparseProjectionPlan:
-        gluon_eligible = amd_isa.supports_gluon(
+        if inputs.head_dim not in HEAD_DIM_VALUES:
+            raise ValueError(
+                f"Unsupported AMD sparse projection head_dim={inputs.head_dim} "
+                f"(expected one of {HEAD_DIM_VALUES})"
+            )
+        if amd_isa.supports_gluon(
             inputs.operation,
             head_dim=inputs.head_dim,
             input_features=inputs.input_features,
             heads=inputs.heads,
             rotary_dim=inputs.rotary_dim,
             operands_aligned=inputs.operands_aligned,
-        )
-        cfg = match_projection_rule(
-            _stage_tuning(arch, inputs.operation),
-            head_dim=inputs.head_dim,
-            gluon_eligible=gluon_eligible,
-        )
+        ):
+            return SparseProjectionPlan(
+                accel_backend="hip",
+                kernel="gluon",
+                block_m=amd_isa.GLUON_BLOCK_M,
+                block_k=amd_isa.GLUON_BLOCK_K,
+                heads_per_program=amd_isa.GLUON_BLOCK_N // inputs.head_dim,
+                num_warps=amd_isa.GLUON_NUM_WARPS,
+                num_stages=amd_isa.GLUON_NUM_STAGES,
+                group_m=amd_isa.GLUON_GROUP_M,
+                round_rsqrt_to_nearest=False,
+                lds_only_fences=True,
+                waves_per_eu=gluon_waves_per_eu(inputs.operation),
+            )
+        cfg = _stage_table(arch, inputs.operation).select(head_dim=inputs.head_dim)
         return SparseProjectionPlan(
             accel_backend="hip",
-            kernel=cfg.kernel,
+            kernel="triton",
             block_m=cfg.block_m,
             block_k=cfg.block_k,
-            heads_per_program=cfg.heads_per_program,
+            heads_per_program=cfg.block_n // inputs.head_dim,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
-            group_m=cfg.group_m,
+            group_m=cfg.group_size_m,
             round_rsqrt_to_nearest=False,
-            lds_only_fences=cfg.lds_only_fences,
-            waves_per_eu=cfg.waves_per_eu,
+            lds_only_fences=True,
+            waves_per_eu=None,
         )
 
     def plan_projection(

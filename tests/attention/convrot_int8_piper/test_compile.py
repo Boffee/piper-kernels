@@ -303,12 +303,19 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
     input_features: int = 5376,
 ):
     function = getattr(amd_kernels, f"int8_piper_project_{operation}_amd_kernel")
-    gluon_cfg = amd_tuning.match_projection_rule(
-        getattr(amd_tuning.ARCH_TUNINGS[architecture], operation),
-        head_dim=head_dim,
-        gluon_eligible=True,
-    )
     heads = 56 if head_dim == 128 else 32
+    gluon_plan = amd_backend.BACKEND.plan_projection(
+        AcceleratorTarget("hip", architecture),
+        contracts.SparseProjectionInputs(
+            operation=operation,
+            head_dim=head_dim,
+            input_features=input_features,
+            heads=heads,
+            rotary_dim=rotary_dim,
+            operands_aligned=True,
+        ),
+    )
+    assert gluon_plan.kernel == "gluon"
     constants = {
         "input_features": input_features,
         "heads": heads,
@@ -319,7 +326,7 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
         "mean_pool_summary": mean_pool_summary,
         "mask_block_lengths": mask_block_lengths,
         "mask_rows": mask_rows,
-        "group_m": gluon_cfg.group_m,
+        "group_m": gluon_plan.group_m,
         "emit_summaries": emit_summaries,
     }
     constants = {name: item for name, item in constants.items() if name in function.arg_names}
@@ -342,15 +349,15 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
         mask_block_lengths=mask_block_lengths,
         mean_pool_summary=mean_pool_summary,
         emit_summaries=emit_summaries,
-        waves_per_eu=gluon_cfg.waves_per_eu,
-        lds_only_fence_attrs=LDS_ONLY_FENCE_ATTRS if gluon_cfg.lds_only_fences else (),
+        waves_per_eu=gluon_plan.waves_per_eu,
+        lds_only_fence_attrs=LDS_ONLY_FENCE_ATTRS,
     )
     compiled = triton.compile(
         GluonASTSource(function, signature, constexprs=constants, attrs=attributes),
         target=hip_target(architecture),
-        options={"num_warps": gluon_cfg.num_warps, **extra},
+        options={"num_warps": gluon_plan.num_warps, **extra},
     )
-    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=gluon_cfg.lds_only_fences)
+    amdgcn = assert_amdgcn_clean(compiled, check_lds_only_fences=True)
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn
     if operation != "value":
         assert "v_permlanex16_b32" in amdgcn

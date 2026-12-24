@@ -16,6 +16,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import TileConfig
 from piper_kernels.ops._linear.convrot.int8 import _compile as int8_compile
 from piper_kernels.ops._linear.convrot.int8 import kernels
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
@@ -384,8 +385,10 @@ def _tma_matmul_source(
 
 
 def _gemm_source_from_cfg(
-    cfg: nvidia_tuning.NvidiaGemmConfig,
+    cfg: TileConfig,
     *,
+    specialize_m: bool,
+    explicit_bias_fma: bool,
     output: str,
     biases: tuple[str, str],
     paired: bool,
@@ -394,8 +397,9 @@ def _gemm_source_from_cfg(
     group_m_override: int | None = None,
     triton_ptr_attrs: bool = False,
 ) -> tuple[ASTSource | GluonASTSource, dict[str, object]]:
-    gm = cfg.group_m if (cfg.kernel != "triton" or group_m_override is None) else group_m_override
-    if cfg.kernel == "gluon_tma":
+    variant = cfg.variant or "triton"
+    gm = cfg.group_size_m if (variant != "triton" or group_m_override is None) else group_m_override
+    if variant == "gluon_tma":
         return _tma_matmul_source(
             output=output,
             bias=biases[0],
@@ -416,7 +420,7 @@ def _gemm_source_from_cfg(
         "paired": paired,
         "second_has_bias": paired,
     }
-    if cfg.kernel == "gluon_async_copy":
+    if variant == "gluon_async_copy":
         k = nv_kernels.int8_async_copy_gemm_nvidia_kernel
         return GluonASTSource(
             k,
@@ -443,8 +447,8 @@ def _gemm_source_from_cfg(
             **tile,
             "aligned_m": aligned_m,
             "aligned_nk": aligned_nk,
-            "explicit_bias_fma": cfg.explicit_bias_fma,
-            "per_tile_tail": bool(gm) or not cfg.specialize_m,
+            "explicit_bias_fma": explicit_bias_fma,
+            "per_tile_tail": bool(gm) or not specialize_m,
             "accumulator_seed": 0,
         },
     ), {"num_warps": cfg.num_warps, "num_stages": cfg.num_stages}
@@ -460,19 +464,19 @@ def _compile_plan_matmul(
     aligned_nk: bool,
     group_m: int,
 ) -> triton.compiler.CompiledKernel:
-    cfg = nvidia_tuning.NvidiaGemmConfig(
-        plan.gemm_kernel,
-        plan.gemm_block_m,
-        plan.gemm_block_n,
-        plan.gemm_block_k,
-        plan.gemm_num_warps,
-        plan.gemm_num_stages,
-        plan.gemm_group_m,
-        plan.gemm_specialize_m,
-        plan.gemm_explicit_bias_fma,
+    cfg = TileConfig(
+        block_m=plan.gemm_block_m,
+        block_n=plan.gemm_block_n,
+        block_k=plan.gemm_block_k,
+        num_warps=plan.gemm_num_warps,
+        num_stages=plan.gemm_num_stages,
+        group_size_m=plan.gemm_group_m,
+        variant=plan.gemm_kernel,
     )
     source, options = _gemm_source_from_cfg(
         cfg,
+        specialize_m=plan.gemm_specialize_m,
+        explicit_bias_fma=plan.gemm_explicit_bias_fma,
         output=output,
         biases=biases,
         paired=paired,
@@ -531,10 +535,23 @@ def test_nvidia_paired_projection_compiles_to_matrix_instructions(
 
 # Auto-cover every unique sm80/sm86 baseline GEMM tile (including (8192, 8192) wide Gluon).
 _SM80_TUNING = nvidia_tuning.ARCH_TUNINGS["sm80"]
-_SM8X_SHAPES = select_covering_cases(
-    [(r, n) for n in (64, 256, 1024, 4096, 8192) for r in (16, 64, 128, 256, 512, 1024, 8192)],
-    lambda s: nvidia_backend.BACKEND.select_execution_plan(
-        AcceleratorTarget("cuda", "sm80"), in_features=5376, rows=s[0], out_features=s[1]
+_SM8X_SHAPES = sorted(
+    select_covering_cases(
+        [
+            (r, n)
+            for n in (64, 256, 1024, 4096, 8192)
+            for r in (16, 32, 64, 128, 256, 512, 1024, 8192)
+        ],
+        lambda s: nvidia_backend.BACKEND.select_execution_plan(
+            AcceleratorTarget("cuda", "sm80"), in_features=5376, rows=s[0], out_features=s[1]
+        ),
+    ),
+    key=lambda s: (
+        nvidia_backend.BACKEND.select_execution_plan(
+            AcceleratorTarget("cuda", "sm80"), in_features=5376, rows=s[0], out_features=s[1]
+        ).gemm_kernel
+        != "triton",
+        s[0] * s[1],
     ),
 )
 
@@ -562,7 +579,9 @@ _SM8X_SCHEDULE_COMPILE_CASES = [
 
 def test_sm8x_schedule_compile_matrix_covers_all_sm80_tiles() -> None:
     """Guard that _SM8X_SCHEDULE_COMPILE_CASES hits every unique sm80/sm86 GEMM tile."""
-    expected = {(t.kernel, t.block_m, t.block_n) for t in _SM80_TUNING.gemm.tiles}
+    expected = {
+        (e.config.variant, e.config.block_m, e.config.block_n) for e in _SM80_TUNING.gemm.tiles
+    }
     covered = {
         (p.gemm_kernel, p.gemm_block_m, p.gemm_block_n)
         for r, n in _SM8X_SHAPES
@@ -646,17 +665,22 @@ def _build_autotuned_nvidia_gemm_tile_cases() -> list[object]:
     params: list[object] = []
     for arch, key in ((89, "sm89"), (120, "sm120")):
         seen: set[str] = set()
-        for cfg in dict.fromkeys(nvidia_tuning.ARCH_TUNINGS[key].gemm.tiles):
-            modes = [False, True] if cfg.kernel not in seen else [False]
-            seen.add(cfg.kernel)
-            tags = ("-specm" if cfg.specialize_m else "") + (
-                "-fma" if cfg.explicit_bias_fma else ""
+        target = AcceleratorTarget("cuda", key)
+        for cfg in dict.fromkeys(e.config for e in nvidia_tuning.ARCH_TUNINGS[key].gemm.tiles):
+            variant = cfg.variant or "triton"
+            modes = [False, True] if variant not in seen else [False]
+            seen.add(variant)
+            spec_m, fma = (
+                nvidia_tuning.triton_tile_options(target, cfg.group_size_m)
+                if variant == "triton"
+                else (False, True)
             )
+            tags = ("-specm" if spec_m else "") + ("-fma" if fma else "")
             for al in modes:
                 suf = "aligned" if al else "tail"
                 cid = (
-                    f"{key}-{cfg.kernel}-{cfg.block_m}x{cfg.block_n}x{cfg.block_k}"
-                    f"-w{cfg.num_warps}-s{cfg.num_stages}-g{cfg.group_m}{tags}-{suf}"
+                    f"{key}-{variant}-{cfg.block_m}x{cfg.block_n}x{cfg.block_k}"
+                    f"-w{cfg.num_warps}-s{cfg.num_stages}-g{cfg.group_size_m}{tags}-{suf}"
                 )
                 params.append(pytest.param(arch, key, cfg, al, id=cid))
     return params
@@ -666,15 +690,24 @@ def _build_autotuned_nvidia_gemm_tile_cases() -> list[object]:
     ("architecture", "arch_key", "cfg", "aligned_nk"), _build_autotuned_nvidia_gemm_tile_cases()
 )
 def test_autotuned_nvidia_production_gemm_tiles_compile_without_spills(
-    architecture: int, arch_key: str, cfg: nvidia_tuning.NvidiaGemmConfig, aligned_nk: bool
+    architecture: int, arch_key: str, cfg: TileConfig, aligned_nk: bool
 ) -> None:
     """Verify every autotuned sm89/sm120 production GEMM tile compiles with zero spill stores."""
+    target = AcceleratorTarget("cuda", arch_key)
+    variant = cfg.variant or "triton"
+    spec_m, fma = (
+        nvidia_tuning.triton_tile_options(target, cfg.group_size_m)
+        if variant == "triton"
+        else (False, True)
+    )
     source, options = _gemm_source_from_cfg(
         cfg,
+        specialize_m=spec_m,
+        explicit_bias_fma=fma,
         output="*bf16",
         biases=("*bf16", "*bf16"),
         paired=False,
-        aligned_m=cfg.specialize_m and aligned_nk,
+        aligned_m=spec_m and aligned_nk,
         aligned_nk=aligned_nk,
         triton_ptr_attrs=True,
     )
@@ -892,8 +925,7 @@ def _compile_nvidia_splitk_kernel(
         rows=rows,
         out_features=out_features,
     )
-    if plan.gemm_kernel in ("gluon_async_copy", "gluon_tma"):
-        plan = nvidia_backend.BACKEND.grouped_triton_plan(plan)
+    assert plan.gemm_kernel == "triton"
     shb = paired and second_bias_ty is not None
     div = [
         *range(11),
@@ -1100,7 +1132,7 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(
                 "output_ptr": "*bf16",
                 **_fill("x_scale_ptr w_scale_ptr bias_ptr second_scale_ptr", "*fp32"),
                 "second_bias_ptr": "*fp16" if paired else "*bf16",
-                **_fill("m n k_u32 output_row_stride", "i32"),
+                **_fill("m n k_vec output_row_stride", "i32"),
             },
             attrs=_div16_attrs(k, ("x_u32_ptr", "w_u32_ptr", "second_w_u32_ptr")),
             constexprs={
@@ -1119,7 +1151,7 @@ def test_sm8x_dp4a_gemv_kernels_compile_without_spills(
         msig = {
             "x_u32_ptr": "*u32",
             "x_scale_ptr": "*fp32",
-            **_fill("m k_u32", "i32"),
+            **_fill("m k_vec", "i32"),
             **{f"{p}{i}{'' if p == 'n' else '_ptr'}": ty for i in range(4) for p, ty in proj_tys},
         }
         assert_dp4a(
@@ -1292,3 +1324,80 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
         src, cuda_target(architecture), {"num_warps": (bg * bk) // 256}
     )
     _assert_warp32_prep(compiled, architecture)
+
+
+@pytest.mark.parametrize(
+    ("dynamic_m", "aligned"),
+    [(False, True), (True, False)],
+    ids=["aligned-static-m", "unaligned-dynamic-m"],
+)
+@pytest.mark.parametrize("reusable", [False, True], ids=["single", "reusable"])
+def test_sm120_triton_residual_fallback_compiles_without_spills(
+    dynamic_m: bool, aligned: bool, reusable: bool
+) -> None:
+    """SM120 Triton residual (aligned <=64 accs/thr and unaligned <=32 accs/thr) is 0-spill."""
+    arch_tuning = nvidia_tuning.ARCH_TUNINGS["sm120"]
+    max_accs = (
+        nvidia_tuning.TRITON_RESIDUAL_MAX_ACCS_PER_THREAD
+        if aligned
+        else nvidia_tuning.TRITON_UNALIGNED_MAX_ACCS_PER_THREAD
+    )
+    tiles = [
+        e.config
+        for e in arch_tuning.gemm.tiles
+        if nvidia_tuning.triton_tile_within_acc_budget(e.config, max_accs)
+    ]
+    assert tiles
+    # Audit the largest eligible tile (highest register pressure within budget).
+    cfg = max(tiles, key=lambda c: c.block_m * c.block_n)
+    kern = (
+        nv_kernels.int8_dynamic_m_residual_gemm_nvidia_kernel
+        if dynamic_m
+        else kernels.int8_residual_gemm_kernel
+    )
+    sig = {
+        **_fill("input_ptr weight_ptr", "*i8"),
+        "output_ptr": "*bf16",
+        **_fill("input_scale_ptr weight_scale_ptr bias_ptr", "*fp32"),
+        **_fill("m n k", "i32"),
+        **_fill("residual_base_ptr residual_gate_ptr residual_reusable_gate_ptr", "*bf16"),
+        "residual_indices_ptr": "*i64",
+        **_fill(
+            "residual_row_offset residual_gate_row_stride residual_gate_rows "
+            "residual_reusable_gate_row_stride residual_reusable_gate_rows",
+            "i32",
+        ),
+    }
+    div_names = [
+        "input_ptr",
+        "weight_ptr",
+        "output_ptr",
+        "residual_base_ptr",
+        "residual_gate_ptr",
+        "residual_reusable_gate_ptr",
+    ]
+    if aligned:
+        div_names.extend(["m", "n", "k"])
+    src = ASTSource(
+        kern,
+        sig,
+        attrs=_div16_attrs(kern, tuple(div_names)),
+        constexprs={
+            "block_m": cfg.block_m,
+            "block_n": cfg.block_n,
+            "block_k": cfg.block_k,
+            "has_bias": True,
+            "aligned_m": aligned and not dynamic_m,
+            "aligned_nk": aligned,
+            "group_m": cfg.group_size_m,
+            "explicit_bias_fma": dynamic_m or cfg.group_size_m > 0,
+            "per_tile_tail": dynamic_m or bool(cfg.group_size_m),
+            "residual_has_reusable_update": reusable,
+            "residual_python_indexing": True,
+        },
+    )
+    compile_and_assert_zero_spills(
+        src,
+        cuda_target(120),
+        {"num_warps": cfg.num_warps, "num_stages": cfg.num_stages},
+    )

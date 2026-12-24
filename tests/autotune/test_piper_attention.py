@@ -12,6 +12,12 @@ from _accelerators import rdna4_available, sparse_piper_native_available
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import contracts
 from piper_kernels.attention._piper._nvidia import tuning as nv_tuning
+from piper_kernels.attention._projected.convrot.int8_piper._amd import (
+    backend as amd_proj_backend,
+)
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
+    backend as nv_proj_backend,
+)
 from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
     SparseProjectionInputs,
 )
@@ -271,16 +277,16 @@ def test_convrot_int8_piper_autotune_stages_and_distinct_plans(
 
 def test_convrot_int8_piper_value_parity_dense_workloads_and_spill_caps() -> None:
     """Verify V dequantized parity handles BF16 mean ties and Q/K tune both sparse and dense."""
-    assert nv_sparse_proj_stages.QUERY.max_spill_bytes == 32
-    assert nv_sparse_proj_stages.KEY.max_spill_bytes == 32
+    assert nv_sparse_proj_stages.QUERY.max_spill_bytes == 0
+    assert nv_sparse_proj_stages.KEY.max_spill_bytes == 0
     assert nv_sparse_proj_stages.VALUE.max_spill_bytes == 0
     assert amd_sparse_proj_stages.QUERY.max_spill_bytes == 0
     assert amd_sparse_proj_stages.KEY.max_spill_bytes == 0
     assert amd_sparse_proj_stages.VALUE.max_spill_bytes == 0
 
     for op in ("query", "key"):
-        for shape in ((64, False), (128, True)):
-            specs = sparse_proj_harness.workloads_for_shape(op, shape, packed_amd=False)
+        for head_dim in (64, 128):
+            specs = sparse_proj_harness.workloads_for_head_dim(op, head_dim, packed_amd=False)
             assert any(s.emit_summaries for s in specs)
             assert any(not s.emit_summaries for s in specs)
 
@@ -324,3 +330,58 @@ def test_convrot_int8_piper_value_parity_dense_workloads_and_spill_caps() -> Non
         assert not sparse_proj_harness.projection_outputs_match_reference(
             "value", bad_mean, expected, packed_amd=packed_amd
         )
+
+
+def test_convrot_int8_piper_spill_probes_always_dispatch_triton_on_nvidia_and_amd() -> None:
+    """Every Triton stage workload and unaligned spill fixture must plan Triton on both vendors."""
+    targets = (
+        (AcceleratorTarget("cuda", "sm120"), nv_proj_backend.BACKEND, False),
+        (AcceleratorTarget("hip", "gfx1201"), amd_proj_backend.BACKEND, True),
+    )
+    for target, be, packed_amd in targets:
+        for op in ("query", "key", "value"):
+            for head_dim in (64, 128):
+                for spec in sparse_proj_harness.workloads_for_head_dim(
+                    op, head_dim, packed_amd=packed_amd
+                ):
+                    plan = be.plan_projection(
+                        target,
+                        SparseProjectionInputs(
+                            operation=op,
+                            head_dim=head_dim,
+                            input_features=spec.input_features,
+                            heads=spec.heads,
+                            rotary_dim=spec.rotary_dim,
+                            operands_aligned=True,
+                        ),
+                    )
+                    assert plan.kernel == "triton", (target, op, head_dim, spec)
+                # Verify 1-byte-misaligned buffers fail operands_aligned on both NVIDIA and AMD.
+                in_raw = torch.empty(1 * 256 * 256 + 16, dtype=torch.int8)
+                in_unaligned = in_raw[1 : 1 + 256 * 256].view(1, 256, 256)
+                w_raw = torch.empty(4 * head_dim * 256 + 16, dtype=torch.int8)
+                w_unaligned = w_raw[1 : 1 + 4 * head_dim * 256].view(4 * head_dim, 256)
+                rotary_dim = 0 if op == "value" else (48 if head_dim == 64 else 96)
+                if packed_amd:
+                    aligned = amd_proj_backend.check_operands_aligned(
+                        in_unaligned,
+                        w_unaligned,
+                        storage_sequence_length=256,
+                        rotary_dim=rotary_dim,
+                        head_dim=head_dim,
+                    )
+                else:
+                    aligned = nv_proj_backend.check_operands_aligned(in_unaligned, w_unaligned)
+                assert not aligned, (target, op, head_dim)
+                unaligned_plan = be.plan_projection(
+                    target,
+                    SparseProjectionInputs(
+                        operation=op,
+                        head_dim=head_dim,
+                        input_features=256,
+                        heads=4,
+                        rotary_dim=rotary_dim,
+                        operands_aligned=aligned,
+                    ),
+                )
+                assert unaligned_plan.kernel == "triton", (target, op, head_dim)

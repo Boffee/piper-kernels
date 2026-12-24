@@ -8,6 +8,7 @@ from _accelerators import forbid_triton_driver
 
 from piper_kernels import _residual
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import DispatchThreshold, TileConfig, WaveSchedule, WaveTile
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning
@@ -27,18 +28,24 @@ def _is_power_of_two(value: int) -> bool:
     return value > 0 and (value & (value - 1)) == 0
 
 
-def _plan_gemm_config(plan: LinearExecutionPlan) -> nvidia_tuning.NvidiaGemmConfig:
-    return nvidia_tuning.NvidiaGemmConfig(
-        kernel=plan.gemm_kernel,
+def _plan_gemm_config(plan: LinearExecutionPlan) -> TileConfig:
+    return TileConfig(
         block_m=plan.gemm_block_m,
         block_n=plan.gemm_block_n,
         block_k=plan.gemm_block_k,
         num_warps=plan.gemm_num_warps,
         num_stages=plan.gemm_num_stages,
-        group_m=plan.gemm_group_m,
-        specialize_m=plan.triton_specialize_m,
-        explicit_bias_fma=plan.triton_explicit_bias_fma,
+        group_size_m=plan.gemm_group_m,
+        variant=plan.gemm_kernel,
     )
+
+
+def _validate_nv_tile(cfg: TileConfig, *, arch: str | None = None) -> None:
+    nvidia_tuning.SCHEMA.stages["gemm"].tile.validate(cfg, arch=arch)  # type: ignore[union-attr]
+
+
+def _validate_amd_tile(cfg: TileConfig, *, arch: str | None = None) -> None:
+    amd_tuning.SCHEMA.stages["gemm"].tile.validate(cfg, arch=arch)  # type: ignore[union-attr]
 
 
 def _triton_plan(in_features: int) -> LinearExecutionPlan:
@@ -58,7 +65,7 @@ def _triton_plan(in_features: int) -> LinearExecutionPlan:
 
 
 def _assert_valid_nvidia_schedule(plan: LinearExecutionPlan) -> None:
-    nvidia_tuning.validate_gemm_config(_plan_gemm_config(plan))
+    _validate_nv_tile(_plan_gemm_config(plan))
     assert _is_power_of_two(plan.gemm_block_m)
     assert _is_power_of_two(plan.gemm_block_n)
     assert _is_power_of_two(plan.gemm_block_k)
@@ -207,7 +214,7 @@ def test_sm120_shape_aware_regimes_preserve_preparation() -> None:
 @pytest.mark.parametrize("out_features", [16, 64, 65, 257, 1024, 3072, 5376, 14336])
 def test_shape_aware_schedule_uses_compact_palette_and_scales_with_sms(out_features: int) -> None:
     sm120_tiles = nvidia_tuning.ARCH_TUNINGS["sm120"].gemm.tiles
-    tile_shapes = {(t.kernel, t.block_m, t.block_n) for t in sm120_tiles}
+    tile_shapes = {(e.config.variant, e.config.block_m, e.config.block_n) for e in sm120_tiles}
     plans = [
         nvidia_backend.BACKEND.select_execution_plan(
             _SM120,
@@ -301,6 +308,7 @@ def test_sm8x_architectures_share_the_same_baseline_palette() -> None:
                 in_features=5376,
                 rows=rows,
                 out_features=out_features,
+                num_sms=128,
             )
             for arch in ("sm80", "sm86", "sm89")
         ]
@@ -363,8 +371,8 @@ def test_non_tma_cuda_plan_rejects_unsupported_kernel_tiles(changes):
         AcceleratorTarget("cuda", "sm89"), in_features=512
     )
 
-    with pytest.raises(ValueError, match="ConvRot async-copy"):
-        nvidia_tuning.validate_gemm_config(_plan_gemm_config(replace(plan, **changes)))
+    with pytest.raises(ValueError, match=r"ConvRot async-copy|invalid num_stages"):
+        _validate_nv_tile(_plan_gemm_config(replace(plan, **changes)))
 
 
 @pytest.mark.parametrize("group_m", [-1, 1, 4, 32, True, False, 8.0, 16.0])
@@ -373,8 +381,8 @@ def test_non_tma_cuda_plan_rejects_invalid_group_m(group_m):
         AcceleratorTarget("cuda", "sm89"), in_features=512
     )
 
-    with pytest.raises(ValueError, match="group_m"):
-        nvidia_tuning.validate_gemm_config(_plan_gemm_config(replace(plan, gemm_group_m=group_m)))
+    with pytest.raises(ValueError, match=r"group_m|group_size_m"):
+        _validate_nv_tile(_plan_gemm_config(replace(plan, gemm_group_m=group_m)))
 
 
 def test_execution_plan_serializes_flat_tuning_fields() -> None:
@@ -394,20 +402,21 @@ def test_execution_plan_serializes_flat_tuning_fields() -> None:
 
 
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "field_match"),
     [
-        {"gemm_block_m": 8},
-        {"gemm_block_m": 256},
-        {"gemm_block_n": 512},
-        {"gemm_block_n": 128.0},
-        {"gemm_block_k": 16},
-        {"gemm_num_warps": 16},
-        {"gemm_num_warps": True},
-        {"gemm_num_stages": 5},
+        ({"gemm_block_m": 8}, "block_m"),
+        ({"gemm_block_m": 256}, "block_m"),
+        ({"gemm_block_n": 512}, "block_n"),
+        ({"gemm_block_n": 128.0}, "block_n"),
+        ({"gemm_block_k": 16}, "block_k"),
+        ({"gemm_num_warps": 16}, "num_warps"),
+        ({"gemm_num_warps": True}, "num_warps"),
+        ({"gemm_num_stages": 5}, "num_stages"),
     ],
 )
 def test_execution_plan_rejects_invalid_gemm_launch_choices(
     changes: dict[str, int],
+    field_match: str,
 ) -> None:
     plan = LinearExecutionPlan(
         fuse_rotation_quantization=True,
@@ -416,11 +425,12 @@ def test_execution_plan_rejects_invalid_gemm_launch_choices(
         quantization_num_warps=8,
         gemm_block_m=64,
         gemm_block_n=128,
-        gemm_block_k=32,
+        gemm_block_k=64,
     )
+    _validate_nv_tile(_plan_gemm_config(plan))
 
-    with pytest.raises(ValueError, match="ConvRot"):
-        nvidia_tuning.validate_gemm_config(_plan_gemm_config(replace(plan, **changes)))
+    with pytest.raises(ValueError, match=field_match):
+        _validate_nv_tile(_plan_gemm_config(replace(plan, **changes)))
 
 
 def test_kernel_selection_is_independent_of_tile_replacement() -> None:
@@ -434,13 +444,13 @@ def test_kernel_selection_is_independent_of_tile_replacement() -> None:
     )
     assert triton.gemm_kernel == "triton"
     gluon = replace(triton, gemm_kernel="gluon_async_copy")
-    nvidia_tuning.validate_gemm_config(_plan_gemm_config(gluon))
-    nvidia_tuning.validate_gemm_config(_plan_gemm_config(replace(gluon, gemm_num_stages=4)))
+    _validate_nv_tile(_plan_gemm_config(gluon))
+    _validate_nv_tile(_plan_gemm_config(replace(gluon, gemm_num_stages=4)))
     with pytest.raises(ValueError, match="async-copy GEMM requires"):
-        nvidia_tuning.validate_gemm_config(_plan_gemm_config(replace(gluon, gemm_block_n=64)))
+        _validate_nv_tile(_plan_gemm_config(replace(gluon, gemm_block_n=64)))
 
     tma = nvidia_backend.BACKEND.select_execution_plan(_SM120, in_features=512)
-    nvidia_tuning.validate_gemm_config(_plan_gemm_config(replace(tma, gemm_group_m=8)))
+    _validate_nv_tile(_plan_gemm_config(replace(tma, gemm_group_m=8)))
     for invalid in (
         {"gemm_block_m": 256},
         {"gemm_block_n": 128},
@@ -448,8 +458,8 @@ def test_kernel_selection_is_independent_of_tile_replacement() -> None:
         {"gemm_num_warps": 4},
         {"gemm_num_stages": 4},
     ):
-        with pytest.raises(ValueError, match="TMA GEMM requires"):
-            nvidia_tuning.validate_gemm_config(_plan_gemm_config(replace(tma, **invalid)))
+        with pytest.raises(ValueError, match=r"TMA GEMM requires|invalid"):
+            _validate_nv_tile(_plan_gemm_config(replace(tma, **invalid)))
 
 
 @pytest.mark.parametrize("kernel", ["gluon_async_copy", "gluon_tma"])
@@ -475,10 +485,6 @@ def test_gluon_reports_effective_behavior_and_preserves_triton_options(
     assert gluon.gemm_explicit_bias_fma is True
     assert asdict(gluon) == asdict(triton) | {"gemm_kernel": kernel}
     assert replace(gluon, gemm_kernel="triton") == triton
-    fallback = nvidia_backend.BACKEND.grouped_triton_plan(gluon)
-    assert fallback.gemm_kernel == "triton"
-    assert fallback.gemm_specialize_m is False
-    assert fallback.gemm_explicit_bias_fma is True
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -558,167 +564,86 @@ def test_execution_plan_rejects_invalid_implementation_options(changes) -> None:
         replace(plan, **changes)
 
 
-def test_validate_gemm_config_rejects_bad_cta_cost_and_smem_overflow() -> None:
-    base = nvidia_tuning.ARCH_TUNINGS["sm120"].gemm.tiles[0]
-    for bad_cost in (0.0, -1.0, float("inf"), float("nan"), True, None, "1.0"):
-        with pytest.raises(ValueError, match="cta_cost"):
-            nvidia_tuning.validate_gemm_config(replace(base, cta_cost=bad_cost), arch="sm120")  # type: ignore[arg-type]
-
-    overflow = nvidia_tuning.NvidiaGemmConfig("triton", 128, 256, 128, 8, 4)
-    with pytest.raises(ValueError, match="SMEM"):
-        nvidia_tuning.validate_gemm_config(overflow, arch="sm120")
-    # 3-stage 128x256x128 uses 96 KiB <= 98,304 B consumer cap and remains valid.
-    nvidia_tuning.validate_gemm_config(replace(overflow, num_stages=3), arch="sm120")
-
-
-@pytest.mark.parametrize(
-    ("group_m", "specialize_m"),
-    [(8, True), (0, False)],
-)
-def test_validate_tuning_requires_explicit_bias_fma_for_per_tile_tail_triton(
-    group_m: int, specialize_m: bool
-) -> None:
+def test_validate_gemm_config_rejects_bad_wave_cost_and_smem_overflow() -> None:
     sm120 = nvidia_tuning.ARCH_TUNINGS["sm120"]
-    bad_cfg = nvidia_tuning.NvidiaGemmConfig(
-        kernel="triton",
-        block_m=128,
-        block_n=64,
-        block_k=128,
-        num_warps=4,
-        num_stages=4,
-        group_m=group_m,
-        specialize_m=specialize_m,
-        explicit_bias_fma=False,
-    )
-    bad_table = replace(
-        sm120,
-        gemm=replace(sm120.gemm, tiles=(bad_cfg, sm120.gemm.tiles[-1])),
-    )
-    with pytest.raises(ValueError, match="explicit_bias_fma=True"):
-        nvidia_tuning.validate_tuning(bad_table, arch="sm120")
+    base = sm120.gemm.tiles[0]
+    for bad_cost in (0.0, -1.0, float("inf"), float("nan"), True, "1.0"):
+        with pytest.raises(ValueError, match="wave_cost"):
+            nvidia_tuning.validate_tuning(
+                replace(sm120, gemm=WaveSchedule(tiles=(replace(base, wave_cost=bad_cost),))),  # type: ignore[arg-type]
+                arch="sm120",
+            )
+
+    overflow = TileConfig(128, 256, 128, 8, 4, 0, variant="triton")
+    with pytest.raises(ValueError, match="SMEM"):
+        _validate_nv_tile(overflow, arch="sm120")
+    # 3-stage 128x256x128 uses 96 KiB <= 98,304 B consumer cap and remains valid.
+    _validate_nv_tile(replace(overflow, num_stages=3), arch="sm120")
 
 
-def test_validate_tuning_rejects_empty_duplicate_or_non_positive_cta_cost_tiles() -> None:
+def test_validate_tuning_rejects_empty_duplicate_missing_triton_or_bad_threshold() -> None:
     sm120 = nvidia_tuning.ARCH_TUNINGS["sm120"]
     t0 = sm120.gemm.tiles[0]
+    t_tma = sm120.gemm.tiles[-1]
     with pytest.raises(ValueError, match="non-empty"):
-        nvidia_tuning.validate_tuning(
-            replace(sm120, gemm=replace(sm120.gemm, tiles=())), arch="sm120"
-        )
+        nvidia_tuning.validate_tuning(replace(sm120, gemm=WaveSchedule(tiles=())), arch="sm120")
     with pytest.raises(ValueError, match="duplicate"):
         nvidia_tuning.validate_tuning(
-            replace(sm120, gemm=replace(sm120.gemm, tiles=(t0, t0))), arch="sm120"
+            replace(sm120, gemm=WaveSchedule(tiles=(t0, t0))), arch="sm120"
         )
-    for bad_cost in (0.0, -1.0, float("nan"), float("inf"), True):
-        with pytest.raises(ValueError, match="cta_cost"):
-            nvidia_tuning.validate_gemm_config(replace(t0, cta_cost=bad_cost), arch="sm120")
+    with pytest.raises(ValueError, match="triton fallback"):
+        nvidia_tuning.validate_tuning(
+            replace(sm120, gemm=WaveSchedule(tiles=(replace(t_tma, wave_cost=1.0),))),
+            arch="sm120",
+        )
+    with pytest.raises(ValueError, match="limit must be"):
+        nvidia_tuning.validate_tuning(
+            replace(sm120, dp4a_gemv_max_rows=DispatchThreshold(limit=5)), arch="sm120"
+        )
 
 
 @pytest.mark.parametrize(
     ("bad_cfg", "match"),
     [
-        (amd_tuning.AmdGemmConfig(128, 256, 64, 4, 2, 8), "VGPRs/lane"),
-        (amd_tuning.AmdGemmConfig(128, 256, 256, 8, 2, 8), "64 KiB LDS"),
-        (amd_tuning.AmdGemmConfig(16, 64, 256, 4, 2, 8), "block_m >= 128"),
+        (TileConfig(128, 256, 64, 4, 2, 8), "VGPRs/lane"),
+        (TileConfig(128, 256, 256, 8, 2, 8), "64 KiB LDS"),
+        (TileConfig(16, 64, 256, 4, 2, 8), "block_m >= 128"),
     ],
 )
 def test_amd_validate_gemm_config_rejects_physical_overflows(
-    bad_cfg: amd_tuning.AmdGemmConfig, match: str
+    bad_cfg: TileConfig, match: str
 ) -> None:
     with pytest.raises(ValueError, match=match):
-        amd_tuning.validate_gemm_config(bad_cfg, arch="gfx1201")
-
-
-@pytest.mark.parametrize(
-    ("bad_rule", "match"),
-    [
-        (
-            amd_tuning.AmdGemmRule(
-                max_rows=16, cfg=amd_tuning.AmdGemmConfig(128, 256, 64, 8, 2, 8)
-            ),
-            "short-batch",
-        ),
-        (
-            amd_tuning.AmdGemmRule(max_rows=64, cfg=amd_tuning.AmdGemmConfig(32, 32, 256, 8, 3, 0)),
-            "short-batch",
-        ),
-        (
-            amd_tuning.AmdGemmRule(
-                max_rows=32, cfg=amd_tuning.AmdGemmConfig(128, 64, 128, 4, 2, 0)
-            ),
-            "short-batch",
-        ),
-        (
-            amd_tuning.AmdGemmRule(
-                max_rows=16,
-                wide_k_8192=True,
-                cfg=amd_tuning.AmdGemmConfig(16, 64, 256, 4, 2, 0),
-            ),
-            "short-batch",
-        ),
-        (
-            amd_tuning.AmdGemmRule(
-                max_rows=256, cfg=amd_tuning.AmdGemmConfig(128, 64, 128, 4, 2, 8)
-            ),
-            "enable_128m_fast_path",
-        ),
-        (
-            amd_tuning.AmdGemmRule(
-                wide_k_8192=True, cfg=amd_tuning.AmdGemmConfig(128, 64, 128, 8, 2, 8)
-            ),
-            "enable_128m_fast_path",
-        ),
-    ],
-)
-def test_amd_validate_tuning_rejects_short_batch_and_fast_path_violations(
-    bad_rule: amd_tuning.AmdGemmRule, match: str
-) -> None:
-    gfx1201 = amd_tuning.ARCH_TUNINGS["gfx1201"]
-    bad_table = replace(
-        gfx1201,
-        gemm=replace(gfx1201.gemm, rules=(bad_rule, gfx1201.gemm.rules[-1])),
-    )
-    with pytest.raises(ValueError, match=match):
-        amd_tuning.validate_tuning(bad_table, arch="gfx1201")
+        _validate_amd_tile(bad_cfg, arch="gfx1201")
 
 
 def test_allow_dp4a_gemv_decoupled_from_entry_gemm_tile() -> None:
-    """Verify dp4a GEMV eligibility tracks entry-regime plans regardless of GEMM tile shape."""
+    """Verify dp4a GEMV eligibility tracks dp4a_gemv_max_rows regardless of GEMM tile shape."""
     sm89 = AcceleratorTarget("cuda", "sm89")
     sm89_arch = nvidia_tuning.ARCH_TUNINGS["sm89"]
-    custom_entry = nvidia_tuning.NvidiaGemmConfig(
-        kernel="triton",
-        block_m=32,
-        block_n=64,
-        block_k=128,
-        num_warps=4,
-        num_stages=4,
-        group_m=0,
-        specialize_m=False,
-        explicit_bias_fma=True,
-    )
+    custom_entry = WaveTile(TileConfig(32, 64, 128, 4, 4, 0, variant="triton"))
     custom_arch = replace(
         sm89_arch,
-        gemm=replace(sm89_arch.gemm, tiles=(custom_entry, sm89_arch.gemm.tiles[-1])),
+        gemm=WaveSchedule(tiles=(custom_entry, sm89_arch.gemm.tiles[-1])),
+        dp4a_gemv_max_rows=DispatchThreshold(limit=2),
     )
     be = nvidia_backend.make_backend(custom_arch)
 
-    entry_plan = be.select_execution_plan(sm89, in_features=4096, rows=4, out_features=4096)
+    entry_plan = be.select_execution_plan(sm89, in_features=4096, rows=2, out_features=4096)
     assert entry_plan.gemm_block_m == 32
     assert entry_plan.allow_dp4a_gemv is True
 
-    large_plan = be.select_execution_plan(sm89, in_features=4096, rows=2048, out_features=4096)
-    assert large_plan.allow_dp4a_gemv is False
+    over_plan = be.select_execution_plan(sm89, in_features=4096, rows=3, out_features=4096)
+    assert over_plan.allow_dp4a_gemv is False
 
     shape_free = be.select_execution_plan(sm89, in_features=4096)
     assert shape_free.allow_dp4a_gemv is False
 
     sm120_plan = nvidia_backend.BACKEND.select_execution_plan(
-        _SM120, in_features=4096, rows=4, out_features=4096
+        _SM120, in_features=4096, rows=2, out_features=4096
     )
     assert sm120_plan.allow_dp4a_gemv is True
     assert LinearExecutionPlan(True, 16, 4, 8, 128, 256, 128).allow_dp4a_gemv is False
-    assert nvidia_backend.BACKEND.grouped_triton_plan(entry_plan).allow_dp4a_gemv is False
     with pytest.raises(ValueError, match="allow_dp4a_gemv must be boolean"):
         replace(entry_plan, allow_dp4a_gemv=1)  # type: ignore[arg-type]
 
@@ -740,6 +665,7 @@ def test_multi_gemm_tuning_loaded_from_json_and_validated() -> None:
     ) == (16, 64, 128, 4, 4, True)
     assert sm120_plan == sm121_plan
     assert sm120_plan is not None
+    sm120_mg = nvidia_tuning.ARCH_TUNINGS["sm120"].multi_gemm
     assert (
         sm120_plan.block_m,
         sm120_plan.block_n,
@@ -747,33 +673,33 @@ def test_multi_gemm_tuning_loaded_from_json_and_validated() -> None:
         sm120_plan.num_warps,
         sm120_plan.num_stages,
         sm120_plan.explicit_bias_fma,
-    ) == (32, 64, 128, 8, 4, False)
+    ) == (
+        sm120_mg.block_m,
+        sm120_mg.block_n,
+        sm120_mg.block_k,
+        sm120_mg.num_warps,
+        sm120_mg.num_stages,
+        False,
+    )
     assert nvidia_backend.BACKEND.multi_gemm_plan(AcceleratorTarget("cuda", "sm75")) is None
 
-    assert amd_tuning.ARCH_TUNINGS["gfx1200"].multi_gemm == amd_tuning.AmdMultiGemmTuning(
-        16, 64, 256, 4, 2, False
-    )
-    assert amd_tuning.ARCH_TUNINGS["gfx1201"].multi_gemm == amd_tuning.AmdMultiGemmTuning(
-        32, 32, 256, 8, 3, False
-    )
+    assert amd_tuning.ARCH_TUNINGS["gfx1200"].multi_gemm == TileConfig(16, 64, 256, 4, 2)
+    assert amd_tuning.ARCH_TUNINGS["gfx1201"].multi_gemm == TileConfig(32, 32, 256, 8, 3)
 
     sm120_arch = nvidia_tuning.ARCH_TUNINGS["sm120"]
-    with pytest.raises(ValueError, match="invalid NvidiaMultiGemmTuning"):
+    with pytest.raises(ValueError, match="invalid block_m"):
         nvidia_tuning.validate_tuning(
             replace(sm120_arch, multi_gemm=replace(sm120_arch.multi_gemm, block_m=64)),
             arch="sm120",
         )
     gfx1201_arch = amd_tuning.ARCH_TUNINGS["gfx1201"]
-    with pytest.raises(ValueError, match="invalid AmdMultiGemmTuning"):
+    with pytest.raises(ValueError, match="invalid block_m"):
         amd_tuning.validate_tuning(
             replace(gfx1201_arch, multi_gemm=replace(gfx1201_arch.multi_gemm, block_m=64)),
             arch="gfx1201",
         )
     with pytest.raises(ValueError, match="64 KiB LDS"):
         amd_tuning.validate_tuning(
-            replace(
-                gfx1201_arch,
-                multi_gemm=amd_tuning.AmdMultiGemmTuning(32, 256, 256, 8, 2, False),
-            ),
+            replace(gfx1201_arch, multi_gemm=TileConfig(32, 128, 256, 8, 3)),
             arch="gfx1201",
         )

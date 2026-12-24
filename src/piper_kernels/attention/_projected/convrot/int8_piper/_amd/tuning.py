@@ -1,121 +1,83 @@
-"""AMD RDNA4 tuning schema, matchers, and JSON loader for sparse ConvRot INT8 projections."""
+"""AMD RDNA4 V2 closed-vocabulary tuning schema and loader for sparse projections."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 
 from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
+from piper_kernels._tuning import (
+    TileConfig,
+    TileSpec,
+    TraitTable,
+    TraitTableSpec,
+    TraitValue,
+    TuningSchema,
+)
 
-from ..._amd import _isa as amd_isa
 from ..contracts import HEAD_DIM_VALUES, ProjectionOperation
 
-_WAVES_PER_EU_VALUES: tuple[str | None, ...] = (None, "4,8", "6,8")
-_TRITON_BLOCK_K_VALUES: tuple[int, ...] = (32, 64, 128)
-_TRITON_HEADS_PER_PROGRAM_VALUES: tuple[int, ...] = (1, 2)
-_TRITON_NUM_WARPS_VALUES: tuple[int, ...] = (2, 4, 8)
-_TRITON_NUM_STAGES_VALUES: tuple[int, ...] = (1, 2, 3, 4)
-_MATCH_LABEL = "AMD sparse projection"
-
-
-@dataclass(frozen=True, slots=True)
-class AmdProjectionConfig:
-    """AMD RDNA4 kernel choice and tile geometry for one sparse Q/K/V projection rule."""
-
-    kernel: str
-    block_m: int
-    block_k: int
-    heads_per_program: int
-    num_warps: int
-    num_stages: int
-    group_m: int = 8
-    lds_only_fences: bool = True
-    waves_per_eu: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class AmdProjectionRule:
-    """First-match AMD RDNA4 sparse projection rule over ``(head_dim, gluon_eligible)``."""
-
-    cfg: AmdProjectionConfig
-    head_dim: int | None = None
-    gluon_eligible: bool | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class AmdProjectionTuning:
-    """Ordered first-match AMD RDNA4 rule table for one projection stage."""
-
-    rules: tuple[AmdProjectionRule, ...]
+_AMD_KEY_GLUON_WAVES_PER_EU = "6,8"
+_RDNA4_TRITON_MAX_BLOCK_N = 128
 
 
 @dataclass(frozen=True, slots=True)
 class AmdArchTuning:
-    """Complete per-GPU AMD RDNA4 tuning profile for sparse ConvRot INT8 Q/K/V projections."""
+    """Complete per-GPU AMD RDNA4 Triton projection schedules for sparse ConvRot INT8 Q/K/V."""
 
-    query: AmdProjectionTuning
-    key: AmdProjectionTuning
-    value: AmdProjectionTuning
+    query: TraitTable[TileConfig]
+    key: TraitTable[TileConfig]
+    value: TraitTable[TileConfig]
 
 
-def match_projection_rule(
-    tuning: AmdProjectionTuning,
-    *,
-    head_dim: int,
-    gluon_eligible: bool,
-) -> AmdProjectionConfig:
-    """Return the first ``AmdProjectionConfig`` matching ``(head_dim, gluon_eligible)``."""
-    return amd_isa.match_projection_rule(
-        tuning.rules,
-        head_dim=head_dim,
-        gluon_eligible=gluon_eligible,
-        label=_MATCH_LABEL,
+def _check_amd_head_dim_block_n(
+    key: tuple[TraitValue, ...], cfg: TileConfig, arch: str | None
+) -> None:
+    head_dim = int(key[0])
+    allowed_n = tuple(n for n in (head_dim, 2 * head_dim) if n <= _RDNA4_TRITON_MAX_BLOCK_N)
+    if cfg.block_n not in allowed_n:
+        raise ValueError(
+            f"{arch or 'amd'}[head_dim={head_dim}]: block_n={cfg.block_n} must be in "
+            f"{allowed_n} (RDNA4 wave32 Triton caps block_n at {_RDNA4_TRITON_MAX_BLOCK_N})"
+        )
+
+
+def _stage_spec(*, block_m_values: tuple[int, ...]) -> TraitTableSpec:
+    return TraitTableSpec(
+        traits=("head_dim",),
+        keys=tuple((d,) for d in HEAD_DIM_VALUES),
+        leaf=TileSpec(
+            block_m_values=block_m_values,
+            block_n_values=(64, 128),
+            block_k_values=(64, 128),
+            num_warps_values=(4, 8),
+            num_stages_values=(1, 2, 3),
+            group_size_m_values=(0, 8),
+        ),
+        key_check=_check_amd_head_dim_block_n,
     )
+
+
+SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
+    arch_type=AmdArchTuning,
+    supported_archs=SUPPORTED_AMD_ARCHITECTURES,
+    stages={
+        "query": _stage_spec(block_m_values=(64,)),
+        "key": _stage_spec(block_m_values=(64, 128)),
+        "value": _stage_spec(block_m_values=(64, 128)),
+    },
+)
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and completeness invariants for an AMD RDNA4 tuning table."""
-    if arch is not None and arch not in SUPPORTED_AMD_ARCHITECTURES:
-        raise ValueError(f"Unsupported AMD RDNA4 architecture {arch!r}")
-    label = arch or "amd"
-    for operation, stage in (
-        ("query", tuning.query),
-        ("key", tuning.key),
-        ("value", tuning.value),
-    ):
-        validate_cfg = partial(
-            amd_isa.validate_projection_config,
-            head_dim_values=HEAD_DIM_VALUES,
-            waves_per_eu_values=_WAVES_PER_EU_VALUES,
-            block_m_values=(64,) if operation == "query" else (64, 128),
-            block_k_values=_TRITON_BLOCK_K_VALUES,
-            heads_per_program_values=_TRITON_HEADS_PER_PROGRAM_VALUES,
-            num_warps_values=_TRITON_NUM_WARPS_VALUES,
-            num_stages_values=_TRITON_NUM_STAGES_VALUES,
-            group_m_values=None,
-        )
-        amd_isa.validate_projection_stage(
-            stage.rules,
-            head_dim_values=HEAD_DIM_VALUES,
-            validate_cfg=validate_cfg,
-            match_label=_MATCH_LABEL,
-            label=f"{label}.{operation}",
-        )
+    SCHEMA.validate(tuning, arch=arch)
 
 
-TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset()
-ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
-for _arch_name, _arch_table in ARCH_TUNINGS.items():
-    validate_tuning(_arch_table, arch=_arch_name)
-
-
-def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
-    """Resolve the per-GPU AMD RDNA4 tuning table for ``target``, or ``None`` if unsupported."""
-    return target.resolve_tuning(ARCH_TUNINGS)
+def gluon_waves_per_eu(operation: ProjectionOperation) -> str | None:
+    """Return the static RDNA4 LLVM occupancy hint for Gluon projection ``operation``."""
+    return _AMD_KEY_GLUON_WAVES_PER_EU if operation == "key" else None
 
 
 def resolve_gluon_compile_options(
@@ -147,15 +109,23 @@ def resolve_gluon_compile_options(
     return options
 
 
+TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
+VENDOR_STAGES: frozenset[str] = frozenset()
+ARCH_TUNINGS: Mapping[str, AmdArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
+
+
+def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
+    """Resolve the per-GPU AMD RDNA4 tuning table for ``target``, or ``None`` if unsupported."""
+    return target.resolve_tuning(ARCH_TUNINGS)
+
+
 __all__ = [
     "ARCH_TUNINGS",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "AmdArchTuning",
-    "AmdProjectionConfig",
-    "AmdProjectionRule",
-    "AmdProjectionTuning",
-    "match_projection_rule",
+    "gluon_waves_per_eu",
     "resolve_arch_tuning",
     "resolve_gluon_compile_options",
     "validate_tuning",

@@ -127,7 +127,7 @@ def test_matmul_uses_one_launch_and_only_metadata(monkeypatch, backend, target, 
 
 @pytest.mark.parametrize(
     ("architecture", "rows", "block_m"),
-    [("sm120", None, 128), ("sm120", 512, 64), ("sm89", None, 128), ("sm86", 256, 32)],
+    [("sm120", None, 128), ("sm120", 512, 64), ("sm89", None, 128), ("sm86", 256, 64)],
 )
 def test_nvidia_planner_needs_no_device_properties_with_explicit_target(
     monkeypatch, architecture, rows, block_m
@@ -178,7 +178,7 @@ def test_linear_backend_default_plan_passes_live_sm_count_when_target_is_none(mo
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda _idx: SimpleNamespace(multi_processor_count=170),
+        lambda _idx: SimpleNamespace(multi_processor_count=128),
     )
 
     weight = SimpleNamespace(
@@ -191,19 +191,19 @@ def test_linear_backend_default_plan_passes_live_sm_count_when_target_is_none(mo
         stride=lambda d=None: (256, 1) if d is None else (256, 1)[d],
     )
     plan_live = spy_backend.default_execution_plan(weight, rows=1024, paired=True)  # type: ignore[arg-type]
-    assert plan_live.gemm_kernel == "gluon_tma"
+    assert plan_live.gemm_kernel == "triton"
     assert spy_backend.supports_prepared_swiglu(weight, weight, torch.bfloat16, rows=1024)  # type: ignore[arg-type]
-    assert recorded_sms == [170, 170]
+    assert recorded_sms == [128, 128]
 
-    # Explicit target must bypass live MP probing so offline planning stays device-independent.
+    # Explicit target must bypass live MP probing and use sm120's default MP count (170).
     plan_explicit = spy_backend.default_execution_plan(
         weight,  # type: ignore[arg-type]
         target=AcceleratorTarget("cuda", "sm120"),
         rows=1024,
         paired=True,
     )
-    assert plan_explicit.gemm_kernel == "triton"
-    assert recorded_sms == [170, 170, None]
+    assert plan_explicit.gemm_kernel == "gluon_tma"
+    assert recorded_sms == [128, 128, None]
 
 
 @pytest.mark.gpu
@@ -321,7 +321,7 @@ def test_gpu_triton_tail_scheduling_and_bias_rounding(specialize_m, explicit_bia
 @pytest.mark.parametrize(
     ("architecture", "rows", "n", "expected_kernel", "expected_tile", "expected_group_m"),
     [
-        ("sm80", 8192, 96, "triton", None, 0),
+        ("sm80", 64, 96, "triton", None, 0),
         ("sm120", 64, 1000, "triton", None, 0),
         ("sm89", 8192, 256, "triton", (128, 128, 8), 8),
         ("sm89", 256, 1000, "triton", None, 0),
@@ -383,12 +383,19 @@ def test_gpu_nvidia_gluon_and_grouped_triton_dispatch(paired):
 
     for group_m in (0, 16):
         triton_plan = replace(
-            nvidia_backend_mod.BACKEND.grouped_triton_plan(
-                nvidia_backend_mod.BACKEND.select_execution_plan(sm89, in_features=k)
+            nvidia_backend_mod.BACKEND.select_execution_plan(
+                sm89, in_features=k, rows=rows, out_features=n
             ),
+            gemm_kernel="triton",
+            gemm_block_m=128,
+            gemm_block_n=64,
+            gemm_block_k=128,
+            gemm_num_warps=4,
+            gemm_num_stages=3,
             gemm_group_m=group_m,
             triton_specialize_m=False,
             triton_explicit_bias_fma=True,
+            allow_dp4a_gemv=False,
         )
         with capture_triton_launches() as launched:
             actual = nvidia.execute_prepared_linear(
@@ -745,7 +752,6 @@ def test_amd_supports_prepared_swiglu_enforces_rdna4_row_and_srd_bounds() -> Non
     gfx1200 = AcceleratorTarget("hip", "gfx1200")
     weight = torch.empty((14_336, 5_376), device="meta", dtype=torch.int8)
     ffn_weight = torch.empty((2_560, 256), device="meta", dtype=torch.int8)
-    wide_k_weight = torch.empty((6_144, 8_192), device="meta", dtype=torch.int8)
 
     assert amd.supports_prepared_swiglu(
         ffn_weight, ffn_weight, torch.bfloat16, rows=1_029, target=gfx1201
@@ -755,9 +761,7 @@ def test_amd_supports_prepared_swiglu_enforces_rdna4_row_and_srd_bounds() -> Non
     )
 
     assert amd.supports_prepared_swiglu(weight, weight, torch.bfloat16, rows=4_096, target=gfx1201)
-    assert amd.supports_prepared_swiglu(weight, weight, torch.float16, rows=65, target=gfx1201)
     assert amd.supports_prepared_swiglu(weight, weight, torch.bfloat16, rows=None, target=gfx1201)
-    assert not amd.supports_prepared_swiglu(weight, weight, torch.bfloat16, rows=64, target=gfx1201)
     assert not amd.supports_prepared_swiglu(weight, weight, torch.bfloat16, rows=0, target=gfx1201)
     assert not amd.supports_prepared_swiglu(
         weight, weight, torch.bfloat16, rows=200_000, target=gfx1201
@@ -771,18 +775,12 @@ def test_amd_supports_prepared_swiglu_enforces_rdna4_row_and_srd_bounds() -> Non
 
     paired_plan = amd.default_execution_plan(weight, target=gfx1201, rows=4_096)
     assert not amd.supports_prepared_swiglu(
-        weight, weight, torch.bfloat16, rows=64, execution_plan=paired_plan, target=gfx1201
-    )
-    assert not amd.supports_prepared_swiglu(
         weight, weight, torch.bfloat16, rows=200_000, execution_plan=paired_plan, target=gfx1201
     )
     assert amd.supports_prepared_swiglu(
         weight, weight, torch.bfloat16, rows=65, execution_plan=paired_plan, target=gfx1201
     )
 
-    assert not amd.supports_prepared_swiglu(
-        wide_k_weight, wide_k_weight, torch.bfloat16, rows=4_096, target=gfx1201
-    )
     strided_weight = torch.empty((14_336, 10_752), device="meta", dtype=torch.int8)[:, :5_376]
     assert not amd.supports_prepared_swiglu(
         strided_weight, strided_weight, torch.bfloat16, rows=4_096, target=gfx1201

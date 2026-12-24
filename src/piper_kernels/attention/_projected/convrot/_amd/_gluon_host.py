@@ -6,10 +6,18 @@ from collections.abc import Iterator
 
 import torch
 
+from piper_kernels._validation import is_fake_tensor
+
 from .._launch import resolve_row_block_launches
 from ._isa import GLUON_BLOCK_M
 
 _BUFFER_OFFSET_LIMIT = 1 << 31
+
+
+def _is_16byte_aligned(tensor: torch.Tensor) -> bool:
+    if is_fake_tensor(tensor):
+        return bool((tensor.storage_offset() * tensor.element_size()) % 16 == 0)
+    return tensor.data_ptr() % 16 == 0
 
 
 def operands_aligned(
@@ -20,8 +28,13 @@ def operands_aligned(
     rotary_dim: int = 0,
     head_dim: int = 128,
 ) -> bool:
-    """Return whether operands are contiguous and fit signed 32-bit buffer offsets."""
-    if not (input_qdata.is_contiguous() and weight_qdata.is_contiguous()):
+    """Return whether operands are contiguous, 16-byte aligned, and fit 32-bit SRD offsets."""
+    if not (
+        input_qdata.is_contiguous()
+        and weight_qdata.is_contiguous()
+        and _is_16byte_aligned(input_qdata)
+        and _is_16byte_aligned(weight_qdata)
+    ):
         return False
     if head_dim not in (64, 128):
         return False

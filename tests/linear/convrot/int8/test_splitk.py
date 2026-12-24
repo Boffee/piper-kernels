@@ -110,7 +110,7 @@ def test_select_int8_splitk_contracts() -> None:
 @pytest.mark.parametrize(
     ("backend_kind", "arch", "rows", "out_features", "in_features", "num_sms", "expect_splitk"),
     [
-        ("cuda", "sm120", 1, 5120, 5120, 170, True),
+        ("cuda", "sm120", 1, 2560, 5120, 170, True),
         ("cuda", "sm80", 1, 8192, 16384, 108, False),
         ("cuda", "sm120", 32, 512, 16384, 170, False),
         ("cuda", "sm120", 64, 512, 16384, 170, False),
@@ -138,13 +138,11 @@ def test_vendor_plan_splitk_selection_boundaries(
     target = AcceleratorTarget(backend_kind, arch)
     if backend_kind == "cuda":
         plan = nvidia_backend_mod.BACKEND.select_execution_plan(
-            target, in_features=in_features, rows=rows, out_features=out_features
+            target, in_features=in_features, rows=rows, out_features=out_features, num_sms=num_sms
         )
-        if plan.gemm_kernel in ("gluon_async_copy", "gluon_tma"):
-            plan = nvidia_backend_mod.BACKEND.grouped_triton_plan(plan)
     else:
         plan = amd_backend_mod.BACKEND.select_execution_plan(
-            target, in_features=in_features, rows=rows, out_features=out_features
+            target, in_features=in_features, rows=rows, out_features=out_features, num_sms=num_sms
         )
     split_k = select_int8_split_k(
         num_sms,

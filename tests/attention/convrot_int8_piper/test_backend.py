@@ -16,6 +16,7 @@ from _accelerators import (
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import TileConfig, TraitTable
 from piper_kernels.attention import SparsePiperConfig
 from piper_kernels.attention._projected.convrot.int8_piper import (
     contracts,
@@ -444,20 +445,17 @@ def test_amd_policy_and_gluon_eligibility_contracts():
         (("query", 128, 256, 4, 0, False), False),
     ):
         assert _plan(*args).uses_gluon is expected_gluon
-    with pytest.raises(ValueError, match="No matching AMD sparse projection rule"):
+    with pytest.raises(ValueError, match="Unsupported AMD sparse projection head_dim"):
         _plan("query", 32, 256, 4)
 
     q_p = _plan("query", 64, 256, 4, 48)
     assert (q_p.kernel, q_p.block_m, q_p.heads_per_program, q_p.num_warps) == ("gluon", 128, 2, 8)
     d128_p = _plan("key", 128, 256, 3, 96)
-    exp_waves = amd_tuning.match_projection_rule(
-        arch.key, head_dim=128, gluon_eligible=True
-    ).waves_per_eu
     assert (d128_p.kernel, d128_p.block_m, d128_p.heads_per_program, d128_p.waves_per_eu) == (
         "gluon",
         128,
         1,
-        exp_waves,
+        amd_tuning.gluon_waves_per_eu("key"),
     )
 
     def _i8(*shape):
@@ -465,9 +463,7 @@ def test_amd_policy_and_gluon_eligibility_contracts():
 
     with FakeTensorMode():
         q_in, w64e, w64o, w128 = _i8(1, 256, 256), _i8(256, 256), _i8(192, 256), _i8(384, 256)
-        triton_bm = amd_tuning.match_projection_rule(
-            arch.key, head_dim=64, gluon_eligible=False
-        ).block_m
+        triton_bm = arch.key.select(head_dim=64).block_m
         assert triton_bm != 128
         # Signed 32-bit FP32 byte-offset check: 8_388_608 * 64 * 4 exceeds 2**31 bytes.
         q_fits, q_large, w_small = _i8(1, 4_000_000, 64), _i8(1, 8_388_608, 64), _i8(256, 64)
@@ -505,18 +501,24 @@ def test_amd_policy_and_gluon_eligibility_contracts():
 
 def test_vendor_tuning_rejects_illegal_configs_and_selects_sm89_async_copy():
     base_nv = nvidia_tuning.ARCH_TUNINGS["sm120"]
-    with pytest.raises(ValueError, match="gluon_tma requires TMA"):
-        nvidia_tuning.validate_tuning(base_nv, arch="sm89")
-    bad_nv_rule = nvidia_tuning.NvidiaProjectionRule(
-        head_dim=64,
-        gluon_eligible=True,
-        cfg=nvidia_tuning.NvidiaProjectionConfig("gluon_async_copy", 128, 64, 1, 4, 3),
+    bad_nv_table = TraitTable(
+        traits=("head_dim",),
+        entries={
+            (64,): TileConfig(64, 256, 128, 4, 3, 0),
+            (128,): base_nv.query.select(head_dim=128),
+        },
     )
-    bad_nv = replace(
-        base_nv, query=nvidia_tuning.NvidiaProjectionTuning((bad_nv_rule, *base_nv.query.rules))
+    with pytest.raises(ValueError, match="1 or 2 heads per program"):
+        nvidia_tuning.validate_tuning(replace(base_nv, query=bad_nv_table), arch="sm89")
+    smem_nv_table = TraitTable(
+        traits=("head_dim",),
+        entries={
+            (64,): base_nv.value.select(head_dim=64),
+            (128,): TileConfig(128, 256, 128, 8, 4, 0),
+        },
     )
-    with pytest.raises(ValueError, match="requires head_dim=128"):
-        nvidia_tuning.validate_tuning(bad_nv, arch="sm89")
+    with pytest.raises(ValueError, match="SMEM"):
+        nvidia_tuning.validate_tuning(replace(base_nv, value=smem_nv_table), arch="sm89")
     assert (
         nvidia_backend.BACKEND.plan_projection(
             AcceleratorTarget("cuda", "sm89"),
@@ -524,18 +526,24 @@ def test_vendor_tuning_rejects_illegal_configs_and_selects_sm89_async_copy():
         ).kernel
         == "gluon_async_copy"
     )
+    assert (
+        nvidia_backend.BACKEND.plan_projection(
+            AcceleratorTarget("cuda", "sm120"),
+            contracts.SparseProjectionInputs("query", 128, 256, 4, 96, True),
+        ).kernel
+        == "gluon_tma"
+    )
 
     base_amd = amd_tuning.ARCH_TUNINGS["gfx1201"]
-    bad_amd_rule = amd_tuning.AmdProjectionRule(
-        head_dim=128,
-        gluon_eligible=False,
-        cfg=amd_tuning.AmdProjectionConfig("triton", 64, 64, 1, 4, 2, 8, True, "6,8"),
+    bad_amd_table = TraitTable(
+        traits=("head_dim",),
+        entries={
+            (64,): base_amd.key.select(head_dim=64),
+            (128,): TileConfig(64, 64, 64, 8, 2, 0),
+        },
     )
-    bad_amd = replace(
-        base_amd, key=amd_tuning.AmdProjectionTuning((bad_amd_rule, *base_amd.key.rules))
-    )
-    with pytest.raises(ValueError, match="does not support waves_per_eu"):
-        amd_tuning.validate_tuning(bad_amd, arch="gfx1201")
+    with pytest.raises(ValueError, match="caps block_n"):
+        amd_tuning.validate_tuning(replace(base_amd, key=bad_amd_table), arch="gfx1201")
 
 
 @pytest.mark.parametrize(
