@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -20,6 +20,7 @@ from piper_kernels._tuning import (
 from scripts.autotune import engine
 from scripts.autotune.convrot_int8_linear import amd as amd_int8_stages
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_stages
+from scripts.autotune.trellis_linear import _harness as trellis_harness
 from scripts.autotune.trellis_linear import amd as amd_linear_stages
 from scripts.autotune.trellis_linear import nvidia as nv_linear_stages
 
@@ -651,3 +652,110 @@ def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
     assert len(launched) == 24  # 3 block_sizes x 2 split_ks x 2 row_offsets x 2 bias
     assert {sk for _, sk, _, _, _ in launched} == {1, 2}
     assert [sgpr for _, sgpr, _ in probed] == [False, False]
+
+
+def test_trellis_harnesses_force_stage_dispatch_and_verify_expected_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GEMV/GEMM harnesses override saved thresholds and guard against wrong-stage plans."""
+    cpu = torch.device("cpu")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+
+    def _tiny_fixture(
+        dev: torch.device,
+        *,
+        rows: int,
+        out_features: int,
+        in_features: int,
+        block_size: int,
+        **_kw: object,
+    ) -> SimpleNamespace:
+        bpr = in_features // block_size
+        return SimpleNamespace(
+            input_qdata=torch.zeros((rows, in_features), dtype=torch.int8, device=dev),
+            input_scale=torch.ones(rows, dtype=torch.float32, device=dev),
+            bitstreams=torch.zeros(out_features * bpr * 64, dtype=torch.uint8, device=dev),
+            block_scales=torch.zeros((out_features, bpr), dtype=torch.uint8, device=dev),
+            scale=torch.ones(out_features, dtype=torch.float32, device=dev),
+            row_offsets=torch.zeros(out_features + 1, dtype=torch.int32, device=dev),
+            output=torch.zeros((rows, out_features), dtype=torch.bfloat16, device=dev),
+            block_size=block_size,
+        )
+
+    # 1. make_cached_plan_runner rejects wrong-stage plans loudly when expected_plan is set.
+    wrong_be = SimpleNamespace(
+        plan_prepared=lambda _inp: SimpleNamespace(name="gemm", launch=lambda *_a: None)
+    )
+    dummy_fix = _tiny_fixture(cpu, rows=4, out_features=64, in_features=256, block_size=256)
+    dummy_inp = nv_linear_stages.nv_backend.LinearPlanInputs(
+        target=sm120, rows=4, out_features=64, in_features=256, block_size=256, num_sms=170
+    )
+    runner = trellis_harness.make_cached_plan_runner(
+        lambda _cfg: wrong_be,
+        dummy_fix,  # type: ignore[arg-type]
+        dummy_inp,
+        label="test",
+        expected_plan="gemv",
+    )
+    with pytest.raises(RuntimeError, match="expected plan 'gemv', got 'gemm'"):
+        runner(None)
+
+    # 2. Low saved thresholds (gemv_max_rows=1, gemm_max_rows=128) must not hijack GEMV/GEMM tuning.
+    low_nv = replace(
+        nv_linear_stages.nv_tuning.ARCH_TUNINGS["sm120"],
+        gemv_max_rows=DispatchThreshold(limit=1),
+        gemm_max_rows=DispatchThreshold(limit=128),
+    )
+    low_amd = replace(
+        amd_linear_stages.amd_tuning.ARCH_TUNINGS["gfx1201"],
+        gemv_max_rows=DispatchThreshold(limit=1),
+        gemm_max_rows=DispatchThreshold(limit=128),
+    )
+    seen: list[tuple[str, str | None, str]] = []
+
+    def _inspect_runner(
+        make_be: Any,
+        _fix: Any,
+        inp: Any,
+        *,
+        label: str,
+        expected_plan: str | None = None,
+        **_kw: object,
+    ) -> Any:
+        def _call(cfg: WarpTileConfig) -> torch.Tensor:
+            plan = make_be(cfg).plan_prepared(inp)
+            assert plan is not None, (label, cfg, inp)
+            assert expected_plan is not None, label
+            assert plan.name == expected_plan, (label, expected_plan, plan.name, inp.rows)
+            seen.append((label, expected_plan, plan.name))
+            return torch.zeros(1)
+
+        return _call
+
+    for mod, low_arch, sms in ((nv_linear_stages, low_nv, 170), (amd_linear_stages, low_amd, 32)):
+        monkeypatch.setattr(mod, "resolve_prod_tuning", lambda _r, _t, a=low_arch: a)
+        monkeypatch.setattr(mod, "device_multiprocessor_count", lambda _dev, n=sms: n)
+        monkeypatch.setattr(mod, "make_prepared_fixture", _tiny_fixture)
+        monkeypatch.setattr(
+            mod, "ColdWeightRing", lambda *_a, **_kw: SimpleNamespace(views=lambda *_a, **_kw: ())
+        )
+        monkeypatch.setattr(mod, "make_cached_plan_runner", _inspect_runner)
+
+    nv_gemv_cfg = low_nv.gemv.entries[(256,)]
+    for run in nv_linear_stages.GEMV.prepare(cpu, sm120).runners((256,)):
+        run(nv_gemv_cfg)
+    nv_gemm_cfg = low_nv.gemm.tiles[-1].config  # block_m=256 > saved gemm_max_rows=128
+    for run in nv_linear_stages.GEMM.prepare(cpu, sm120).runners((256, 64)):
+        run(nv_gemm_cfg)
+
+    amd_gemv_h = amd_linear_stages.GEMV.prepare(cpu, gfx1201)
+    for entry in low_amd.gemv.tiles:
+        shape = (entry.config.variant or "", entry.config.block_m, entry.config.block_n)
+        for run in amd_gemv_h.runners(shape):
+            run(entry.config)
+    amd_gemm_cfg = low_amd.gemm.tiles[-1].config  # block_m=512 > saved gemm_max_rows=128
+    for run in amd_linear_stages.GEMM.prepare(cpu, gfx1201).runners((512, 128)):
+        run(amd_gemm_cfg)
+
+    assert {lbl for lbl, _, _ in seen} == {"NVIDIA GEMV", "NVIDIA GEMM", "AMD GEMV", "AMD GEMM"}

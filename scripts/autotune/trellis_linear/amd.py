@@ -73,6 +73,8 @@ def _prepare_amd_gemm(
     num_sms = max(1, device_multiprocessor_count(dev))
     n_wide = _GEMM_CALIB_WAVES * max(bn for _, bn in _AMD_GEMM_TILE_SHAPES) * num_sms
 
+    max_gemm_bm = max(bm for bm, _ in _AMD_GEMM_TILE_SHAPES)
+
     @cache
     def make_be(cfg: WarpTileConfig) -> amd_backend.AmdBackend:
         return amd_backend.make_backend(
@@ -80,6 +82,7 @@ def _prepare_amd_gemm(
                 prod,
                 gemm=WaveSchedule(tiles=(WaveTile(cfg),)),
                 gemv_max_rows=DispatchThreshold(limit=0),
+                gemm_max_rows=DispatchThreshold(limit=max(prod.gemm_max_rows.limit, max_gemm_bm)),
             )
         )
 
@@ -154,6 +157,7 @@ def _prepare_amd_gemm(
                 fix,
                 inp,
                 label="AMD GEMM",
+                expected_plan="gemm",
                 bitstream_ring=ring.views(fix.bitstreams),
             )
         ]
@@ -286,7 +290,15 @@ def _prepare_amd_gemv(
 
     @cache
     def make_be(cfg: WarpTileConfig) -> amd_backend.AmdBackend:
-        return amd_backend.make_backend(replace(prod, gemv=WaveSchedule(tiles=(WaveTile(cfg),))))
+        return amd_backend.make_backend(
+            replace(
+                prod,
+                gemv=WaveSchedule(tiles=(WaveTile(cfg),)),
+                gemv_max_rows=DispatchThreshold(
+                    limit=max(prod.gemv_max_rows.limit, amd_tuning.GEMV_MULTIWARP_MAX_ROWS)
+                ),
+            )
+        )
 
     @cache
     def _spill_fixture(bs: int, rows: int, k: int) -> tuple[PreparedLinearFixture, torch.Tensor]:
@@ -296,8 +308,9 @@ def _prepare_amd_gemv(
         return fix, torch.zeros(256, device=dev, dtype=torch.bfloat16)
 
     def runners(
-        _shape: tuple[str, int, int],
+        shape: tuple[str, int, int],
     ) -> list[Callable[[WarpTileConfig], torch.Tensor]]:
+        expected = "gemv" if shape[0] == "wave" else "gemv_multiwarp"
         out: list[Callable[[WarpTileConfig], torch.Tensor]] = []
         # Include K=8192 (bpr=32) alongside K=4096 (bpr=16) so splitk warps_k in {4, 8, 16}
         # resolve to distinct warp counts without aliasing.
@@ -311,7 +324,9 @@ def _prepare_amd_gemv(
                 seed=400 + rows * 31 + k + calib_n,
             )
             inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
-            out.append(make_cached_plan_runner(make_be, fix, inp, label="AMD GEMV"))
+            out.append(
+                make_cached_plan_runner(make_be, fix, inp, label="AMD GEMV", expected_plan=expected)
+            )
         return out
 
     return StageHarness(

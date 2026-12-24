@@ -133,6 +133,7 @@ def make_cached_plan_runner[CfgT](
     inp: LinearPlanInputs,
     *,
     label: str,
+    expected_plan: str | None = None,
     bitstream_ring: tuple[torch.Tensor, ...] | None = None,
 ) -> Callable[[CfgT], torch.Tensor]:
     """Return a runner that caches ``plan_prepared`` outside timed ``do_bench`` loops."""
@@ -142,6 +143,11 @@ def make_cached_plan_runner[CfgT](
         plan = make_be(cfg).plan_prepared(inp)
         if plan is None:
             raise RuntimeError(f"{label} candidate {cfg} did not plan for {inp}")
+        if expected_plan is not None and plan.name != expected_plan:
+            raise RuntimeError(
+                f"{label} candidate {cfg} expected plan {expected_plan!r}, got {plan.name!r} "
+                f"for {inp}"
+            )
         return plan.launch
 
     def _run(cfg: CfgT) -> torch.Tensor:

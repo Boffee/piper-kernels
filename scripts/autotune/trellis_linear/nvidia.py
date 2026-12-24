@@ -80,6 +80,8 @@ def _prepare_nv_gemm(
     prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
     num_sms = max(1, device_multiprocessor_count(dev))
 
+    max_gemm_bm = max(bm for bm, _ in _NVIDIA_GEMM_TILE_SHAPES)
+
     @cache
     def make_be(cfg: WarpTileConfig) -> nv_backend.NvidiaBackend:
         return nv_backend.make_backend(
@@ -87,6 +89,7 @@ def _prepare_nv_gemm(
                 prod,
                 gemm=WaveSchedule(tiles=(WaveTile(cfg),)),
                 gemv_max_rows=DispatchThreshold(limit=0),
+                gemm_max_rows=DispatchThreshold(limit=max(prod.gemm_max_rows.limit, max_gemm_bm)),
             )
         )
 
@@ -149,7 +152,9 @@ def _prepare_nv_gemm(
             block_size=_GEMM_CALIB_BLOCK_SIZE,
         )
         inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
-        return [make_cached_plan_runner(make_be, fix, inp, label="NVIDIA GEMM")]
+        return [
+            make_cached_plan_runner(make_be, fix, inp, label="NVIDIA GEMM", expected_plan="gemm")
+        ]
 
     return StageHarness(runners=runners, spills=spills)
 
@@ -231,12 +236,18 @@ def _prepare_nv_gemv(
     use_pdl = target.supports_pdl
     multi_spills = _make_multi_gemv_spill_probe(target, use_pdl=use_pdl)
 
+    max_gemv_rows = max(rows for rows, _, _ in _NVIDIA_GEMV_WORKLOADS)
+
     @cache
     def make_be(bs: int, cfg: WarpTileConfig) -> nv_backend.NvidiaBackend:
         entries = dict(prod.gemv.entries)
         entries[(bs,)] = cfg
         return nv_backend.make_backend(
-            replace(prod, gemv=TraitTable(traits=prod.gemv.traits, entries=entries))
+            replace(
+                prod,
+                gemv=TraitTable(traits=prod.gemv.traits, entries=entries),
+                gemv_max_rows=DispatchThreshold(limit=max(prod.gemv_max_rows.limit, max_gemv_rows)),
+            )
         )
 
     @cache
@@ -332,6 +343,7 @@ def _prepare_nv_gemv(
                     fix,
                     inp,
                     label="NVIDIA GEMV",
+                    expected_plan="gemv",
                     bitstream_ring=ring.views(fix.bitstreams, max_slots=48),
                 )
             )
