@@ -282,10 +282,10 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
         assert at_threshold == SparseIndexerScorePlan(
             block_q=16,
             block_h=4,
-            block_k=64,
+            block_k=128 if arch == "gfx1201" else 64,
             block_d=64,
             num_warps=4,
-            num_stages=2,
+            num_stages=1 if arch == "gfx1201" else 2,
             swap_grid=False,
         )
         above_threshold = amd_backend.BACKEND.plan_score(

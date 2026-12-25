@@ -579,7 +579,7 @@ def _build_recurrent_harness(
             )
             for probe in probes
         )
-        if target.is_amd_hip:
+        if target.is_amd_hip and head_dim <= 128:
             m1_sgpr = max(
                 (
                     unaligned_spills(
@@ -762,8 +762,8 @@ def _build_chunk_trait_harness[CfgT: (BlockConfig, TileConfig)](
 
     def spills(key: tuple[TraitValue, ...], cfg: CfgT) -> int | None:
         dtype_key = str(key[0])
-        # FP32 64x64 IEEE chunked matmuls unconditionally spill on CUDA; enforce 0 spills on 16-bit.
-        if dtype_key == "float32" and target.is_nvidia_cuda:
+        # FP32 64x64 IEEE chunked matmuls unconditionally spill; enforce 0 spills on 16-bit.
+        if dtype_key == "float32":
             return None
         be = make_be(key, cfg)
         specs = _chunk_workloads_for_key(stage, key)
@@ -774,9 +774,9 @@ def _build_chunk_trait_harness[CfgT: (BlockConfig, TileConfig)](
             partial(run_gdn_fixture, _fixture(s, seed_base + 500 + idx * 19), be)
             for idx, s in enumerate(spill_specs)
         ]
-        runtime_spills = all_launched_spills(target, probes, kernels=(kernel,))
-        if not target.is_nvidia_cuda:
-            return runtime_spills
+        runtime_spills = all_launched_spills(
+            target, probes, kernels=(kernel,), include_amd_sgpr=False
+        )
         variants: tuple[tuple[dict[str, str], dict[str, object]], ...]
         if stage == "gdn_chunk_scan":
             variants = (({"state_idx_ptr": "*i32"}, {"has_state_indices": True}),)
@@ -791,11 +791,17 @@ def _build_chunk_trait_harness[CfgT: (BlockConfig, TileConfig)](
             )
         else:
             variants = (({}, {}),)
-        cuda_unaligned = max(
-            unaligned_spills(target, probe, kernels=(kernel,), variants=variants)
+        unaligned = max(
+            unaligned_spills(
+                target,
+                probe,
+                kernels=(kernel,),
+                variants=variants,
+                include_amd_sgpr=False,
+            )
             for probe in probes
         )
-        return max(runtime_spills, cuda_unaligned)
+        return max(runtime_spills, unaligned)
 
     def runners(key: tuple[TraitValue, ...]) -> list[Callable[[CfgT], torch.Tensor]]:
         specs = _chunk_workloads_for_key(stage, key)

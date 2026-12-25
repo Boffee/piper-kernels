@@ -223,23 +223,41 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
         assert_stage_roundtrip(stage_defn, target)
 
 
-def test_recurrent_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify V2 recurrent spill probes scope kernels and include commit/unaligned checks."""
-    cpu = torch.device("cpu")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+def _install_spill_probe_stubs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[tuple[str, bool, int]], list[tuple[str, bool | None]]]:
     empty_bf16 = torch.empty((1,), dtype=torch.bfloat16)
-
     probed: list[tuple[str, bool, int]] = []
+    unaligned_log: list[tuple[str, bool | None]] = []
+
+    def _fake_unaligned(
+        _tgt: AcceleratorTarget,
+        _probe: Any,
+        *,
+        kernels: Any = None,
+        include_amd_sgpr: bool | None = None,
+        **_kw: Any,
+    ) -> int:
+        knames = ",".join(getattr(k, "__name__", str(k)) for k in (kernels or ()))
+        unaligned_log.append((knames, include_amd_sgpr))
+        return 0
+
     monkeypatch.setattr(recurrent_harness, "launch_causal_conv1d", lambda *_a, **_kw: empty_bf16)
     monkeypatch.setattr(recurrent_harness, "launch_gated_delta_net", lambda *_a, **_kw: empty_bf16)
     monkeypatch.setattr(engine, "triton_spills", make_fake_triton_spills(log=probed))
-    monkeypatch.setattr(recurrent_harness, "unaligned_spills", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(recurrent_harness, "unaligned_spills", _fake_unaligned)
+    return probed, unaligned_log
 
+
+def test_recurrent_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify V2 recurrent spill probes scope kernels and SGPR flags on conv1d and decode GDN."""
+    cpu = torch.device("cpu")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    probed, unaligned_log = _install_spill_probe_stubs(monkeypatch)
     amd_prod = amd_recurrent_stages.amd_tuning.ARCH_TUNINGS["gfx1201"]
 
     step_h = amd_recurrent_stages.CONV1D_STEP.prepare(cpu, gfx1201)
     assert step_h.spills is not None
-    probed.clear()
     assert step_h.spills("conv1d_step", amd_prod.conv1d_step) == 0
     assert probed == [("causal_conv1d_step_kernel,causal_conv1d_commit_state_kernel", True, 4)]
 
@@ -254,6 +272,11 @@ def test_recurrent_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     probed.clear()
     assert rec_h.spills((128,), amd_prod.gdn_recurrent.select(head_dim=128)) == 0
     assert probed == [("gdn_recurrent_kernel", False, 3)]
+    assert any(flag is True for _, flag in unaligned_log)
+
+    unaligned_log.clear()
+    assert rec_h.spills((256,), amd_prod.gdn_recurrent.select(head_dim=256)) == 0
+    assert all(flag is False for _, flag in unaligned_log)
 
     thr_h = amd_recurrent_stages.SPLIT_V_NORM_MAX_SEQ_LEN.prepare(cpu, gfx1201)
     assert thr_h.spills is not None
@@ -261,25 +284,38 @@ def test_recurrent_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert thr_h.spills(1, True) == 0
     assert probed == [("gdn_recurrent_kernel", True, 2)]
 
+
+def test_recurrent_chunk_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify chunked GDN spill probes run unaligned checks on HIP and skip FP32 IEEE matmuls."""
+    cpu = torch.device("cpu")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    probed, unaligned_log = _install_spill_probe_stubs(monkeypatch)
+    amd_prod = amd_recurrent_stages.amd_tuning.ARCH_TUNINGS["gfx1201"]
+
     wy_h = amd_recurrent_stages.GDN_CHUNK_WY.prepare(cpu, gfx1201)
     assert wy_h.spills is not None
-    probed.clear()
     assert wy_h.spills(("bfloat16",), amd_prod.gdn_chunk_wy.select(dtype="bfloat16")) == 0
-    assert probed == [("gdn_chunk_wy_kernel", True, 3)]
+    assert probed == [("gdn_chunk_wy_kernel", False, 3)]
+    assert unaligned_log == [("gdn_chunk_wy_kernel", False)] * 3
+    assert wy_h.spills(("float32",), amd_prod.gdn_chunk_wy.select(dtype="float32")) is None
 
     scan_h = amd_recurrent_stages.GDN_CHUNK_SCAN.prepare(cpu, gfx1201)
     assert scan_h.spills is not None
     probed.clear()
+    unaligned_log.clear()
     assert (
         scan_h.spills(
             ("bfloat16", 128), amd_prod.gdn_chunk_scan.select(dtype="bfloat16", head_dim=128)
         )
         == 0
     )
-    assert probed == [("gdn_chunk_state_scan_kernel", True, 3)]
+    assert probed == [("gdn_chunk_state_scan_kernel", False, 3)]
+    assert unaligned_log == [("gdn_chunk_state_scan_kernel", False)] * 3
 
     out_h = amd_recurrent_stages.GDN_CHUNK_OUTPUT.prepare(cpu, gfx1201)
     assert out_h.spills is not None
     probed.clear()
+    unaligned_log.clear()
     assert out_h.spills(("bfloat16",), amd_prod.gdn_chunk_output.select(dtype="bfloat16")) == 0
-    assert probed == [("gdn_chunk_output_kernel", True, 2)]
+    assert probed == [("gdn_chunk_output_kernel", False, 2)]
+    assert unaligned_log == [("gdn_chunk_output_kernel", False)] * 2

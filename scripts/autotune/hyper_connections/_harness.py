@@ -14,6 +14,7 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     device_multiprocessor_count,
     resolve_compute_unit_count,
+    resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import (
     BlockConfig,
@@ -48,6 +49,7 @@ from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from .._v2 import (
     WaveTileShape,
+    make_wave_calibrator,
     prepare_fixed_field,
     prepare_trait_field,
     register_fixed_stage,
@@ -56,15 +58,20 @@ from .._v2 import (
     register_wave_schedule_stage,
 )
 from ..engine import (
+    ColdWeightRing,
     StageDefinition,
     StageHarness,
     all_launched_spills,
     resolve_prod_tuning,
+    run_cold_weight_ring,
     unaligned_spills,
 )
 from ._calib import (
+    CALIB_DOWN_SPLIT_K,
+    CALIB_FLAT_DIM,
     CALIB_NUM_STREAMS,
     CALIB_UP_TARGET_WAVES,
+    down_calib_dims_for_ctas,
     make_int8_tc_down_calib_tensors,
     make_int8_tc_up_calib_tensors,
     make_tc_down_calib_tensors,
@@ -73,15 +80,9 @@ from ._calib import (
     run_int8_tc_up_calib,
     run_tc_down_calib,
     run_tc_up_calib,
+    up_group_size,
     zero_tail_grid,
 )
-
-
-def _up_group_size(rank: int) -> int:
-    for size in (256, 64, 16):
-        if rank % size == 0:
-            return size
-    raise ValueError(f"Unsupported ConvRot INT8 rank {rank}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,7 +278,7 @@ def make_hc_prepare_int8_fixture(
         down_q, down_s, group_size=256, logical_dtype=spec.dtype
     )
     up_w = ConvRotInt8Tensor.from_quantized(
-        up_q, up_s, group_size=_up_group_size(spec.rank), logical_dtype=spec.dtype
+        up_q, up_s, group_size=up_group_size(spec.rank), logical_dtype=spec.dtype
     )
     prologue = (
         HcPrologue(
@@ -430,19 +431,21 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
     stage_field: str,
     max_rows_field: str,
     min_fused_rows: int,
+    is_int8: bool,
     is_up: bool,
-    make_calib: Callable[[torch.device, int, int, int], tuple[Any, ...]],
-    run_calib: Callable[[tuple[Any, ...], AcceleratorTarget, TileConfig], torch.Tensor],
+    make_calib: Callable[[torch.device, int, int, int, int, int], tuple[Any, ...]],
+    run_calib: Callable[[tuple[Any, ...], AcceleratorTarget, TileConfig, int, bool], torch.Tensor],
     spill_specs: Sequence[HcPrepareWorkloadSpec],
     make_spill_fixture: Callable[[torch.device, HcPrepareWorkloadSpec, int], FixtureT],
     run_spill_fixture: Callable[[FixtureT, HyperConnectionsBackend], torch.Tensor],
     spill_kernel: object,
     seed_base: int,
 ) -> StageHarness[WaveTileShape, TileConfig]:
-    """Unified saturated 1-wave calibration + unaligned spill harness for all 4 TC stages."""
+    """Unified 2-term hardware calibration + unaligned spill harness for all 4 TC stages."""
     prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
     tile_spec = tuning.SCHEMA.stages[stage_field].tile
     live_mps = device_multiprocessor_count(dev) if dev.type == "cuda" else 0
+    eff_mps = resolve_multiprocessor_count(target, live_mps)
     eff_cus = resolve_compute_unit_count(target, live_mps)
     max_bm = max(tile_spec.block_m_values)
     max_bn = max(tile_spec.block_n_values)
@@ -456,7 +459,9 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
 
     @cache
     def _calib_tensors() -> tuple[Any, ...]:
-        return make_calib(dev, calib_dim0, calib_dim1, seed_base + 1)
+        return make_calib(
+            dev, calib_dim0, calib_dim1, seed_base + 1, CALIB_FLAT_DIM, CALIB_DOWN_SPLIT_K
+        )
 
     @cache
     def _make_be(cfg: TileConfig) -> HyperConnectionsBackend:
@@ -486,9 +491,85 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
             kernels=(spill_kernel,),
         )
 
+    ring = (
+        ColdWeightRing(dev, dtype=torch.int8 if is_int8 else torch.bfloat16)
+        if dev.type == "cuda"
+        else None
+    )
+    weight_idx = 2 if is_int8 else 1
+
+    def _run_with_views(
+        tensors: tuple[Any, ...],
+        views: tuple[torch.Tensor, ...] | None,
+        cfg: TileConfig,
+        *,
+        split_k: int,
+        run_reduce: bool,
+    ) -> torch.Tensor:
+        if views is None:
+            return run_calib(tensors, target, cfg, split_k, run_reduce)
+        return run_cold_weight_ring(
+            views,
+            lambda w: run_calib(
+                (*tensors[:weight_idx], w, *tensors[weight_idx + 1 :]),
+                target,
+                cfg,
+                split_k,
+                run_reduce,
+            ),
+        )
+
+    @cache
+    def _sat_bundle() -> tuple[tuple[Any, ...], tuple[torch.Tensor, ...] | None]:
+        tensors = _calib_tensors()
+        views = None if ring is None else ring.views(tensors[weight_idx], max_slots=256)
+        return tensors, views
+
+    def _cal_probe(
+        cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        if is_up:
+            up_bh = max(1, cfg.block_n // CALIB_NUM_STREAMS)
+            tensors = make_calib(
+                dev,
+                cfg.block_m,
+                base_ctas * up_bh,
+                seed_base + 700 + base_ctas + cfg.block_m + cfg.block_n,
+                CALIB_FLAT_DIM,
+                1,
+            )
+            eff_sk, run_reduce = 1, False
+        else:
+            eff_k = CALIB_FLAT_DIM if k is None else k
+            calib_m, calib_rank = down_calib_dims_for_ctas(base_ctas, cfg.block_m, cfg.block_n)
+            tensors = make_calib(
+                dev,
+                calib_m,
+                calib_rank,
+                seed_base + 700 + calib_m + calib_rank + eff_k + split_k,
+                eff_k,
+                split_k,
+            )
+            eff_sk, run_reduce = split_k, k is not None
+        views = None if ring is None else ring.views(tensors[weight_idx], max_slots=2048)
+        return (
+            lambda _ts=tensors, _v=views, _c=cfg, _sk=eff_sk, _rr=run_reduce: _run_with_views(
+                _ts, _v, _c, split_k=_sk, run_reduce=_rr
+            )
+        ), (1 if views is None else len(views))
+
     return StageHarness(
-        runners=lambda _shape: lambda cfg: run_calib(_calib_tensors(), target, cfg),
+        runners=lambda _shape: (
+            lambda cfg: _run_with_views(
+                *_sat_bundle(), cfg, split_k=CALIB_DOWN_SPLIT_K, run_reduce=False
+            )
+        ),
         spills=spills,
+        calibrate=make_wave_calibrator(
+            num_mps=eff_mps,
+            make_probe=_cal_probe,
+            k_ref=None if is_up else CALIB_FLAT_DIM,
+        ),
     )
 
 
@@ -688,10 +769,8 @@ def register_shared_stages(
         *,
         is_int8: bool,
         is_up: bool,
-        make_calib: Callable[[torch.device, int, int, int], tuple[Any, ...]],
-        run_calib_ref: Callable[
-            [], Callable[[tuple[Any, ...], AcceleratorTarget, TileConfig], Any]
-        ],
+        make_calib: Callable[[torch.device, int, int, int, int, int], tuple[Any, ...]],
+        run_calib: Callable[[tuple[Any, ...], AcceleratorTarget, TileConfig, int, bool], Any],
         spill_specs: Sequence[HcPrepareWorkloadSpec],
         kernel: object,
         seed_base: int,
@@ -709,16 +788,20 @@ def register_shared_stages(
                 stage_field=field,
                 max_rows_field="int8_tc_max_rows" if is_int8 else "tc_max_rows",
                 min_fused_rows=32 if is_up else 64,
+                is_int8=is_int8,
                 is_up=is_up,
                 make_calib=make_calib,
-                run_calib=run_calib_ref(),
+                run_calib=run_calib,
                 spill_specs=spill_specs,
                 make_spill_fixture=mk,
                 run_spill_fixture=run,
                 spill_kernel=kernel,
                 seed_base=seed_base,
             ),
-            **common,
+            backends=backends,
+            tuning=tuning,
+            use_cuda_graph=True,
+            cold_l2=False,
         )
 
     def _reg_threshold(
@@ -768,22 +851,26 @@ def register_shared_stages(
         ),
         _reg_wave(
             "tc_down",
-            f"Tune {vendor_label} small-batch TC/WMMA hc_down_tc_kernel WaveSchedule.",
+            f"Tune {vendor_label} small-batch TC/WMMA hc_down_tc_kernel WaveSchedule "
+            "with 2-term hardware roofline and Split-K calibration.",
             is_int8=False,
             is_up=False,
-            make_calib=lambda d, m, r, seed: make_tc_down_calib_tensors(d, m, r, seed=seed),
-            run_calib_ref=lambda: run_tc_down_calib,
+            make_calib=lambda d, m, r, seed, fk, sk: make_tc_down_calib_tensors(
+                d, m, r, seed=seed, flat_dim=fk, split_k=sk
+            ),
+            run_calib=lambda ts, t, cfg, sk, _rr: run_tc_down_calib(ts, t, cfg, split_k=sk),
             spill_specs=TC_DOWN_SPILL_SPECS,
             kernel=hc_down_tc_kernel,
             seed_base=200,
         ),
         _reg_wave(
             "tc_up",
-            f"Tune {vendor_label} small-batch TC/WMMA hc_up_mix_packed_tc_kernel WaveSchedule.",
+            f"Tune {vendor_label} small-batch TC/WMMA hc_up_mix_packed_tc_kernel WaveSchedule "
+            "with 2-term hardware roofline calibration.",
             is_int8=False,
             is_up=True,
-            make_calib=lambda d, m, h, seed: make_tc_up_calib_tensors(d, m, h, seed=seed),
-            run_calib_ref=lambda: lambda ts, _t, cfg: run_tc_up_calib(ts, cfg),
+            make_calib=lambda d, m, h, seed, _fk, _sk: make_tc_up_calib_tensors(d, m, h, seed=seed),
+            run_calib=lambda ts, _t, cfg, _sk, _rr: run_tc_up_calib(ts, cfg),
             spill_specs=TC_UP_SPILL_SPECS,
             kernel=hc_up_mix_packed_tc_kernel,
             seed_base=250,
@@ -812,22 +899,30 @@ def register_shared_stages(
         ),
         _reg_wave(
             "int8_tc_down",
-            f"Tune {vendor_label} small-batch ConvRot INT8 hc_down_int8_tc_kernel WaveSchedule.",
+            f"Tune {vendor_label} small-batch ConvRot INT8 hc_down_int8_tc_kernel WaveSchedule "
+            "with 2-term hardware roofline and Split-K calibration.",
             is_int8=True,
             is_up=False,
-            make_calib=lambda d, m, r, seed: make_int8_tc_down_calib_tensors(d, m, r, seed=seed),
-            run_calib_ref=lambda: run_int8_tc_down_calib,
+            make_calib=lambda d, m, r, seed, fk, sk: make_int8_tc_down_calib_tensors(
+                d, m, r, seed=seed, flat_dim=fk, split_k=sk
+            ),
+            run_calib=lambda ts, t, cfg, sk, rr: run_int8_tc_down_calib(
+                ts, t, cfg, split_k=sk, run_reduce=rr
+            ),
             spill_specs=INT8_TC_DOWN_SPILL_SPECS,
             kernel=hc_down_int8_tc_kernel,
             seed_base=400,
         ),
         _reg_wave(
             "int8_tc_up",
-            f"Tune {vendor_label} small-batch ConvRot INT8 hc_up_mix_int8_tc_kernel WaveSchedule.",
+            f"Tune {vendor_label} small-batch ConvRot INT8 hc_up_mix_int8_tc_kernel WaveSchedule "
+            "with 2-term hardware roofline calibration.",
             is_int8=True,
             is_up=True,
-            make_calib=lambda d, m, h, seed: make_int8_tc_up_calib_tensors(d, m, h, seed=seed),
-            run_calib_ref=lambda: run_int8_tc_up_calib,
+            make_calib=lambda d, m, h, seed, _fk, _sk: make_int8_tc_up_calib_tensors(
+                d, m, h, seed=seed
+            ),
+            run_calib=lambda ts, t, cfg, _sk, _rr: run_int8_tc_up_calib(ts, t, cfg),
             spill_specs=INT8_TC_UP_SPILL_SPECS,
             kernel=hc_up_mix_int8_tc_kernel,
             seed_base=450,
