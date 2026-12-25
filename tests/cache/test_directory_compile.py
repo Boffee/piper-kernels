@@ -415,25 +415,36 @@ def test_mailbox_doorbell_and_exchange_compile_zero_spills(
         "has_fetch": "constexpr",
         "has_evict": "constexpr",
         "has_slots": "constexpr",
+        "do_submit": "constexpr",
+        "do_wait": "constexpr",
         "use_pdl": "constexpr",
         "accelerator_backend": "constexpr",
     }
-    # Verify min tile (16), default (64, slots on/off), and tiled max_items up to 2048 (tile=256).
+    # Verify min tile (16), default (64, slots on/off), and tiled max_items up to 2048 (tile=256)
+    # across sync (True, True), submit-only (True, False), and wait-only (False, True) phases.
     for tile, has_slots in doorbell_shapes:
-        doorbell_src = ASTSource(
-            cache_kernels.slot_cache_mailbox_doorbell_kernel,
-            doorbell_sig,
-            constexprs={
-                "tile": tile,
-                "has_fetch": has_fetch,
-                "has_evict": has_evict,
-                "has_slots": has_slots,
-                "use_pdl": use_pdl,
-                "accelerator_backend": target.backend,
-            },
-            attrs={},
+        phases = (
+            ((True, True), (True, False), (False, True))
+            if (tile in (64, 256) and has_slots)
+            else ((True, True),)
         )
-        compile_and_assert_zero_spills(doorbell_src, target, options={"num_warps": 4})
+        for do_submit, do_wait in phases:
+            doorbell_src = ASTSource(
+                cache_kernels.slot_cache_mailbox_doorbell_kernel,
+                doorbell_sig,
+                constexprs={
+                    "tile": tile,
+                    "has_fetch": has_fetch,
+                    "has_evict": has_evict,
+                    "has_slots": has_slots,
+                    "do_submit": do_submit,
+                    "do_wait": do_wait,
+                    "use_pdl": use_pdl and do_wait,
+                    "accelerator_backend": target.backend,
+                },
+                attrs={},
+            )
+            compile_and_assert_zero_spills(doorbell_src, target, options={"num_warps": 4})
 
     ex_sig = {
         "slab0_ptr": "*u8",

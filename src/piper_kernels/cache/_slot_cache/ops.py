@@ -13,6 +13,7 @@ from piper_kernels._validation import INT64_MAX, PrevalidationSlot, is_fake_or_c
 
 from .._cache import HostMailbox, SlotDirectory
 from . import dispatch
+from .contracts import EXCHANGE_PHASE_COMPLETE, EXCHANGE_PHASE_SUBMIT, EXCHANGE_PHASE_SYNC
 from .validation import (
     INT32_MAX,
     INT32_MIN,
@@ -57,6 +58,29 @@ class ExchangePlan:
     src_indices: torch.Tensor | None = None
     dst_slots: torch.Tensor | None = None
     num_resident: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingExchange:
+    """In-flight single-chunk ``HostMailbox`` exchange handle.
+
+    Returned by :func:`cache_exchange_submit_` and consumed by
+    :func:`cache_exchange_complete_` on the same GPU stream. Holding this handle keeps the
+    referenced ``mailbox``, ``slabs``, ``plan``, ``put_sources``, ``slot_offsets``, and
+    ``item_bytes`` tensors alive until completion.
+    """
+
+    slabs: tuple[torch.Tensor, ...]
+    mailbox: HostMailbox
+    plan: ExchangePlan
+    put_sources: tuple[torch.Tensor, ...] = ()
+    slot_offsets: tuple[torch.Tensor | None, ...] | None = None
+    slot_bytes: tuple[int, ...] | None = None
+    item_bytes: tuple[torch.Tensor | None, ...] | None = None
+    slot_start: int = 0
+    slice_start: int = 0
+    slice_len: int | None = None
+    timeout_ns: int | None = None
 
 
 def _reject_neg_or_conj(*_args: object, **_kwargs: object) -> NoReturn:
@@ -597,6 +621,7 @@ def _cache_exchange_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schem
     flags: int,
     timeout_ns: int,
     num_resident: int = 0,
+    phase: int = EXCHANGE_PHASE_SYNC,
 ) -> None:
     cached = _EXCHANGE_GUARD.slot.consume(
         _flatten_tensors(
@@ -641,6 +666,7 @@ def _cache_exchange_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schem
             flags=flags,
             timeout_ns=timeout_ns,
             num_resident=num_resident,
+            phase=phase,
         )
         if cached is None
         else cached
@@ -672,6 +698,7 @@ def _cache_exchange_slabs_impl(  # noqa: PLR0913, PLR0917 - flat custom_op schem
         flags=flags,
         timeout_ns=timeout_ns,
         num_resident=num_resident,
+        phase=phase,
     )
 
 
@@ -1079,11 +1106,13 @@ def cache_build_wave_map_(
     return wave_to_slot
 
 
-def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox exchange front door
+def _dispatch_exchange_slabs(  # noqa: PLR0913 - shared HostMailbox exchange front-door helper
     slabs: Sequence[torch.Tensor],
     mailbox: HostMailbox,
     plan: ExchangePlan,
     *,
+    operator: str,
+    phase: int,
     put_sources: Sequence[torch.Tensor] | None = None,
     slot_offsets: Sequence[torch.Tensor | None] | None = None,
     slot_bytes: Sequence[int] | None = None,
@@ -1094,18 +1123,7 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
     tag: int = 0,
     flags: int = 0,
     timeout_ns: int | None = None,
-) -> None:
-    """Bidirectional GPU<->Host byte-slab exchange over a caller-owned ``HostMailbox``.
-
-    Executes an :class:`ExchangePlan` (returned by :func:`cache_plan_fetch_`,
-    :func:`cache_plan_put_`, or :func:`cache_plan_waves_`, or constructed directly). Fast-paths
-    ``count <= 0`` and VRAM-only puts with zero evictions entirely on GPU without waking the
-    host worker, and resolves up to ``mailbox.specs.max_slabs`` slabs in a single doorbell RTT.
-    When ``plan.num_resident`` is set, sets byte ``i`` in ``promoted_flags``
-    (``uint8[max_items]``) to ``1`` for each fetched item landing in a resident slot
-    ``< plan.num_resident``.
-    """
-    operator = "cache_exchange_slabs_"
+) -> PendingExchange | None:
     if not isinstance(mailbox, HostMailbox):
         raise TypeError(f"{operator} mailbox must be a HostMailbox, got {type(mailbox).__name__}")
     if not isinstance(plan, ExchangePlan):
@@ -1143,7 +1161,12 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
         if timeout_ns is None
         else validate_int_in_range(timeout_ns, name="timeout_ns", minimum=0, maximum=INT64_MAX)
     )
-
+    resolved_slot_start = validate_int_in_range(
+        slot_start, name="slot_start", minimum=0, maximum=INT32_MAX
+    )
+    resolved_slice_start = validate_int_in_range(
+        slice_start, name="slice_start", minimum=0, maximum=INT32_MAX
+    )
     resolved_slice_len = (
         -1
         if slice_len is None
@@ -1174,20 +1197,179 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
         mailbox.specs.num_slots,
         mailbox.specs.max_items,
         mailbox.specs.max_slabs,
-        validate_int_in_range(slot_start, name="slot_start", minimum=0, maximum=INT32_MAX),
-        validate_int_in_range(slice_start, name="slice_start", minimum=0, maximum=INT32_MAX),
+        resolved_slot_start,
+        resolved_slice_start,
         resolved_slice_len,
         validate_int_in_range(tag, name="tag", minimum=INT32_MIN, maximum=INT32_MAX),
         validate_int_in_range(flags, name="flags", minimum=INT32_MIN, maximum=INT32_MAX),
         resolved_timeout,
         resolved_num_resident,
+        phase,
+    )
+    if phase != EXCHANGE_PHASE_SUBMIT:
+        return None
+    return PendingExchange(
+        slabs=tuple(cast(list[torch.Tensor], slab_list)),
+        mailbox=mailbox,
+        plan=plan,
+        put_sources=tuple(cast(list[torch.Tensor], put_list)),
+        slot_offsets=None
+        if slot_offsets is None
+        else tuple(cast(list[torch.Tensor | None], so_list)),
+        slot_bytes=None if slot_bytes is None else tuple(cast(list[int], sb_list)),
+        item_bytes=None if item_bytes is None else tuple(cast(list[torch.Tensor | None], ib_list)),
+        slot_start=cast(int, resolved_slot_start),
+        slice_start=cast(int, resolved_slice_start),
+        slice_len=None if slice_len is None else cast(int, resolved_slice_len),
+        timeout_ns=None if timeout_ns is None else cast(int, resolved_timeout),
+    )
+
+
+def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox exchange front door
+    slabs: Sequence[torch.Tensor],
+    mailbox: HostMailbox,
+    plan: ExchangePlan,
+    *,
+    put_sources: Sequence[torch.Tensor] | None = None,
+    slot_offsets: Sequence[torch.Tensor | None] | None = None,
+    slot_bytes: Sequence[int] | None = None,
+    item_bytes: Sequence[torch.Tensor | None] | None = None,
+    slot_start: int = 0,
+    slice_start: int = 0,
+    slice_len: int | None = None,
+    tag: int = 0,
+    flags: int = 0,
+    timeout_ns: int | None = None,
+) -> None:
+    """Bidirectional GPU<->Host byte-slab exchange over a caller-owned ``HostMailbox``.
+
+    Executes an :class:`ExchangePlan` (returned by :func:`cache_plan_fetch_`,
+    :func:`cache_plan_put_`, or :func:`cache_plan_waves_`, or constructed directly). Fast-paths
+    ``count <= 0`` and VRAM-only puts with zero evictions entirely on GPU without waking the
+    host worker, and resolves up to ``mailbox.specs.max_slabs`` slabs in a single doorbell RTT.
+    When ``plan.num_resident`` is set, sets byte ``i`` in ``promoted_flags``
+    (``uint8[max_items]``) to ``1`` for each fetched item landing in a resident slot
+    ``< plan.num_resident``. Calling ``cache_exchange_slabs_`` on a host-backed plan while a
+    prior :func:`cache_exchange_submit_` is still pending latches ``mailbox.status`` instead of
+    corrupting the ring.
+    """
+    _dispatch_exchange_slabs(
+        slabs,
+        mailbox,
+        plan,
+        operator="cache_exchange_slabs_",
+        phase=EXCHANGE_PHASE_SYNC,
+        put_sources=put_sources,
+        slot_offsets=slot_offsets,
+        slot_bytes=slot_bytes,
+        item_bytes=item_bytes,
+        slot_start=slot_start,
+        slice_start=slice_start,
+        slice_len=slice_len,
+        tag=tag,
+        flags=flags,
+        timeout_ns=timeout_ns,
+    )
+
+
+def cache_exchange_submit_(  # noqa: PLR0913 - public non-blocking HostMailbox submit front door
+    slabs: Sequence[torch.Tensor],
+    mailbox: HostMailbox,
+    plan: ExchangePlan,
+    *,
+    put_sources: Sequence[torch.Tensor] | None = None,
+    slot_offsets: Sequence[torch.Tensor | None] | None = None,
+    slot_bytes: Sequence[int] | None = None,
+    item_bytes: Sequence[torch.Tensor | None] | None = None,
+    slot_start: int = 0,
+    slice_start: int = 0,
+    slice_len: int | None = None,
+    tag: int = 0,
+    flags: int = 0,
+    timeout_ns: int | None = None,
+) -> PendingExchange:
+    """Submit a non-blocking single-chunk ``HostMailbox`` request on the caller's stream.
+
+    Writes request descriptors, ``promoted_flags`` (when ``plan.num_resident`` is set), and
+    rings the host doorbell (``req_seq``), then returns a :class:`PendingExchange` immediately
+    without waiting for host ``ack_seq`` so GPU compute can overlap host RAM/NVMe preparation
+    on one GPU stream. Call :func:`cache_exchange_complete_` on the same stream to poll
+    ``ack_seq``, execute D2H/H2D slab copies, and signal ``done_seq``.
+
+    Preconditions:
+    - Single-chunk only: effective slice length must be ``<= mailbox.specs.max_items``.
+    - Single-in-flight per ``HostMailbox`` for host-backed plans (``fetch_items`` or
+      ``evict_items`` present with a non-empty slice): calling ``cache_exchange_submit_`` or
+      ``cache_exchange_slabs_`` while a prior submission is still pending latches
+      ``mailbox.status`` (poisoning the mailbox instead of deadlocking). Host-less VRAM-only
+      ``put_sources`` plans skip the doorbell on submit and run the copy in complete.
+    - ``plan``, ``slabs``, ``put_sources``, ``slot_offsets``, and ``item_bytes`` tensors must
+      remain unmodified until :func:`cache_exchange_complete_` completes on the GPU stream.
+    """
+    pending = _dispatch_exchange_slabs(
+        slabs,
+        mailbox,
+        plan,
+        operator="cache_exchange_submit_",
+        phase=EXCHANGE_PHASE_SUBMIT,
+        put_sources=put_sources,
+        slot_offsets=slot_offsets,
+        slot_bytes=slot_bytes,
+        item_bytes=item_bytes,
+        slot_start=slot_start,
+        slice_start=slice_start,
+        slice_len=slice_len,
+        tag=tag,
+        flags=flags,
+        timeout_ns=timeout_ns,
+    )
+    assert pending is not None
+    return pending
+
+
+def cache_exchange_complete_(
+    pending: PendingExchange,
+    *,
+    timeout_ns: int | None = None,
+) -> None:
+    """Complete a :class:`PendingExchange` submitted by :func:`cache_exchange_submit_`.
+
+    Polls ``ack_seq`` on the submitted ring slot (preserving timeout and poison-latch safety),
+    executes D2H evictions/spills and H2D/put copies into ``pending.slabs``, and signals
+    ``done_seq`` on the caller's stream. For host-backed plans, calling
+    ``cache_exchange_complete_`` without a live prior submission (or twice on the same
+    submission) latches ``mailbox.status`` cleanly; host-less VRAM-only ``put_sources`` plans
+    execute the VRAM copy directly.
+    """
+    if not isinstance(pending, PendingExchange):
+        raise TypeError(
+            f"cache_exchange_complete_ pending must be a PendingExchange, "
+            f"got {type(pending).__name__}"
+        )
+    _dispatch_exchange_slabs(
+        pending.slabs,
+        pending.mailbox,
+        pending.plan,
+        operator="cache_exchange_complete_",
+        phase=EXCHANGE_PHASE_COMPLETE,
+        put_sources=pending.put_sources,
+        slot_offsets=pending.slot_offsets,
+        slot_bytes=pending.slot_bytes,
+        item_bytes=pending.item_bytes,
+        slot_start=pending.slot_start,
+        slice_start=pending.slice_start,
+        slice_len=pending.slice_len,
+        timeout_ns=pending.timeout_ns if timeout_ns is None else timeout_ns,
     )
 
 
 __all__ = [
     "ExchangePlan",
+    "PendingExchange",
     "cache_build_wave_map_",
+    "cache_exchange_complete_",
     "cache_exchange_slabs_",
+    "cache_exchange_submit_",
     "cache_plan_fetch_",
     "cache_plan_put_",
     "cache_plan_waves_",

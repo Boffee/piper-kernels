@@ -31,6 +31,9 @@ from .contracts import (
     EWMA_META_LEN,
     EWMA_RENORM_THRESH,
     EWMA_SAMPLE_K,
+    EXCHANGE_PHASE_COMPLETE,
+    EXCHANGE_PHASE_SUBMIT,
+    EXCHANGE_PHASE_SYNC,
     HOST_MAILBOX_ALIGNMENT,
     HOST_MAILBOX_LINUX_DEFAULT_TIMEOUT_NS,
     HOST_MAILBOX_MAX_ITEMS,
@@ -1144,9 +1147,21 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
     flags: int,
     timeout_ns: int,
     num_resident: int = 0,
+    phase: int = EXCHANGE_PHASE_SYNC,
 ) -> tuple[tuple[ExchangeSlabOperands, ...], int, int, int, int, int, bool]:
     """Validate all inputs for ``piper_kernels::cache_exchange_slabs_``."""
-    operator = "cache_exchange_slabs_"
+    resolved_phase = validate_int_in_range(
+        phase, name="phase", minimum=EXCHANGE_PHASE_SYNC, maximum=EXCHANGE_PHASE_COMPLETE
+    )
+    operator = (
+        "cache_exchange_slabs_"
+        if isinstance(resolved_phase, torch.SymInt) or resolved_phase == EXCHANGE_PHASE_SYNC
+        else (
+            "cache_exchange_submit_"
+            if resolved_phase == EXCHANGE_PHASE_SUBMIT
+            else "cache_exchange_complete_"
+        )
+    )
     n_slabs = len(slabs)
     if n_slabs < 1:
         raise ValueError(f"{operator}: number of slabs ({n_slabs}) must be in [1, {max_slabs}]")
@@ -1234,6 +1249,13 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
         )
     else:
         eff_slice_len = slice_len
+    if not isinstance(resolved_phase, torch.SymInt) and resolved_phase != EXCHANGE_PHASE_SYNC:
+        _check(
+            eff_slice_len <= max_items,
+            f"{operator}: split exchange requires slice length ({eff_slice_len}) "
+            f"<= mailbox max_items ({max_items})",
+            is_fake=fake,
+        )
     if slots is None:
         _check(
             slot_start + eff_slice_len <= num_vram_slots,
