@@ -32,7 +32,6 @@ from .contracts import (
     EWMA_RENORM_THRESH,
     EWMA_SAMPLE_K,
     EXCHANGE_PHASE_COMPLETE,
-    EXCHANGE_PHASE_SUBMIT,
     EXCHANGE_PHASE_SYNC,
     HOST_MAILBOX_ALIGNMENT,
     HOST_MAILBOX_LINUX_DEFAULT_TIMEOUT_NS,
@@ -1068,12 +1067,10 @@ def _validate_exchange_slab_operands(
     num_vram_slots: int | torch.SymInt | None = None
     num_put_rows: int | torch.SymInt | None = None
     for i, slab_t in enumerate(slabs):
-        raw_sb = slot_bytes[i]
-        if isinstance(raw_sb, torch.SymInt):
-            sb: int | torch.SymInt | None = raw_sb
-        else:
-            validate_int_in_range(raw_sb, name=f"slot_bytes[{i}]", minimum=0, maximum=INT64_MAX)
-            sb = None if raw_sb == 0 else raw_sb
+        raw_sb = validate_int_in_range(
+            slot_bytes[i], name=f"slot_bytes[{i}]", minimum=0, maximum=INT64_MAX
+        )
+        sb: int | torch.SymInt | None = None if raw_sb == 0 else raw_sb
         d_t, do_t, n_dst, d_bytes, d_stride = validate_slab_side(
             slab_t,
             slot_offsets[i],
@@ -1154,13 +1151,9 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
         phase, name="phase", minimum=EXCHANGE_PHASE_SYNC, maximum=EXCHANGE_PHASE_COMPLETE
     )
     operator = (
-        "cache_exchange_slabs_"
-        if isinstance(resolved_phase, torch.SymInt) or resolved_phase == EXCHANGE_PHASE_SYNC
-        else (
-            "cache_exchange_submit_"
-            if resolved_phase == EXCHANGE_PHASE_SUBMIT
-            else "cache_exchange_complete_"
-        )
+        "PendingExchange.complete_"
+        if resolved_phase == EXCHANGE_PHASE_COMPLETE
+        else "cache_exchange_slabs_"
     )
     n_slabs = len(slabs)
     if n_slabs < 1:
@@ -1242,17 +1235,17 @@ def validate_exchange_slabs_inputs(  # noqa: PLR0913 - flat custom_op bidirectio
     )
     eff_cap = plan_cap if plan_cap is not None else num_put_rows
     assert eff_cap is not None
-    if not isinstance(slice_len, torch.SymInt) and slice_len < 0:
+    if slice_len < 0:
         rem = eff_cap - slice_start
         eff_slice_len: int | torch.SymInt = (
             torch.sym_max(rem, 0) if (fake or isinstance(rem, torch.SymInt)) else max(int(rem), 0)
         )
     else:
         eff_slice_len = slice_len
-    if not isinstance(resolved_phase, torch.SymInt) and resolved_phase != EXCHANGE_PHASE_SYNC:
+    if resolved_phase != EXCHANGE_PHASE_SYNC:
         _check(
             eff_slice_len <= max_items,
-            f"{operator}: split exchange requires slice length ({eff_slice_len}) "
+            f"{operator}: non_blocking exchange requires slice length ({eff_slice_len}) "
             f"<= mailbox max_items ({max_items})",
             is_fake=fake,
         )

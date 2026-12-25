@@ -105,18 +105,8 @@ class HostMailboxSpecs:
   field state_dtype: torch.dtype
   field state_shape: tuple[int]
 class PendingExchange:
-  def __init__(self, slabs: tuple[torch.Tensor, ...], mailbox: HostMailbox, plan: ExchangePlan, put_sources: tuple[torch.Tensor, ...] = (), slot_offsets: tuple[torch.Tensor | None, ...] | None = None, slot_bytes: tuple[int, ...] | None = None, item_bytes: tuple[torch.Tensor | None, ...] | None = None, slot_start: int = 0, slice_start: int = 0, slice_len: int | None = None, timeout_ns: int | None = None) -> None
-  field item_bytes: tuple[torch.Tensor | None, ...] | None
-  field mailbox: HostMailbox
-  field plan: ExchangePlan
-  field put_sources: tuple[torch.Tensor, ...]
-  field slabs: tuple[torch.Tensor, ...]
-  field slice_len: int | None
-  field slice_start: int
-  field slot_bytes: tuple[int, ...] | None
-  field slot_offsets: tuple[torch.Tensor | None, ...] | None
-  field slot_start: int
-  field timeout_ns: int | None
+  def __init__(self) -> None
+  def complete_(self, *, timeout_ns: int | None = None) -> None
 class SlotDirectory:
   classmethod empty(cls, *, num_items: int, num_resident: int, num_scratch: int = 0, policy: CachePolicy = 'ewma', device: torch.device | str | None = None, slot_base: int = 0, item_to_slot: torch.Tensor | None = None, initial_resident_items: Sequence[int] | torch.Tensor | None = None, tier_resident_counts: Sequence[int] | None = None, item_tier: Sequence[int] | torch.Tensor | None = None) -> SlotDirectory
   classmethod from_tensors(cls, *, tensors: Mapping[str, torch.Tensor], num_items: int, num_resident: int, num_scratch: int = 0, policy: CachePolicy = 'ewma', slot_base: int = 0, tier_resident_counts: Sequence[int] | None = None, item_tier: torch.Tensor | None = None) -> SlotDirectory
@@ -148,9 +138,7 @@ class SlotDirectorySpecs:
   field policy: CachePolicy
   field tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]
 def cache_build_wave_map_(plan: ExchangePlan, directory: SlotDirectory, wave: int, *, out: torch.Tensor | None = None, double_buffer: bool = False) -> torch.Tensor
-def cache_exchange_complete_(pending: PendingExchange, *, timeout_ns: int | None = None) -> None
-def cache_exchange_slabs_(slabs: Sequence[torch.Tensor], mailbox: HostMailbox, plan: ExchangePlan, *, put_sources: Sequence[torch.Tensor] | None = None, slot_offsets: Sequence[torch.Tensor | None] | None = None, slot_bytes: Sequence[int] | None = None, item_bytes: Sequence[torch.Tensor | None] | None = None, slot_start: int = 0, slice_start: int = 0, slice_len: int | None = None, tag: int = 0, flags: int = 0, timeout_ns: int | None = None) -> None
-def cache_exchange_submit_(slabs: Sequence[torch.Tensor], mailbox: HostMailbox, plan: ExchangePlan, *, put_sources: Sequence[torch.Tensor] | None = None, slot_offsets: Sequence[torch.Tensor | None] | None = None, slot_bytes: Sequence[int] | None = None, item_bytes: Sequence[torch.Tensor | None] | None = None, slot_start: int = 0, slice_start: int = 0, slice_len: int | None = None, tag: int = 0, flags: int = 0, timeout_ns: int | None = None) -> PendingExchange
+def cache_exchange_slabs_(slabs: Sequence[torch.Tensor], mailbox: HostMailbox, plan: ExchangePlan, *, put_sources: Sequence[torch.Tensor] | None = None, slot_offsets: Sequence[torch.Tensor | None] | None = None, slot_bytes: Sequence[int] | None = None, item_bytes: Sequence[torch.Tensor | None] | None = None, slot_start: int = 0, slice_start: int = 0, slice_len: int | None = None, tag: int = 0, flags: int = 0, timeout_ns: int | None = None, non_blocking: bool = False) -> PendingExchange | None
 def cache_plan_fetch_(requested_ids: torch.Tensor, directory: SlotDirectory, *, item_offset: int = 0, item_count: int | None = None, promote: bool = True, max_promote: int | None = None, max_ops: int | None = None, decay: float | None = None, hysteresis: float | None = None, record_evictions: bool = False, out_fetch_items: torch.Tensor | None = None, out_dst_slots: torch.Tensor | None = None, out_evict_items: torch.Tensor | None = None, out_num_ops: torch.Tensor | None = None) -> ExchangePlan
 def cache_plan_put_(item_ids: torch.Tensor, directory: SlotDirectory, *, item_offset: int = 0, item_count: int | None = None, admit: bool = True, out_src_indices: torch.Tensor | None = None, out_dst_slots: torch.Tensor | None = None, out_evict_items: torch.Tensor | None = None, out_num_ops: torch.Tensor | None = None) -> ExchangePlan
 def cache_plan_waves_(requested_ids: torch.Tensor, directory: SlotDirectory, *, item_offset: int = 0, item_count: int | None = None, update_stats: bool = True, decay: float = 0.99, out_fetch_items: torch.Tensor | None = None, out_num_ops: torch.Tensor | None = None) -> ExchangePlan
