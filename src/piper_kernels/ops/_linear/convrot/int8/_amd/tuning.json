@@ -11,15 +11,35 @@
   "gfx1201": {
     "provenance": {
       "source": "manual",
-      "multi_gemm": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"}
+      "multi_gemm": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "814ef8c4",
+        "src_hash": "0385fcf9f2b2",
+        "zero_spill": true
+      },
+      "gemm": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "814ef8c4",
+        "src_hash": "0385fcf9f2b2",
+        "zero_spill": true
+      }
     },
     "gemm": {
       "tiles": [
-        {"config": {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4, "num_stages": 3}},
-        {"config": {"block_m": 32, "block_n": 32, "block_k": 256, "num_warps": 8, "num_stages": 2}},
-        {"config": {"block_m": 64, "block_n": 32, "block_k": 256, "num_warps": 8, "num_stages": 3}},
-        {"config": {"block_m": 128, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 2, "group_size_m": 8}},
-        {"config": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 2, "group_size_m": 8}}
+        {"config": {"block_m": 16, "block_n": 64, "block_k": 256, "num_stages": 3}, "wave_cost": 1.06},
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 256, "num_stages": 3}, "wave_cost": 1.0},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 256, "num_stages": 3}, "wave_cost": 1.8},
+        {"config": {"block_m": 64, "block_n": 32, "block_k": 256, "num_stages": 3}, "wave_cost": 1.83},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 256, "num_warps": 8, "num_stages": 3}, "wave_cost": 2.85},
+        {"config": {"block_m": 128, "block_n": 128, "block_k": 128, "num_warps": 8, "group_size_m": 8}, "wave_cost": 6.72}
       ]
     },
     "multi_gemm": {"block_m": 32, "block_n": 32, "block_k": 256, "num_warps": 8, "num_stages": 3}

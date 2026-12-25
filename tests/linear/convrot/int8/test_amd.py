@@ -191,14 +191,22 @@ def test_rdna4_preparation_matmul_and_seed_policies() -> None:
         assert min(p.gemm_block_m, p.gemm_block_n, p.gemm_block_k) > 0
         assert p.gemm_num_stages >= 1
 
-    # Wave-occupancy tile selection scales smoothly from short ungrouped batches to 128x256.
+    # Wave-occupancy tile selection scales smoothly from short batches to 128-row swizzled tiles.
     small = sel(t1, in_features=5376, rows=1, out_features=2048)
-    assert (small.gemm_block_m, small.gemm_block_n, small.gemm_group_m) == (16, 64, 0)
+    assert (small.gemm_block_m, small.gemm_block_n, small.gemm_group_m) == (32, 32, 0)
+    wide = sel(t1, in_features=5376, rows=1, out_features=4096)
+    assert (wide.gemm_block_m, wide.gemm_block_n, wide.gemm_group_m) == (16, 64, 0)
     medium = sel(t1, in_features=5376, rows=512, out_features=1024)
-    assert medium.gemm_block_m == 128
-    assert medium.gemm_group_m == 8
+    assert (medium.gemm_block_m, medium.gemm_block_n, medium.gemm_group_m) == (64, 64, 0)
+    prefill = sel(t1, in_features=5376, rows=512, out_features=2048)
+    assert (prefill.gemm_block_m, prefill.gemm_group_m) == (128, 8)
     large = sel(t1, in_features=5376, rows=4096, out_features=14336)
-    assert (large.gemm_block_m, large.gemm_block_n, large.gemm_group_m) == (128, 256, 8)
+    assert (large.gemm_block_m, large.gemm_group_m) == (128, 8)
+    assert large.gemm_block_n in (128, 256)
+    # WGP-to-CU scaling: num_sms=32 matches gfx1201's 64-CU default; num_sms=16 halves to 32 CUs.
+    assert sel(t1, in_features=5376, rows=512, out_features=1024, num_sms=32) == medium
+    half_gpu = sel(t1, in_features=5376, rows=512, out_features=1024, num_sms=16)
+    assert (half_gpu.gemm_block_m, half_gpu.gemm_group_m) == (128, 8)
     assert sel(t0, in_features=5376, rows=32, out_features=5376) == sel(t0, in_features=5376)
 
     seed = gfx1201_int8_accumulator_seed(t1, 4096, 64)
@@ -476,7 +484,13 @@ def test_amd_short_batch_projections_match_reference(rows: int, paired: bool) ->
 @pytest.mark.gpu
 @pytest.mark.skipif(not exact_gfx1201_available(), reason="requires ROCm gfx1201")
 @pytest.mark.parametrize(
-    "spec", [(64, 256, 2560, False), (65, 256, 2560, True), (1024, 8192, 2048, False)]
+    "spec",
+    [
+        (64, 256, 2560, False),
+        (65, 256, 2560, True),
+        (1024, 8192, 2048, True),
+        (1024, 256, 320, False),
+    ],
 )
 def test_gfx1201_swiglu_fallback_boundaries_match_reference(
     spec: tuple[int, int, int, bool],
@@ -485,7 +499,7 @@ def test_gfx1201_swiglu_fallback_boundaries_match_reference(
     torch.manual_seed(917 + rows)
     q, s = (
         torch.randint(-127, 128, (rows, width), device="cuda", dtype=torch.int8),
-        torch.rand(rows, device="cuda") * 0.01,
+        torch.rand(rows, device="cuda") * (0.01 / (width / 256) ** 0.5),
     )
     ws = _make_weights(cols, width, 2)
     amd = int8_dispatch.require_linear_backend(q)

@@ -94,6 +94,8 @@ def build_gemm_spill_probe(
 ) -> Callable[[object, TileConfig], int]:
     """Build a shared zero-spill probe (including Split-K) for ConvRot INT8 GEMM tiles."""
     resolved_sms = device_multiprocessor_count(dev) if num_sms is None else num_sms
+    # Match runtime _try_launch_splitk (device_multiprocessor_count) when on a real GPU.
+    splitk_sms = device_multiprocessor_count(dev) or resolved_sms
 
     @cache
     def resolve_plan(cfg: TileConfig, in_features: int) -> LinearExecutionPlan:
@@ -128,10 +130,9 @@ def build_gemm_spill_probe(
         probes = _launch_probes(be, cfg, mnks)
         if (
             check_splitk
-            and cfg.block_m <= 16
             and cfg.group_size_m == 0
             and select_int8_split_k(
-                resolved_sms,
+                splitk_sms,
                 rows=1,
                 out_features=512,
                 in_features=16384,

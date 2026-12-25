@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cache
 from types import ModuleType
 from typing import Any
@@ -11,7 +11,7 @@ from typing import Any
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning import TileConfig, TraitTable, TraitValue
+from piper_kernels._tuning import TileConfig, TraitValue
 from piper_kernels.attention._piper.contracts import MINMAX_ROUTING
 from piper_kernels.attention._projected.convrot.int8_piper.contracts import (
     KeyOutput,
@@ -35,8 +35,8 @@ from piper_kernels.attention._projected.convrot.int8_piper.validation import (
     allocate_value_storage,
 )
 
-from .._v2 import register_trait_stage
-from ..engine import StageDefinition, StageHarness, all_launched_spills, resolve_prod_tuning
+from .._v2 import prepare_trait_field, register_trait_stage
+from ..engine import StageDefinition, StageHarness, all_launched_spills
 
 _NORM_EPSILON = 1e-5
 _REF_PARITY_MAX_SEQ = 2048
@@ -462,7 +462,7 @@ def build_projection_trait_harness(
     *,
     operation: ProjectionOperation,
     packed_amd: bool,
-    make_be: Callable[[int, TileConfig], SparseProjectionBackend],
+    make_be: Callable[[tuple[TraitValue, ...], TileConfig], SparseProjectionBackend],
     seed_base: int = 100,
 ) -> StageHarness[tuple[TraitValue, ...], TileConfig]:
     """Build a V2 ``TraitTable`` harness timing Triton projections with spill + parity checks."""
@@ -511,7 +511,7 @@ def build_projection_trait_harness(
 
     def spills(key: tuple[TraitValue, ...], cfg: TileConfig) -> int:
         head_dim = int(key[0])
-        be = make_be(head_dim, cfg)
+        be = make_be(key, cfg)
         spill_fixtures = [_fixture(spec) for spec in _workloads(head_dim)]
         # Also serve operands_aligned=False with K64-aligned width, which compiles
         # aligned_projection=True without pointer divisibility=16 hints.
@@ -566,9 +566,11 @@ def build_projection_trait_harness(
             fix = _fixture(spec)
 
             def _run(
-                cfg: TileConfig, _fix: ProjectionFixture = fix, _hd: int = head_dim
+                cfg: TileConfig,
+                _fix: ProjectionFixture = fix,
+                _key: tuple[TraitValue, ...] = key,
             ) -> torch.Tensor:
-                return run_projection_fixture(_fix, make_be(_hd, cfg), target=target)
+                return run_projection_fixture(_fix, make_be(_key, cfg), target=target)
 
             out.append(_run)
         return out
@@ -587,37 +589,25 @@ def register_projection_stage(
     seed_base: int,
 ) -> StageDefinition[tuple[TraitValue, ...], TileConfig]:
     """Register one V2 ``TraitTable[TileConfig]`` stage for ConvRot INT8 sparse Q/K/V."""
-
-    def _prepare(
-        dev: torch.device,
-        target: AcceleratorTarget,
-    ) -> StageHarness[tuple[TraitValue, ...], TileConfig]:
-        prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
-
-        @cache
-        def _make_be(head_dim: int, cfg: TileConfig) -> SparseProjectionBackend:
-            table: TraitTable[TileConfig] = getattr(prod, operation)
-            entries = {**table.entries, (head_dim,): cfg}
-            return make_backend(
-                replace(prod, **{operation: TraitTable(traits=("head_dim",), entries=entries)})
-            )
-
-        return build_projection_trait_harness(
-            dev,
-            target,
-            operation=operation,
-            packed_amd=packed_amd,
-            make_be=_make_be,
-            seed_base=seed_base,
-        )
-
     return register_trait_stage(
         stage_id=f"convrot_int8_piper.{operation}",
         backends=backends,
         description=description,
         tuning=tuning,
         stage_field=operation,
-        prepare=_prepare,
+        prepare=prepare_trait_field(
+            tuning=tuning,
+            make_backend=make_backend,
+            stage_field=operation,
+            build_harness=lambda dev, target, make_be: build_projection_trait_harness(
+                dev,
+                target,
+                operation=operation,
+                packed_amd=packed_amd,
+                make_be=make_be,
+                seed_base=seed_base,
+            ),
+        ),
         use_cuda_graph=False,
     )
 

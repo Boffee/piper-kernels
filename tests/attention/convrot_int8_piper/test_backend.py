@@ -544,6 +544,15 @@ def test_vendor_tuning_rejects_illegal_configs_and_selects_sm89_async_copy():
     )
     with pytest.raises(ValueError, match="caps block_n"):
         amd_tuning.validate_tuning(replace(base_amd, key=bad_amd_table), arch="gfx1201")
+    bad_stage_table = TraitTable(
+        traits=("head_dim",),
+        entries={
+            (64,): base_amd.value.select(head_dim=64),
+            (128,): TileConfig(128, 128, 64, 8, 1, 8),
+        },
+    )
+    with pytest.raises(ValueError, match="num_stages"):
+        amd_tuning.validate_tuning(replace(base_amd, value=bad_stage_table), arch="gfx1201")
 
 
 @pytest.mark.parametrize(

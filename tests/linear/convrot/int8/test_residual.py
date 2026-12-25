@@ -128,7 +128,7 @@ def _verify_residual_projection(
     return launched
 
 
-def _verify_projection_rounding(dtype: torch.dtype, *, rows: int, features: int) -> None:
+def _verify_projection_rounding(dtype: torch.dtype, *, rows: int, features: int) -> list[str]:
     qdata = torch.ones((rows, 128), device="cuda", dtype=torch.int8)
     weight = torch.ones((features, 128), device="cuda", dtype=torch.int8)
     scale = torch.ones(rows, device="cuda")
@@ -144,8 +144,10 @@ def _verify_projection_rounding(dtype: torch.dtype, *, rows: int, features: int)
     args = (qdata, scale, weight, weight_scale, None, dtype)
     rounded = backend.linear_prepared(*args)
     assert torch.equal(rounded, torch.ones_like(rounded))
-    actual = backend.linear_prepared_residual(*args[:-1], residual)
+    with capture_triton_launches() as launched:
+        actual = backend.linear_prepared_residual(*args[:-1], residual)
     torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
+    return launched
 
 
 def _verify_fallback_residual_semantics(
@@ -429,8 +431,8 @@ def test_gfx1201_residual_epilogue_selection_boundaries(
 @pytest.mark.parametrize(
     ("rows", "width", "features", "kind", "bias_dtype", "aligned"),
     [
-        (129, 256, 512, "gated", None, True),
-        (129, 256, 512, "two", torch.float32, True),
+        (129, 256, 4096, "gated", None, True),
+        (129, 256, 4096, "two", torch.float32, True),
         (1025, 8192, 2048, "two", torch.bfloat16, True),
         (129, 192, 335, "gated", torch.float16, False),
         (64, 256, 512, "gated", None, False),
@@ -453,14 +455,16 @@ def test_amd_residual_projection_preserves_math_and_storage(
 @_gpu_gfx1201
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_amd_fused_residual_preserves_projection_rounding(dtype):
-    _verify_projection_rounding(dtype, rows=128, features=256)
+    launched = _verify_projection_rounding(dtype, rows=256, features=4096)
+    assert "int8_residual_gemm_amd_kernel" in launched
+    assert "residual_add_kernel" not in launched
 
 
 @pytest.mark.gpu
 @_gpu_gfx1201
 @pytest.mark.parametrize("kind", ["gated", "two"])
 def test_amd_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
-    args, residual, start = _case(torch.bfloat16, 129, 256, 512, kind, torch.float32, seed=307)
+    args, residual, start = _case(torch.bfloat16, 129, 256, 4096, kind, torch.float32, seed=307)
     amd = int8_dispatch.require_linear_backend(args[0])
     reference = _clone_residual(residual)
     projection = amd.linear_prepared(*args)

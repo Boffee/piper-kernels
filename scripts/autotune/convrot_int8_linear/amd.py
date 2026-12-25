@@ -12,6 +12,7 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     device_multiprocessor_count,
     gfx1201_int8_accumulator_seed,
+    resolve_compute_unit_count,
 )
 from piper_kernels._tuning import TileConfig, WaveSchedule, WaveTile
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend
@@ -28,7 +29,6 @@ _AMD_GEMM_TILE_SHAPES: tuple[tuple[int, int], ...] = (
     (32, 64),
     (64, 32),
     (64, 64),
-    (64, 128),
     (128, 128),
     (128, 256),
 )
@@ -55,7 +55,7 @@ def _prepare_amd_gemm(
         tile_shapes=_AMD_GEMM_TILE_SHAPES,
         make_backend_for_cfg=make_be,
         spill_probe_shapes=spill_shapes,
-        num_sms=max(1, device_multiprocessor_count(dev)),
+        num_sms=resolve_compute_unit_count(target, device_multiprocessor_count(dev)),
         spill_seed_base=720,
     )
 

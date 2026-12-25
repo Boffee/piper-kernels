@@ -14,7 +14,6 @@ from _compile_matrix import arch_covering_params
 from _compile_resources import (
     REQUIRES_LINUX_HIP,
     assert_amdgcn_clean,
-    assert_lds_only_fences,
     compile_and_assert_zero_spills,
     hip_target,
 )
@@ -597,9 +596,9 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
     "spec",
     [
         ("gfx1201", False, 1, 512, 16384, None, None, 0),
-        ("gfx1201", False, 1, 515, 16392, "*fp16", None, 0),
+        ("gfx1201", False, 1, 515, 16400, "*fp16", None, 0),
         ("gfx1201", True, 1, 512, 16384, None, None, 4096),
-        ("gfx1201", True, 1, 515, 16392, "*fp16", "*fp32", 0),
+        ("gfx1201", True, 1, 515, 16400, "*fp16", "*fp32", 0),
         ("gfx1201", False, 1, 2048, 16384, None, None, 8192),
     ],
 )
@@ -624,6 +623,7 @@ def test_amd_splitk_kernels_compile_to_matrix_instructions(
         "output_ptr": "*bf16",
         **_fill("m n k split_k output_row_stride", "i32"),
     }
+    aligned_nk = out_f % plan.gemm_block_n == 0 and in_f % plan.gemm_block_k == 0
     ce: dict[str, object] = {
         "block_m": plan.gemm_block_m,
         "block_n": plan.gemm_block_n,
@@ -631,19 +631,28 @@ def test_amd_splitk_kernels_compile_to_matrix_instructions(
         "has_bias": b_ty is not None,
         "paired": paired,
         "second_has_bias": b2_on,
-        "aligned_nk": out_f % plan.gemm_block_n == 0 and in_f % plan.gemm_block_k == 0,
+        "aligned_nk": aligned_nk,
         "explicit_bias_fma": False,
         "accelerator_backend": "hip",
         "accumulator_seed": seed,
     }
+    div16_indices = (*range(11), 13, *((12, 15) if aligned_nk else ()))
     compiled = triton.compile(
-        ASTSource(kernels.int8_gemm_splitk_kernel, sig, constexprs=ce),
+        ASTSource(
+            kernels.int8_gemm_splitk_kernel,
+            sig,
+            constexprs=ce,
+            attrs={(i,): [["tt.divisibility", 16]] for i in div16_indices},
+        ),
         target=hip_target(arch),
         options=_gemm_opts(plan.gemm_num_warps, plan.gemm_num_stages, arch),
     )
-    amdgcn = compiled.asm["amdgcn"]
+    amdgcn = assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
     assert "v_wmma_i32" in amdgcn
-    assert_lds_only_fences(amdgcn, context=f"{arch} splitk_matmul")
+    assert "global_inv scope:SCOPE_DEV" in amdgcn
+    # Only the arrive-last device-scope acq_rel atomic emits global_inv; LDS barriers stay local.
+    if rocm_fences_only_lds():
+        assert amdgcn.count("global_inv") == 1
 
 
 _AMD_MULTI_PROJ_CASES = (

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
     gfx1201_int8_accumulator_seed,
-    resolve_multiprocessor_count,
+    resolve_compute_unit_count,
 )
 from piper_kernels._tuning import select_tile
 from piper_kernels.weights._convrot.int8._packing import (
@@ -38,9 +38,6 @@ if TYPE_CHECKING:
     import torch
 
 _SRD_INT32_LIMIT = 2**31
-# Fused 128x256 paired SwiGLU uses half the CTAs of unfused 128x128; once fused CTAs reach
-# half the GPU's CUs, unfused Triton spills past 1 wave and loses to fusion.
-_SWIGLU_MIN_CU_FILL_DENOM = 2
 
 
 def _is_fp16_or_bf16(dtype: torch.dtype) -> bool:
@@ -159,26 +156,9 @@ class AmdBackend:
                 key=lambda e: (e.config.block_m * e.config.block_n, e.wave_cost or 0.0),
             ).config
         else:
-            mps = resolve_multiprocessor_count(target, num_sms or 0)
-            cfg = None
-            if (
-                swiglu
-                and supports_128m_fast_path(target)
-                and any(e.config.block_m == 128 for e in arch.gemm.tiles)
-            ):
-                # Paired SwiGLU passes out_features = 2*I; int8_paired_gemm_amd_kernel launches
-                # 128x128 dual tiles (cdiv(M, 128) * (I // 128) == cdiv(M, 128) * (2*I // 256)).
-                fused_ctas = ((rows + 127) // 128) * (out_features // 256)
-                if fused_ctas * _SWIGLU_MIN_CU_FILL_DENOM >= mps:
-                    cfg = select_tile(
-                        arch.gemm,
-                        rows=rows,
-                        cols=out_features,
-                        num_multiprocessors=mps,
-                        predicate=lambda t: t.block_m == 128,
-                    )
-            if cfg is None:
-                cfg = select_tile(arch.gemm, rows=rows, cols=out_features, num_multiprocessors=mps)
+            del swiglu
+            eff_cus = resolve_compute_unit_count(target, num_sms or 0)
+            cfg = select_tile(arch.gemm, rows=rows, cols=out_features, num_multiprocessors=eff_cus)
         return LinearExecutionPlan(
             fuse_rotation_quantization=fused_chunks is not None,
             fused_num_warps=fused_num_warps,
