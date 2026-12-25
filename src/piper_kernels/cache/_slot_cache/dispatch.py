@@ -15,6 +15,9 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from . import kernels
 from .contracts import (
+    EXCHANGE_PHASE_COMPLETE,
+    EXCHANGE_PHASE_SUBMIT,
+    EXCHANGE_PHASE_SYNC,
     TRANSFER_EXCHANGE_MAX_GRID,
     ExchangeSlabOperands,
     SlotCacheBackend,
@@ -223,7 +226,7 @@ def launch_s3_fifo_plan_fetch(  # noqa: PLR0913 - validated host-less S3-FIFO fe
     work_stride = 4 * s3_plan.block_w
     ws = torch.empty((nr_len + work_stride,), dtype=torch.int32, device=dev)
     out_slots = torch.empty((num_req,), dtype=torch.int32, device=dev)
-    launch_opts = _planner_launch_opts(use_pdl=s3_plan.use_pdl, maxnreg=s3_plan.maxnreg)
+    launch_opts = _planner_launch_opts(maxnreg=s3_plan.maxnreg)
 
     with device_context(dev):
         kernels.slot_cache_s3_fifo_plan_fetch_kernel[(1,)](
@@ -307,7 +310,7 @@ def launch_s3_fifo_plan_put(  # noqa: PLR0913 - validated host-less S3-FIFO put 
     work_stride = 4 * s3_plan.block_w
     ws = torch.empty((5 * np_len + work_stride,), dtype=torch.int32, device=dev)
     out_slots = torch.empty((num_put,), dtype=torch.int32, device=dev)
-    launch_opts = _planner_launch_opts(use_pdl=s3_plan.use_pdl, maxnreg=s3_plan.maxnreg)
+    launch_opts = _planner_launch_opts(maxnreg=s3_plan.maxnreg)
 
     with device_context(dev):
         kernels.slot_cache_s3_fifo_plan_put_kernel[(1,)](
@@ -548,10 +551,11 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
     flags: int,
     timeout_ns: int,
     num_resident: int = 0,
+    phase: int = EXCHANGE_PHASE_SYNC,
     target: AcceleratorTarget | None = None,
     backend: SlotCacheBackend | None = None,
 ) -> None:
-    """Launch 2-stage bidirectional ``HostMailbox`` doorbell + chunked exchange."""
+    """Launch ``HostMailbox`` doorbell + chunked exchange (sync, submit, or complete)."""
     active_len = min(slice_len, max(plan_cap - slice_start, 0))
     if active_len <= 0 or not slabs:
         return
@@ -559,12 +563,15 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
     has_evict = evict_items is not None
     has_put = slabs[0].put_source is not None
     has_host = has_fetch or has_evict
+    do_submit = phase != EXCHANGE_PHASE_COMPLETE
+    do_wait = phase != EXCHANGE_PHASE_SUBMIT
+    if (not do_wait) and (not has_host):
+        return
     if has_host:
         _require_mailbox_primitives()
 
     dev = slabs[0].slab.device
     resolved_target = AcceleratorTarget.from_device(dev) if target is None else target
-    be = _select_backend(resolved_target, backend)
     max_chunk_items = min(active_len, max_items)
     off_evict, off_promoted, off_src, off_dst, slot_stride_bytes = host_mailbox_slot_layout(
         max_items, max_slabs
@@ -580,33 +587,34 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
 
     n_total = len(slabs)
     slab_chunks = []
-    for chunk_start in range(0, n_total, 3):
-        chunk = slabs[chunk_start : chunk_start + 3]
-        chunk_plan = be.plan_transfer(
-            resolved_target,
-            SlotCacheInputs(
-                max_copies=max_chunk_items,
-                max_slot_bytes=max(int(s.slot_bytes) for s in chunk),
-                use_pdl=(chunk_start == 0) and has_host,
-            ),
-        )
-        slab_args, total_tiles, slab_flags = _pack_exchange_slabs(
-            chunk, block_w=chunk_plan.block_words, fallback=num_ops
-        )
-        slab_chunks.append(
-            (
-                chunk_start,
-                len(chunk),
-                chunk_start + len(chunk) == n_total,
-                chunk_plan,
-                slab_args,
-                total_tiles,
-                slab_flags,
+    if do_wait:
+        be = _select_backend(resolved_target, backend)
+        for chunk_start in range(0, n_total, 3):
+            chunk = slabs[chunk_start : chunk_start + 3]
+            chunk_plan = be.plan_transfer(
+                resolved_target,
+                SlotCacheInputs(
+                    max_copies=max_chunk_items,
+                    max_slot_bytes=max(int(s.slot_bytes) for s in chunk),
+                    use_pdl=(chunk_start == 0) and has_host,
+                ),
             )
-        )
+            slab_args, total_tiles, slab_flags = _pack_exchange_slabs(
+                chunk, block_w=chunk_plan.block_words, fallback=num_ops
+            )
+            slab_chunks.append(
+                (
+                    chunk_start,
+                    len(chunk),
+                    chunk_start + len(chunk) == n_total,
+                    chunk_plan,
+                    slab_args,
+                    total_tiles,
+                    slab_flags,
+                )
+            )
 
-    pdl_first = slab_chunks[0][3].use_pdl
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if pdl_first else {}
+    pdl_first = bool(do_wait and slab_chunks[0][3].use_pdl)
     prom_limit = min(num_resident, num_vram_slots)
 
     with device_context(dev):
@@ -643,11 +651,12 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
                     tile=doorbell_tile,
                     has_fetch=has_fetch,
                     has_evict=has_evict,
-                    has_slots=has_slots,
+                    has_slots=has_slots and do_submit,
+                    do_submit=do_submit,
+                    do_wait=do_wait,
                     use_pdl=pdl_first,
                     accelerator_backend=resolved_target.backend,
                     num_warps=4,
-                    **pdl_opts,
                 )
 
             for (

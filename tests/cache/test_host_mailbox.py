@@ -12,10 +12,13 @@ from typing import Any
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 from _accelerators import (
     forbid_device_probes,
     mock_cuda_target,
     rdna4_available,
+    sm12x_available,
     sm80_plus_available,
 )
 from _triton_inspection import capture_triton_launches
@@ -31,6 +34,7 @@ from piper_kernels.cache import (
     ExchangePlan,
     HostMailbox,
     HostMailboxSpecs,
+    PendingExchange,
     SlotDirectory,
     cache_build_wave_map_,
     cache_exchange_slabs_,
@@ -39,7 +43,12 @@ from piper_kernels.cache import (
     cache_plan_waves_,
     host_mailbox_specs,
 )
-from piper_kernels.cache._slot_cache.contracts import HOST_MAILBOX_MAX_ITEMS
+from piper_kernels.cache._slot_cache.contracts import (
+    EXCHANGE_PHASE_COMPLETE,
+    EXCHANGE_PHASE_SUBMIT,
+    EXCHANGE_PHASE_SYNC,
+    HOST_MAILBOX_MAX_ITEMS,
+)
 from piper_kernels.cache._slot_cache.reference import (
     cache_build_wave_map_reference_,
     cache_exchange_slabs_reference_,
@@ -134,11 +143,13 @@ class _MailboxHostFixture:
         fail_on_seq: int | None = None,
         freeze: bool = False,
         exclusive_live: set[int] | None = None,
+        ack_gate: tuple[threading.Event, threading.Event] | None = None,
     ) -> None:
         assert mode in ("pinned", "bounce")
         self._backend, self._rt = _load_runtime_ffi()
         self.specs, self.mode, self.fail_on_seq, self.freeze = specs, mode, fail_on_seq, freeze
         self.exclusive_live = None if exclusive_live is None else set(exclusive_live)
+        self._ack_gate = ack_gate
         self.reqs_handled, self.error = 0, None
         self.seen_tags, self.seen_flags, self.seen_num_slabs = [], [], []
         self.seen_promoted_flags: list[list[int]] = []
@@ -266,6 +277,14 @@ class _MailboxHostFixture:
         self.seen_flags.append(i32(sp.off_flags).value)
         self.seen_num_slabs.append(n_slabs)
         self.seen_promoted_flags.append(pf)
+
+        if self._ack_gate is not None:
+            on_req_seen, release_ack = self._ack_gate
+            on_req_seen.set()
+            while not self._stop.is_set() and not release_ack.wait(timeout=0.005):
+                pass
+            if self._stop.is_set():
+                return False
 
         if self.fail_on_seq is not None and seq == self.fail_on_seq:
             i32(sp.off_status).value = -7
@@ -487,6 +506,20 @@ def test_host_mailbox_specs_and_meta_fake_tracing() -> None:
     cache_exchange_slabs_([slab], mb_meta, big_plan)
     cache_exchange_slabs_([slab], mb_meta, big_plan, slice_len=96)
 
+    # Non-blocking submit/complete traces cleanly on meta/FakeTensorMode for single-chunk slices.
+    pending_meta = cache_exchange_slabs_(
+        [slab],
+        mb_meta,
+        ExchangePlan(num_ops=num, fetch_items=ids, evict_items=ids, dst_slots=ids),
+        non_blocking=True,
+    )
+    assert isinstance(pending_meta, PendingExchange)
+    pending_meta.complete_()
+    pending_slice = cache_exchange_slabs_(
+        [slab], mb_meta, big_plan, slice_start=64, slice_len=64, non_blocking=True
+    )
+    pending_slice.complete_(timeout_ns=1_000_000)
+
     with FakeTensorMode():
         mb_f = HostMailbox(
             device="cuda:0",
@@ -494,14 +527,24 @@ def test_host_mailbox_specs_and_meta_fake_tracing() -> None:
             specs=specs,
         )
         f_ids = torch.empty((4,), dtype=torch.int32, device="cuda:0")
-        cache_exchange_slabs_(
-            [torch.empty((8, 256), dtype=torch.uint8, device="cuda:0")],
-            mb_f,
-            ExchangePlan(
-                num_ops=torch.empty((1,), dtype=torch.int32, device="cuda:0"),
-                fetch_items=f_ids,
-                evict_items=f_ids,
-                dst_slots=f_ids,
+        f_plan = ExchangePlan(
+            num_ops=torch.empty((1,), dtype=torch.int32, device="cuda:0"),
+            fetch_items=f_ids,
+            evict_items=f_ids,
+            dst_slots=f_ids,
+        )
+        f_slab = torch.empty((8, 256), dtype=torch.uint8, device="cuda:0")
+        cache_exchange_slabs_([f_slab], mb_f, f_plan)
+        f_pending = cache_exchange_slabs_([f_slab], mb_f, f_plan, non_blocking=True)
+        f_pending.complete_()
+        f_big = torch.empty((128,), dtype=torch.int32, device="cuda:0")
+        _expect_error(
+            "non_blocking exchange requires slice length",
+            lambda: cache_exchange_slabs_(
+                [f_slab],
+                mb_f,
+                ExchangePlan(num_ops=f_plan.num_ops, fetch_items=f_big),
+                non_blocking=True,
             ),
         )
 
@@ -566,6 +609,46 @@ def test_host_mailbox_validation_errors() -> None:
     _bad("num_resident", ExchangePlan(num_ops=num, fetch_items=ids, num_resident=-1))
     _bad("multiple of 4", slot_bytes=[6])
     _bad("number of slabs", slabs=[slab] * 4)
+
+    big = _meta((128,))
+    big_plan = ExchangePlan(num_ops=num, fetch_items=big, dst_slots=big)
+    _bad("non_blocking must be a bool", non_blocking=1, exc=TypeError)
+    _bad("non_blocking exchange requires slice length", big_plan, non_blocking=True)
+    _bad("non_blocking exchange requires slice length", big_plan, slice_len=65, non_blocking=True)
+    _expect_error("Construct PendingExchange via", PendingExchange, TypeError)
+    pending_ok = cache_exchange_slabs_([slab], mb, base_plan, non_blocking=True)
+    _expect_error("timeout_ns", lambda: pending_ok.complete_(timeout_ns=-1))
+    pending_ok.complete_()
+    _expect_error("already been called", pending_ok.complete_, RuntimeError)
+    _expect_error(
+        "phase must be <= 2",
+        lambda: torch.ops.piper_kernels.cache_exchange_slabs_.default(
+            [slab],
+            mb.ring_ptr,
+            mb.state,
+            mb.scratch_ptrs,
+            [],
+            [None],
+            [0],
+            [None],
+            ids,
+            None,
+            None,
+            None,
+            num,
+            specs.num_slots,
+            specs.max_items,
+            specs.max_slabs,
+            0,
+            0,
+            4,
+            0,
+            0,
+            mb.timeout_ns,
+            0,
+            3,
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -949,40 +1032,162 @@ def test_gpu_exchange_fault_error_sentinel_and_timeout_poison_latch() -> None:
 @pytest.mark.gpu
 @_GPU
 def test_gpu_exchange_opcheck_and_compile() -> None:
-    """Verify torch.library.opcheck and torch.compile(fullgraph=True, dynamic=True)."""
+    """Verify torch.library.opcheck across phases and torch.compile parity for sync/split."""
     gen = torch.Generator(device="cpu").manual_seed(6060)
     dev_slab, put_src = _rand_bytes((8, 1024), gen, _DEV), _rand_bytes((4, 1024), gen, _DEV)
     f_ids, e_ids = _int32([0, 1, 2, 3]), _int32([4, 5, -1, -1])
     slots, num_t = _int32([0, 1, 2, 3]), _int32([4])
+    opcheck_tests = ("test_schema", "test_autograd_registration", "test_faketensor")
 
-    with _host_mailbox_fixture([_rand_bytes((16, 1024), gen)], max_items=16) as fix:
-        mb, sp = fix.mailbox, fix.specs
-        opcheck_tests = ("test_schema", "test_autograd_registration", "test_faketensor")
-        head = ([dev_slab], mb.ring_ptr, mb.state, mb.scratch_ptrs)
-        meta = ([None], [1024], [None])
-        tail = (num_t, sp.num_slots, sp.max_items, sp.max_slabs, 0, 0, 4, 0, 0, mb.timeout_ns, 4)
-        for put_arg, fetch_arg, src_arg in (([], f_ids, None), ([put_src], None, f_ids)):
-            torch.library.opcheck(
-                torch.ops.piper_kernels.cache_exchange_slabs_.default,
-                (*head, put_arg, *meta, fetch_arg, e_ids, slots, src_arg, *tail),
-                test_utils=opcheck_tests,
-            )
+    # 1. Isolate each opcheck case on its own fresh mailbox (opcheck clones mb.state per call).
+    for put_arg, fetch_arg, src_arg in (([], f_ids, None), ([put_src], None, f_ids)):
+        for phase in (EXCHANGE_PHASE_SYNC, EXCHANGE_PHASE_SUBMIT, EXCHANGE_PHASE_COMPLETE):
+            with _host_mailbox_fixture([_rand_bytes((16, 1024), gen)], max_items=16) as fix:
+                mb, sp = fix.mailbox, fix.specs
+                if phase == EXCHANGE_PHASE_COMPLETE:
+                    seed_plan = ExchangePlan(
+                        num_ops=num_t,
+                        fetch_items=fetch_arg,
+                        evict_items=e_ids,
+                        dst_slots=slots,
+                        src_indices=src_arg,
+                        num_resident=4,
+                    )
+                    cache_exchange_slabs_(
+                        [dev_slab], mb, seed_plan, put_sources=put_arg or None, non_blocking=True
+                    )
+                    torch.cuda.synchronize()
+                    assert int(mb.state[3].item()) <= -5
+                torch.library.opcheck(
+                    torch.ops.piper_kernels.cache_exchange_slabs_.default,
+                    (
+                        [dev_slab],
+                        mb.ring_ptr,
+                        mb.state,
+                        mb.scratch_ptrs,
+                        put_arg,
+                        [None],
+                        [1024],
+                        [None],
+                        fetch_arg,
+                        e_ids,
+                        slots,
+                        src_arg,
+                        num_t,
+                        sp.num_slots,
+                        sp.max_items,
+                        sp.max_slabs,
+                        0,
+                        0,
+                        4,
+                        0,
+                        0,
+                        mb.timeout_ns,
+                        4,
+                        phase,
+                    ),
+                    test_utils=opcheck_tests,
+                )
+
+    # 2. Verify torch.compile(fullgraph=True, dynamic=True) parity on a fresh mailbox.
+    _, host_c, dev_c, host_ref, dev_ref = _make_store_pair((1024,), 16, 8, 6062)
+    with _host_mailbox_fixture(host_c, max_items=16, mode="bounce") as fix_c:
+        mb_c = fix_c.mailbox
 
         @torch.compile(fullgraph=True, dynamic=True)
         def compiled_swap(
             fi: torch.Tensor, ei: torch.Tensor, sl: torch.Tensor, n: torch.Tensor
         ) -> None:
             cache_exchange_slabs_(
-                [dev_slab],
-                mb,
+                dev_c,
+                mb_c,
                 ExchangePlan(num_ops=n, fetch_items=fi, evict_items=ei, dst_slots=sl),
             )
 
+        @torch.compile(fullgraph=True, dynamic=True)
+        def compiled_split_swap(
+            x: torch.Tensor,
+            fi: torch.Tensor,
+            ei: torch.Tensor,
+            sl: torch.Tensor,
+            n: torch.Tensor,
+        ) -> torch.Tensor:
+            pending = cache_exchange_slabs_(
+                dev_c,
+                mb_c,
+                ExchangePlan(num_ops=n, fetch_items=fi, evict_items=ei, dst_slots=sl),
+                non_blocking=True,
+            )
+            y = x + 1.0
+            pending.complete_()
+            return y
+
+        @torch.compile(fullgraph=True, dynamic=True)
+        def compiled_submit_only(
+            fi: torch.Tensor, ei: torch.Tensor, sl: torch.Tensor, n: torch.Tensor
+        ) -> PendingExchange:
+            return cache_exchange_slabs_(
+                dev_c,
+                mb_c,
+                ExchangePlan(num_ops=n, fetch_items=fi, evict_items=ei, dst_slots=sl),
+                non_blocking=True,
+            )
+
+        @torch.compile(fullgraph=True, dynamic=True)
+        def compiled_complete_only(p: PendingExchange, timeout_ns: int | None = None) -> None:
+            p.complete_(timeout_ns=timeout_ns)
+
+        x = torch.zeros((4,), device=_DEV, dtype=torch.bfloat16)
+        p1 = ExchangePlan(num_ops=num_t, fetch_items=f_ids, evict_items=e_ids, dst_slots=slots)
+        p2 = ExchangePlan(
+            num_ops=_int32([2]),
+            fetch_items=_int32([6, 7]),
+            evict_items=_int32([8, 9]),
+            dst_slots=_int32([4, 5]),
+        )
+        p3 = ExchangePlan(
+            num_ops=_int32([4]),
+            fetch_items=_int32([10, 11, 12, 13]),
+            evict_items=_int32([14, 15, -1, -1]),
+            dst_slots=_int32([0, 1, 2, 3]),
+        )
+        p4 = ExchangePlan(
+            num_ops=_int32([2]),
+            fetch_items=_int32([0, 1]),
+            evict_items=_int32([2, 3]),
+            dst_slots=_int32([6, 7]),
+        )
+        p5 = ExchangePlan(
+            num_ops=_int32([2]),
+            fetch_items=_int32([4, 5]),
+            evict_items=_int32([10, 11]),
+            dst_slots=_int32([2, 3]),
+        )
+        p6 = ExchangePlan(
+            num_ops=_int32([3]),
+            fetch_items=_int32([12, 13, 14]),
+            evict_items=_int32([-1, -1, 15]),
+            dst_slots=_int32([0, 4, 5]),
+        )
         with torch.inference_mode():
             compiled_swap(f_ids, e_ids, slots, num_t)
-            compiled_swap(_int32([6, 7]), _int32([8, 9]), _int32([4, 5]), _int32([2]))
+            compiled_swap(p2.fetch_items, p2.evict_items, p2.dst_slots, p2.num_ops)
+            y1 = compiled_split_swap(x, p3.fetch_items, p3.evict_items, p3.dst_slots, p3.num_ops)
+            y2 = compiled_split_swap(x, p4.fetch_items, p4.evict_items, p4.dst_slots, p4.num_ops)
+            # Cross-boundary PendingExchange: eager -> compiled and compiled -> compiled.
+            p_eager = cache_exchange_slabs_(dev_c, mb_c, p5, non_blocking=True)
+            compiled_complete_only(p_eager)
+            p_comp = compiled_submit_only(p6.fetch_items, p6.evict_items, p6.dst_slots, p6.num_ops)
+            compiled_complete_only(p_comp, 5_000_000_000)
+        for stale in (p_eager, p_comp):
+            _expect_error("already been called", stale.complete_, RuntimeError)
         torch.cuda.synchronize()
-        assert int(mb.status.item()) == 0
+        _wait_reqs(fix_c, 6)
+        for p in (p1, p2, p3, p4, p5, p6):
+            cache_exchange_slabs_reference_(dev_ref, host_ref, p)
+        assert torch.all(torch.cat((y1, y2)) == 1.0)
+        assert (int(mb_c.status.item()), int(mb_c.state[3].item())) == (0, 0)
+        _assert_store_parity(dev_c, dev_ref, fix_c.host_store, host_ref)
 
 
 @pytest.mark.gpu
@@ -1547,3 +1752,519 @@ def test_host_mailbox_exchange_unsupported_gpu_preserves_version(
     assert [t._version for t in watched] == versions
     for t, snap in zip(watched, snaps, strict=True):
         assert torch.equal(t, snap)
+
+    # Non-blocking submit & complete also preserve ._version on unsupported GPUs before mutating.
+    pending_zero = cache_exchange_slabs_([slab], mb, cases[1], non_blocking=True)
+    versions_nb = [t._version for t in watched]
+    mock_cuda_target(monkeypatch, (7, 5))
+    for fn in (
+        lambda: cache_exchange_slabs_([slab], mb, cases[0], non_blocking=True),
+        pending_zero.complete_,
+    ):
+        _expect_error("unsupported accelerator", fn)
+        with torch.inference_mode():
+            _expect_error("unsupported accelerator", fn)
+    assert [t._version for t in watched] == versions_nb
+    for t, snap in zip(watched, snaps, strict=True):
+        assert torch.equal(t, snap)
+
+
+# ---------------------------------------------------------------------------
+# Single-stream non-blocking submit / complete overlap, graph, & misuse tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_exchange_split_nonblocking_single_stream_overlap_proof() -> None:
+    """Prove non_blocking=True returns before ack_seq so GPU compute runs on the same stream."""
+    _, host_init, dev_act, host_ref, dev_ref = _make_store_pair((512,), 8, 4, 9001)
+    snap_before = dev_act[0].clone()
+    on_req_seen, release_ack = threading.Event(), threading.Event()
+    a = torch.randn((128, 128), device=_DEV, dtype=torch.bfloat16)
+    b = torch.randn((128, 128), device=_DEV, dtype=torch.bfloat16)
+    out = torch.zeros((128, 128), device=_DEV, dtype=torch.bfloat16)
+    plan = ExchangePlan(
+        num_ops=_int32([2]), fetch_items=_int32([0, 1]), dst_slots=_int32([0, 1]), num_resident=2
+    )
+
+    with _host_mailbox_fixture(
+        host_init, max_items=16, mode="bounce", ack_gate=(on_req_seen, release_ack)
+    ) as fix:
+        try:
+            with capture_triton_launches() as submit_launched:
+                pending = cache_exchange_slabs_(
+                    dev_act, fix.mailbox, plan, tag=17, flags=3, non_blocking=True
+                )
+            assert submit_launched == [_DOORBELL_KERNEL]
+
+            # Queue GPU compute on the SAME stream while the host has not written ack_seq yet.
+            torch.matmul(a, b, out=out)
+            ev_compute = torch.cuda.Event()
+            ev_compute.record()
+
+            # Host must observe req_seq AND the same-stream matmul must finish before ack_seq!
+            assert on_req_seen.wait(timeout=2.0), "host worker did not observe req_seq from submit"
+            ev_compute.synchronize()
+            torch.testing.assert_close(out, a @ b)
+            assert torch.equal(dev_act[0], snap_before)
+            assert int(fix.mailbox.state[3].item()) <= -5
+
+            release_ack.set()
+            with capture_triton_launches() as complete_launched:
+                pending.complete_()
+            assert complete_launched == [_DOORBELL_KERNEL, _EXCHANGE_KERNEL]
+            torch.cuda.synchronize()
+            _wait_reqs(fix, 1)
+
+            cache_exchange_slabs_reference_(dev_ref, host_ref, plan)
+            _assert_store_parity(dev_act, dev_ref, fix.host_store, host_ref)
+            assert (fix.seen_tags, fix.seen_flags, fix.seen_promoted_flags) == ([17], [3], [[1, 1]])
+            assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        finally:
+            release_ack.set()
+
+
+@pytest.mark.gpu
+@_GPU
+@pytest.mark.parametrize("mode", ["pinned", "bounce"])
+def test_gpu_exchange_split_3_slabs_wraps_zero_work_and_sync_interleave(mode: str) -> None:
+    """Verify non-blocking parity across 3 slabs, odd tails, wraps, zero-work, and sync."""
+    gen = torch.Generator(device="cpu").manual_seed(9002)
+    num_items, num_slots, widths = 24, 10, (4096, 1024, 384)
+    host_init = [_rand_bytes((num_items, w), gen) for w in widths]
+    ib1 = [((i * 192 + 64) % 1024) or 128 for i in range(num_items)]
+    ib2 = [((i * 53 + 17) % 383) + 1 for i in range(num_items)]
+    d1, so1, guards1 = _alloc_guarded_1d_slab(gen, num_slots, widths[1], 64, hi=255)
+    d2, so2, guards2 = _alloc_guarded_1d_slab(gen, num_slots, widths[2], 64, hi=255)
+    dev_act = [_rand_bytes((num_slots, widths[0]), gen, _DEV), d1, d2]
+    dev_ref, host_ref = [t.clone() for t in dev_act], [t.clone() for t in host_init]
+    put_src = [_rand_bytes((4, w), gen, _DEV) for w in widths]
+    base_kw: dict[str, Any] = {"slot_offsets": [None, so1, so2], "slot_bytes": list(widths)}
+    slab_kw: dict[str, Any] = {**base_kw, "item_bytes": [None, _int32(ib1), _int32(ib2)]}
+
+    with _host_mailbox_fixture(
+        host_init, max_items=16, mode=mode, item_bytes_cpu=[None, ib1, ib2]
+    ) as fix:
+        # 1. Zero-work non-blocking paths (num_ops=0, all -1, VRAM-only put) -> 0 host wakeups.
+        neg = torch.full((4,), -1, dtype=torch.int32, device=_DEV)
+        for z_plan in (
+            ExchangePlan(num_ops=_int32([0]), fetch_items=_arange_i32(4), dst_slots=_arange_i32(4)),
+            ExchangePlan(num_ops=_int32([4]), fetch_items=neg, evict_items=neg, dst_slots=neg),
+        ):
+            cache_exchange_slabs_(
+                dev_act, fix.mailbox, z_plan, non_blocking=True, **slab_kw
+            ).complete_()
+        vram_put = ExchangePlan(num_ops=_int32([2]), dst_slots=_int32([0, 1]))
+        with capture_triton_launches() as sub_put:
+            p_put = cache_exchange_slabs_(
+                dev_act, fix.mailbox, vram_put, put_sources=put_src, non_blocking=True, **base_kw
+            )
+        with capture_triton_launches() as cmp_put:
+            p_put.complete_()
+        assert (sub_put, cmp_put) == ([], [_EXCHANGE_KERNEL])
+        cache_exchange_slabs_reference_(dev_ref, host_ref, vram_put, put_sources=put_src, **base_kw)
+        # Zero-evict put with all--1 evict_items (has_host=True -> _PENDING_NOOP -> VRAM put).
+        no_evict_put = ExchangePlan(
+            num_ops=_int32([2]),
+            src_indices=_int32([2, 3]),
+            evict_items=_int32([-1, -1]),
+            dst_slots=_int32([2, 3]),
+        )
+        cache_exchange_slabs_(
+            dev_act, fix.mailbox, no_evict_put, put_sources=put_src, non_blocking=True, **base_kw
+        ).complete_()
+        cache_exchange_slabs_reference_(
+            dev_ref, host_ref, no_evict_put, put_sources=put_src, **base_kw
+        )
+        torch.cuda.synchronize()
+        assert fix.reqs_handled == 0
+        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+
+        # 2. 8 rounds (>4 wraps on num_slots=2) alternating non-blocking and sync exchanges.
+        num6 = _int32([6])
+        for step in range(8):
+            perm = torch.randperm(num_items, generator=gen)
+            f_ids, e_ids = perm[:6].to(torch.int32), perm[6:12].to(torch.int32)
+            e_ids[4], f_ids[5] = -1, -1
+            step_plan = ExchangePlan(
+                num_ops=num6,
+                fetch_items=f_ids.to(_DEV),
+                evict_items=e_ids.to(_DEV),
+                dst_slots=_int32([(step + j) % num_slots for j in range(6)]),
+                num_resident=4,
+            )
+            if step % 3 == 2:
+                cache_exchange_slabs_(dev_act, fix.mailbox, step_plan, tag=step, **slab_kw)
+            else:
+                cache_exchange_slabs_(
+                    dev_act, fix.mailbox, step_plan, tag=step, non_blocking=True, **slab_kw
+                ).complete_()
+            cache_exchange_slabs_reference_(dev_ref, host_ref, step_plan, **slab_kw)
+            torch.cuda.synchronize()
+
+        _wait_reqs(fix, 8)
+        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        _assert_store_parity(dev_act, dev_ref, fix.host_store, host_ref)
+        _assert_guards_0xab(((dev_act[1], guards1), (dev_act[2], guards2)))
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_exchange_split_multi_chunk_slabs_put_evict_and_d2h_only() -> None:
+    """Verify non-blocking >3 slabs (2 copy chunks), put+evict swap, and D2H-only parity."""
+    gen, host_init, dev_act, host_ref, dev_ref = _make_store_pair((512, 256, 128, 64), 12, 6, 9007)
+    put_src = [_rand_bytes((4, w), gen, _DEV) for w in (512, 256, 128, 64)]
+    plans: tuple[tuple[ExchangePlan, list[torch.Tensor] | None, dict[str, Any]], ...] = (
+        (
+            ExchangePlan(
+                num_ops=_int32([3]),
+                fetch_items=_int32([0, 1, 2]),
+                evict_items=_int32([6, 7, -1]),
+                dst_slots=_int32([0, 1, 2]),
+                num_resident=2,
+            ),
+            None,
+            {},
+        ),
+        (
+            ExchangePlan(
+                num_ops=_int32([3]),
+                src_indices=_int32([0, 1, 2]),
+                evict_items=_int32([8, 9, 10]),
+                dst_slots=_int32([3, 4, -1]),
+            ),
+            put_src,
+            {},
+        ),
+        (
+            ExchangePlan(
+                num_ops=_int32([2]), evict_items=_int32([11, 5]), dst_slots=_int32([5, 0])
+            ),
+            None,
+            {},
+        ),
+        (
+            ExchangePlan(num_ops=_int32([4]), fetch_items=_int32([0, 1, 3, 4]), num_resident=2),
+            None,
+            {"slot_start": 2, "slice_start": 2, "slice_len": 2},
+        ),
+    )
+
+    with _host_mailbox_fixture(host_init, max_items=16, max_slabs=4, mode="bounce") as fix:
+        for idx, (p, ps, extra_kw) in enumerate(plans):
+            with capture_triton_launches() as sub_l:
+                pend = cache_exchange_slabs_(
+                    dev_act, fix.mailbox, p, put_sources=ps, non_blocking=True, **extra_kw
+                )
+            with capture_triton_launches() as cmp_l:
+                pend.complete_()
+            if idx == 0:
+                assert (sub_l, cmp_l) == (
+                    [_DOORBELL_KERNEL],
+                    [_DOORBELL_KERNEL, _EXCHANGE_KERNEL, _EXCHANGE_KERNEL],
+                )
+            cache_exchange_slabs_reference_(dev_ref, host_ref, p, put_sources=ps, **extra_kw)
+
+        torch.cuda.synchronize()
+        _wait_reqs(fix, len(plans))
+        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        _assert_store_parity(dev_act, dev_ref, fix.host_store, host_ref)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_exchange_split_single_stream_cuda_graph() -> None:
+    """Verify single-stream CUDA Graph capture & replay with submit -> matmul -> complete."""
+    _, host_g, dev_g, host_g_ref, dev_g_ref = _make_store_pair((1024,), 16, 8, 9003)
+    with _host_mailbox_fixture(host_g, num_slots=2, max_items=16, mode="bounce") as fix_g:
+        g_fi, g_ei, g_sl, g_n = _int32([0, 1]), _int32([8, 9]), _int32([0, 1]), _int32([2])
+        comp_a = torch.randn((128, 128), device=_DEV, dtype=torch.bfloat16)
+        comp_b = torch.randn((128, 128), device=_DEV, dtype=torch.bfloat16)
+        comp_out = torch.zeros((128, 128), device=_DEV, dtype=torch.bfloat16)
+        ex_plan = ExchangePlan(
+            num_ops=g_n, fetch_items=g_fi, evict_items=g_ei, dst_slots=g_sl, num_resident=4
+        )
+
+        def _body() -> None:
+            pending = cache_exchange_slabs_(dev_g, fix_g.mailbox, ex_plan, non_blocking=True)
+            torch.matmul(comp_a, comp_b, out=comp_out)
+            pending.complete_()
+
+        s_main = torch.cuda.Stream(device=_DEV)
+        s_main.wait_stream(torch.cuda.current_stream(_DEV))
+        with torch.inference_mode(), torch.cuda.stream(s_main):
+            _body()
+        torch.cuda.synchronize()
+        cache_exchange_slabs_reference_(dev_g_ref, host_g_ref, ex_plan)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.inference_mode(), torch.cuda.graph(graph, stream=s_main):
+            _body()
+
+        exp_reqs = 1
+        for step in range(6):
+            if step == 3:
+                g_n.fill_(0)
+            else:
+                g_n.fill_(2)
+                g_fi.copy_(_int32([2 + step, 3 + step]))
+                g_ei.copy_(_int32([10 + (step % 4), -1]))
+                g_sl.copy_(_int32([step % 4, (step + 1) % 4]))
+                exp_reqs += 1
+            graph.replay()
+            torch.cuda.synchronize()
+            cache_exchange_slabs_reference_(dev_g_ref, host_g_ref, ex_plan)
+
+        _wait_reqs(fix_g, exp_reqs)
+        torch.testing.assert_close(comp_out, comp_a @ comp_b)
+        assert (int(fix_g.mailbox.status.item()), int(fix_g.mailbox.state[3].item())) == (0, 0)
+        _assert_store_parity(dev_g, dev_g_ref, fix_g.host_store, host_g_ref)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
+    """Verify misuse, corrupted state, host faults, timeouts, and mutated num_ops never hang."""
+    gen = torch.Generator(device="cpu").manual_seed(9004)
+    host_data = [_rand_bytes((8, 256), gen)]
+    plan = ExchangePlan(num_ops=_int32([2]), fetch_items=_int32([0, 1]), dst_slots=_int32([0, 1]))
+    zero_plan = ExchangePlan(
+        num_ops=_int32([0]), fetch_items=_int32([0, 1]), dst_slots=_int32([0, 1])
+    )
+
+    def _check_poison(
+        action: Callable[[torch.Tensor, _MailboxHostFixture], object],
+        *,
+        exp_reqs: int | None = 0,
+        exp_status: int | None = None,
+        **fix_kw: Any,
+    ) -> None:
+        with _host_mailbox_fixture(host_data, max_items=16, **fix_kw) as fix:
+            slab = torch.full((4, 256), 0x33, dtype=torch.uint8, device=_DEV)
+            action(slab, fix)
+            torch.cuda.synchronize()
+            if exp_reqs is not None and exp_reqs > 0:
+                _wait_reqs(fix, exp_reqs)
+            elif exp_reqs == 0:
+                assert fix.reqs_handled == 0
+            status = int(fix.mailbox.status.item())
+            assert status == exp_status if exp_status is not None else status != 0
+            assert torch.all(slab == 0x33)
+
+    # 1. Double submit, sync-while-pending, zero-work misuse, corrupted state, and host error.
+    poison_cases: tuple[
+        tuple[
+            Callable[[torch.Tensor, _MailboxHostFixture], object],
+            int | None,
+            int | None,
+            dict[str, Any],
+        ],
+        ...,
+    ] = (
+        (
+            lambda sl, f: (
+                (p1 := cache_exchange_slabs_([sl], f.mailbox, plan, non_blocking=True)),
+                cache_exchange_slabs_([sl], f.mailbox, plan, non_blocking=True),
+                p1.complete_(),
+            ),
+            None,
+            None,
+            {},
+        ),
+        (
+            lambda sl, f: (
+                cache_exchange_slabs_([sl], f.mailbox, plan, non_blocking=True),
+                cache_exchange_slabs_([sl], f.mailbox, plan),
+            ),
+            None,
+            None,
+            {},
+        ),
+        (
+            lambda sl, f: (
+                cache_exchange_slabs_([sl], f.mailbox, zero_plan, non_blocking=True),
+                cache_exchange_slabs_([sl], f.mailbox, plan, non_blocking=True),
+            ),
+            0,
+            None,
+            {},
+        ),
+        (
+            lambda sl, f: (
+                cache_exchange_slabs_([sl], f.mailbox, zero_plan, non_blocking=True),
+                cache_exchange_slabs_([sl], f.mailbox, plan),
+            ),
+            0,
+            None,
+            {},
+        ),
+        (
+            lambda sl, f: (
+                (p := cache_exchange_slabs_([sl], f.mailbox, zero_plan, non_blocking=True)),
+                f.mailbox.state[3].fill_(0),  # unpaired GPU state (0) latches poison
+                p.complete_(),
+            ),
+            0,
+            None,
+            {},
+        ),
+        (
+            lambda sl, f: (
+                (p := cache_exchange_slabs_([sl], f.mailbox, zero_plan, non_blocking=True)),
+                f.mailbox.state[3].fill_(-3),  # corrupted pending range (-4..-2)
+                p.complete_(),
+            ),
+            0,
+            None,
+            {},
+        ),
+        (
+            lambda sl, f: cache_exchange_slabs_(
+                [sl], f.mailbox, plan, non_blocking=True
+            ).complete_(),
+            1,
+            1,
+            {"fail_on_seq": 1},
+        ),
+    )
+    for action, exp_reqs, exp_status, fix_kw in poison_cases:
+        _check_poison(action, exp_reqs=exp_reqs, exp_status=exp_status, **fix_kw)
+
+    # 2. Frozen host times out in complete_ (with timeout_ns override), then short-circuits.
+    with _host_mailbox_fixture(host_data, max_items=16, freeze=True) as fix:
+        slab = torch.full((4, 256), 0x33, dtype=torch.uint8, device=_DEV)
+        for max_ms, override in ((2000.0, 20_000_000), (15.0, None)):
+            t0 = time.monotonic()
+            cache_exchange_slabs_([slab], fix.mailbox, plan, non_blocking=True).complete_(
+                timeout_ns=override
+            )
+            torch.cuda.synchronize()
+            assert (int(fix.mailbox.status.item()), (time.monotonic() - t0) * 1000.0 < max_ms) == (
+                1,
+                True,
+            )
+
+    # 3. Mutated num_ops->0 still rings done_seq; stalled free_gen in submit (gen>0) times out.
+    with _host_mailbox_fixture(host_data, num_slots=2, max_items=16) as fix:
+        slab, mut_n = torch.full((4, 256), 0x33, dtype=torch.uint8, device=_DEV), _int32([2])
+        mut_plan = ExchangePlan(num_ops=mut_n, fetch_items=_int32([0, 1]), dst_slots=_int32([0, 1]))
+        for exp_seq in (1, 2):
+            mut_n.fill_(2)
+            p = cache_exchange_slabs_([slab], fix.mailbox, mut_plan, non_blocking=True)
+            mut_n.fill_(0)
+            p.complete_()
+            _wait_reqs(fix, exp_seq)
+        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+
+        ctypes.c_int64.from_address(fix._ring.host_ptr + fix.specs.off_free_gen).value = 0
+        t0 = time.monotonic()
+        cache_exchange_slabs_(
+            [slab], fix.mailbox, plan, timeout_ns=20_000_000, non_blocking=True
+        ).complete_()
+        torch.cuda.synchronize()
+        assert (
+            int(fix.mailbox.status.item()),
+            fix.reqs_handled,
+            (time.monotonic() - t0) * 1000.0 < 2000.0,
+            bool(torch.all(slab == 0x33)),
+        ) == (3, 2, True, True)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_exchange_split_stale_handle_rejected_cleanly() -> None:
+    """Stale PendingExchange raises RuntimeError without corrupting or poisoning newer work."""
+    gen = torch.Generator(device="cpu").manual_seed(9008)
+    host_data = [_rand_bytes((8, 256), gen)]
+    p1_plan = ExchangePlan(
+        num_ops=_int32([2]), fetch_items=_int32([0, 1]), dst_slots=_int32([0, 1])
+    )
+    p2_plan = ExchangePlan(
+        num_ops=_int32([2]), fetch_items=_int32([2, 3]), dst_slots=_int32([0, 1])
+    )
+
+    with _host_mailbox_fixture(host_data, max_items=16, mode="bounce") as fix:
+        slab1 = torch.full((4, 256), 0x33, dtype=torch.uint8, device=_DEV)
+        slab2 = torch.full((4, 256), 0x44, dtype=torch.uint8, device=_DEV)
+
+        # Complete p1, submit p2, then mistakenly call p1.complete_() -> must not consume p2.
+        p1 = cache_exchange_slabs_([slab1], fix.mailbox, p1_plan, non_blocking=True)
+        p1.complete_()
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 1)
+        snap1 = slab1.clone()
+
+        p2 = cache_exchange_slabs_([slab2], fix.mailbox, p2_plan, non_blocking=True)
+        _expect_error("already been called", p1.complete_, RuntimeError)
+        p2.complete_()
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 2)
+        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        assert torch.equal(slab1, snap1)
+        assert torch.equal(slab2[:2].cpu(), host_data[0][2:4])
+
+        # Host-less VRAM-only put handles also reject double completion cleanly.
+        p_vram = cache_exchange_slabs_(
+            [slab1],
+            fix.mailbox,
+            ExchangePlan(num_ops=_int32([1]), dst_slots=_int32([3])),
+            put_sources=[torch.full((1, 256), 0x77, dtype=torch.uint8, device=_DEV)],
+            non_blocking=True,
+        )
+        p_vram.complete_()
+        _expect_error("already been called", p_vram.complete_, RuntimeError)
+
+
+@triton.jit
+def _pdl_delayed_write_num_ops_kernel(num_ops_ptr, val, delay_ns):
+    """Preceding SM120+ PDL primary that signals dependents before finishing its global write."""
+    tl.extra.cuda.gdc_launch_dependents()
+    tl.inline_asm_elementwise(
+        asm="nanosleep.u32 $1;",
+        constraints="=r,r",
+        args=[delay_ns],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+    tl.store(num_ops_ptr, val)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm12x_available(), reason="requires NVIDIA SM120+ PDL hardware")
+def test_gpu_exchange_doorbell_waits_for_preceding_pdl_producer() -> None:
+    """Primary-only mailbox doorbell must not launch early behind a preceding PDL producer."""
+    gen = torch.Generator(device="cpu").manual_seed(9006)
+    host_data = [_rand_bytes((8, 256), gen)]
+    f_ids, dst_slots, num_ops = _int32([3]), _int32([0]), _int32([0])
+    plan = ExchangePlan(num_ops=num_ops, fetch_items=f_ids, dst_slots=dst_slots)
+
+    with _host_mailbox_fixture(host_data, max_items=16, mode="bounce") as fix:
+        dev_slab = torch.full((4, 256), 0x22, dtype=torch.uint8, device=_DEV)
+        _pdl_delayed_write_num_ops_kernel[(1,)](num_ops, 1, 1)
+        cache_exchange_slabs_([dev_slab], fix.mailbox, plan)
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 1)
+
+        # 1. Sync exchange behind a delayed PDL producer writing num_ops=1.
+        for step in range(4):
+            num_ops.zero_()
+            dev_slab.fill_(0x22)
+            _pdl_delayed_write_num_ops_kernel[(1,)](num_ops, 1, 500_000)
+            cache_exchange_slabs_([dev_slab], fix.mailbox, plan)
+            torch.cuda.synchronize()
+            assert torch.equal(dev_slab[0].cpu(), host_data[0][3]), f"sync race on step {step}"
+
+        # 2. Non-blocking complete_ behind an intervening delayed PDL compute kernel.
+        num_ops.fill_(1)
+        for step in range(4):
+            dev_slab.fill_(0x22)
+            pending = cache_exchange_slabs_([dev_slab], fix.mailbox, plan, non_blocking=True)
+            num_ops.zero_()
+            _pdl_delayed_write_num_ops_kernel[(1,)](num_ops, 1, 500_000)
+            pending.complete_()
+            torch.cuda.synchronize()
+            assert torch.equal(dev_slab[0].cpu(), host_data[0][3]), f"complete race on step {step}"
+
+        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)

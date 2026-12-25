@@ -94,14 +94,24 @@ between GPU kernels and the caller's host polling worker:
   launches short-circuit immediately so captured CUDA/HIP Graphs never hang or trip Windows
   WDDM TDR. Never clear `status` alone—synchronize both GPU and host worker, then recreate or
   zero both the ring and `mailbox.state`.
-- **Deadlock-free 2-launch design & auto-chunking:** Every exchange runs a 1-CTA doorbell
-  followed by bounded multi-CTA copy launches (PDL-overlapped on `sm120`/`sm121`,
-  stream-ordered on `sm80`–`sm89` and `gfx1200`/`gfx1201`), avoiding cooperative spin-deadlocks
-  on smaller GPUs and Windows WDDM while leaving SMs free for compute streams. `len(slabs) > 3`
-  (up to `max_slabs <= 16`) resolves all slabs in 1 doorbell RTT and chunks copy launches in
-  groups of 3 (publishing `done_seq` on the final chunk); slices exceeding `specs.max_items`
-  auto-chunk into back-to-back `max_items` slices (unused trailing chunks exit with 0 host
-  wakeups).
+- **Deadlock-free 2-launch design, single-stream split & auto-chunking:** Every synchronous
+  exchange runs a 1-CTA doorbell followed by bounded multi-CTA copy launches (PDL-overlapped on
+  `sm120`/`sm121`, stream-ordered on `sm80`–`sm89` and `gfx1200`/`gfx1201`), avoiding
+  cooperative spin-deadlocks on smaller GPUs and Windows WDDM while leaving SMs free for compute
+  streams. `len(slabs) > 3` (up to `max_slabs <= 16`) resolves all slabs in 1 doorbell RTT and
+  chunks copy launches in groups of 3 (publishing `done_seq` on the final chunk); slices
+  exceeding `specs.max_items` auto-chunk into back-to-back `max_items` slices (unused trailing
+  chunks exit with 0 host wakeups). For single-stream overlap of host RAM/NVMe preparation behind
+  GPU compute (without side streams or cross-stream events), call
+  `pending = cache_exchange_slabs_(..., non_blocking=True)` (single-chunk `<= specs.max_items`,
+  rings `req_seq` with `promoted_flags` and returns a `PendingExchange` immediately) followed by
+  `pending.complete_()` (polls `ack_seq`, runs D2H/H2D slab copies, and rings `done_seq`) on the
+  same GPU stream. `PendingExchange` is single-use—calling `complete_()` twice raises
+  `RuntimeError` and drops references on completion. Strict single-in-flight ordering is enforced
+  on GPU via `mailbox.state[3]` for host-backed plans (`fetch_items` or `evict_items` present with
+  a non-empty slice): starting another exchange while a non-blocking submission is pending latches
+  `mailbox.status` cleanly instead of deadlocking (host-less VRAM-only `put_sources` plans bypass
+  the doorbell and run their copy in `complete_()`).
 - **Exclusive resident vs. scratch handoff (`promoted_flags`):** Promoted items land in local
   slots `< directory.num_resident` while temporary scratch spills land in `>= num_resident`
   (always reporting `evict_items[i] == -1`). `ExchangePlan` carries `num_resident` into

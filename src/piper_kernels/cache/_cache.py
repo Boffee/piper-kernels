@@ -1130,9 +1130,9 @@ class HostMailbox:
     ``specs.num_slots >= 2`` pipelines back-to-back exchanges on that single stream against CPU
     post-``done_seq`` cleanup (bounce drain / pin release) on earlier ring slots.
 
-    Once ``status`` latches nonzero (timeout or host error sentinel), the mailbox is permanently
-    poisoned and subsequent launches short-circuit immediately so captured CUDA/HIP Graphs never
-    hang or trip Windows WDDM TDR.
+    Once ``status`` latches nonzero (timeout, host error sentinel, or single-in-flight
+    submit/complete misuse), the mailbox is permanently poisoned and subsequent launches
+    short-circuit immediately so captured CUDA/HIP Graphs never hang or trip Windows WDDM TDR.
     """
 
     __slots__ = ("_device", "_ring_ptr", "_scratch_ptrs", "_specs", "_state", "_timeout_ns")

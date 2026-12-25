@@ -53,10 +53,16 @@ _OFF_FREE_GEN = tl.constexpr(HOST_MAILBOX_OFF_FREE_GEN)
 _OFF_FETCH_ITEMS = tl.constexpr(HOST_MAILBOX_OFF_FETCH_ITEMS)
 
 # HostMailbox.state layout: int64[4] = [seq, arrive, status, active_seq]
+# active_seq encoding:
+#   0       -> idle (cleared on completion)
+#  -1       -> submitted with zero host work (no doorbell rung)
+#  <= -5    -> submitted pending host ack: -((seq << 2) | (any_evict << 1) | any_fetch)
+#   > 0     -> host acked & pointers cached in scratch_ptrs; copy kernels active
 _ST_SEQ = tl.constexpr(0)
 _ST_ARRIVE = tl.constexpr(1)
 _ST_STATUS = tl.constexpr(2)
 _ST_ACTIVE = tl.constexpr(3)
+_PENDING_NOOP = tl.constexpr(-1)
 
 
 @triton.jit
@@ -493,108 +499,139 @@ def slot_cache_mailbox_doorbell_kernel(
     has_fetch: tl.constexpr,
     has_evict: tl.constexpr,
     has_slots: tl.constexpr,
+    do_submit: tl.constexpr,
+    do_wait: tl.constexpr,
     use_pdl: tl.constexpr,
     accelerator_backend: tl.constexpr,
 ):
-    """Single-CTA tiled GPU<->CPU ``HostMailbox`` doorbell caching pointers into VRAM."""
-    if tl.load(state_ptr + _ST_STATUS) != 0:
+    """Single-CTA tiled GPU<->CPU ``HostMailbox`` doorbell (sync, submit-only, or wait-only)."""
+    status = tl.load(state_ptr + _ST_STATUS)
+    active = tl.load(state_ptr + _ST_ACTIVE)
+    next_seq = tl.load(state_ptr + _ST_SEQ) + 1
+    # All 4 warps must finish reading mailbox state before thread 0 mutates it on any path.
+    tl.debug_barrier()
+    if status != 0:
         gdc_launch_dependents(use_pdl)
         return
 
     count = _resolve_slice_count(num_ops_ptr, plan_cap, slice_start, slice_len)
-    if count <= 0:
-        tl.store(state_ptr + _ST_ACTIVE, tl.cast(0, tl.int64))
-        gdc_launch_dependents(use_pdl)
-        return
+    if do_submit:
+        if active != 0:
+            _latch_doorbell_fault(state_ptr, next_seq, use_pdl)
+            return
 
-    any_fetch, any_evict = _scan_doorbell_active(
-        fetch_items_ptr, evict_items_ptr, slice_start, count, tile, has_fetch, has_evict
-    )
-    if (any_fetch == 0) & (any_evict == 0):
-        tl.store(state_ptr + _ST_ACTIVE, tl.cast(0, tl.int64))
-        gdc_launch_dependents(use_pdl)
-        return
+        any_fetch, any_evict = _scan_doorbell_active(
+            fetch_items_ptr, evict_items_ptr, slice_start, count, tile, has_fetch, has_evict
+        )
+        if (any_fetch == 0) & (any_evict == 0):
+            if not do_wait:
+                tl.store(state_ptr + _ST_ACTIVE, tl.cast(_PENDING_NOOP, tl.int64))
+            gdc_launch_dependents(use_pdl)
+            return
 
-    seq = tl.load(state_ptr + _ST_SEQ) + 1
-    s_idx = (seq - 1) % num_ring_slots
-    gen = (seq - 1) // num_ring_slots
-    ring_base = tl.load(ring_ptr_ptr).to(tl.uint64)
-    slot_u8 = tl.cast(ring_base, tl.pointer_type(tl.uint8)) + s_idx * slot_stride_bytes
+        seq = next_seq
+        s_idx = (seq - 1) % num_ring_slots
+        gen = (seq - 1) // num_ring_slots
+        ring_base = tl.load(ring_ptr_ptr).to(tl.uint64)
+        slot_u8 = tl.cast(ring_base, tl.pointer_type(tl.uint8)) + s_idx * slot_stride_bytes
 
-    # Exact-equality backpressure on ring slot reuse.
-    if gen > 0:
-        free_ptr = (slot_u8 + _OFF_FREE_GEN).to(tl.pointer_type(tl.int64))
-        ok_free = tl.atomic_poll(free_ptr, gen, sem="acquire", scope="sys", timeout_ns=timeout_ns)
-        if not ok_free:
+        # Exact-equality backpressure on ring slot reuse.
+        if gen > 0:
+            free_ptr = (slot_u8 + _OFF_FREE_GEN).to(tl.pointer_type(tl.int64))
+            if not tl.atomic_poll(free_ptr, gen, sem="acquire", scope="sys", timeout_ns=timeout_ns):
+                _latch_doorbell_fault(state_ptr, seq, use_pdl)
+                return
+
+        nf_hdr = tl.where(any_fetch != 0, count, 0).to(tl.int32)
+        ne_hdr = tl.where(any_evict != 0, count, 0).to(tl.int32)
+        tl.store(
+            (slot_u8 + _OFF_NUM_FETCH).to(tl.pointer_type(tl.int32)), nf_hdr, cache_modifier=".cs"
+        )
+        tl.store(
+            (slot_u8 + _OFF_NUM_EVICT).to(tl.pointer_type(tl.int32)), ne_hdr, cache_modifier=".cs"
+        )
+        tl.store(
+            (slot_u8 + _OFF_NUM_SLABS).to(tl.pointer_type(tl.int32)),
+            tl.cast(n_slabs, tl.int32),
+            cache_modifier=".cs",
+        )
+        tl.store((slot_u8 + _OFF_TAG).to(tl.pointer_type(tl.int32)), tag, cache_modifier=".cs")
+        tl.store((slot_u8 + _OFF_FLAGS).to(tl.pointer_type(tl.int32)), flags, cache_modifier=".cs")
+
+        _write_doorbell_payload(
+            slot_u8,
+            fetch_items_ptr,
+            evict_items_ptr,
+            slots_ptr,
+            slice_start,
+            count,
+            slot_start,
+            prom_limit,
+            off_evict_items,
+            off_promoted_flags,
+            any_fetch,
+            any_evict,
+            tile,
+            has_fetch,
+            has_evict,
+            has_slots,
+        )
+
+        wait_global_stores(accelerator_backend)
+        tl.debug_barrier()
+        req_ptr = (slot_u8 + _OFF_REQ_SEQ).to(tl.pointer_type(tl.int64))
+        tl.atomic_store(req_ptr, seq, sem="release", scope="sys")
+        tl.store(state_ptr + _ST_SEQ, seq)
+        if not do_wait:
+            pending_bits = (
+                (seq << 2) | (tl.cast(any_evict, tl.int64) << 1) | tl.cast(any_fetch, tl.int64)
+            )
+            tl.store(state_ptr + _ST_ACTIVE, -pending_bits)
+    else:
+        if active > -5:
+            if active == _PENDING_NOOP:
+                tl.store(state_ptr + _ST_ACTIVE, tl.cast(0, tl.int64))
+                gdc_launch_dependents(use_pdl)
+            else:
+                _latch_doorbell_fault(state_ptr, next_seq, use_pdl)
+            return
+        packed = -active
+        seq = packed >> 2
+        any_fetch = (packed & 1).to(tl.int32)
+        any_evict = ((packed >> 1) & 1).to(tl.int32)
+        s_idx = (seq - 1) % num_ring_slots
+        ring_base = tl.load(ring_ptr_ptr).to(tl.uint64)
+        slot_u8 = tl.cast(ring_base, tl.pointer_type(tl.uint8)) + s_idx * slot_stride_bytes
+
+    if do_wait:
+        ack_ptr = (slot_u8 + _OFF_ACK_SEQ).to(tl.pointer_type(tl.int64))
+        ok = tl.atomic_poll(ack_ptr, seq, sem="acquire", scope="sys", timeout_ns=timeout_ns)
+        if ok:
+            ok = (
+                tl.load((slot_u8 + _OFF_STATUS).to(tl.pointer_type(tl.int32)), cache_modifier=".cs")
+                == 0
+            )
+        if not ok:
             _latch_doorbell_fault(state_ptr, seq, use_pdl)
             return
 
-    nf_hdr = tl.where(any_fetch != 0, count, 0).to(tl.int32)
-    ne_hdr = tl.where(any_evict != 0, count, 0).to(tl.int32)
-    tl.store((slot_u8 + _OFF_NUM_FETCH).to(tl.pointer_type(tl.int32)), nf_hdr, cache_modifier=".cs")
-    tl.store((slot_u8 + _OFF_NUM_EVICT).to(tl.pointer_type(tl.int32)), ne_hdr, cache_modifier=".cs")
-    tl.store(
-        (slot_u8 + _OFF_NUM_SLABS).to(tl.pointer_type(tl.int32)),
-        tl.cast(n_slabs, tl.int32),
-        cache_modifier=".cs",
-    )
-    tl.store((slot_u8 + _OFF_TAG).to(tl.pointer_type(tl.int32)), tag, cache_modifier=".cs")
-    tl.store((slot_u8 + _OFF_FLAGS).to(tl.pointer_type(tl.int32)), flags, cache_modifier=".cs")
-
-    _write_doorbell_payload(
-        slot_u8,
-        fetch_items_ptr,
-        evict_items_ptr,
-        slots_ptr,
-        slice_start,
-        count,
-        slot_start,
-        prom_limit,
-        off_evict_items,
-        off_promoted_flags,
-        any_fetch,
-        any_evict,
-        tile,
-        has_fetch,
-        has_evict,
-        has_slots,
-    )
-
-    wait_global_stores(accelerator_backend)
-    tl.debug_barrier()
-    req_ptr = (slot_u8 + _OFF_REQ_SEQ).to(tl.pointer_type(tl.int64))
-    ack_ptr = (slot_u8 + _OFF_ACK_SEQ).to(tl.pointer_type(tl.int64))
-    tl.atomic_store(req_ptr, seq, sem="release", scope="sys")
-
-    ok_ack = tl.atomic_poll(ack_ptr, seq, sem="acquire", scope="sys", timeout_ns=timeout_ns)
-    if not ok_ack:
-        _latch_doorbell_fault(state_ptr, seq, use_pdl)
-        return
-
-    status = tl.load((slot_u8 + _OFF_STATUS).to(tl.pointer_type(tl.int32)), cache_modifier=".cs")
-    if status != 0:
-        _latch_doorbell_fault(state_ptr, seq, use_pdl)
-        return
-
-    _cache_doorbell_ptrs(
-        slot_u8,
-        scratch_ptrs_ptr,
-        count,
-        off_src_ptrs,
-        off_dst_ptrs,
-        any_fetch,
-        any_evict,
-        n_slabs,
-        max_items,
-        max_slabs,
-        tile,
-        has_fetch,
-        has_evict,
-    )
-
-    tl.store(state_ptr + _ST_SEQ, seq)
-    tl.store(state_ptr + _ST_ACTIVE, seq)
-    gdc_launch_dependents(use_pdl)
+        _cache_doorbell_ptrs(
+            slot_u8,
+            scratch_ptrs_ptr,
+            count,
+            off_src_ptrs,
+            off_dst_ptrs,
+            any_fetch,
+            any_evict,
+            n_slabs,
+            max_items,
+            max_slabs,
+            tile,
+            has_fetch,
+            has_evict,
+        )
+        tl.store(state_ptr + _ST_ACTIVE, seq)
+        gdc_launch_dependents(use_pdl)
 
 
 @triton.jit
@@ -621,6 +658,7 @@ def _signal_mailbox_done(
         if is_last != 0:
             tl.atomic_xchg(state_ptr + _ST_ARRIVE, tl.cast(0, tl.int64), sem="relaxed", scope="gpu")
     if is_last != 0:
+        tl.store(state_ptr + _ST_ACTIVE, tl.cast(0, tl.int64))
         s_idx = (active_seq - 1) % num_ring_slots
         ring_base = tl.load(ring_ptr_ptr).to(tl.uint64)
         slot_u8 = tl.cast(ring_base, tl.pointer_type(tl.uint8)) + s_idx * slot_stride_bytes
@@ -691,17 +729,17 @@ def slot_cache_exchange_slabs_u32_kernel(
     gdc_wait(use_pdl)
     if tl.load(state_ptr + _ST_STATUS) != 0:
         return
-    count = _resolve_slice_count(num_ops_ptr, plan_cap, slice_start, slice_len)
-    if count <= 0:
-        return
 
     active_seq = (
         tl.load(state_ptr + _ST_ACTIVE) if (has_fetch or has_evict) else tl.cast(0, tl.int64)
     )
     if (not has_put) and (active_seq == 0):
         return
+    count = _resolve_slice_count(num_ops_ptr, plan_cap, slice_start, slice_len)
+    if (count <= 0) and (active_seq == 0):
+        return
 
-    total_work = count * total_tiles
+    total_work = tl.maximum(count, 0) * total_tiles
     work_id = tl.program_id(0)
     num_progs = tl.num_programs(0)
     tiles01 = tiles0 + tiles1

@@ -7,7 +7,9 @@ from typing import Any
 
 import pytest
 import torch
-from _accelerators import rdna4_available, sm80_plus_available
+import triton
+import triton.language as tl
+from _accelerators import rdna4_available, sm12x_available, sm80_plus_available
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -18,6 +20,7 @@ from piper_kernels.cache import (
     cache_plan_put_,
     slot_directory_storage_specs,
 )
+from piper_kernels.cache._slot_cache import dispatch as cache_dispatch
 from piper_kernels.cache._slot_cache.reference import (
     cache_plan_fetch_reference_,
     cache_plan_put_reference_,
@@ -998,3 +1001,92 @@ def test_gpu_s3_fifo_fetch_max_ops_parity_validation_and_compile() -> None:
             assert torch.equal(buf16["out_fetch_items"], _req(ref_c.fetch_items))
             _assert_s3_eq(gd, rd)
         _verify_invariants(gd)
+
+
+@triton.jit
+def _pdl_delayed_write_id_kernel(id_ptr, val, delay_ns):
+    """Preceding SM120+ PDL primary signaling dependents before finishing its global store."""
+    tl.extra.cuda.gdc_launch_dependents()
+    tl.inline_asm_elementwise(
+        asm="nanosleep.u32 $1;",
+        constraints="=r,r",
+        args=[delay_ns],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+    tl.store(id_ptr, val)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm12x_available(), reason="requires NVIDIA SM120+ PDL hardware")
+def test_gpu_s3_fifo_planners_wait_for_preceding_pdl_producer() -> None:
+    """Primary-only S3-FIFO planners with use_pdl=True must not overlap a preceding PDL primary."""
+    dev = torch.device("cuda:0")
+    gd = SlotDirectory.empty(
+        num_items=32, num_resident=8, num_scratch=4, policy="s3_fifo", device=dev
+    )
+    i2s, s2i, scr, step, s3_st, s3_fl, s3_sp = gd.directory_tensors()
+    req = _i32([-1], dev)
+    out_a, out_b = (
+        torch.empty((1,), dtype=torch.int32, device=dev),
+        torch.empty((1,), dtype=torch.int32, device=dev),
+    )
+    out_c, out_n = (
+        torch.empty((1,), dtype=torch.int32, device=dev),
+        torch.empty((1,), dtype=torch.int32, device=dev),
+    )
+    common: dict[str, Any] = {
+        "item_to_slot": i2s,
+        "slot_to_item": s2i,
+        "scratch_items": scr,
+        "step": step,
+        "s3_state": s3_st,
+        "s3_flags": s3_fl,
+        "s3_stamp": s3_sp,
+        "out_dst_slots": out_b,
+        "slot_base": 0,
+        "item_offset": 0,
+        "item_count": 32,
+        "use_pdl": True,
+    }
+
+    def _run_fetch() -> _T:
+        return cache_dispatch.launch_s3_fifo_plan_fetch(
+            requested_ids_flat=req,
+            out_miss_items=out_a,
+            out_evicted_items=out_c,
+            out_num_misses=out_n,
+            promote=True,
+            max_promote=-1,
+            **common,
+        )
+
+    def _run_put() -> _T:
+        return cache_dispatch.launch_s3_fifo_plan_put(
+            item_ids_flat=req,
+            out_src_indices=out_a,
+            out_evict_items=out_c,
+            out_num_ops=out_n,
+            admit=True,
+            **common,
+        )
+
+    _pdl_delayed_write_id_kernel[(1,)](req, 0, 1)
+    _run_fetch()
+    _run_put()
+    torch.cuda.synchronize()
+
+    for idx in range(4):
+        req.fill_(-1)
+        _pdl_delayed_write_id_kernel[(1,)](req, 2 + idx, 500_000)
+        got = _run_fetch()
+        torch.cuda.synchronize()
+        assert int(got[0].item()) >= 0, f"s3_fifo fetch PDL race on step {idx}"
+
+        req.fill_(-1)
+        _pdl_delayed_write_id_kernel[(1,)](req, 16 + idx, 500_000)
+        got_put = _run_put()
+        torch.cuda.synchronize()
+        assert int(got_put[0].item()) >= 0, f"s3_fifo put PDL race on step {idx}"
+    _verify_invariants(gd)

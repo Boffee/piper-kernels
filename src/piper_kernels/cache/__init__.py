@@ -18,9 +18,10 @@ Public surface:
   resident admission/eviction, and direct-D2H spill IDs.
 - :func:`cache_plan_waves_` and :func:`cache_build_wave_map_` — single-launch EWMA wave
   planning and double-buffered transient wave-map builders.
-- :func:`cache_exchange_slabs_` — 2-stage bidirectional GPU<->Host byte-slab mover over
-  :class:`HostMailbox` (H2D, D2H, 1-RTT full-duplex swap, GPU-source ``put`` swap, and
-  arbitrary ``N`` slabs in one doorbell RTT with 128-bit vectorized copies).
+- :func:`cache_exchange_slabs_` and :class:`PendingExchange` — bidirectional GPU<->Host
+  byte-slab mover over :class:`HostMailbox` (H2D, D2H, 1-RTT full-duplex swap, GPU-source
+  ``put`` swap, arbitrary ``N`` slabs with 128-bit vectorized copies, and ``non_blocking=True``
+  single-stream submit/complete overlap via :meth:`PendingExchange.complete_`).
 """
 
 from ._cache import (
@@ -34,6 +35,7 @@ from ._cache import (
 )
 from ._slot_cache.ops import (
     ExchangePlan,
+    PendingExchange,
     cache_build_wave_map_,
     cache_exchange_slabs_,
     cache_plan_fetch_,
@@ -46,6 +48,7 @@ __all__ = [
     "ExchangePlan",
     "HostMailbox",
     "HostMailboxSpecs",
+    "PendingExchange",
     "SlotDirectory",
     "SlotDirectorySpecs",
     "cache_build_wave_map_",

@@ -5,6 +5,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.cache`: added non-blocking single-stream `HostMailbox` support via
+  `cache_exchange_slabs_(..., non_blocking=True)` returning an opaque `PendingExchange` handle
+  with `.complete_()` (backed by a defaulted `phase=0` parameter on
+  `piper_kernels::cache_exchange_slabs_`) so host RAM/NVMe preparation overlaps GPU compute on
+  one stream (including captured CUDA/HIP Graphs and `torch.compile`) with zero wire-ABI
+  changes, strict single-in-flight misuse latching, and unchanged 2-launch sync performance.
+
+### Fixed
+
+- `piper_kernels.cache`: removed spurious `launch_pdl=True` attributes from primary-only
+  `HostMailbox` doorbell and S3-FIFO planner launches so they cannot start ahead of a
+  preceding SM120+ PDL producer's global writes while preserving primary-to-copy PDL overlap.
+
 ### Changed
 
 - `piper_kernels.attention`, `piper_kernels.ops`: migrated Wave 4A (`attention/_sparse_indexer`
