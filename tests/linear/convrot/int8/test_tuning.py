@@ -606,8 +606,13 @@ def test_validate_tuning_rejects_empty_duplicate_missing_triton_or_bad_threshold
     ("bad_cfg", "match"),
     [
         (TileConfig(128, 256, 64, 4, 2, 8), "VGPRs/lane"),
-        (TileConfig(128, 256, 256, 8, 2, 8), "64 KiB LDS"),
-        (TileConfig(16, 64, 256, 4, 2, 8), "block_m >= 128"),
+        (TileConfig(128, 256, 256, 8, 2, 8), "32 KiB LDS"),
+        (TileConfig(128, 128, 128, 8, 3, 8), "32 KiB LDS"),
+        (TileConfig(64, 128, 256, 8, 3, 0), "64 KiB LDS"),
+        (TileConfig(16, 64, 256, 4, 3, 8), "block_m >= 128"),
+        (TileConfig(128, 128, 128, 8, 2, 0), "block_m >= 128"),
+        (TileConfig(16, 64, 128, 4, 3, 0), "block_k=256 and num_stages=3"),
+        (TileConfig(16, 64, 256, 4, 2, 0), "block_k=256 and num_stages=3"),
     ],
 )
 def test_amd_validate_gemm_config_rejects_physical_overflows(

@@ -8,8 +8,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "2ecf6807",
-        "src_hash": "ae0e3b4cde6a",
+        "git": "814ef8c4",
+        "src_hash": "f8c803da9d0a",
         "zero_spill": true
       },
       "key": {
@@ -18,8 +18,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "2ecf6807",
-        "src_hash": "ae0e3b4cde6a",
+        "git": "814ef8c4",
+        "src_hash": "f8c803da9d0a",
         "zero_spill": true
       },
       "value": {
@@ -28,30 +28,30 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "2ecf6807",
-        "src_hash": "ae0e3b4cde6a",
+        "git": "814ef8c4",
+        "src_hash": "f8c803da9d0a",
         "zero_spill": true
       }
     },
     "query": {
       "traits": ["head_dim"],
       "entries": {
-        "head_dim=64": {"block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 2, "group_size_m": 8},
-        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 2, "group_size_m": 8}
+        "head_dim=64": {"block_m": 64, "block_n": 64, "block_k": 128, "group_size_m": 8},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 128, "num_warps": 8, "group_size_m": 8}
       }
     },
     "key": {
       "traits": ["head_dim"],
       "entries": {
-        "head_dim=64": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2, "group_size_m": 8},
-        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}
+        "head_dim=64": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "group_size_m": 8},
+        "head_dim=128": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "group_size_m": 8}
       }
     },
     "value": {
       "traits": ["head_dim"],
       "entries": {
-        "head_dim=64": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2, "group_size_m": 8},
-        "head_dim=128": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 3, "group_size_m": 8}
+        "head_dim=64": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "group_size_m": 8},
+        "head_dim=128": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "group_size_m": 8}
       }
     }
   },

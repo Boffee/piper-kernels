@@ -22,7 +22,7 @@ _GEMM_BLOCK_M_VALUES: tuple[int, ...] = (16, 32, 64, 128)
 _GEMM_BLOCK_N_VALUES: tuple[int, ...] = (32, 64, 128, 256)
 _GEMM_BLOCK_K_VALUES: tuple[int, ...] = (64, 128, 256)
 _GEMM_NUM_WARPS_VALUES: tuple[int, ...] = (4, 8)
-_GEMM_NUM_STAGES_VALUES: tuple[int, ...] = (1, 2, 3)
+_GEMM_NUM_STAGES_VALUES: tuple[int, ...] = (2, 3)
 _GEMM_GROUP_M_VALUES: tuple[int, ...] = (0, 8)
 _RDNA4_LDS_CAP_BYTES = 65_536
 _RDNA4_MAX_ACC_VGPRS_PER_LANE = 128
@@ -47,17 +47,13 @@ def is_full_vgpr_gemm_tile(block_m: int, block_n: int, num_warps: int) -> bool:
 
 def _gemm_lds_bytes(cfg: TileConfig) -> int:
     """Return the software-pipelined RDNA4 LDS tile footprint in bytes for ``cfg``."""
-    if cfg.num_stages <= 1:
-        return max(cfg.block_m, cfg.block_n) * cfg.block_k
     return (cfg.block_m + cfg.block_n) * cfg.block_k * (cfg.num_stages - 1)
 
 
-def _check_amd_gemm_tile(cfg: TileConfig, arch: str | None) -> None:
+def _check_amd_tile_resources(
+    cfg: TileConfig, arch: str | None, *, lds_cap: int = _RDNA4_LDS_CAP_BYTES
+) -> None:
     label = arch or "amd"
-    if cfg.group_size_m > 0 and cfg.block_m < 128:
-        raise ValueError(
-            f"{label}: AMD GEMM L2 tile swizzling (group_size_m > 0) requires block_m >= 128: {cfg}"
-        )
     acc_vgprs = _gemm_acc_vgprs(cfg.block_m, cfg.block_n, cfg.num_warps)
     if acc_vgprs > _RDNA4_MAX_ACC_VGPRS_PER_LANE:
         raise ValueError(
@@ -65,19 +61,30 @@ def _check_amd_gemm_tile(cfg: TileConfig, arch: str | None) -> None:
             f"RDNA4 limit {_RDNA4_MAX_ACC_VGPRS_PER_LANE}: {cfg}"
         )
     lds_bytes = _gemm_lds_bytes(cfg)
-    if lds_bytes > _RDNA4_LDS_CAP_BYTES:
+    if lds_bytes > lds_cap:
         raise ValueError(
             f"{label}: AMD GEMM LDS stage footprint {lds_bytes} bytes exceeds "
-            f"RDNA4 64 KiB LDS capacity ({_RDNA4_LDS_CAP_BYTES}): {cfg}"
+            f"RDNA4 {lds_cap // 1024} KiB LDS limit ({lds_cap}): {cfg}"
         )
-    if (
-        cfg.block_m == 128
-        and cfg.block_n == 256
-        and (cfg.block_k, cfg.num_warps, cfg.num_stages) != (64, 8, 2)
-    ):
+
+
+def _check_amd_gemm_tile(cfg: TileConfig, arch: str | None) -> None:
+    label = arch or "amd"
+    if (cfg.group_size_m > 0) != (cfg.block_m >= 128):
         raise ValueError(
-            f"{label}: RDNA4 128x256 GEMM requires block_k=64, num_warps=8, num_stages=2: {cfg}"
+            f"{label}: AMD GEMM requires group_size_m > 0 iff block_m >= 128 "
+            f"(swizzled 128-row prefill vs. unswizzled Split-K-eligible small tiles): {cfg}"
         )
+    if cfg.block_m < 128 and (cfg.block_k != 256 or cfg.num_stages != 3):
+        raise ValueError(
+            f"{label}: AMD RDNA4 small-M GEMM tiles (block_m < 128) require "
+            f"block_k=256 and num_stages=3 for cold-GDDR6 streaming bandwidth: {cfg}"
+        )
+    # 128-row prefill tiles cap LDS at 32 KiB (2 CTAs/WGP = 1 CTA/CU) to occupy both CUs of
+    # each RDNA4 WGP and match the 2-stage residual epilogue contract (which also pins
+    # 128x256 to block_k=64, num_warps=8, num_stages=2 together with the 128-VGPR ceiling).
+    lds_cap = _RDNA4_LDS_CAP_BYTES // 2 if cfg.block_m >= 128 else _RDNA4_LDS_CAP_BYTES
+    _check_amd_tile_resources(cfg, arch, lds_cap=lds_cap)
 
 
 SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
@@ -101,7 +108,7 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             block_k_values=_GEMM_BLOCK_K_VALUES,
             num_warps_values=_GEMM_NUM_WARPS_VALUES,
             num_stages_values=_GEMM_NUM_STAGES_VALUES,
-            extra_check=_check_amd_gemm_tile,
+            extra_check=_check_amd_tile_resources,
         ),
     },
 )

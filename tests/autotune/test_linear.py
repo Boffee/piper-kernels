@@ -293,8 +293,10 @@ def test_amd_trellis_gemm_and_gemv_wave_schedule_roundtrip(
     assert "gemv" in planned_variants
 
 
-def test_amd_convrot_int8_gemm_wave_schedule_roundtrip() -> None:
-    """Verify AMD ConvRot INT8 GEMM V2 WaveSchedule + wave_cost roundtrip."""
+def test_amd_convrot_int8_gemm_wave_schedule_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AMD ConvRot INT8 GEMM V2 WaveSchedule roundtrip, CU exact-wave, and Split-K probe."""
     amd_t = amd_int8_stages.amd_tuning
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     desc = engine.describe_stage_space(amd_int8_stages.GEMM, gfx1201)
@@ -311,6 +313,32 @@ def test_amd_convrot_int8_gemm_wave_schedule_roundtrip() -> None:
     engine.validate_stage_patch(amd_int8_stages.GEMM, gfx1201, patch)
     assert isinstance(patch, WaveSchedule)
     assert len(patch.tiles) == len(base.gemm.tiles)
+
+    # Exact-wave runner scales N by CU count (2 * 32 WGPs = 64 CUs), and Split-K probes all
+    # unswizzled tiles (including 32x32) using WGP count matching runtime _try_launch_splitk.
+    launched: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    monkeypatch.setattr(
+        engine, "triton_spills", make_fake_triton_spills(expected_include_amd_sgpr=True)
+    )
+    monkeypatch.setattr(amd_int8_stages, "device_multiprocessor_count", lambda _dev: 32)
+    monkeypatch.setattr(
+        amd_int8_stages.amd_backend.AmdBackend,
+        "launch_prepared_linear",
+        lambda _self, ops, **_kw: launched.append(
+            (tuple(ops.input_qdata.shape), tuple(ops.weight_qdata.shape))
+        ),
+    )
+    harness = amd_int8_stages.GEMM.prepare(torch.device("cpu"), gfx1201)
+    assert harness.spills is not None
+    tile_32x32 = next(
+        e.config for e in base.gemm.tiles if (e.config.block_m, e.config.block_n) == (32, 32)
+    )
+    harness.runners((32, 32))[0](tile_32x32)
+    assert launched
+    assert all(x == (512, 2048) and w == (256 * 64, 2048) for x, w in launched)
+    launched.clear()
+    assert harness.spills((32, 32), tile_32x32) == 0
+    assert any(x == (1, 16384) and w == (512, 16384) for x, w in launched)
 
 
 def test_default_int8_parity() -> None:

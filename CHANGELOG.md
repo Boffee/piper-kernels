@@ -7,6 +7,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`, `piper_kernels.ops`: validated and autotuned all 5 Wave 3A AMD RDNA4
+  (`gfx1201` / RX 9070 XT) V2 stages (`convrot_int8_piper.{query,key,value}` and
+  `convrot_int8_linear.{gemm,multi_gemm}`) on ROCm 10.2.0 / PyTorch 2.15 / Triton 3.9 with zero
+  spills (`1.009×` geomean across 51 Wave 3A benchmarks vs. `v0.11.0`, including `1.02×` on
+  `int8_piper` key D=128 Triton, `1.04–1.09×` at `M=1` Split-K / `M=32`, `1.42×` at `M=128`, and
+  `1.03–1.12×` on `M=512..4096` GEMM and fused residual). Switched AMD ConvRot INT8 linear planning
+  and exact-wave calibration from WGP count (32) to CU count (64), removed the ad-hoc `if swiglu:`
+  128-row override, restricted AMD `int8_piper` Triton schedules to pipelined `num_stages=(2, 3)`
+  to eliminate a 5-VGPR dynamic-ABI spill on `value` D=128, and encoded RDNA4's two-regime GEMM
+  tile invariants (`block_m < 128`: unswizzled `block_k=256`, `num_stages=3`, `<= 64 KiB` LDS;
+  `block_m >= 128`: swizzled `group_size_m=8`, `<= 32 KiB` LDS for 2 CTAs/WGP occupancy).
 - `piper_kernels._tuning`, `piper_kernels._triton`, `piper_kernels.ops`,
   `piper_kernels.weights`: migrated Wave 3B (`ops/_linear/convrot/trellis`, NVIDIA + AMD in
   tandem) onto V2 closed-vocabulary tuning schemas (`TraitTable[WarpTileConfig]` for NVIDIA

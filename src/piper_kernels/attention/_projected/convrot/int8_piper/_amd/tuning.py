@@ -52,7 +52,7 @@ def _stage_spec(*, block_m_values: tuple[int, ...]) -> TraitTableSpec:
             block_n_values=(64, 128),
             block_k_values=(64, 128),
             num_warps_values=(4, 8),
-            num_stages_values=(1, 2, 3),
+            num_stages_values=(2, 3),
             group_size_m_values=(0, 8),
         ),
         key_check=_check_amd_head_dim_block_n,
