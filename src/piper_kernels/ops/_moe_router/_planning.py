@@ -144,7 +144,7 @@ def build_router_plan(
             rows=inputs.rows,
             cols=inputs.num_experts,
             k=inputs.hidden_size,
-            num_multiprocessors=eff_cus,
+            num_multiprocessors=eff_mps if arch.tc.k_ref is not None else eff_cus,
             target_warps_per_mp=ROUTER_TARGET_WARPS_PER_CU,
             max_splits=TC_MAX_SPLIT_K,
             pow2=True,

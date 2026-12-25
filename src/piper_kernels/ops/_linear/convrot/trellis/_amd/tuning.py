@@ -31,9 +31,6 @@ _MULTIWARP_SPLITK_BPW: tuple[int, ...] = (2, 3, 4)
 # Shared RDNA4 GEMV/GEMM kernel ABI limits imported by planner and autotuner.
 GEMV_MULTIWARP_MAX_ROWS = 8
 GEMV_MULTIWARP_LDS_MIN_BPR = 3
-# Split-K partial-buffer overhead outweighs gains at block_m >= 64 on 32-WGP RDNA4;
-# narrow-N M=48..128 still uses Split-K via the 32x32 palette tile.
-GEMM_SPLITK_MAX_BLOCK_M = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,11 +188,6 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
             f"{label}: gemm_max_rows ({tuning.gemm_max_rows.limit}) must exceed "
             f"gemv_max_rows ({tuning.gemv_max_rows.limit})"
         )
-    if not any(entry.config.block_m <= GEMM_SPLITK_MAX_BLOCK_M for entry in tuning.gemm.tiles):
-        raise ValueError(
-            f"{label}: gemm WaveSchedule must include at least one Split-K-eligible tile "
-            f"(block_m <= {GEMM_SPLITK_MAX_BLOCK_M})"
-        )
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
@@ -212,7 +204,6 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
 
 __all__ = [
     "ARCH_TUNINGS",
-    "GEMM_SPLITK_MAX_BLOCK_M",
     "GEMV_MULTIWARP_LDS_MIN_BPR",
     "GEMV_MULTIWARP_MAX_ROWS",
     "MULTIWARP_SPLITK_MAX_WARPS",

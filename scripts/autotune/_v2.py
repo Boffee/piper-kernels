@@ -36,7 +36,7 @@ from piper_kernels._tuning import (
     WaveTile,
 )
 
-from ._io import StageReport
+from ._io import StageReport, WaveTileCalibration
 from ._registry import (
     ParityBaseline,
     StageDefinition,
@@ -48,6 +48,7 @@ from ._registry import (
 from ._space import CandidateFamily, FixedCandidate, Guard, SpaceEntry
 
 _WAVE_COST_PRECISION = 2
+_SPLIT_COST_PRECISION = 3
 _WAVE_COST_FLOOR = 0.01
 
 type WaveTileShape = tuple[int, int] | tuple[str | None, int, int]
@@ -133,9 +134,9 @@ def _default_wave_tile_shapes(
 
 
 def _select_frontier_subset[TileT: (TileConfig, WarpTileConfig)](
-    scored: list[tuple[TileT, float]],
+    scored: list[tuple[TileT, float, WaveTileCalibration | None]],
     max_tiles: int,
-) -> list[tuple[TileT, float]]:
+) -> list[tuple[TileT, float, WaveTileCalibration | None]]:
     """Trim a cost-ordered frontier to ``max_tiles``, keeping min-cost + max-throughput anchors."""
     ordered = sorted(scored, key=lambda item: (item[1], -(item[0].block_m * item[0].block_n)))
     if len(ordered) <= max_tiles:
@@ -144,7 +145,7 @@ def _select_frontier_subset[TileT: (TileConfig, WarpTileConfig)](
         return ordered[:1]
 
     def _tput_key(idx: int) -> tuple[float, int, float]:
-        tile, cost = ordered[idx]
+        tile, cost, _cal = ordered[idx]
         area = tile.block_m * tile.block_n
         return (area / cost, area, -cost)
 
@@ -159,6 +160,171 @@ def _select_frontier_subset[TileT: (TileConfig, WarpTileConfig)](
     return [ordered[i] for i in sorted(chosen)]
 
 
+def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
+    *,
+    num_mps: int,
+    make_probe: Callable[[TileT, int, int, int | None], tuple[Callable[[], object], int]],
+    k_ref: int | None = None,
+    supports_split_k: Callable[[TileT], bool] | None = None,
+) -> Callable[[object, TileT, Callable[[Callable[[], object]], float]], WaveTileCalibration]:
+    """Build a post-tournament 2-term hardware calibrator for a ``WaveSchedule`` stage.
+
+    ``make_probe(cfg, base_ctas, split_k, k)`` returns ``(run_fn, num_launches)``; ``k`` is
+    ``None`` for full-depth roofline probes and an explicit reduced depth for Split-K probes.
+    Measures 1-wave latency ``cta_ms``, saturated marginal slope ``wave_ms`` (doubling
+    ``(4, 8) -> (8, 16) -> (16, 32)`` waves until past the latency knee and in the linear
+    regime), and—when ``k_ref`` is set—fits ``(split_fixed_ms, split_slope_ms)`` at 1 full
+    MP-wave via 2-point NNLS over ``s = 1, 2, 4`` with exact launch/Stage-2 cancellation.
+    """
+    eff_mps = max(1, num_mps)
+
+    def _calibrate(
+        _shape: object,
+        cfg: TileT,
+        measure_ms: Callable[[Callable[[], object]], float],
+    ) -> WaveTileCalibration:
+        def _time(base_ctas: int, split_k: int, k: int | None) -> float:
+            run_fn, n_launches = make_probe(cfg, base_ctas, split_k, k)
+            return measure_ms(run_fn) / max(1, n_launches)
+
+        t_1 = _time(eff_mps, 1, None)
+        w_lo, w_hi = 4, 8
+        t_lo = _time(w_lo * eff_mps, 1, None)
+        t_hi = _time(w_hi * eff_mps, 1, None)
+        while w_hi < 32 and (t_lo < 2.0 * t_1 or t_hi < 1.5 * t_lo):
+            w_lo, t_lo = w_hi, t_hi
+            w_hi *= 2
+            t_hi = _time(w_hi * eff_mps, 1, None)
+        wave_ms = (t_hi - t_lo) / (w_hi - w_lo) if t_hi > t_lo else t_hi / w_hi
+        cta_ms = max(t_1, wave_ms)
+
+        split_fixed_ms: float | None = None
+        split_slope_ms: float | None = None
+        if k_ref is not None and (supports_split_k is None or supports_split_k(cfg)):
+            bk = max(1, cfg.block_k)
+            k_red = max(4 * bk, k_ref // 4)
+            times = {s: _time(eff_mps, s, k_red) for s in (1, 2, 4)}
+            k_tiles = (k_red + bk - 1) // bk
+            ref_k_tiles = (k_ref + bk - 1) // bk
+
+            def _body(s: int) -> float:
+                # At base_ctas == eff_mps, sm_waves == s; Little's-Law roofline is max(cta, s*w).
+                return max(cta_ms, s * wave_ms) * (((k_tiles + s - 1) // s) / ref_k_tiles)
+
+            b1 = _body(1)
+            r2 = (times[2] - times[1]) + (b1 - _body(2))
+            r4 = (times[4] - times[1]) + (b1 - _body(4))
+            # Exact 2-point non-negative least squares for R(s) = a + b * s at s in (2, 4).
+            if r4 > 2.0 * r2:
+                split_fixed_ms = 0.0
+                split_slope_ms = max(0.0, (r2 + 2.0 * r4) / 10.0)
+            elif r4 >= r2:
+                split_slope_ms = (r4 - r2) / 2.0
+                split_fixed_ms = max(0.0, r2 - 2.0 * split_slope_ms)
+            else:
+                split_slope_ms = 0.0
+                split_fixed_ms = max(0.0, 0.5 * (r2 + r4))
+
+        return WaveTileCalibration(
+            wave_ms=wave_ms,
+            cta_ms=cta_ms,
+            split_fixed_ms=split_fixed_ms,
+            split_slope_ms=split_slope_ms,
+            k_ref=k_ref if split_fixed_ms is not None else None,
+        )
+
+    return _calibrate
+
+
+def _splitk_dominates(
+    tile_a: TileConfig | WarpTileConfig,
+    cal_a: WaveTileCalibration | None,
+    tile_b: TileConfig | WarpTileConfig,
+    cal_b: WaveTileCalibration | None,
+    *,
+    wave_ratio: int = 1,
+) -> bool:
+    if cal_a is None or cal_a.split_fixed_ms is None or cal_a.split_slope_ms is None:
+        return True
+    if cal_b is None or cal_b.split_fixed_ms is None or cal_b.split_slope_ms is None:
+        return False
+    return (
+        tile_b.block_k <= tile_a.block_k
+        and cal_b.split_fixed_ms <= cal_a.split_fixed_ms
+        and cal_b.split_slope_ms * wave_ratio <= cal_a.split_slope_ms
+    )
+
+
+def _tile_dominated(
+    tile_a: TileConfig | WarpTileConfig,
+    cost_a: float,
+    cal_a: WaveTileCalibration | None,
+    tile_b: TileConfig | WarpTileConfig,
+    cost_b: float,
+    cal_b: WaveTileCalibration | None,
+) -> bool:
+    if tile_a.variant != tile_b.variant:
+        return False
+    area_a = tile_a.block_m * tile_a.block_n
+    area_b = tile_b.block_m * tile_b.block_n
+    cta_a = cal_a.cta_ms if (cal_a is not None and cal_a.cta_ms is not None) else cost_a
+    cta_b = cal_b.cta_ms if (cal_b is not None and cal_b.cta_ms is not None) else cost_b
+    # For Little's-Law roofline max(cta, w * wave), dominance over all w >= 1 reduces to
+    # w=1 floor (max(cta_b, ratio * cost_b) <= cta_a) and slope (ratio * cost_b <= cost_a).
+    if tile_b.block_m >= tile_a.block_m and tile_b.block_n >= tile_a.block_n and area_b > area_a:
+        return (
+            cost_b <= cost_a and cta_b <= cta_a and _splitk_dominates(tile_a, cal_a, tile_b, cal_b)
+        )
+    if (
+        tile_a.block_m % tile_b.block_m == 0
+        and tile_a.block_n % tile_b.block_n == 0
+        and area_a > area_b
+        and cost_a * area_b > cost_b * area_a
+    ):
+        ratio = area_a // area_b
+        return max(cta_b, ratio * cost_b) <= cta_a and _splitk_dominates(
+            tile_a, cal_a, tile_b, cal_b, wave_ratio=ratio
+        )
+    return False
+
+
+def _to_wave_tile[TileT: (TileConfig, WarpTileConfig)](
+    tile: TileT,
+    cost: float,
+    cal: WaveTileCalibration | None,
+    min_cost: float,
+) -> tuple[WaveTile[TileT], int | None]:
+    wave_cost = max(_WAVE_COST_FLOOR, round(cost / min_cost, _WAVE_COST_PRECISION))
+    if cal is None:
+        return WaveTile(config=tile, wave_cost=wave_cost), None
+    cta_cost = (
+        None
+        if cal.cta_ms is None
+        else max(wave_cost, round(cal.cta_ms / min_cost, _WAVE_COST_PRECISION))
+    )
+    has_split = cal.split_fixed_ms is not None and cal.split_slope_ms is not None
+    split_fixed = (
+        max(0.0, round(cal.split_fixed_ms / min_cost, _SPLIT_COST_PRECISION))
+        if has_split and cal.split_fixed_ms is not None
+        else None
+    )
+    split_slope = (
+        max(0.0, round(cal.split_slope_ms / min_cost, _SPLIT_COST_PRECISION))
+        if has_split and cal.split_slope_ms is not None
+        else None
+    )
+    return (
+        WaveTile(
+            config=tile,
+            wave_cost=wave_cost,
+            cta_cost=cta_cost,
+            split_fixed=split_fixed,
+            split_slope=split_slope,
+        ),
+        cal.k_ref if has_split else None,
+    )
+
+
 def build_wave_schedule[ShapeT, TileT: (TileConfig, WarpTileConfig)](
     report: StageReport[ShapeT, TileT],
     *,
@@ -170,52 +336,41 @@ def build_wave_schedule[ShapeT, TileT: (TileConfig, WarpTileConfig)](
     """Build a normalized, Pareto-pruned :class:`WaveSchedule` from per-tile-shape winners."""
     if not report.results:
         raise ValueError(f"{label} received empty results")
-    scored: list[tuple[TileT, float]] = []
+    has_cal = any(res.calibration is not None for res in report.results)
+    if has_cal and not all(res.calibration is not None for res in report.results):
+        raise ValueError(f"{label} received mixed calibrated and uncalibrated results")
+
+    scored: list[tuple[TileT, float, WaveTileCalibration | None]] = []
     for res in report.results:
-        cost = float(res.winner_ms) * float(work_scale(res.winner))
+        cal = res.calibration
+        cost = (
+            float(cal.wave_ms)
+            if cal is not None
+            else float(res.winner_ms) * float(work_scale(res.winner))
+        )
         if not (0.0 < cost < float("inf")):
             raise ValueError(f"{label} received invalid cost {cost!r} for {res.winner!r}")
-        scored.append((res.winner, cost))
+        scored.append((res.winner, cost, cal))
 
     if prune_dominated:
-        kept: list[tuple[TileT, float]] = []
-        for idx, (tile_a, cost_a) in enumerate(scored):
-            dominated = False
-            for jdx, (tile_b, cost_b) in enumerate(scored):
-                if idx == jdx or tile_a.variant != tile_b.variant:
-                    continue
-                area_a = tile_a.block_m * tile_a.block_n
-                area_b = tile_b.block_m * tile_b.block_n
-                if (
-                    tile_b.block_m >= tile_a.block_m
-                    and tile_b.block_n >= tile_a.block_n
-                    and area_b > area_a
-                    and cost_b <= cost_a
-                ) or (
-                    # Strictly slower oversized tile divisible by a faster finer tile can never win.
-                    tile_a.block_m % tile_b.block_m == 0
-                    and tile_a.block_n % tile_b.block_n == 0
-                    and area_a > area_b
-                    and cost_a * area_b > cost_b * area_a
-                ):
-                    dominated = True
-                    break
-            if not dominated:
-                kept.append((tile_a, cost_a))
-        scored = kept
+        scored = [
+            (tile_a, cost_a, cal_a)
+            for idx, (tile_a, cost_a, cal_a) in enumerate(scored)
+            if not any(
+                idx != jdx and _tile_dominated(tile_a, cost_a, cal_a, tile_b, cost_b, cal_b)
+                for jdx, (tile_b, cost_b, cal_b) in enumerate(scored)
+            )
+        ]
 
     if len(scored) > max_tiles:
         scored = _select_frontier_subset(scored, max_tiles)
 
-    min_cost = min(cost for _, cost in scored)
-    tiles = tuple(
-        WaveTile(
-            config=tile,
-            wave_cost=max(_WAVE_COST_FLOOR, round(cost / min_cost, _WAVE_COST_PRECISION)),
-        )
-        for tile, cost in scored
-    )
-    return WaveSchedule(tiles=tiles)
+    min_cost = min(cost for _, cost, _ in scored)
+    built = [_to_wave_tile(tile, cost, cal, min_cost) for tile, cost, cal in scored]
+    k_refs = {k_ref for _, k_ref in built if k_ref is not None}
+    if len(k_refs) > 1:
+        raise ValueError(f"{label} received inconsistent calibration k_ref values {sorted(k_refs)}")
+    return WaveSchedule(tiles=tuple(wt for wt, _ in built), k_ref=next(iter(k_refs), None))
 
 
 def prepare_fixed_field[CfgT: (BlockConfig, TileConfig, WarpTileConfig), BackendT](
@@ -505,6 +660,7 @@ def register_threshold_stage(  # noqa: PLR0913
 
 __all__ = [
     "build_wave_schedule",
+    "make_wave_calibrator",
     "prepare_fixed_field",
     "prepare_trait_field",
     "register_fixed_stage",

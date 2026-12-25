@@ -33,6 +33,7 @@ from piper_kernels.attention._piper.reference import (
     reference_sparse_piper_attention,
 )
 
+from .._v2 import make_wave_calibrator
 from ..engine import StageHarness, all_launched_spills
 
 _BLOCK_ROWS = 64
@@ -479,7 +480,30 @@ def build_minmax_wave_harness(
     def runners(_shape: tuple[int, int]) -> Callable[[TileConfig], torch.Tensor]:
         return lambda cfg: run_minmax_score_fixture(sat_fix, make_be(cfg))
 
-    return StageHarness(runners=runners, spills=spills, check=minmax_score_parity)
+    def _cal_probe(
+        cfg: TileConfig, base_ctas: int, _split_k: int, _k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        # Scale batch (not GQA heads) so Q and K summaries both scale symmetrically across waves.
+        w_waves = max(1, base_ctas // num_mps)
+        fix = make_minmax_score_fixture(
+            dev,
+            batch=w_waves * num_mps,
+            query_blocks=cfg.block_m,
+            key_blocks=cfg.block_n,
+            heads=1,
+            kv_heads=1,
+            head_dim=128,
+            seed=seed_base + 700 + w_waves + cfg.block_m + cfg.block_n,
+        )
+        be = make_be(cfg)
+        return (lambda _fix=fix, _be=be: run_minmax_score_fixture(_fix, _be)), 1
+
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        check=minmax_score_parity,
+        calibrate=make_wave_calibrator(num_mps=num_mps, make_probe=_cal_probe),
+    )
 
 
 def build_attention_trait_harness[CfgT](

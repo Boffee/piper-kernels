@@ -69,7 +69,7 @@ MINMAX_SCORE = register_wave_schedule_stage(
     backends=("cuda",),
     description=(
         "Tune NVIDIA SM8x/SM12x FP32 min/max routing-score WaveSchedule[TileConfig] "
-        "with wave_cost calibration."
+        "with 2-term hardware occupancy calibration."
     ),
     tuning=nv_tuning,
     stage_field="minmax_score",

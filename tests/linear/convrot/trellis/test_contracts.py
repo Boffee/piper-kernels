@@ -665,7 +665,7 @@ def test_rdna4_gluon_w8a8_policy_is_bounded() -> None:
             assert bs % s.block_k == 0
             assert _is_pow2(s.split_k)
             assert 1 <= s.split_k <= 8
-            assert s.split_k == 1 or s.block_m <= amd_tuning.GEMM_SPLITK_MAX_BLOCK_M
+            assert s.split_k == 1 or s.split_k <= k // bs
             assert s.split_k == 1 or s.split_k * r * n * 4 <= 16 * 1024 * 1024
             padded = ((r + s.block_m - 1) // s.block_m) * s.block_m
             assert padded * k < 2**31
@@ -711,13 +711,32 @@ def test_rdna4_gluon_w8a8_policy_is_bounded() -> None:
     assert sk_8 is not None
     assert sk_32.split_k > 1
     assert sk_8.split_k == 1
-    # Narrow/under-subscribed GEMM unlocks Split-K at >= 128 KiB and stays unsplit below it.
-    tiny_sk = _gm(gfx1201, 32, 48, 256, 2048, 256, 128 * 1024)
-    tiny_sk_below = _gm(gfx1201, 32, 48, 256, 2048, 256, 128 * 1024 - 4)
-    assert tiny_sk is not None
-    assert tiny_sk_below is not None
-    assert tiny_sk.split_k > 1
-    assert tiny_sk_below.split_k == 1
+
+
+def test_rdna4_gemm_two_term_k_scaling() -> None:
+    """2-term K-scaling suppresses shallow Split-K; uncalibrated gfx1200 keeps legacy guards."""
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    gfx1200 = AcceleratorTarget("hip", "gfx1200")
+    shallow_k = plan_amd_gemm(gfx1201, 32, 16, out_features=256, in_features=512, block_size=256)
+    deep_k = plan_amd_gemm(gfx1201, 32, 48, out_features=256, in_features=2048, block_size=256)
+    narrow_64_deep = plan_amd_gemm(
+        gfx1201, 32, 64, out_features=1024, in_features=8192, block_size=256
+    )
+    uncal_small = plan_amd_gemm(gfx1200, 32, 64, out_features=128, in_features=512, block_size=128)
+    uncal_big_m = plan_amd_gemm(
+        gfx1200, 32, 512, out_features=128, in_features=1024, block_size=256
+    )
+    assert shallow_k is not None
+    assert deep_k is not None
+    assert narrow_64_deep is not None
+    assert uncal_small is not None
+    assert uncal_big_m is not None
+    assert shallow_k.split_k == 1
+    assert deep_k.split_k > 1
+    assert narrow_64_deep.block_m == 64
+    assert narrow_64_deep.split_k > 1
+    assert uncal_small.split_k == 1
+    assert uncal_big_m.split_k == 1
 
 
 def test_rdna4_multi_gemv_stays_fused_and_prefers_lds() -> None:

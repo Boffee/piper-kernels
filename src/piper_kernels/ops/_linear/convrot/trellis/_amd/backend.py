@@ -37,7 +37,6 @@ from .launch import (
     launch_gemv_multiwarp_splitk,
 )
 from .tuning import (
-    GEMM_SPLITK_MAX_BLOCK_M,
     GEMV_MULTIWARP_MAX_ROWS,
     MULTIWARP_SPLITK_MAX_WARPS,
     AmdArchTuning,
@@ -52,15 +51,17 @@ from .tuning import (
 
 # Fixed AMD kernel ABI and mechanical occupancy bounds (shared across gfx1200/gfx1201).
 _RDNA4_WAVE_GRID_PAD_CTAS = 256
-# RDNA4 LDS/WMMA latency-hiding knee (16 warps/WGP = 8 wave32s/CU); 1-warp SIMT & Split-K fill 32.
+# RDNA4 LDS latency-hiding knee (16 warps/WGP = 8 wave32s/CU); 1-warp SIMT & Split-K fill 32.
 _RDNA4_LATENCY_WARPS_PER_WGP = 16
 _GEMV_TARGET_WARPS_PER_WGP = 32
 _WAVE_GEMV_SPLITK_MAX = 8
 _WAVE_GEMV_MAX_PART_BYTES = 32 * 1024 * 1024
 _GEMM_SPLITK_MAX = 8
 _GEMM_SPLITK_MAX_PART_BYTES = 16 * 1024 * 1024
-_GEMM_MIN_K_PER_SPLIT = 512
-_GEMM_SPLITK_MIN_WEIGHT_BYTES = 128 * 1024
+# Legacy 1-term Split-K safety guards for uncalibrated schedules (e.g. manual gfx1200).
+_LEGACY_GEMM_MIN_K_PER_SPLIT = 512
+_LEGACY_GEMM_SPLITK_MIN_WEIGHT_BYTES = 128 * 1024
+_LEGACY_GEMM_SPLITK_MAX_BLOCK_M = 32
 
 
 def _multiwarp_base_aligned(inp: LinearPlanInputs) -> bool:
@@ -265,14 +266,21 @@ def _gemm_max_split_k(
     *,
     blocks_per_row: int,
     weight_bytes: int,
+    calibrated: bool,
 ) -> int:
-    """Compute safe Split-K ceiling from partial-buffer budget and K depth."""
-    if weight_bytes < _GEMM_SPLITK_MIN_WEIGHT_BYTES:
-        return 1
-    min_blocks_per_split = max(2, (_GEMM_MIN_K_PER_SPLIT + inp.block_size - 1) // inp.block_size)
-    if blocks_per_row < 2 * min_blocks_per_split:
+    """Compute safe Split-K ceiling from partial-buffer memory budget and K depth."""
+    if blocks_per_row < 2:
         return 1
     max_sk_part = _GEMM_SPLITK_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)
+    if calibrated:
+        return max(1, min(_GEMM_SPLITK_MAX, max_sk_part, blocks_per_row))
+    if weight_bytes < _LEGACY_GEMM_SPLITK_MIN_WEIGHT_BYTES:
+        return 1
+    min_blocks_per_split = max(
+        2, (_LEGACY_GEMM_MIN_K_PER_SPLIT + inp.block_size - 1) // inp.block_size
+    )
+    if blocks_per_row < 2 * min_blocks_per_split:
+        return 1
     return max(1, min(_GEMM_SPLITK_MAX, max_sk_part, blocks_per_row // min_blocks_per_split))
 
 
@@ -308,7 +316,10 @@ def _select_gemm_launch(
         return None
 
     sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
-    max_sk = _gemm_max_split_k(inp, blocks_per_row=blocks_per_row, weight_bytes=weight_bytes)
+    calibrated = arch.gemm.k_ref is not None
+    max_sk = _gemm_max_split_k(
+        inp, blocks_per_row=blocks_per_row, weight_bytes=weight_bytes, calibrated=calibrated
+    )
     chosen, split_k = select_splitk_tile(
         arch.gemm,
         rows=inp.rows,
@@ -316,7 +327,11 @@ def _select_gemm_launch(
         k=inp.in_features,
         num_multiprocessors=sms,
         target_warps_per_mp=_RDNA4_LATENCY_WARPS_PER_WGP,
-        max_splits=lambda t: max_sk if t.block_m <= GEMM_SPLITK_MAX_BLOCK_M else 1,
+        max_splits=(
+            max_sk
+            if calibrated
+            else (lambda t: max_sk if t.block_m <= _LEGACY_GEMM_SPLITK_MAX_BLOCK_M else 1)
+        ),
         pow2=True,
         predicate=_tile_fits_i32,
     )

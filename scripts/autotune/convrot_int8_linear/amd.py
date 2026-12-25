@@ -12,7 +12,6 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     device_multiprocessor_count,
     gfx1201_int8_accumulator_seed,
-    resolve_compute_unit_count,
 )
 from piper_kernels._tuning import TileConfig, WaveSchedule, WaveTile
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend
@@ -55,7 +54,7 @@ def _prepare_amd_gemm(
         tile_shapes=_AMD_GEMM_TILE_SHAPES,
         make_backend_for_cfg=make_be,
         spill_probe_shapes=spill_shapes,
-        num_sms=resolve_compute_unit_count(target, device_multiprocessor_count(dev)),
+        num_sms=device_multiprocessor_count(dev),
         spill_seed_base=720,
     )
 
@@ -64,14 +63,14 @@ GEMM = register_wave_schedule_stage(
     stage_id="convrot_int8_linear.gemm",
     backends=("hip",),
     description=(
-        "Tune AMD RDNA4 ConvRot INT8 gemm WaveSchedule[TileConfig] and wave_cost "
-        "with AMDGPU spill verification."
+        "Tune AMD RDNA4 ConvRot INT8 gemm WaveSchedule[TileConfig] with 2-term hardware "
+        "occupancy calibration and AMDGPU spill verification."
     ),
     tuning=amd_tuning,
     stage_field="gemm",
     tile_shapes=_AMD_GEMM_TILE_SHAPES,
     prepare=_prepare_amd_gemm,
-    use_cuda_graph=False,
+    use_cuda_graph=True,
     cold_l2=False,
 )
 

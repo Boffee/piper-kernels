@@ -210,7 +210,7 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
         len(launched),
         {bk for bk, _, _, _, _ in launched},
         {sk for _, sk, _, _, _ in launched},
-    ) == (24, {64}, {1})
+    ) == (48, {64}, {1, 2})
 
     launched.clear()
     h_1200 = amd_linear_stages.GEMM.prepare(cpu, AcceleratorTarget("hip", "gfx1200"))
@@ -221,7 +221,7 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
         {sk for _, sk, _, _, _ in launched},
         {seed for _, _, seed, _, _ in launched},
         [sgpr for _, sgpr, _ in probed],
-    ) == (12, {1}, {0}, [True, True, True])
+    ) == (24, {1, 2}, {0}, [True, True, True])
 
 
 def test_amd_trellis_v2_stages_roundtrip(
@@ -416,7 +416,7 @@ def test_amd_convrot_int8_gemm_wave_schedule_roundtrip(
     assert isinstance(patch, WaveSchedule)
     assert len(patch.tiles) == len(base.gemm.tiles)
 
-    # Exact-wave runner scales N by CU count (2 * 32 WGPs = 64 CUs), and Split-K probes all
+    # Exact-wave runner scales N by physical WGP count (32 WGPs), and Split-K probes all
     # unswizzled tiles (including 32x32) using WGP count matching runtime _try_launch_splitk.
     launched: list[tuple[tuple[int, int], tuple[int, int]]] = []
     monkeypatch.setattr(
@@ -437,7 +437,7 @@ def test_amd_convrot_int8_gemm_wave_schedule_roundtrip(
     )
     harness.runners((32, 32))[0](tile_32x32)
     assert launched
-    assert all(x == (512, 2048) and w == (256 * 64, 2048) for x, w in launched)
+    assert all(x == (512, 2048) and w == (256 * 32, 2048) for x, w in launched)
     launched.clear()
     assert harness.spills((32, 32), tile_32x32) == 0
     assert any(x == (1, 16384) and w == (512, 16384) for x, w in launched)

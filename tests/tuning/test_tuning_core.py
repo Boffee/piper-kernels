@@ -461,20 +461,39 @@ def test_select_splitk_tile_joint_wave_and_splitk_selection() -> None:
 
 
 def test_schedule_planners_compile_single_frame_under_dynamic_inductor() -> None:
-    """Verify select_tile / plan_split_k / select_splitk_tile avoid SymFloat restarts."""
-    sched = WaveSchedule(
+    """Verify 1-term and 2-term select_tile/plan_split_k/select_splitk_tile avoid SymFloat."""
+    sched_1t = WaveSchedule(
         tiles=(
             WaveTile(TileConfig(16, 16, 128, 4, 2), wave_cost=1.0),
             WaveTile(TileConfig(32, 32, 128, 4, 2), wave_cost=1.8),
         )
     )
+    sched_2t = WaveSchedule(
+        tiles=(
+            WaveTile(
+                TileConfig(16, 16, 128, 4, 2),
+                wave_cost=1.0,
+                cta_cost=2.9,
+                split_fixed=0.25,
+                split_slope=0.08,
+            ),
+            WaveTile(
+                TileConfig(32, 32, 128, 4, 2),
+                wave_cost=1.8,
+                cta_cost=3.6,
+                split_fixed=0.35,
+                split_slope=0.14,
+            ),
+        ),
+        k_ref=4096,
+    )
 
     def _fn(x: torch.Tensor) -> torch.Tensor:
         cols = int(x.shape[1])
         k = int(x.shape[2])
-        tile = select_tile(sched, rows=16, cols=cols, num_multiprocessors=170)
-        tile2, sk = select_splitk_tile(
-            sched,
+        t1 = select_tile(sched_1t, rows=16, cols=cols, num_multiprocessors=170)
+        t2, sk1 = select_splitk_tile(
+            sched_1t,
             rows=16,
             cols=cols,
             k=k,
@@ -483,7 +502,7 @@ def test_schedule_planners_compile_single_frame_under_dynamic_inductor() -> None
             max_splits=16,
         )
         sk2 = plan_split_k(
-            tile,
+            t1,
             rows=1,
             cols=cols,
             k=k,
@@ -492,7 +511,17 @@ def test_schedule_planners_compile_single_frame_under_dynamic_inductor() -> None
             max_splits=16,
             pow2=True,
         )
-        return x + (tile.block_m + tile2.block_n + sk + sk2)
+        t3 = select_tile(sched_2t, rows=16, cols=cols, num_multiprocessors=32)
+        t4, sk3 = select_splitk_tile(
+            sched_2t,
+            rows=16,
+            cols=cols,
+            k=k,
+            num_multiprocessors=32,
+            max_splits=8,
+            pow2=True,
+        )
+        return x + (t1.block_m + t2.block_n + sk1 + sk2 + t3.block_m + t4.block_n + sk3)
 
     torch.compiler.reset()
     counter = CompileCounterWithBackend("inductor")
@@ -500,3 +529,151 @@ def test_schedule_planners_compile_single_frame_under_dynamic_inductor() -> None
     out = compiled(torch.zeros((3, 64, 1024)))
     assert out.shape == (3, 64, 1024)
     assert counter.frame_count == 1
+
+
+def test_two_term_wave_schedule_schema_roundtrip_and_validation() -> None:
+    """Verify 2-term WaveSchedule JSON roundtrip, invariants, and manual provenance rejection."""
+    schema = _demo_schema()
+    sched = WaveSchedule(
+        tiles=(
+            WaveTile(
+                TileConfig(32, 32, 64, 4, 2),
+                wave_cost=1.0,
+                cta_cost=2.65,
+                split_fixed=0.25,
+                split_slope=0.1,
+            ),
+            WaveTile(
+                TileConfig(64, 64, 64, 8, 2),
+                wave_cost=2.3,
+                cta_cost=3.5,
+                split_fixed=0.35,
+                split_slope=0.15,
+            ),
+            WaveTile(TileConfig(128, 128, 64, 8, 3), wave_cost=5.0, cta_cost=5.0),
+        ),
+        k_ref=4096,
+    )
+    raw_sched = serialize_tuning_value(sched)
+    assert isinstance(raw_sched, dict)
+    assert raw_sched["k_ref"] == 4096
+    assert "split_fixed" not in raw_sched["tiles"][2]
+    roundtripped = schema.stages["gemm"].deserialize(raw_sched, path="test.gemm")
+    assert roundtripped == sched
+    schema.stages["gemm"].validate(roundtripped, arch="sm120", label="test.gemm")
+
+    t32 = TileConfig(32, 32, 64, 4, 2)
+    t64 = TileConfig(64, 64, 64, 8, 2)
+    for bad_sched, match in (
+        (WaveSchedule(tiles=(WaveTile(t32, wave_cost=1.0, cta_cost=0.995),)), "cta_cost"),
+        (
+            WaveSchedule(tiles=(WaveTile(t32, wave_cost=1.0, split_fixed=0.2),), k_ref=4096),
+            "split_fixed and split_slope",
+        ),
+        (
+            WaveSchedule(tiles=(WaveTile(t32, wave_cost=1.0, split_fixed=0.2, split_slope=0.1),)),
+            "require k_ref",
+        ),
+        (WaveSchedule(tiles=(WaveTile(t32, wave_cost=float("nan")),)), "must be finite"),
+        (
+            WaveSchedule(
+                tiles=(WaveTile(t32, wave_cost=1.0, split_fixed=-0.1, split_slope=0.1),),
+                k_ref=4096,
+            ),
+            "must be finite and non-negative",
+        ),
+        (
+            WaveSchedule(tiles=(WaveTile(t32, wave_cost=1.0, cta_cost=2.0), WaveTile(t64, 2.0))),
+            "cannot mix measured cta_cost",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            schema.stages["gemm"].validate(bad_sched)
+
+    bad_manual = {
+        "provenance": {"source": "manual"},
+        "gemm": {
+            "tiles": [
+                {
+                    "config": {
+                        "block_m": 32,
+                        "block_n": 32,
+                        "block_k": 64,
+                        "num_warps": 4,
+                        "num_stages": 2,
+                    },
+                    "cta_cost": 2.0,
+                }
+            ]
+        },
+    }
+    with pytest.raises(ValueError, match="hand-guessed costs are forbidden"):
+        schema.validate_raw_provenance(bad_manual, arch="sm80")
+
+
+def test_two_term_select_tile_and_select_splitk_tile_physics() -> None:
+    """Verify Little's-Law roofline selection, K-scaling, and cta_cost honor without k_ref."""
+    t_small = TileConfig(32, 32, 128, num_warps=4, num_stages=2)
+    t_mid = TileConfig(64, 64, 128, num_warps=8, num_stages=2)
+    t_big = TileConfig(128, 128, 128, num_warps=8, num_stages=2)
+
+    tile_sched = WaveSchedule(
+        tiles=(
+            WaveTile(t_small, wave_cost=1.0, cta_cost=2.65),
+            WaveTile(t_mid, wave_cost=2.3, cta_cost=3.6),
+            WaveTile(t_big, wave_cost=5.4, cta_cost=6.2),
+        )
+    )
+    assert select_tile(tile_sched, rows=32, cols=1024, num_multiprocessors=32) == t_small
+    assert select_tile(tile_sched, rows=64, cols=2048, num_multiprocessors=32) == t_mid
+    assert select_tile(tile_sched, rows=512, cols=4096, num_multiprocessors=32) == t_big
+    # Even without k_ref, select_splitk_tile honors measured cta_cost and matches select_tile.
+    for r, c in ((32, 1024), (64, 2048), (512, 4096)):
+        expected_tile = select_tile(tile_sched, rows=r, cols=c, num_multiprocessors=32)
+        assert select_splitk_tile(
+            tile_sched, rows=r, cols=c, k=4096, num_multiprocessors=32, max_splits=1
+        ) == (expected_tile, 1)
+
+    # Little's-Law roofline stops splitting once sm_waves clears cta_cost / wave_cost.
+    roof_sched = WaveSchedule(
+        tiles=(WaveTile(t_mid, wave_cost=1.0, cta_cost=3.5, split_fixed=0.05, split_slope=0.005),),
+        k_ref=4096,
+    )
+    _, sk_fill = select_splitk_tile(
+        roof_sched, rows=64, cols=1024, k=4096, num_multiprocessors=32, max_splits=16, pow2=True
+    )
+    assert sk_fill == 8
+
+    sk_sched = WaveSchedule(
+        tiles=(
+            WaveTile(t_small, wave_cost=1.0, cta_cost=2.65, split_fixed=0.30, split_slope=0.12),
+            WaveTile(t_mid, wave_cost=2.37, cta_cost=3.62, split_fixed=0.35, split_slope=0.14),
+            WaveTile(t_big, wave_cost=5.4, cta_cost=5.4),
+        ),
+        k_ref=4096,
+    )
+    _, sk_shallow = select_splitk_tile(
+        sk_sched, rows=32, cols=512, k=512, num_multiprocessors=32, max_splits=8, pow2=True
+    )
+    assert sk_shallow == 1
+    _, sk_2k = select_splitk_tile(
+        sk_sched, rows=32, cols=512, k=2048, num_multiprocessors=32, max_splits=8, pow2=True
+    )
+    _, sk_8k = select_splitk_tile(
+        sk_sched, rows=32, cols=512, k=8192, num_multiprocessors=32, max_splits=8, pow2=True
+    )
+    assert 1 < sk_2k <= sk_8k == 8
+    tile_64, sk_64 = select_splitk_tile(
+        sk_sched,
+        rows=64,
+        cols=1024,
+        k=8192,
+        num_multiprocessors=32,
+        max_splits=8,
+        pow2=True,
+        predicate=lambda c: c == t_mid,
+    )
+    assert (tile_64, sk_64) == (t_mid, 4)
+    assert select_splitk_tile(
+        sk_sched, rows=512, cols=4096, k=4096, num_multiprocessors=32, max_splits=8, pow2=True
+    ) == (t_big, 1)

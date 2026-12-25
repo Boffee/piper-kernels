@@ -29,6 +29,7 @@ from piper_kernels.ops._moe_router.contracts import (
     TRITON_MAX_EXPERTS,
     MoERouterBackend,
     MoERouterInputs,
+    MoERouterPlan,
 )
 from piper_kernels.ops._moe_router.dispatch import (
     _launch_router_stage1_tc,
@@ -38,32 +39,85 @@ from piper_kernels.ops._moe_router.dispatch import (
 
 from .._v2 import (
     WaveTileShape,
+    make_wave_calibrator,
     prepare_fixed_field,
     register_fixed_stage,
     register_threshold_stage,
     register_wave_schedule_stage,
 )
 from ..engine import (
+    ColdWeightRing,
     StageDefinition,
     StageHarness,
     all_launched_spills,
     build_workload_stage_harness,
     resolve_prod_tuning,
+    run_cold_weight_ring,
 )
 
 _TC_CALIB_HIDDEN = 4096
+_TC_CALIB_MAX_EXPERTS = 256
 
 
 def _tc_calib_dims(eff_cus: int, max_bm: int, max_bn: int, target_waves: int) -> tuple[int, int]:
     """Return exact zero-tail ``(calib_m, calib_experts)`` spanning ``target_waves * eff_cus``."""
-    target_tiles = max(1, eff_cus) * max(1, target_waves)
+    base_ctas = max(1, eff_cus) * max(1, target_waves)
     max_n_tiles = max(1, TRITON_MAX_EXPERTS // max_bn)
     n_tiles = max(
-        (d for d in range(min(max_n_tiles, target_tiles), 0, -1) if target_tiles % d == 0),
-        default=max(1, target_waves),
+        (d for d in range(min(max_n_tiles, base_ctas), 0, -1) if base_ctas % d == 0),
+        default=1,
     )
-    m_tiles = target_tiles // n_tiles
-    return m_tiles * max_bm, n_tiles * max_bn
+    return max(1, base_ctas // n_tiles) * max_bm, n_tiles * max_bn
+
+
+def _tc_calib_dims_for_ctas(eff_mps: int, base_ctas: int, bm: int, bn: int) -> tuple[int, int]:
+    """Factor ``base_ctas`` at constant router expert count ``<= _TC_CALIB_MAX_EXPERTS``.
+
+    Fixing ``n_tiles`` as a divisor of ``eff_mps`` keeps the weight matrix identical across
+    ``w=1, 4, 8, 16`` and Split-K probes (matching real L2-resident ``E=64..512`` routers
+    where M-tiles and Split-K slices share one small weight matrix) with zero tail waves.
+    """
+    max_n_tiles = max(1, _TC_CALIB_MAX_EXPERTS // bn)
+    n_tiles = max(
+        (d for d in range(min(max_n_tiles, eff_mps), 0, -1) if eff_mps % d == 0),
+        default=1,
+    )
+    m_tiles = max(1, (base_ctas + n_tiles - 1) // n_tiles)
+    return m_tiles * bm, n_tiles * bn
+
+
+class _PinnedSplitKBackend:
+    """Delegate ``MoERouterBackend`` overriding ``split_k``, ``num_stages``, and ``use_pdl``."""
+
+    def __init__(self, base: MoERouterBackend, split_k: int, *, num_stages: int) -> None:
+        self._base = base
+        self._split_k = split_k
+        self._num_stages = num_stages
+
+    def plan(
+        self,
+        target: AcceleratorTarget,
+        inputs: MoERouterInputs,
+        *,
+        num_multiprocessors: int = 0,
+    ) -> MoERouterPlan:
+        resolved = self._base.plan(target, inputs, num_multiprocessors=num_multiprocessors)
+        assert resolved.splitk is not None
+        total_k_tiles = max(
+            1, (inputs.hidden_size + resolved.splitk.block_k - 1) // resolved.splitk.block_k
+        )
+        k_tiles_per_cta = max(1, (total_k_tiles + self._split_k - 1) // self._split_k)
+        # Disable Blackwell PDL during calibration so K_ref (Stage-1) and K_red s=1,2,4
+        # (Stage-1+Stage-2) keep identical K-loop staging and cancel Stage-2 cleanly.
+        return replace(
+            resolved,
+            use_pdl=False,
+            splitk=replace(
+                resolved.splitk,
+                split_k=self._split_k,
+                num_stages=min(self._num_stages, k_tiles_per_cta),
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,7 +457,7 @@ def build_tc_wave_harness(
     make_backend: Callable[[Any], MoERouterBackend],
     seed_base: int = 100,
 ) -> StageHarness[WaveTileShape, TileConfig]:
-    """Build a saturated ``split_k=1`` cold-L2 harness for tuning ``moe_router.tc``."""
+    """Build a saturated ``split_k=1`` ColdWeightRing harness for tuning ``moe_router.tc``."""
     prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
     tc_tile_spec = tuning.SCHEMA.stages["tc"].tile
     live_mps = device_multiprocessor_count(dev) if dev.type == "cuda" else 0
@@ -461,15 +515,70 @@ def build_tc_wave_harness(
             include_amd_sgpr=False,
         )
 
+    ring = ColdWeightRing(dev, dtype=torch.bfloat16)
+
     def _run_sat(cfg: TileConfig) -> torch.Tensor:
-        return run_router_stage1_tc(
-            _calib_fixture(),
-            target,
-            _make_be(cfg, calib_m),
-            num_multiprocessors=eff_mps,
+        fix = _calib_fixture()
+        be = _make_be(cfg, calib_m)
+        views = ring.views(fix.weight, max_slots=128)
+        return run_cold_weight_ring(
+            views,
+            lambda w: run_router_stage1_tc(
+                replace(fix, weight=w),
+                target,
+                be,
+                num_multiprocessors=eff_mps,
+            ),
         )
 
-    return StageHarness(runners=lambda _shape: _run_sat, spills=spills)
+    def _cal_probe(
+        cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        eff_k = _TC_CALIB_HIDDEN if k is None else k
+        rows, experts = _tc_calib_dims_for_ctas(eff_mps, base_ctas, cfg.block_m, cfg.block_n)
+        fix = make_router_fixture(
+            dev,
+            RouterWorkloadSpec(
+                rows=rows,
+                num_experts=experts,
+                hidden_size=eff_k,
+                top_k=min(8, experts),
+            ),
+            seed=seed_base + 700 + rows + experts + eff_k + split_k,
+        )
+        pinned = _PinnedSplitKBackend(
+            _make_be(cfg, max(256, rows)), split_k, num_stages=cfg.num_stages
+        )
+        views = ring.views(fix.weight, max_slots=2048)
+        if k is None:
+            return (
+                lambda _fix=fix, _be=pinned, _v=views: run_cold_weight_ring(
+                    _v,
+                    lambda w: run_router_stage1_tc(
+                        replace(_fix, weight=w), target, _be, num_multiprocessors=eff_mps
+                    ),
+                ),
+                len(views),
+            )
+        # Split-K probe (s=1,2,4 at reduced k): end-to-end Stage-1 + Stage-2 captures partial
+        # writes and Stage-2 reads while fixed Stage-2 s=1 latency cancels in (T(s) - T(1)).
+        return (
+            lambda _fix=fix, _be=pinned, _v=views: run_cold_weight_ring(
+                _v,
+                lambda w: run_router_fixture(replace(_fix, weight=w), _be),
+            ),
+            len(views),
+        )
+
+    return StageHarness(
+        runners=lambda _shape: _run_sat,
+        spills=spills,
+        calibrate=make_wave_calibrator(
+            num_mps=eff_mps,
+            make_probe=_cal_probe,
+            k_ref=_TC_CALIB_HIDDEN,
+        ),
+    )
 
 
 def build_simt_harness(
@@ -645,7 +754,7 @@ def register_shared_stages(
             backends=backends,
             description=(
                 f"Tune {vendor_label} Stage-1 Split-K TC/WMMA router WaveSchedule tiles "
-                "and normalized 1-wave costs."
+                "with 2-term hardware occupancy and Split-K calibration."
             ),
             tuning=tuning,
             stage_field="tc",
@@ -653,7 +762,7 @@ def register_shared_stages(
                 dev, tgt, tuning=tuning, make_backend=make_backend
             ),
             use_cuda_graph=True,
-            cold_l2=True,
+            cold_l2=False,
         ),
         # End-to-end router stages execute in 3-15 us, where single-replay cold L2 timing
         # quantizes in ~2 us hardware timer ticks (25-50% noise); unrolled CUDA Graphs

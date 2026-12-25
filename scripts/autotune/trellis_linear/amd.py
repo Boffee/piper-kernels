@@ -29,6 +29,7 @@ from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 
 from .._precompile import is_capturing
 from .._v2 import (
+    make_wave_calibrator,
     register_fixed_stage,
     register_threshold_stage,
     register_trait_stage,
@@ -40,6 +41,7 @@ from ..engine import (
     all_launched_spills,
     compiled_spills,
     resolve_prod_tuning,
+    run_cold_weight_ring,
 )
 from ._harness import (
     PreparedLinearFixture,
@@ -105,12 +107,11 @@ def _prepare_amd_gemm(
 
     def spills(_shape: tuple[int, int], cfg: WarpTileConfig) -> int:
         probes: list[Callable[[], object]] = []
-        split_ks = (1, 2) if cfg.block_m <= amd_tuning.GEMM_SPLITK_MAX_BLOCK_M else (1,)
         seeds = (0, GFX1201_INT8_ACCUMULATOR_SEED) if use_seed else (0,)
         for bs, fix in spill_fixtures.items():
             block_k = amd_tuning.gemm_tile_block_k(cfg, bs)
             uniform_bs = fix.bitstreams.view(fix.block_scales.shape[0], -1)
-            for sk in split_ks:
+            for sk in (1, 2):
                 for seed in seeds:
                     spec = amd_launch.AmdGemmLaunch(
                         block_m=cfg.block_m,
@@ -169,20 +170,77 @@ def _prepare_amd_gemm(
             )
         ]
 
-    return StageHarness(runners=runners, spills=spills)
+    def _cal_probe(
+        cfg: WarpTileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        eff_k = _GEMM_CALIB_K if k is None else k
+        fix = make_prepared_fixture(
+            dev,
+            rows=cfg.block_m,
+            out_features=base_ctas * cfg.block_n,
+            in_features=eff_k,
+            block_size=_GEMM_CALIB_BLOCK_SIZE,
+            seed=600 + cfg.block_m + cfg.block_n + base_ctas + split_k + eff_k,
+        )
+        blocks_per_row = eff_k // _GEMM_CALIB_BLOCK_SIZE
+        blks_per_split = (blocks_per_row + split_k - 1) // split_k
+        split_reduction = (
+            eff_k if split_k <= 1 else min(eff_k, blks_per_split * _GEMM_CALIB_BLOCK_SIZE)
+        )
+        spec = amd_launch.AmdGemmLaunch(
+            block_m=cfg.block_m,
+            block_n=cfg.block_n,
+            warps_m=cfg.warps_m,
+            num_warps=cfg.num_warps,
+            block_k=amd_tuning.gemm_tile_block_k(cfg, _GEMM_CALIB_BLOCK_SIZE),
+            split_k=split_k,
+            num_stages=cfg.num_stages,
+            accumulator_seed=gfx1201_int8_accumulator_seed(
+                target, split_reduction, base_ctas * split_k
+            ),
+        )
+        views = ring.views(fix.bitstreams, max_slots=2048)
+
+        def _run() -> torch.Tensor:
+            def _step(bs_t: torch.Tensor) -> torch.Tensor:
+                amd_launch.launch_gemm(
+                    fix.input_qdata,
+                    fix.input_scale,
+                    bs_t,
+                    fix.block_scales,
+                    fix.scale,
+                    fix.row_offsets,
+                    None,
+                    fix.output,
+                    spec=spec,
+                )
+                return fix.output
+
+            return run_cold_weight_ring(views, _step)
+
+        return _run, len(views)
+
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        calibrate=make_wave_calibrator(
+            num_mps=num_sms,
+            make_probe=_cal_probe,
+            k_ref=_GEMM_CALIB_K,
+        ),
+    )
 
 
 GEMM = register_wave_schedule_stage(
     stage_id="trellis_linear.gemm",
     backends=("hip",),
     description=(
-        "Tune AMD RDNA4 Trellis gemm WaveSchedule[WarpTileConfig] and wave_cost "
-        "under cold-DRAM HIP Graphs."
+        "Tune AMD RDNA4 Trellis gemm WaveSchedule[WarpTileConfig] with 2-term hardware "
+        "occupancy and Split-K calibration under cold-DRAM HIP Graphs."
     ),
     tuning=amd_tuning,
     stage_field="gemm",
     tile_shapes=_AMD_GEMM_TILE_SHAPES,
-    work_scale=lambda tile: float(tile.block_n),
     prune_dominated=False,
     prepare=_prepare_amd_gemm,
     use_cuda_graph=True,
