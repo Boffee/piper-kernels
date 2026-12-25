@@ -5,6 +5,25 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- `piper_kernels._tuning`, `piper_kernels.ops`: migrated Wave 4B (`ops/_hyper_connections`,
+  NVIDIA + AMD in tandem) onto V2 closed-vocabulary tuning schemas (`TileConfig`, `BlockConfig`,
+  `WaveSchedule[TileConfig]`, `TraitTable[TileConfig]`, and two allowlisted `DispatchThreshold`
+  stages `tc_max_rows` and `int8_tc_max_rows`), shrinking `_LEGACY_TUNING_FEATURES` (3 → 2),
+  retiring `ops/_hyper_connections/_tuning.py` in favor of Triton-free `_planning.py`, and
+  deleting per-feature `VENDOR_STAGES` (replacing NVIDIA's `use_pdl` stage with
+  `target_supports_pdl`). Switched `WaveSchedule` runtime selection (`select_tile`, `plan_split_k`,
+  `select_splitk_tile`) to precomputed scaled-integer costs (`_scaled_costs`) to eliminate
+  `SymFloat` `TensorifyScalarRestartAnalysis` frame restarts under
+  `torch.compile(fullgraph=True, dynamic=True)`. Added unaligned-spill probing and fused-inject
+  calibration (`has_inj=True` / `inject_mode=1`) to `hyper_connections` WaveSchedule harnesses,
+  automatically pruning low-occupancy/spilling tiles and encoding SM8x/SM12x's `tc_up`
+  `block_m * block_n <= 1024` register-budget invariant (`1.024×` cold-L2 CUDA-Graph geomean
+  across 31 RTX 5090 benchmarks up to `1.35×` on `tc` `M=64 R=512` and `1.30×` on `tc` `M=512`,
+  `1.09×` on `int8_tc` `M=64 R=512`, `1.10×` on `m1` `H=2048`, and `1.05×` on `mhc_proj` BF16
+  `G=4`; 0 B spills across offline `sm80`–`sm121`/`gfx1200`–`gfx1201` compile matrices).
+
 ## [0.11.1] - 2026-12-25
 
 ### Added

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import torch
+from torch._dynamo.testing import CompileCounterWithBackend
 
 from piper_kernels._tuning import (
     BlockConfig,
@@ -442,3 +444,59 @@ def test_select_splitk_tile_joint_wave_and_splitk_selection() -> None:
         select_splitk_tile(
             WaveSchedule(tiles=()), rows=16, cols=256, k=4096, num_multiprocessors=170
         )
+
+    # Negative/invalid tile dims must not crash WaveSchedule.__post_init__ before schema validate.
+    bad_sched = WaveSchedule(tiles=(WaveTile(TileConfig(-16, 16, 64, 4, 2)),))
+    spec = WaveScheduleSpec(
+        tile=TileSpec(
+            block_m_values=(16,),
+            block_n_values=(16,),
+            block_k_values=(64,),
+            num_warps_values=(4,),
+            num_stages_values=(2,),
+        )
+    )
+    with pytest.raises(ValueError, match="block_m"):
+        spec.validate(bad_sched, label="bad")
+
+
+def test_schedule_planners_compile_single_frame_under_dynamic_inductor() -> None:
+    """Verify select_tile / plan_split_k / select_splitk_tile avoid SymFloat restarts."""
+    sched = WaveSchedule(
+        tiles=(
+            WaveTile(TileConfig(16, 16, 128, 4, 2), wave_cost=1.0),
+            WaveTile(TileConfig(32, 32, 128, 4, 2), wave_cost=1.8),
+        )
+    )
+
+    def _fn(x: torch.Tensor) -> torch.Tensor:
+        cols = int(x.shape[1])
+        k = int(x.shape[2])
+        tile = select_tile(sched, rows=16, cols=cols, num_multiprocessors=170)
+        tile2, sk = select_splitk_tile(
+            sched,
+            rows=16,
+            cols=cols,
+            k=k,
+            num_multiprocessors=170,
+            target_warps_per_mp=24,
+            max_splits=16,
+        )
+        sk2 = plan_split_k(
+            tile,
+            rows=1,
+            cols=cols,
+            k=k,
+            num_multiprocessors=170,
+            target_waves=4,
+            max_splits=16,
+            pow2=True,
+        )
+        return x + (tile.block_m + tile2.block_n + sk + sk2)
+
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(_fn, backend=counter, fullgraph=True, dynamic=True)
+    out = compiled(torch.zeros((3, 64, 1024)))
+    assert out.shape == (3, 64, 1024)
+    assert counter.frame_count == 1

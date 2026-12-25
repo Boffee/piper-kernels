@@ -28,9 +28,11 @@ class AmdInt8M1Launch:
     down_block_n: int
     down_block_k: int
     down_num_warps: int
+    down_num_stages: int
     up_block_h: int
     up_block_r_u32: int
     up_num_warps: int
+    up_num_stages: int
 
 
 def launch_int8_m1(
@@ -86,7 +88,7 @@ def launch_int8_m1(
             block_n=spec.down_block_n,
             block_k=spec.down_block_k,
             num_warps=spec.down_num_warps,
-            num_stages=1,
+            num_stages=spec.down_num_stages,
             **hip_opts,
         )
         hc_up_mix_int8_m1_amd_kernel[(up_grid_x,)](
@@ -108,7 +110,7 @@ def launch_int8_m1(
             block_r=spec.up_block_r_u32 * 4,
             block_h=spec.up_block_h,
             num_warps=spec.up_num_warps,
-            num_stages=1,
+            num_stages=spec.up_num_stages,
             **hip_opts,
         )
 

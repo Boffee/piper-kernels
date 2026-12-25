@@ -1,4 +1,4 @@
-"""AMD RDNA4 HIP tuning schemas, invariants, and JSON loader for Hyper-Connections."""
+"""AMD RDNA4 V2 closed-vocabulary tuning schema and loader for Hyper-Connections."""
 
 from __future__ import annotations
 
@@ -7,250 +7,170 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
-
-from .._tuning import (
-    MhcProjConfig,
-    MhcProjRule,
-    MhcProjTuning,
-    clamp_pow2_split_k,
-    default_up_block_h,
-    floor_pow2,
-    is_power_of_two,
-    match_mhc_proj_config,
-    next_pow2,
-    validate_mhc_proj_tuning,
+from piper_kernels._tuning import (
+    BlockConfig,
+    BlockSpec,
+    DispatchThreshold,
+    ThresholdSpec,
+    TileConfig,
+    TileSpec,
+    TraitTable,
+    TraitTableSpec,
+    TuningSchema,
+    WaveSchedule,
+    WaveScheduleSpec,
 )
 
-_WARP_COUNTS = (1, 2, 4, 8)
+from ..contracts import MHC_PROJ_KEYS
 
 
-@dataclass(frozen=True, slots=True)
-class AmdM1Config:
-    """AMD RDNA4 2-kernel ``M=1`` ``hc_prepare`` schedule knobs."""
-
-    large_k_block_k: int
-    large_k_down_warps: int
-    small_n_split_k: int
-    large_n_split_k: int
-    down_num_stages: int
-    large_h_up_block_h: int
-    up_num_warps: int
-    up_num_stages: int
+def _check_int8_m1_down_warps(cfg: TileConfig, arch: str | None) -> None:
+    if cfg.num_warps != cfg.block_k // 256:
+        raise ValueError(
+            f"{arch or 'amd'}: int8_m1_down num_warps ({cfg.num_warps}) must equal "
+            f"block_k // 256 ({cfg.block_k // 256}) for wave32 ConvRot rotation"
+        )
 
 
-@dataclass(frozen=True, slots=True)
-class AmdTcConfig:
-    """AMD RDNA4 2-kernel WMMA ``hc_prepare`` schedule knobs."""
-
-    max_fused_rows: int
-    max_split_k: int
-    ctas_per_cu: int
-    down_num_stages: int
-    up_max_block_r: int
-    up_target_gh: int
-    up_num_stages: int
-
-
-@dataclass(frozen=True, slots=True)
-class AmdInt8M1Config:
-    """AMD RDNA4 2-kernel ``M=1`` ConvRot INT8 ``v_dot4`` schedule knobs."""
-
-    large_k_block_k: int
-    large_down_block_n: int
-    up_r256_target_gh: int
-    up_wide_r_target_gh: int
-
-
-@dataclass(frozen=True, slots=True)
-class AmdInt8TcConfig:
-    """AMD RDNA4 4-kernel small-batch ConvRot INT8 WMMA ``hc_prepare`` schedule knobs."""
-
-    max_fused_rows: int
-    m16_down_block_n: int
-    m16_max_split_k: int
-    m32_max_split_k: int
-    ctas_per_cu: int
-    down_num_warps: int
-    down_num_stages: int
-    up_m16_max_block_r: int
-    up_m32_max_block_r: int
-    up_num_warps: int
-    up_num_stages: int
+def _check_int8_tc_down_tile(cfg: TileConfig, arch: str | None) -> None:
+    if cfg.block_n >= 64 and cfg.block_k > 128:
+        raise ValueError(
+            f"{arch or 'amd'}: int8_tc_down block_n={cfg.block_n} requires block_k <= 128 "
+            f"to fit RDNA4 LDS/VGPR budget, got {cfg.block_k}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class AmdArchTuning:
-    """Complete per-GPU AMD RDNA4 tuning table for Hyper-Connections."""
+    """Complete per-GPU AMD RDNA4 V2 closed-vocabulary tuning table for Hyper-Connections."""
 
-    m1: AmdM1Config
-    tc: AmdTcConfig
-    int8_m1: AmdInt8M1Config
-    int8_tc: AmdInt8TcConfig
-    mhc_proj: MhcProjTuning
-
-
-def _validate_m1(cfg: AmdM1Config, *, label: str) -> None:
-    if type(cfg.large_k_block_k) is not int or cfg.large_k_block_k not in (256, 512, 1024, 2048):
-        raise ValueError(
-            f"{label}: large_k_block_k must be in (256, 512, 1024, 2048), "
-            f"got {cfg.large_k_block_k!r}"
-        )
-    if type(cfg.large_k_down_warps) is not int or cfg.large_k_down_warps not in _WARP_COUNTS:
-        raise ValueError(
-            f"{label}: large_k_down_warps must be in {_WARP_COUNTS}, got {cfg.large_k_down_warps!r}"
-        )
-    if not is_power_of_two(cfg.small_n_split_k) or not (1 <= cfg.small_n_split_k <= 16):
-        raise ValueError(
-            f"{label}: small_n_split_k must be a power of two in [1, 16], "
-            f"got {cfg.small_n_split_k!r}"
-        )
-    if not is_power_of_two(cfg.large_n_split_k) or not (1 <= cfg.large_n_split_k <= 16):
-        raise ValueError(
-            f"{label}: large_n_split_k must be a power of two in [1, 16], "
-            f"got {cfg.large_n_split_k!r}"
-        )
-    if cfg.large_n_split_k > cfg.small_n_split_k:
-        raise ValueError(
-            f"{label}: large_n_split_k ({cfg.large_n_split_k}) must be <= "
-            f"small_n_split_k ({cfg.small_n_split_k})"
-        )
-    if type(cfg.down_num_stages) is not int or not (1 <= cfg.down_num_stages <= 3):
-        raise ValueError(f"{label}: down_num_stages must be in [1, 3], got {cfg.down_num_stages!r}")
-    if type(cfg.large_h_up_block_h) is not int or cfg.large_h_up_block_h not in (2, 4, 8, 16):
-        raise ValueError(
-            f"{label}: large_h_up_block_h must be in (2, 4, 8, 16), got {cfg.large_h_up_block_h!r}"
-        )
-    if type(cfg.up_num_warps) is not int or cfg.up_num_warps not in (2, 4, 8):
-        raise ValueError(f"{label}: up_num_warps must be in (2, 4, 8), got {cfg.up_num_warps!r}")
-    if type(cfg.up_num_stages) is not int or not (1 <= cfg.up_num_stages <= 3):
-        raise ValueError(f"{label}: up_num_stages must be in [1, 3], got {cfg.up_num_stages!r}")
+    m1_down: TileConfig
+    m1_up: BlockConfig
+    tc_down: WaveSchedule[TileConfig]
+    tc_up: WaveSchedule[TileConfig]
+    tc_max_rows: DispatchThreshold
+    int8_m1_down: TileConfig
+    int8_m1_up: BlockConfig
+    int8_tc_down: WaveSchedule[TileConfig]
+    int8_tc_up: WaveSchedule[TileConfig]
+    int8_tc_max_rows: DispatchThreshold
+    mhc_proj: TraitTable[TileConfig]
 
 
-def _validate_tc(cfg: AmdTcConfig, *, label: str) -> None:
-    if type(cfg.max_fused_rows) is not int or not (16 <= cfg.max_fused_rows <= 256):
-        raise ValueError(
-            f"{label}: max_fused_rows must be in [16, 256], got {cfg.max_fused_rows!r}"
-        )
-    if not is_power_of_two(cfg.max_split_k) or not (1 <= cfg.max_split_k <= 32):
-        raise ValueError(
-            f"{label}: max_split_k must be a power of two in [1, 32], got {cfg.max_split_k!r}"
-        )
-    if type(cfg.ctas_per_cu) is not int or not (1 <= cfg.ctas_per_cu <= 16):
-        raise ValueError(f"{label}: ctas_per_cu must be in [1, 16], got {cfg.ctas_per_cu!r}")
-    if type(cfg.down_num_stages) is not int or not (1 <= cfg.down_num_stages <= 3):
-        raise ValueError(f"{label}: down_num_stages must be in [1, 3], got {cfg.down_num_stages!r}")
-    if type(cfg.up_max_block_r) is not int or cfg.up_max_block_r not in (32, 64, 128, 256):
-        raise ValueError(
-            f"{label}: up_max_block_r must be in (32, 64, 128, 256), got {cfg.up_max_block_r!r}"
-        )
-    if type(cfg.up_target_gh) is not int or cfg.up_target_gh not in (16, 32, 64):
-        raise ValueError(f"{label}: up_target_gh must be in (16, 32, 64), got {cfg.up_target_gh!r}")
-    if type(cfg.up_num_stages) is not int or not (1 <= cfg.up_num_stages <= 3):
-        raise ValueError(f"{label}: up_num_stages must be in [1, 3], got {cfg.up_num_stages!r}")
-
-
-def _validate_int8_m1(cfg: AmdInt8M1Config, *, label: str) -> None:
-    if type(cfg.large_k_block_k) is not int or cfg.large_k_block_k not in (256, 512, 1024, 2048):
-        raise ValueError(
-            f"{label}: large_k_block_k must be in (256, 512, 1024, 2048), "
-            f"got {cfg.large_k_block_k!r}"
-        )
-    if type(cfg.large_down_block_n) is not int or cfg.large_down_block_n not in (1, 2, 4, 8):
-        raise ValueError(
-            f"{label}: large_down_block_n must be in (1, 2, 4, 8), got {cfg.large_down_block_n!r}"
-        )
-    if type(cfg.up_r256_target_gh) is not int or cfg.up_r256_target_gh not in (8, 16, 32, 64):
-        raise ValueError(
-            f"{label}: up_r256_target_gh must be in (8, 16, 32, 64), got {cfg.up_r256_target_gh!r}"
-        )
-    if type(cfg.up_wide_r_target_gh) is not int or cfg.up_wide_r_target_gh not in (8, 16, 32, 64):
-        raise ValueError(
-            f"{label}: up_wide_r_target_gh must be in (8, 16, 32, 64), "
-            f"got {cfg.up_wide_r_target_gh!r}"
-        )
-
-
-def _validate_int8_tc(cfg: AmdInt8TcConfig, *, label: str) -> None:
-    if type(cfg.max_fused_rows) is not int or not (16 <= cfg.max_fused_rows <= 256):
-        raise ValueError(
-            f"{label}: max_fused_rows must be in [16, 256], got {cfg.max_fused_rows!r}"
-        )
-    if type(cfg.m16_down_block_n) is not int or cfg.m16_down_block_n not in (16, 32, 64):
-        raise ValueError(
-            f"{label}: m16_down_block_n must be in (16, 32, 64), got {cfg.m16_down_block_n!r}"
-        )
-    if not is_power_of_two(cfg.m16_max_split_k) or not (1 <= cfg.m16_max_split_k <= 32):
-        raise ValueError(
-            f"{label}: m16_max_split_k must be a power of two in [1, 32], "
-            f"got {cfg.m16_max_split_k!r}"
-        )
-    if not is_power_of_two(cfg.m32_max_split_k) or not (1 <= cfg.m32_max_split_k <= 32):
-        raise ValueError(
-            f"{label}: m32_max_split_k must be a power of two in [1, 32], "
-            f"got {cfg.m32_max_split_k!r}"
-        )
-    if type(cfg.ctas_per_cu) is not int or not (1 <= cfg.ctas_per_cu <= 16):
-        raise ValueError(f"{label}: ctas_per_cu must be in [1, 16], got {cfg.ctas_per_cu!r}")
-    if type(cfg.down_num_warps) is not int or cfg.down_num_warps not in (2, 4, 8):
-        raise ValueError(
-            f"{label}: down_num_warps must be in (2, 4, 8), got {cfg.down_num_warps!r}"
-        )
-    if type(cfg.down_num_stages) is not int or not (1 <= cfg.down_num_stages <= 3):
-        raise ValueError(f"{label}: down_num_stages must be in [1, 3], got {cfg.down_num_stages!r}")
-    if type(cfg.up_m16_max_block_r) is not int or cfg.up_m16_max_block_r not in (64, 128, 256):
-        raise ValueError(
-            f"{label}: up_m16_max_block_r must be in (64, 128, 256), got {cfg.up_m16_max_block_r!r}"
-        )
-    if type(cfg.up_m32_max_block_r) is not int or cfg.up_m32_max_block_r not in (64, 128, 256):
-        raise ValueError(
-            f"{label}: up_m32_max_block_r must be in (64, 128, 256), got {cfg.up_m32_max_block_r!r}"
-        )
-    if type(cfg.up_num_warps) is not int or cfg.up_num_warps not in (2, 4, 8):
-        raise ValueError(f"{label}: up_num_warps must be in (2, 4, 8), got {cfg.up_num_warps!r}")
-    if type(cfg.up_num_stages) is not int or not (1 <= cfg.up_num_stages <= 3):
-        raise ValueError(f"{label}: up_num_stages must be in [1, 3], got {cfg.up_num_stages!r}")
+SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
+    arch_type=AmdArchTuning,
+    supported_archs=SUPPORTED_AMD_ARCHITECTURES,
+    stages={
+        "m1_down": TileSpec(
+            block_m_values=(1,),
+            block_n_values=(1, 2),
+            block_k_values=(512, 1024),
+            num_warps_values=(2, 4),
+            num_stages_values=(1, 2),
+        ),
+        "m1_up": BlockSpec(
+            block_size_values=(4, 8),
+            num_warps_values=(2, 4),
+            num_stages_values=(1, 2),
+        ),
+        "tc_down": WaveScheduleSpec(
+            tile=TileSpec(
+                block_m_values=(16, 32),
+                block_n_values=(16, 32),
+                block_k_values=(64, 128),
+                num_warps_values=(2, 4),
+                num_stages_values=(1, 2),
+            )
+        ),
+        "tc_up": WaveScheduleSpec(
+            tile=TileSpec(
+                block_m_values=(16, 32),
+                block_n_values=(32, 64),
+                block_k_values=(64, 128),
+                num_warps_values=(2, 4),
+                num_stages_values=(1, 2),
+            )
+        ),
+        "tc_max_rows": ThresholdSpec(
+            min_limit=0,
+            max_limit=256,
+            candidate_limits=(16, 32, 64, 128, 256),
+        ),
+        "int8_m1_down": TileSpec(
+            block_m_values=(1,),
+            block_n_values=(2, 4),
+            block_k_values=(1024, 2048),
+            num_warps_values=(4, 8),
+            num_stages_values=(1, 2),
+            extra_check=_check_int8_m1_down_warps,
+        ),
+        # block_size encodes target packed gh for rank <= 256; up_num_warps is derived from
+        # up_block_r // 256 for single-pass wave32 ConvRot rotation, so num_warps is fixed to 1.
+        "int8_m1_up": BlockSpec(
+            block_size_values=(16, 32, 64),
+            num_warps_values=(1,),
+            num_stages_values=(1, 2),
+        ),
+        "int8_tc_down": WaveScheduleSpec(
+            tile=TileSpec(
+                block_m_values=(16, 32),
+                block_n_values=(16, 32, 64),
+                block_k_values=(128, 256),
+                num_warps_values=(4, 8),
+                num_stages_values=(1, 2),
+                extra_check=_check_int8_tc_down_tile,
+            )
+        ),
+        "int8_tc_up": WaveScheduleSpec(
+            tile=TileSpec(
+                block_m_values=(16, 32),
+                block_n_values=(32, 64),
+                block_k_values=(64, 128, 256),
+                num_warps_values=(4, 8),
+                num_stages_values=(1, 2),
+            )
+        ),
+        "int8_tc_max_rows": ThresholdSpec(
+            min_limit=0,
+            max_limit=256,
+            candidate_limits=(32, 64, 128, 256),
+        ),
+        "mhc_proj": TraitTableSpec(
+            traits=("dtype", "block_size"),
+            keys=MHC_PROJ_KEYS,
+            leaf=TileSpec(
+                block_m_values=(16, 32, 64),
+                block_n_values=(1,),
+                block_k_values=(32, 64),
+                num_warps_values=(2, 4, 8),
+                num_stages_values=(1, 2),
+            ),
+        ),
+    },
+)
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
-    """Validate physical and ABI invariants for an AMD RDNA4 tuning table."""
-    if arch is not None and arch not in SUPPORTED_AMD_ARCHITECTURES:
-        raise ValueError(f"Unsupported AMD architecture {arch!r}")
-    label = arch or "amd"
-    _validate_m1(tuning.m1, label=f"{label}.m1")
-    _validate_tc(tuning.tc, label=f"{label}.tc")
-    _validate_int8_m1(tuning.int8_m1, label=f"{label}.int8_m1")
-    _validate_int8_tc(tuning.int8_tc, label=f"{label}.int8_tc")
-    validate_mhc_proj_tuning(tuning.mhc_proj, label=f"{label}.mhc_proj")
+    """Validate physical and ABI invariants for an AMD RDNA4 Hyper-Connections tuning table."""
+    SCHEMA.validate(tuning, arch=arch)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset()
-ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
+ARCH_TUNINGS: Mapping[str, AmdArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
-    """Resolve the per-GPU AMD tuning table for ``target``, or ``None`` if unsupported."""
+    """Resolve the per-GPU AMD RDNA4 tuning table for ``target``, or ``None`` if unsupported."""
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
 __all__ = [
     "ARCH_TUNINGS",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "AmdArchTuning",
-    "AmdInt8M1Config",
-    "AmdInt8TcConfig",
-    "AmdM1Config",
-    "AmdTcConfig",
-    "MhcProjConfig",
-    "MhcProjRule",
-    "MhcProjTuning",
-    "clamp_pow2_split_k",
-    "default_up_block_h",
-    "floor_pow2",
-    "match_mhc_proj_config",
-    "next_pow2",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

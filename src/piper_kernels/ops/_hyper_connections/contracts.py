@@ -11,7 +11,27 @@ from piper_kernels._triton.targets import AcceleratorTarget
 if TYPE_CHECKING:
     import torch
 
-SHARED_STAGES: frozenset[str] = frozenset({"m1", "tc", "int8_m1", "int8_tc", "mhc_proj"})
+SHARED_STAGES: frozenset[str] = frozenset(
+    {
+        "m1_down",
+        "m1_up",
+        "tc_down",
+        "tc_up",
+        "tc_max_rows",
+        "int8_m1_down",
+        "int8_m1_up",
+        "int8_tc_down",
+        "int8_tc_up",
+        "int8_tc_max_rows",
+        "mhc_proj",
+    }
+)
+
+MHC_PROJ_DTYPES: tuple[str, ...] = ("bfloat16", "bfloat16_fp32w", "float32")
+MHC_PROJ_BLOCK_SIZES: tuple[int, ...] = (32, 64)
+MHC_PROJ_KEYS: tuple[tuple[str, int], ...] = tuple(
+    (dtype, block_size) for dtype in MHC_PROJ_DTYPES for block_size in MHC_PROJ_BLOCK_SIZES
+)
 
 HC_PREPARE_MAX_STREAMS = 8
 HC_PREPARE_INT8_MAX_STREAMS = 8
@@ -67,6 +87,7 @@ class HcPrepareTcPlan:
     down_block_k: int
     down_num_warps: int
     down_num_stages: int
+    up_block_m: int
     up_block_h: int
     up_block_r: int
     up_num_warps: int
@@ -155,6 +176,8 @@ class HyperConnectionsBackend(Protocol):
         self,
         target: AcceleratorTarget,
         inputs: HcPrepareInputs,
+        *,
+        num_sms: int = 0,
     ) -> HcPrepareInt8M1Plan: ...
 
     def plan_int8_tc(
@@ -194,6 +217,9 @@ __all__ = [
     "HC_PREPARE_INT8_MAX_RANK",
     "HC_PREPARE_INT8_MAX_STREAMS",
     "HC_PREPARE_MAX_STREAMS",
+    "MHC_PROJ_BLOCK_SIZES",
+    "MHC_PROJ_DTYPES",
+    "MHC_PROJ_KEYS",
     "MHC_RMS_PROJ_MAX_STREAMS",
     "SHARED_STAGES",
     "STREAM_STEP_FULL_MAX_STREAMS",

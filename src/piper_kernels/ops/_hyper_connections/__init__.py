@@ -6,7 +6,7 @@ File map:
 - ``validation.py``: Pure-Python metadata, scalar, mutability, and aliasing checks.
 - ``reference.py``: Authoritative FP32-accumulated PyTorch references.
 - ``contracts.py``: Triton-free plan/input/operand contracts and backend protocol.
-- ``_tuning.py``: Shared pure-Python tuning schemas and math helpers.
+- ``_planning.py``: Shared Triton-free V2 occupancy and Split-K planners.
 - ``dispatch.py`` / ``_hc_int8_dispatch.py``: Shared host orchestration and vendor routing.
 - ``kernels/``: Pure ``@triton.jit`` shared kernels (``hc_prepare``, ``hc_prepare_int8``,
   ``hc_prologue``, ``mhc``, ``stream``).

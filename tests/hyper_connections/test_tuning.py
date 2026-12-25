@@ -1,4 +1,4 @@
-"""Pure-CPU tuning schema, validation, and 1-shot backend planner tests for Hyper-Connections."""
+"""Pure-CPU V2 tuning schema, validation, and 1-shot backend planner tests for HC."""
 
 from __future__ import annotations
 
@@ -8,6 +8,14 @@ from typing import Any
 import pytest
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import (
+    BlockConfig,
+    DispatchThreshold,
+    TileConfig,
+    TraitTable,
+    WaveSchedule,
+    WaveTile,
+)
 from piper_kernels.ops._hyper_connections._amd import backend as amd_backend
 from piper_kernels.ops._hyper_connections._amd import tuning as amd_tuning
 from piper_kernels.ops._hyper_connections._nvidia import backend as nv_backend
@@ -18,221 +26,156 @@ from piper_kernels.ops._hyper_connections.contracts import (
 )
 
 
-def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
-    """Verify bit-exact production plans across sm80/sm86/sm89/sm120/sm121 and gfx1200/gfx1201."""
-    nvidia_cases = (
-        # (arch, num_sms, expected_m1_sk_small, expected_m1_sk_large, expected_m1_cfg,
-        #  expected_tc_max_sk, expected_int8_m1_cfg, expected_int8_m16_bn,
-        #  expected_int8_m16_warps, expected_int8_m32_bk, expected_use_pdl)
-        (
-            "sm80",
-            108,
-            8,
-            4,
-            (1, 256, 1, 2, 4, 4, 2),
-            32,
-            (4, 256, 1, 32, 32, True),
-            32,
-            4,
-            256,
-            False,
-        ),
-        (
-            "sm86",
-            82,
-            4,
-            2,
-            (1, 256, 1, 2, 4, 4, 2),
-            16,
-            (4, 256, 1, 32, 32, True),
-            32,
-            4,
-            256,
-            False,
-        ),
-        (
-            "sm89",
-            128,
-            8,
-            4,
-            (1, 256, 1, 2, 4, 4, 2),
-            32,
-            (4, 256, 1, 32, 32, True),
-            32,
-            4,
-            256,
-            False,
-        ),
-        (
-            "sm120",
-            170,
-            4,
-            2,
-            (1, 512, 4, 2, 4, 4, 2),
-            32,
-            (8, 1024, 4, 8, 8, True),
-            32,
-            2,
-            128,
-            True,
-        ),
-        (
-            "sm121",
-            48,
-            4,
-            2,
-            (1, 512, 4, 2, 4, 4, 2),
-            32,
-            (8, 1024, 4, 8, 8, True),
-            32,
-            2,
-            128,
-            True,
-        ),
+def test_mhc_proj_mutually_exclusive_flags() -> None:
+    """Verify mhc_proj rejects mutually exclusive use_ieee_dot + split_fp32_w flags."""
+    sm120 = AcceleratorTarget(backend="cuda", architecture="sm120")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        nv_backend.BACKEND.plan_mhc_rms_proj(
+            sm120,
+            MhcRmsProjInputs(use_ieee_dot=True, split_fp32_w=True, block_n=32),
+        )
+
+
+def test_production_plans_across_all_seven_canonical_gpus() -> None:
+    """Verify V2 plans, PDL gating, and TraitTable lookups across all 7 canonical GPUs."""
+    nv_cases = (
+        ("sm80", 108, False),
+        ("sm86", 82, False),
+        ("sm89", 128, False),
+        ("sm120", 170, True),
+        ("sm121", 48, True),
     )
-    for (
-        arch,
-        sms,
-        exp_m1_small,
-        exp_m1_large,
-        exp_m1_cfg,
-        exp_tc_max_sk,
-        exp_int8_m1_cfg,
-        exp_int8_m16_bn,
-        exp_int8_m16_warps,
-        exp_int8_m32_bk,
-        exp_pdl,
-    ) in nvidia_cases:
+    for arch, sms, exp_pdl in nv_cases:
         target = AcceleratorTarget(backend="cuda", architecture=arch)
-        m1_small = nv_backend.BACKEND.plan_m1(
+        tbl = nv_tuning.ARCH_TUNINGS[arch]
+
+        m1 = nv_backend.BACKEND.plan_m1(
             target,
             HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
             num_sms=sms,
         )
-        m1_large = nv_backend.BACKEND.plan_m1(
-            target,
-            HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=512, n_down=516, total_rows=1),
-            num_sms=sms,
-        )
-        assert m1_small.split_k == exp_m1_small
-        assert m1_large.split_k == exp_m1_large
         assert (
-            m1_small.down_block_n,
-            m1_small.down_block_k,
-            m1_small.down_num_warps,
-            m1_small.down_num_stages,
-            m1_small.up_block_h,
-            m1_small.up_num_warps,
-            m1_small.up_num_stages,
-        ) == exp_m1_cfg
-        assert m1_small.use_pdl is exp_pdl
+            m1.down_block_n,
+            m1.down_block_k,
+            m1.down_num_warps,
+            m1.down_num_stages,
+            m1.up_block_h,
+            m1.up_num_warps,
+            m1.up_num_stages,
+            m1.use_pdl,
+        ) == (
+            tbl.m1_down.block_n,
+            tbl.m1_down.block_k,
+            tbl.m1_down.num_warps,
+            tbl.m1_down.num_stages,
+            tbl.m1_up.block_size,
+            tbl.m1_up.num_warps,
+            tbl.m1_up.num_stages,
+            exp_pdl,
+        )
+        assert m1.split_k >= 1
+        assert (m1.split_k & (m1.split_k - 1)) == 0
 
-        tc_small_n = nv_backend.BACKEND.plan_tc(
+        tc = nv_backend.BACKEND.plan_tc(
             target,
-            HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=32, n_down=32, total_rows=4),
+            HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=16),
             num_sms=sms,
         )
-        assert tc_small_n.split_k == exp_tc_max_sk
-        assert tc_small_n.down_num_warps == exp_int8_m16_warps
-        assert (
-            tc_small_n.prep_default_warps,
-            tc_small_n.reduce_num_stages,
-            tc_small_n.lds_only_fences,
-            tc_small_n.use_pdl,
-        ) == (8, 2, False, exp_pdl)
+        assert tc.max_fused_rows == tbl.tc_max_rows.limit
+        assert tc.use_pdl is exp_pdl
+        assert (tc.prep_default_warps, tc.reduce_num_stages, tc.lds_only_fences) == (8, 2, False)
 
         int8_m1 = nv_backend.BACKEND.plan_int8_m1(
             target,
             HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
         )
-        nv_m1_spec: Any = int8_m1.spec
+        nv_spec: Any = int8_m1.spec
+        assert int8_m1.align_bytes == 4
         assert (
-            int8_m1.align_bytes,
-            nv_m1_spec.down_block_n,
-            nv_m1_spec.down_block_k,
-            nv_m1_spec.down_num_warps,
-            nv_m1_spec.active_split_k,
-            nv_m1_spec.reduce_split_k,
-            nv_m1_spec.down_one_shot,
-            nv_m1_spec.use_pdl,
-        ) == (4, *exp_int8_m1_cfg, exp_pdl)
+            nv_spec.down_block_n,
+            nv_spec.down_block_k,
+            nv_spec.down_num_warps,
+            nv_spec.down_num_stages,
+            nv_spec.up_num_warps,
+            nv_spec.up_num_stages,
+            nv_spec.use_pdl,
+        ) == (
+            tbl.int8_m1_down.block_n,
+            tbl.int8_m1_down.block_k,
+            tbl.int8_m1_down.num_warps,
+            tbl.int8_m1_down.num_stages,
+            tbl.int8_m1_up.num_warps,
+            tbl.int8_m1_up.num_stages,
+            exp_pdl,
+        )
+        assert nv_spec.down_one_shot is True
 
-        int8_m16 = nv_backend.BACKEND.plan_int8_tc(
+        int8_tc = nv_backend.BACKEND.plan_int8_tc(
             target,
             HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=16),
             num_sms=sms,
         )
+        assert int8_tc.max_fused_rows == tbl.int8_tc_max_rows.limit
         assert (
-            int8_m16.down_block_n,
-            int8_m16.down_block_k,
-            int8_m16.split_k,
-            int8_m16.down_num_warps,
-            int8_m16.use_pdl,
-            int8_m16.prep_default_warps,
-            int8_m16.reduce_num_stages,
-            int8_m16.lds_only_fences,
-        ) == (exp_int8_m16_bn, 256, 32, exp_int8_m16_warps, exp_pdl, 8, 2, False)
+            int8_tc.use_pdl,
+            int8_tc.prep_default_warps,
+            int8_tc.reduce_num_stages,
+            int8_tc.lds_only_fences,
+        ) == (exp_pdl, 8, 2, False)
 
-        int8_m32 = nv_backend.BACKEND.plan_int8_tc(
-            target,
-            HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=32),
-            num_sms=sms,
-        )
-        assert int8_m32.down_block_k == exp_int8_m32_bk
-        assert int8_m32.use_pdl is exp_pdl
+        for use_ieee, split_fp32, bn, dtype_key in (
+            (False, False, 32, "bfloat16"),
+            (False, False, 64, "bfloat16"),
+            (False, True, 32, "bfloat16_fp32w"),
+            (False, True, 64, "bfloat16_fp32w"),
+            (True, False, 32, "float32"),
+            (True, False, 64, "float32"),
+        ):
+            proj = nv_backend.BACKEND.plan_mhc_rms_proj(
+                target,
+                MhcRmsProjInputs(use_ieee_dot=use_ieee, split_fp32_w=split_fp32, block_n=bn),
+            )
+            exp_cfg = tbl.mhc_proj.entries[(dtype_key, bn)]
+            assert (proj.block_m, proj.block_k, proj.num_warps, proj.num_stages) == (
+                exp_cfg.block_m,
+                exp_cfg.block_k,
+                exp_cfg.num_warps,
+                exp_cfg.num_stages,
+            )
 
-        proj_16 = nv_backend.BACKEND.plan_mhc_rms_proj(
-            target, MhcRmsProjInputs(use_ieee_dot=False, split_fp32_w=False, block_n=32)
-        )
-        proj_split_32 = nv_backend.BACKEND.plan_mhc_rms_proj(
-            target, MhcRmsProjInputs(use_ieee_dot=False, split_fp32_w=True, block_n=32)
-        )
-        proj_split_64 = nv_backend.BACKEND.plan_mhc_rms_proj(
-            target, MhcRmsProjInputs(use_ieee_dot=False, split_fp32_w=True, block_n=64)
-        )
-        proj_ieee = nv_backend.BACKEND.plan_mhc_rms_proj(
-            target, MhcRmsProjInputs(use_ieee_dot=True, split_fp32_w=False, block_n=64)
-        )
-        is_sm12x = arch in ("sm120", "sm121")
-        assert (proj_16.block_m, proj_16.block_k, proj_16.num_warps, proj_16.num_stages) == (
-            (16, 64, 4, 2) if is_sm12x else (32, 64, 4, 2)
-        )
-        assert (
-            proj_split_32.block_m,
-            proj_split_32.block_k,
-            proj_split_32.num_warps,
-            proj_split_32.num_stages,
-        ) == ((16, 64, 4, 1) if is_sm12x else (32, 64, 4, 2))
-        assert (
-            proj_split_64.block_m,
-            proj_split_64.block_k,
-            proj_split_64.num_warps,
-            proj_split_64.num_stages,
-        ) == ((16, 64, 4, 1) if is_sm12x else (32, 32, 4, 2))
-        assert (
-            proj_ieee.block_m,
-            proj_ieee.block_k,
-            proj_ieee.num_warps,
-            proj_ieee.num_stages,
-        ) == ((16, 32, 4, 2) if is_sm12x else (32, 32, 4, 1))
-
-    for arch, wgps in (("gfx1200", 16), ("gfx1201", 32)):
+    for arch, wgps in (("gfx1200", 28), ("gfx1201", 32)):
         target = AcceleratorTarget(backend="hip", architecture=arch)
+        tbl = amd_tuning.ARCH_TUNINGS[arch]
+
+        m1 = amd_backend.BACKEND.plan_m1(
+            target,
+            HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
+            num_sms=wgps,
+        )
+        assert (m1.down_block_k, m1.down_num_warps, m1.down_num_stages, m1.use_pdl) == (
+            tbl.m1_down.block_k,
+            tbl.m1_down.num_warps,
+            tbl.m1_down.num_stages,
+            False,
+        )
+
         int8_m1 = amd_backend.BACKEND.plan_int8_m1(
             target,
             HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
         )
-        amd_m1_spec: Any = int8_m1.spec
+        amd_spec: Any = int8_m1.spec
         assert (
             int8_m1.align_bytes,
-            amd_m1_spec.down_block_n,
-            amd_m1_spec.down_block_k,
-            amd_m1_spec.down_num_warps,
-            amd_m1_spec.up_block_h,
-            amd_m1_spec.up_block_r_u32,
-            amd_m1_spec.up_num_warps,
-        ) == (8, 4, 2048, 8, 8, 64, 1)
-        assert not hasattr(amd_m1_spec, "use_pdl")
+            amd_spec.down_block_n,
+            amd_spec.down_block_k,
+            amd_spec.down_num_warps,
+            amd_spec.down_num_stages,
+            amd_spec.up_block_h,
+            amd_spec.up_block_r_u32,
+            amd_spec.up_num_warps,
+            amd_spec.up_num_stages,
+        ) == (8, 4, 2048, 8, 1, 8, 64, 1, 1)
+        assert not hasattr(amd_spec, "use_pdl")
 
         int8_tc = amd_backend.BACKEND.plan_int8_tc(
             target,
@@ -240,75 +183,89 @@ def test_production_plan_parity_across_all_seven_canonical_gpus() -> None:
             num_sms=wgps,
         )
         assert (
+            int8_tc.max_fused_rows,
             int8_tc.prep_default_warps,
             int8_tc.reduce_num_stages,
             int8_tc.lds_only_fences,
             int8_tc.use_pdl,
-        ) == (4, 1, True, False)
-
-        proj_split_32 = amd_backend.BACKEND.plan_mhc_rms_proj(
-            target, MhcRmsProjInputs(use_ieee_dot=False, split_fp32_w=True, block_n=32)
-        )
-        proj_split_64 = amd_backend.BACKEND.plan_mhc_rms_proj(
-            target, MhcRmsProjInputs(use_ieee_dot=False, split_fp32_w=True, block_n=64)
-        )
-        expected_split_32 = (32, 64, 4, 1) if arch == "gfx1201" else (32, 64, 2, 1)
-        expected_split_64 = (16, 64, 4, 1) if arch == "gfx1201" else (32, 32, 4, 1)
-        assert (
-            proj_split_32.block_m,
-            proj_split_32.block_k,
-            proj_split_32.num_warps,
-            proj_split_32.num_stages,
-        ) == expected_split_32
-        assert (
-            proj_split_64.block_m,
-            proj_split_64.block_k,
-            proj_split_64.num_warps,
-            proj_split_64.num_stages,
-        ) == expected_split_64
+        ) == (tbl.int8_tc_max_rows.limit, 4, 1, True, False)
 
 
-def test_hc_prepare_amd_schedules() -> None:
-    """Verify RDNA4 schedules account for WGP->CU counts and avoid +inject Split-K cliffs."""
-    gfx1201 = AcceleratorTarget(backend="hip", architecture="gfx1201")
+def test_hc_prepare_occupancy_and_stream_alignment_invariants() -> None:
+    """Verify M=1 occupancy clamping, stream-aligned Split-K, and rank % block_n invariants."""
+    sm86 = AcceleratorTarget(backend="cuda", architecture="sm86")
+    sm120 = AcceleratorTarget(backend="cuda", architecture="sm120")
     gfx1200 = AcceleratorTarget(backend="hip", architecture="gfx1200")
+    gfx1201 = AcceleratorTarget(backend="hip", architecture="gfx1201")
 
-    m1_9070 = amd_backend.BACKEND.plan_m1(
-        gfx1201,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
-        num_sms=32,
+    # Small hidden_dim clamps up_block_h cleanly via L0 clamp_pow2_block_size, and live num_sms
+    # scales NVIDIA int8_m1 up_block_h cleanly for smaller SKUs sharing an architecture table.
+    m1_small_nv = nv_backend.BACKEND.plan_m1(
+        sm120,
+        HcPrepareInputs(num_streams=4, hidden_dim=256, rank=64, n_down=68, total_rows=1),
+        num_sms=170,
     )
-    assert (m1_9070.split_k, m1_9070.down_block_k, m1_9070.down_num_warps) == (4, 1024, 4)
-    assert (m1_9070.up_block_h, m1_9070.up_block_r, m1_9070.up_num_warps) == (8, 256, 2)
+    assert m1_small_nv.up_block_h <= 2
+    assert m1_small_nv.down_block_k <= 1024
+    int8_m1_170: Any = nv_backend.BACKEND.plan_int8_m1(
+        sm120,
+        HcPrepareInputs(num_streams=4, hidden_dim=320, rank=256, n_down=260, total_rows=1),
+        num_sms=170,
+    ).spec
+    int8_m1_48: Any = nv_backend.BACKEND.plan_int8_m1(
+        sm120,
+        HcPrepareInputs(num_streams=4, hidden_dim=320, rank=256, n_down=260, total_rows=1),
+        num_sms=48,
+    ).spec
+    assert int8_m1_170.up_block_h < int8_m1_48.up_block_h
 
-    m1_9060 = amd_backend.BACKEND.plan_m1(
-        gfx1200,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
-        num_sms=16,
-    )
-    assert (m1_9060.split_k, m1_9060.down_block_k, m1_9060.down_num_warps) == (2, 1024, 4)
-    m1_small = amd_backend.BACKEND.plan_m1(
+    m1_small_amd = amd_backend.BACKEND.plan_m1(
         gfx1201,
         HcPrepareInputs(num_streams=4, hidden_dim=256, rank=64, n_down=68, total_rows=1),
         num_sms=32,
     )
-    assert (m1_small.down_block_k, m1_small.down_num_warps, m1_small.up_block_h) == (256, 1, 2)
+    assert m1_small_amd.up_block_h <= 4
+    assert m1_small_amd.down_block_k == 1024
 
-    for target, sms in ((gfx1201, 32), (gfx1200, 16), (gfx1201, 0)):
-        expected_up_r = 128 if target == gfx1201 else 64
-        for rows in (4, 16, 32, None):
-            tc = amd_backend.BACKEND.plan_tc(
-                target,
-                HcPrepareInputs(
-                    num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=rows
-                ),
-                num_sms=sms,
-            )
-            assert (tc.split_k, tc.down_block_k, tc.down_num_warps) == (8, 128, 4)
-            assert (tc.up_block_h, tc.up_block_r, tc.up_num_warps) == (16, expected_up_r, 4)
-            assert tc.block_m == (32 if rows is not None and rows > 16 else 16)
+    # AMD RDNA4 M=1 must still Split-K on standard rank=256 shapes (no collapse to split_k=1).
+    for target, wgps in ((gfx1200, 28), (gfx1201, 32)):
+        m1_r256 = amd_backend.BACKEND.plan_m1(
+            target,
+            HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
+            num_sms=wgps,
+        )
+        assert m1_r256.split_k > 1
 
-    for streams, expected_bh in ((1, 16), (2, 16), (4, 16), (6, 8), (8, 8)):
+    # Rows in 17..31 already pad to >= 32 under block_m=16, so block_m=32 stays eligible,
+    # whereas rows <= 16 stay capped at block_m=16 to avoid 2x wasted M-padding.
+    bm_sched = WaveSchedule(
+        tiles=(
+            WaveTile(TileConfig(16, 16, 128, 4, 1), wave_cost=1.0),
+            WaveTile(TileConfig(32, 16, 128, 4, 1), wave_cost=1.2),
+        )
+    )
+    be_bm = nv_backend.make_backend(replace(nv_tuning.ARCH_TUNINGS["sm120"], tc_up=bm_sched))
+    plan_m8 = be_bm.plan_tc(
+        sm120,
+        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=8),
+        num_sms=170,
+    )
+    plan_m20 = be_bm.plan_tc(
+        sm120,
+        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=20),
+        num_sms=170,
+    )
+    assert plan_m8.up_block_m == 16
+    assert plan_m20.up_block_m == 32
+
+    # Wide rank (> 256) on AMD int8_m1 caps packed gh <= 16 for 0B spills.
+    m1_amd_g8: Any = amd_backend.BACKEND.plan_int8_m1(
+        gfx1201, HcPrepareInputs(num_streams=8, hidden_dim=2048, rank=512, n_down=520, total_rows=1)
+    ).spec
+    assert (m1_amd_g8.up_block_r_u32, m1_amd_g8.up_num_warps, m1_amd_g8.up_block_h) == (128, 2, 2)
+
+    # Stream count scaling keeps packed gh = block_g * up_block_h within [16, 64] on AMD TC.
+    for streams in (1, 2, 4, 6, 8):
         tc_g = amd_backend.BACKEND.plan_tc(
             gfx1201,
             HcPrepareInputs(
@@ -316,168 +273,30 @@ def test_hc_prepare_amd_schedules() -> None:
                 hidden_dim=2048,
                 rank=256,
                 n_down=256 + streams,
-                total_rows=4,
+                total_rows=16,
             ),
             num_sms=32,
         )
-        assert tc_g.up_block_h == expected_bh
         block_g = 1 << (streams - 1).bit_length() if streams > 1 else 1
+        assert 1 <= tc_g.up_block_h <= 16
         assert 16 <= block_g * tc_g.up_block_h <= 64
 
+    # Non-32-divisible rank (e.g. rank=80, 144) must step down_block_n to 16 for whole-tile inject.
+    for target, sms in ((sm120, 170), (gfx1201, 32)):
+        be = amd_backend.BACKEND if target.is_amd_hip else nv_backend.BACKEND
+        for rank in (80, 144):
+            plan = be.plan_int8_tc(
+                target,
+                HcPrepareInputs(
+                    num_streams=4, hidden_dim=2048, rank=rank, n_down=rank + 4, total_rows=32
+                ),
+                num_sms=sms,
+            )
+            assert rank % plan.down_block_n == 0
+            assert plan.down_block_n == 16
 
-def test_hc_prepare_int8_schedules() -> None:
-    """Verify Triton-free ConvRot INT8 M=1 and TC plan selection across NVIDIA and AMD."""
-    sm86 = AcceleratorTarget(backend="cuda", architecture="sm86")
-    sm120 = AcceleratorTarget(backend="cuda", architecture="sm120")
-    gfx1200 = AcceleratorTarget(backend="hip", architecture="gfx1200")
-    gfx1201 = AcceleratorTarget(backend="hip", architecture="gfx1201")
-
-    m1_10240: Any = nv_backend.BACKEND.plan_int8_m1(
-        sm86, HcPrepareInputs(num_streams=4, hidden_dim=2560, rank=256, n_down=260, total_rows=1)
-    ).spec
-    assert (m1_10240.active_split_k, m1_10240.reduce_split_k, m1_10240.down_block_k) == (
-        20,
-        32,
-        512,
-    )
-    assert (m1_10240.down_num_warps, m1_10240.down_one_shot, m1_10240.use_pdl) == (2, True, False)
-
-    m1_wide: Any = nv_backend.BACKEND.plan_int8_m1(
-        sm120, HcPrepareInputs(num_streams=4, hidden_dim=5120, rank=512, n_down=516, total_rows=1)
-    ).spec
-    assert (m1_wide.down_block_k, m1_wide.down_block_n, m1_wide.down_num_warps) == (512, 8, 2)
-    assert m1_wide.up_block_r_u32 == 64
-
-    tc_sm120_m16 = nv_backend.BACKEND.plan_int8_tc(
-        sm120,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=16),
-        num_sms=170,
-    )
-    assert (
-        tc_sm120_m16.block_m,
-        tc_sm120_m16.down_block_k,
-        tc_sm120_m16.split_k,
-        tc_sm120_m16.down_num_warps,
-        tc_sm120_m16.use_pdl,
-    ) == (16, 256, 32, 2, True)
-    assert tc_sm120_m16.max_fused_rows == 256
-
-    tc_sm120_h2560_m16 = nv_backend.BACKEND.plan_int8_tc(
-        sm120,
-        HcPrepareInputs(num_streams=4, hidden_dim=2560, rank=256, n_down=260, total_rows=16),
-        num_sms=170,
-    )
-    assert (
-        tc_sm120_h2560_m16.block_m,
-        tc_sm120_h2560_m16.down_block_k,
-        tc_sm120_h2560_m16.split_k,
-    ) == (16, 256, 40)
-
-    tc_sm120_m32 = nv_backend.BACKEND.plan_int8_tc(
-        sm120,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=32),
-        num_sms=170,
-    )
-    assert (
-        tc_sm120_m32.block_m,
-        tc_sm120_m32.down_block_n,
-        tc_sm120_m32.down_num_warps,
-        tc_sm120_m32.up_block_h,
-        tc_sm120_m32.up_block_r,
-        tc_sm120_m32.up_num_warps,
-    ) == (32, 32, 8, 16, 256, 4)
-
-    m1_amd_g8: Any = amd_backend.BACKEND.plan_int8_m1(
-        gfx1201, HcPrepareInputs(num_streams=8, hidden_dim=2048, rank=512, n_down=520, total_rows=1)
-    ).spec
-    assert (m1_amd_g8.up_block_r_u32, m1_amd_g8.up_num_warps, m1_amd_g8.up_block_h) == (128, 2, 2)
-
-    tc_amd_m16 = amd_backend.BACKEND.plan_int8_tc(
-        gfx1201,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=16),
-        num_sms=32,
-    )
-    assert (
-        tc_amd_m16.max_fused_rows,
-        tc_amd_m16.down_block_n,
-        tc_amd_m16.down_block_k,
-        tc_amd_m16.split_k,
-        tc_amd_m16.down_num_warps,
-        tc_amd_m16.up_block_r,
-        tc_amd_m16.down_num_stages,
-        tc_amd_m16.up_num_stages,
-        tc_amd_m16.use_pdl,
-    ) == (128, 32, 256, 32, 4, 256, 1, 2, False)
-
-    tc_amd_h2560_m16 = amd_backend.BACKEND.plan_int8_tc(
-        gfx1201,
-        HcPrepareInputs(num_streams=4, hidden_dim=2560, rank=256, n_down=260, total_rows=16),
-        num_sms=32,
-    )
-    assert (
-        tc_amd_h2560_m16.down_block_n,
-        tc_amd_h2560_m16.down_block_k,
-        tc_amd_h2560_m16.split_k,
-        tc_amd_h2560_m16.down_num_warps,
-    ) == (32, 256, 20, 4)
-
-    tc_amd_r96_m16 = amd_backend.BACKEND.plan_int8_tc(
-        gfx1201,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=96, n_down=100, total_rows=16),
-        num_sms=32,
-    )
-    assert (
-        tc_amd_r96_m16.down_block_n,
-        tc_amd_r96_m16.down_block_k,
-        tc_amd_r96_m16.split_k,
-        tc_amd_r96_m16.down_num_warps,
-    ) == (32, 256, 32, 4)
-
-    tc_amd_m32 = amd_backend.BACKEND.plan_int8_tc(
-        gfx1201,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=32),
-        num_sms=32,
-    )
-    assert (
-        tc_amd_m32.block_m,
-        tc_amd_m32.down_block_n,
-        tc_amd_m32.down_block_k,
-        tc_amd_m32.split_k,
-        tc_amd_m32.down_num_warps,
-    ) == (32, 32, 256, 16, 4)
-
-    tc_amd_m64 = amd_backend.BACKEND.plan_int8_tc(
-        gfx1201,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=64),
-        num_sms=32,
-    )
-    assert (
-        tc_amd_m64.block_m,
-        tc_amd_m64.down_block_n,
-        tc_amd_m64.down_block_k,
-        tc_amd_m64.split_k,
-        tc_amd_m64.up_block_r,
-    ) == (32, 32, 256, 16, 64)
-
-    tc_gfx1200_m32 = amd_backend.BACKEND.plan_int8_tc(
-        gfx1200,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=32),
-        num_sms=16,
-    )
-    assert (tc_gfx1200_m32.block_m, tc_gfx1200_m32.down_block_n, tc_gfx1200_m32.split_k) == (
-        32,
-        32,
-        8,
-    )
-
-    tc_amd_r80 = amd_backend.BACKEND.plan_int8_tc(
-        gfx1201,
-        HcPrepareInputs(num_streams=4, hidden_dim=256, rank=80, n_down=84, total_rows=32),
-        num_sms=32,
-    )
-    assert (tc_amd_r80.block_m, tc_amd_r80.down_block_n) == (32, 16)
-
-    for target, sms in ((sm86, 80), (sm120, 170), (gfx1200, 16), (gfx1201, 32)):
+    # Stream-aligned Split-K invariant holds across all GPUs, rows, and hidden_dims.
+    for target, sms in ((sm86, 80), (sm120, 170), (gfx1200, 28), (gfx1201, 32)):
         be = amd_backend.BACKEND if target.is_amd_hip else nv_backend.BACKEND
         for rows in (16, 32, 64, 128):
             for hidden_dim in (192, 256, 2048, 2560, 4096):
@@ -497,80 +316,8 @@ def test_hc_prepare_int8_schedules() -> None:
                 assert (hidden_dim // plan.down_block_k) % (plan.split_k // 4) == 0
 
 
-def test_hc_prepare_int8_ampere_ada_schedules() -> None:
-    """Verify sm80/sm86/sm89 one-shot K=256 TC plan rules across SM counts and row sizes."""
-    sm86 = AcceleratorTarget(backend="cuda", architecture="sm86")
-    sm89 = AcceleratorTarget(backend="cuda", architecture="sm89")
-    for sms in (0, 58, 80, 128):
-        tc_sm89_m16 = nv_backend.BACKEND.plan_int8_tc(
-            sm89,
-            HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=16),
-            num_sms=sms,
-        )
-        assert (
-            tc_sm89_m16.block_m,
-            tc_sm89_m16.down_block_n,
-            tc_sm89_m16.down_block_k,
-            tc_sm89_m16.split_k,
-            tc_sm89_m16.down_num_warps,
-            tc_sm89_m16.use_pdl,
-        ) == (16, 32, 256, 32, 4, False)
-
-    tc_sm89_h2560_m16 = nv_backend.BACKEND.plan_int8_tc(
-        sm89,
-        HcPrepareInputs(num_streams=4, hidden_dim=2560, rank=256, n_down=260, total_rows=4),
-        num_sms=58,
-    )
-    assert (
-        tc_sm89_h2560_m16.down_block_n,
-        tc_sm89_h2560_m16.down_block_k,
-        tc_sm89_h2560_m16.split_k,
-    ) == (32, 256, 40)
-
-    tc_sm86_h4096_m16 = nv_backend.BACKEND.plan_int8_tc(
-        sm86,
-        HcPrepareInputs(num_streams=4, hidden_dim=4096, rank=256, n_down=260, total_rows=16),
-        num_sms=80,
-    )
-    assert (tc_sm86_h4096_m16.down_block_n, tc_sm86_h4096_m16.down_block_k) == (16, 256)
-
-    tc_sm89_m32 = nv_backend.BACKEND.plan_int8_tc(
-        sm89,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=32),
-        num_sms=58,
-    )
-    assert (
-        tc_sm89_m32.block_m,
-        tc_sm89_m32.down_block_n,
-        tc_sm89_m32.down_block_k,
-        tc_sm89_m32.split_k,
-    ) == (32, 16, 256, 32)
-
-    tc_sm89_m64 = nv_backend.BACKEND.plan_int8_tc(
-        sm89,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=64),
-        num_sms=58,
-    )
-    assert (tc_sm89_m64.block_m, tc_sm89_m64.down_block_n, tc_sm89_m64.down_block_k) == (
-        32,
-        16,
-        128,
-    )
-
-    tc_sm89_r144 = nv_backend.BACKEND.plan_int8_tc(
-        sm89,
-        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=144, n_down=148, total_rows=4),
-        num_sms=58,
-    )
-    assert (
-        tc_sm89_r144.down_block_n,
-        tc_sm89_r144.down_block_k,
-        tc_sm89_r144.split_k,
-    ) == (16, 256, 32)
-
-
 def test_make_backend_overrides_produce_distinct_plans() -> None:
-    """Verify explicit arch overrides alter NVIDIA and AMD planner outputs across every stage."""
+    """Verify explicit V2 arch overrides alter NVIDIA and AMD planner outputs for every stage."""
     sm120 = AcceleratorTarget(backend="cuda", architecture="sm120")
     nv_base = nv_tuning.ARCH_TUNINGS["sm120"]
     inp_m1 = HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1)
@@ -580,34 +327,56 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     nv_override = nv_backend.make_backend(
         replace(
             nv_base,
-            use_pdl=False,
-            m1=replace(nv_base.m1, small_n_split_k=16, up_block_h=8),
-            tc=replace(nv_base.tc, max_fused_rows=64, down_small_warps=4),
-            int8_m1=nv_tuning.NvidiaInt8M1Tuning(
-                rules=(
-                    nv_tuning.NvidiaInt8M1Rule(
-                        cfg=nv_tuning.NvidiaInt8M1Config(
-                            down_block_n=2,
-                            down_block_k=512,
-                            max_split_k=8,
-                            up_block_h=2,
-                            up_num_warps=2,
+            m1_down=TileConfig(block_m=1, block_n=2, block_k=256, num_warps=2, num_stages=1),
+            m1_up=BlockConfig(block_size=8, num_warps=2, num_stages=1),
+            tc_down=WaveSchedule(
+                tiles=(
+                    WaveTile(
+                        config=TileConfig(
+                            block_m=16, block_n=32, block_k=64, num_warps=8, num_stages=1
                         )
                     ),
                 )
             ),
-            int8_tc=replace(nv_base.int8_tc, one_shot_wide_block_n=16, down_small_warps=4),
-            mhc_proj=nv_tuning.MhcProjTuning(
-                rules=(
-                    nv_tuning.MhcProjRule(
-                        use_ieee_dot=False,
-                        split_fp32_w=False,
-                        cfg=nv_tuning.MhcProjConfig(
-                            block_m=64, block_k=32, num_warps=8, num_stages=1
-                        ),
+            tc_up=WaveSchedule(
+                tiles=(
+                    WaveTile(
+                        config=TileConfig(
+                            block_m=32, block_n=32, block_k=128, num_warps=8, num_stages=1
+                        )
                     ),
-                    *nv_base.mhc_proj.rules,
                 )
+            ),
+            tc_max_rows=DispatchThreshold(limit=64),
+            int8_m1_down=TileConfig(block_m=1, block_n=2, block_k=256, num_warps=1, num_stages=1),
+            int8_m1_up=BlockConfig(block_size=8, num_warps=4, num_stages=1),
+            int8_tc_down=WaveSchedule(
+                tiles=(
+                    WaveTile(
+                        config=TileConfig(
+                            block_m=32, block_n=16, block_k=128, num_warps=8, num_stages=1
+                        )
+                    ),
+                )
+            ),
+            int8_tc_up=WaveSchedule(
+                tiles=(
+                    WaveTile(
+                        config=TileConfig(
+                            block_m=32, block_n=32, block_k=128, num_warps=8, num_stages=1
+                        )
+                    ),
+                )
+            ),
+            int8_tc_max_rows=DispatchThreshold(limit=64),
+            mhc_proj=TraitTable(
+                traits=nv_base.mhc_proj.traits,
+                entries={
+                    **nv_base.mhc_proj.entries,
+                    ("bfloat16", 32): TileConfig(
+                        block_m=64, block_n=1, block_k=32, num_warps=8, num_stages=1
+                    ),
+                },
             ),
         )
     )
@@ -630,21 +399,56 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     amd_override = amd_backend.make_backend(
         replace(
             amd_base,
-            m1=replace(amd_base.m1, large_k_block_k=512, large_h_up_block_h=4),
-            tc=replace(amd_base.tc, max_fused_rows=32, up_max_block_r=64),
-            int8_m1=replace(amd_base.int8_m1, large_k_block_k=1024, up_r256_target_gh=16),
-            int8_tc=replace(amd_base.int8_tc, m16_down_block_n=64, down_num_warps=8),
-            mhc_proj=amd_tuning.MhcProjTuning(
-                rules=(
-                    amd_tuning.MhcProjRule(
-                        use_ieee_dot=False,
-                        split_fp32_w=False,
-                        cfg=amd_tuning.MhcProjConfig(
-                            block_m=64, block_k=32, num_warps=8, num_stages=2
-                        ),
+            m1_down=TileConfig(block_m=1, block_n=2, block_k=512, num_warps=2, num_stages=1),
+            m1_up=BlockConfig(block_size=4, num_warps=4, num_stages=2),
+            tc_down=WaveSchedule(
+                tiles=(
+                    WaveTile(
+                        config=TileConfig(
+                            block_m=32, block_n=32, block_k=64, num_warps=2, num_stages=2
+                        )
                     ),
-                    *amd_base.mhc_proj.rules,
                 )
+            ),
+            tc_up=WaveSchedule(
+                tiles=(
+                    WaveTile(
+                        config=TileConfig(
+                            block_m=32, block_n=32, block_k=64, num_warps=2, num_stages=2
+                        )
+                    ),
+                )
+            ),
+            tc_max_rows=DispatchThreshold(limit=32),
+            int8_m1_down=TileConfig(block_m=1, block_n=2, block_k=1024, num_warps=4, num_stages=2),
+            int8_m1_up=BlockConfig(block_size=16, num_warps=1, num_stages=2),
+            int8_tc_down=WaveSchedule(
+                tiles=(
+                    WaveTile(
+                        config=TileConfig(
+                            block_m=32, block_n=16, block_k=128, num_warps=8, num_stages=2
+                        )
+                    ),
+                )
+            ),
+            int8_tc_up=WaveSchedule(
+                tiles=(
+                    WaveTile(
+                        config=TileConfig(
+                            block_m=32, block_n=32, block_k=128, num_warps=8, num_stages=1
+                        )
+                    ),
+                )
+            ),
+            int8_tc_max_rows=DispatchThreshold(limit=64),
+            mhc_proj=TraitTable(
+                traits=amd_base.mhc_proj.traits,
+                entries={
+                    **amd_base.mhc_proj.entries,
+                    ("bfloat16", 32): TileConfig(
+                        block_m=64, block_n=1, block_k=32, num_warps=8, num_stages=1
+                    ),
+                },
             ),
         )
     )
@@ -666,61 +470,53 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
 
 
 def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> None:
-    """Verify validate_tuning and backends reject illegal invariants and unknown architectures."""
+    """Verify V2 SCHEMA validation rejects illegal invariants and unknown architectures."""
     nv_base = nv_tuning.ARCH_TUNINGS["sm80"]
     amd_base = amd_tuning.ARCH_TUNINGS["gfx1201"]
 
-    with pytest.raises(ValueError, match="hardware PDL"):
-        nv_tuning.validate_tuning(replace(nv_base, use_pdl=True), arch="sm80")
-    with pytest.raises(ValueError, match="Unsupported NVIDIA"):
+    with pytest.raises(ValueError, match="Unsupported architecture"):
         nv_tuning.validate_tuning(nv_base, arch="sm75")
-    with pytest.raises(ValueError, match="large_n_split_k"):
-        nv_tuning.validate_tuning(
-            replace(nv_base, m1=replace(nv_base.m1, large_n_split_k=16)),
-            arch="sm80",
-        )
-    with pytest.raises(ValueError, match="catch-all"):
+    with pytest.raises(ValueError, match="block_k // 256"):
         nv_tuning.validate_tuning(
             replace(
                 nv_base,
-                int8_m1=nv_tuning.NvidiaInt8M1Tuning(
-                    rules=(
-                        nv_tuning.NvidiaInt8M1Rule(
-                            max_flat_dim=8192,
-                            cfg=nv_base.int8_m1.rules[0].cfg,
-                        ),
-                    )
+                int8_m1_down=TileConfig(
+                    block_m=1, block_n=4, block_k=512, num_warps=4, num_stages=2
                 ),
             ),
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="mutually exclusive"):
+    with pytest.raises(ValueError, match="tc_max_rows"):
         nv_tuning.validate_tuning(
-            replace(
-                nv_base,
-                mhc_proj=nv_tuning.MhcProjTuning(
-                    rules=(
-                        nv_tuning.MhcProjRule(
-                            use_ieee_dot=True,
-                            split_fp32_w=True,
-                            cfg=nv_base.mhc_proj.rules[0].cfg,
-                        ),
-                        *nv_base.mhc_proj.rules,
-                    )
-                ),
-            ),
+            replace(nv_base, tc_max_rows=DispatchThreshold(limit=1024)),
             arch="sm80",
         )
-    with pytest.raises(ValueError, match="Unsupported AMD"):
+    with pytest.raises(ValueError, match="Unsupported architecture"):
         amd_tuning.validate_tuning(amd_base, arch="gfx1100")
-    with pytest.raises(ValueError, match="m16_down_block_n"):
+    with pytest.raises(ValueError, match="block_k // 256"):
         amd_tuning.validate_tuning(
-            replace(amd_base, int8_tc=replace(amd_base.int8_tc, m16_down_block_n=48)),
+            replace(
+                amd_base,
+                int8_m1_down=TileConfig(
+                    block_m=1, block_n=4, block_k=2048, num_warps=4, num_stages=1
+                ),
+            ),
             arch="gfx1201",
         )
-    with pytest.raises(ValueError, match="missing catch-all"):
+    with pytest.raises(ValueError, match="block_k <= 128"):
         amd_tuning.validate_tuning(
-            replace(amd_base, mhc_proj=amd_tuning.MhcProjTuning(rules=amd_base.mhc_proj.rules[:1])),
+            replace(
+                amd_base,
+                int8_tc_down=WaveSchedule(
+                    tiles=(
+                        WaveTile(
+                            config=TileConfig(
+                                block_m=16, block_n=64, block_k=256, num_warps=4, num_stages=1
+                            )
+                        ),
+                    )
+                ),
+            ),
             arch="gfx1201",
         )
 

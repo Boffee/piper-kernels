@@ -1850,10 +1850,10 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     hip_a = (
         "trellis_kv.frozen",
         "trellis_kv.reduce",
-        "hyper_connections.m1",
+        "hyper_connections.m1_down",
     )
     hip_b = (
-        "hyper_connections.int8_m1",
+        "hyper_connections.int8_m1_down",
         "moe_router.tc",
         "recurrent.gdn_recurrent",
     )

@@ -8,10 +8,15 @@ cost-model metadata and preventing ad-hoc rule tables.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
+
+# Fixed-point micro-unit scale for WaveSchedule costs so runtime tile selection uses pure
+# integer arithmetic (zero math.sqrt / float reads, zero Dynamo SymFloat restarts).
+WAVE_COST_SCALE = 1_000_000
 
 MAX_WAVE_SCHEDULE_TILES = 8
 
@@ -166,6 +171,13 @@ class TraitTable[ConfigT: (BlockConfig, TileConfig, WarpTileConfig)]:
             raise KeyError(f"No TraitTable entry for {formatted!r}") from exc
 
 
+def analytical_wave_cost(tile: TileLike, min_area: int) -> float:
+    """Return the deterministic roofline wave-cost prior ``sqrt(area / min_area)``."""
+    if min_area <= 0:
+        raise ValueError(f"min_area must be positive, got {min_area!r}")
+    return math.sqrt((tile.block_m * tile.block_n) / min_area)
+
+
 @dataclass(frozen=True, slots=True)
 class WaveTile[TileT: (TileConfig, WarpTileConfig)]:
     """One zero-spill tile candidate paired with an optional measured relative wave latency."""
@@ -179,6 +191,40 @@ class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
     """Zero-spill 2-D tile schedule selected by wave-occupancy cost."""
 
     tiles: tuple[WaveTile[TileT], ...]
+    _scaled_costs: tuple[int, ...] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        areas = [
+            e.config.block_m * e.config.block_n
+            for e in self.tiles
+            if isinstance(e, WaveTile) and isinstance(e.config, (TileConfig, WarpTileConfig))
+        ]
+        positive_areas = [a for a in areas if a > 0]
+        min_area = min(positive_areas, default=1)
+        costs: list[int] = []
+        for entry in self.tiles:
+            if not isinstance(entry, WaveTile) or not isinstance(
+                entry.config, (TileConfig, WarpTileConfig)
+            ):
+                costs.append(0)
+                continue
+            wc = entry.wave_cost
+            area = entry.config.block_m * entry.config.block_n
+            if wc is None:
+                if area > 0:
+                    val = analytical_wave_cost(entry.config, min_area)
+                    costs.append(max(1, round(val * WAVE_COST_SCALE)))
+                else:
+                    costs.append(0)
+            elif (
+                isinstance(wc, (int, float))
+                and not isinstance(wc, bool)
+                and 0.0 < wc < float("inf")
+            ):
+                costs.append(max(1, round(float(wc) * WAVE_COST_SCALE)))
+            else:
+                costs.append(0)
+        object.__setattr__(self, "_scaled_costs", tuple(costs))
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +247,7 @@ __all__ = [
     "ALLOWED_TRAIT_NAMES",
     "CLOSED_TUNING_TYPES",
     "MAX_WAVE_SCHEDULE_TILES",
+    "WAVE_COST_SCALE",
     "BlockConfig",
     "DispatchThreshold",
     "LeafConfig",
@@ -211,6 +258,7 @@ __all__ = [
     "WarpTileConfig",
     "WaveSchedule",
     "WaveTile",
+    "analytical_wave_cost",
     "format_trait_key",
     "parse_trait_key",
 ]
