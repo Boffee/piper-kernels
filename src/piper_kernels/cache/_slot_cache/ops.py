@@ -60,21 +60,19 @@ class ExchangePlan:
     num_resident: int | None = None
 
 
-@dataclass(frozen=True, slots=True, init=False)
 class PendingExchange:
-    """Opaque in-flight single-chunk ``HostMailbox`` exchange handle.
+    """Opaque single-use handle for an in-flight single-chunk ``HostMailbox`` exchange.
 
     Returned by :func:`cache_exchange_slabs_` when ``non_blocking=True``. Call
-    :meth:`complete_` on the same GPU stream to poll ``ack_seq``, execute D2H/H2D/put slab
+    :meth:`complete_` once on the same GPU stream to poll ``ack_seq``, execute D2H/H2D/put slab
     copies, and signal ``done_seq``. Holding this handle keeps the referenced ``mailbox``,
     ``slabs``, ``plan``, ``put_sources``, ``slot_offsets``, and ``item_bytes`` tensors alive
-    until completion.
+    until completion, after which internal references are released.
     """
 
-    _prefix_args: tuple[object, ...]
-    _timeout_ns: int | torch.SymInt
-    _num_resident: int | torch.SymInt
-    _mailbox: HostMailbox
+    __slots__ = ("_pending",)
+
+    _pending: tuple[tuple[object, ...], int | torch.SymInt, int | torch.SymInt, HostMailbox] | None
 
     def __init__(self) -> None:
         raise TypeError(
@@ -85,36 +83,37 @@ class PendingExchange:
     def _create(
         cls,
         prefix_args: tuple[object, ...],
-        *,
         timeout_ns: int | torch.SymInt,
         num_resident: int | torch.SymInt,
         mailbox: HostMailbox,
     ) -> PendingExchange:
         inst = object.__new__(cls)
-        object.__setattr__(inst, "_prefix_args", prefix_args)
-        object.__setattr__(inst, "_timeout_ns", timeout_ns)
-        object.__setattr__(inst, "_num_resident", num_resident)
-        object.__setattr__(inst, "_mailbox", mailbox)
+        inst._pending = (prefix_args, timeout_ns, num_resident, mailbox)
         return inst
 
     def complete_(self, *, timeout_ns: int | None = None) -> None:
         """Poll ``ack_seq``, execute D2H/H2D/put slab copies, and signal ``done_seq``.
 
-        For host-backed plans, calling ``complete_`` twice on the same submission latches
-        ``mailbox.status`` cleanly; host-less VRAM-only ``put_sources`` plans run the VRAM
-        copy directly.
+        Single-use: calling ``complete_`` more than once raises ``RuntimeError`` without
+        touching the mailbox. Host-less VRAM-only ``put_sources`` plans run the VRAM copy
+        directly.
         """
+        pending = self._pending
+        if pending is None:
+            raise RuntimeError("PendingExchange.complete_() has already been called")
+        prefix_args, default_timeout, num_resident, _ = pending
         resolved_timeout = (
-            self._timeout_ns
+            default_timeout
             if timeout_ns is None
             else validate_int_in_range(timeout_ns, name="timeout_ns", minimum=0, maximum=INT64_MAX)
         )
         _EXCHANGE_GUARD.call(
-            *self._prefix_args,
+            *prefix_args,
             resolved_timeout,
-            self._num_resident,
+            num_resident,
             EXCHANGE_PHASE_COMPLETE,
         )
+        self._pending = None
 
 
 def _reject_neg_or_conj(*_args: object, **_kwargs: object) -> NoReturn:
@@ -1212,9 +1211,10 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
     :class:`PendingExchange` immediately without waiting for host ``ack_seq`` so GPU compute
     can overlap host RAM/NVMe preparation on one stream. Call :meth:`PendingExchange.complete_`
     on the same stream to poll ``ack_seq``, execute D2H/H2D/put slab copies, and ring
-    ``done_seq``. Referenced tensors must remain unmodified until ``complete_()`` finishes;
-    for host-backed plans, starting another exchange while a non-blocking submission is pending
-    (or completing twice) latches ``mailbox.status`` cleanly instead of deadlocking.
+    ``done_seq``. Referenced tensors must remain unmodified until ``complete_()`` finishes.
+    Handles are single-use (calling ``complete_()`` twice raises ``RuntimeError``); for
+    host-backed plans, starting another exchange while a non-blocking submission is pending
+    latches ``mailbox.status`` cleanly on GPU instead of deadlocking.
     """
     operator = "cache_exchange_slabs_"
     require_bool(non_blocking, name="non_blocking")
@@ -1295,12 +1295,7 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
     _EXCHANGE_GUARD.call(*prefix_args, resolved_timeout, resolved_num_resident, phase)
     if not non_blocking:
         return None
-    return PendingExchange._create(
-        prefix_args,
-        timeout_ns=resolved_timeout,
-        num_resident=resolved_num_resident,
-        mailbox=mailbox,
-    )
+    return PendingExchange._create(prefix_args, resolved_timeout, resolved_num_resident, mailbox)
 
 
 __all__ = [

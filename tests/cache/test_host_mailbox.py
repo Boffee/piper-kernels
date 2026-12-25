@@ -618,6 +618,8 @@ def test_host_mailbox_validation_errors() -> None:
     _expect_error("Construct PendingExchange via", PendingExchange, TypeError)
     pending_ok = cache_exchange_slabs_([slab], mb, base_plan, non_blocking=True)
     _expect_error("timeout_ns", lambda: pending_ok.complete_(timeout_ns=-1))
+    pending_ok.complete_()
+    _expect_error("already been called", pending_ok.complete_, RuntimeError)
     _expect_error(
         "phase must be <= 2",
         lambda: torch.ops.piper_kernels.cache_exchange_slabs_.default(
@@ -1177,12 +1179,13 @@ def test_gpu_exchange_opcheck_and_compile() -> None:
             compiled_complete_only(p_eager)
             p_comp = compiled_submit_only(p6.fetch_items, p6.evict_items, p6.dst_slots, p6.num_ops)
             compiled_complete_only(p_comp, 5_000_000_000)
+        for stale in (p_eager, p_comp):
+            _expect_error("already been called", stale.complete_, RuntimeError)
         torch.cuda.synchronize()
         _wait_reqs(fix_c, 6)
         for p in (p1, p2, p3, p4, p5, p6):
             cache_exchange_slabs_reference_(dev_ref, host_ref, p)
-        assert torch.all(y1 == 1.0)
-        assert torch.all(y2 == 1.0)
+        assert torch.all(torch.cat((y1, y2)) == 1.0)
         assert (int(mb_c.status.item()), int(mb_c.state[3].item())) == (0, 0)
         _assert_store_parity(dev_c, dev_ref, fix_c.host_store, host_ref)
 
@@ -2099,8 +2102,8 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
         (
             lambda sl, f: (
                 (p := cache_exchange_slabs_([sl], f.mailbox, zero_plan, non_blocking=True)),
+                f.mailbox.state[3].fill_(0),  # unpaired GPU state (0) latches poison
                 p.complete_(),
-                p.complete_(),  # unpaired complete on idle mailbox (state[3] == 0)
             ),
             0,
             None,
@@ -2128,23 +2131,7 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
     for action, exp_reqs, exp_status, fix_kw in poison_cases:
         _check_poison(action, exp_reqs=exp_reqs, exp_status=exp_status, **fix_kw)
 
-    # 2. Double complete after a completed real exchange preserves VRAM and latches poison.
-    with _host_mailbox_fixture(host_data, max_items=16) as fix:
-        slab = torch.full((4, 256), 0x33, dtype=torch.uint8, device=_DEV)
-        p = cache_exchange_slabs_([slab], fix.mailbox, plan, non_blocking=True)
-        p.complete_()
-        torch.cuda.synchronize()
-        _wait_reqs(fix, 1)
-        snap = slab.clone()
-        p.complete_()
-        torch.cuda.synchronize()
-        assert (int(fix.mailbox.status.item()) != 0, fix.reqs_handled, torch.equal(slab, snap)) == (
-            True,
-            1,
-            True,
-        )
-
-    # 3. Frozen host times out in complete_ (with timeout_ns override), then short-circuits.
+    # 2. Frozen host times out in complete_ (with timeout_ns override), then short-circuits.
     with _host_mailbox_fixture(host_data, max_items=16, freeze=True) as fix:
         slab = torch.full((4, 256), 0x33, dtype=torch.uint8, device=_DEV)
         for max_ms, override in ((2000.0, 20_000_000), (15.0, None)):
@@ -2158,7 +2145,7 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
                 True,
             )
 
-    # 4. Mutated num_ops->0 still rings done_seq; stalled free_gen in submit (gen>0) times out.
+    # 3. Mutated num_ops->0 still rings done_seq; stalled free_gen in submit (gen>0) times out.
     with _host_mailbox_fixture(host_data, num_slots=2, max_items=16) as fix:
         slab, mut_n = torch.full((4, 256), 0x33, dtype=torch.uint8, device=_DEV), _int32([2])
         mut_plan = ExchangePlan(num_ops=mut_n, fetch_items=_int32([0, 1]), dst_slots=_int32([0, 1]))
@@ -2182,6 +2169,51 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
             (time.monotonic() - t0) * 1000.0 < 2000.0,
             bool(torch.all(slab == 0x33)),
         ) == (3, 2, True, True)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_exchange_split_stale_handle_rejected_cleanly() -> None:
+    """Stale PendingExchange raises RuntimeError without corrupting or poisoning newer work."""
+    gen = torch.Generator(device="cpu").manual_seed(9008)
+    host_data = [_rand_bytes((8, 256), gen)]
+    p1_plan = ExchangePlan(
+        num_ops=_int32([2]), fetch_items=_int32([0, 1]), dst_slots=_int32([0, 1])
+    )
+    p2_plan = ExchangePlan(
+        num_ops=_int32([2]), fetch_items=_int32([2, 3]), dst_slots=_int32([0, 1])
+    )
+
+    with _host_mailbox_fixture(host_data, max_items=16, mode="bounce") as fix:
+        slab1 = torch.full((4, 256), 0x33, dtype=torch.uint8, device=_DEV)
+        slab2 = torch.full((4, 256), 0x44, dtype=torch.uint8, device=_DEV)
+
+        # Complete p1, submit p2, then mistakenly call p1.complete_() -> must not consume p2.
+        p1 = cache_exchange_slabs_([slab1], fix.mailbox, p1_plan, non_blocking=True)
+        p1.complete_()
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 1)
+        snap1 = slab1.clone()
+
+        p2 = cache_exchange_slabs_([slab2], fix.mailbox, p2_plan, non_blocking=True)
+        _expect_error("already been called", p1.complete_, RuntimeError)
+        p2.complete_()
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 2)
+        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        assert torch.equal(slab1, snap1)
+        assert torch.equal(slab2[:2].cpu(), host_data[0][2:4])
+
+        # Host-less VRAM-only put handles also reject double completion cleanly.
+        p_vram = cache_exchange_slabs_(
+            [slab1],
+            fix.mailbox,
+            ExchangePlan(num_ops=_int32([1]), dst_slots=_int32([3])),
+            put_sources=[torch.full((1, 256), 0x77, dtype=torch.uint8, device=_DEV)],
+            non_blocking=True,
+        )
+        p_vram.complete_()
+        _expect_error("already been called", p_vram.complete_, RuntimeError)
 
 
 @triton.jit

@@ -106,11 +106,12 @@ between GPU kernels and the caller's host polling worker:
   `pending = cache_exchange_slabs_(..., non_blocking=True)` (single-chunk `<= specs.max_items`,
   rings `req_seq` with `promoted_flags` and returns a `PendingExchange` immediately) followed by
   `pending.complete_()` (polls `ack_seq`, runs D2H/H2D slab copies, and rings `done_seq`) on the
-  same GPU stream. Strict single-in-flight ordering is enforced on GPU via `mailbox.state[3]` for
-  host-backed plans (`fetch_items` or `evict_items` present with a non-empty slice): double-submit,
-  sync-while-pending, or completing twice latches `mailbox.status` cleanly instead of deadlocking
-  (host-less VRAM-only `put_sources` plans bypass the doorbell and run their copy in
-  `complete_()`).
+  same GPU stream. `PendingExchange` is single-use—calling `complete_()` twice raises
+  `RuntimeError` and drops references on completion. Strict single-in-flight ordering is enforced
+  on GPU via `mailbox.state[3]` for host-backed plans (`fetch_items` or `evict_items` present with
+  a non-empty slice): starting another exchange while a non-blocking submission is pending latches
+  `mailbox.status` cleanly instead of deadlocking (host-less VRAM-only `put_sources` plans bypass
+  the doorbell and run their copy in `complete_()`).
 - **Exclusive resident vs. scratch handoff (`promoted_flags`):** Promoted items land in local
   slots `< directory.num_resident` while temporary scratch spills land in `>= num_resident`
   (always reporting `evict_items[i] == -1`). `ExchangePlan` carries `num_resident` into
