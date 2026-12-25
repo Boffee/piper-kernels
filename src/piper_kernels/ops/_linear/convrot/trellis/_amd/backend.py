@@ -39,6 +39,7 @@ from .launch import (
 from .tuning import (
     GEMM_SPLITK_MAX_BLOCK_M,
     GEMV_MULTIWARP_MAX_ROWS,
+    MULTIWARP_SPLITK_MAX_WARPS,
     AmdArchTuning,
     clamp_lds_warps,
     gemm_tile_block_k,
@@ -49,12 +50,13 @@ from .tuning import (
     resolve_splitk_warps,
 )
 
-# Fixed AMD kernel ABI and mechanical Split-K safety bounds (shared across gfx1200/gfx1201).
+# Fixed AMD kernel ABI and mechanical occupancy bounds (shared across gfx1200/gfx1201).
 _RDNA4_WAVE_GRID_PAD_CTAS = 256
+# RDNA4 LDS/WMMA latency-hiding knee (16 warps/WGP = 8 wave32s/CU); 1-warp SIMT & Split-K fill 32.
+_RDNA4_LATENCY_WARPS_PER_WGP = 16
 _GEMV_TARGET_WARPS_PER_WGP = 32
 _WAVE_GEMV_SPLITK_MAX = 8
 _WAVE_GEMV_MAX_PART_BYTES = 32 * 1024 * 1024
-_GEMM_SPLITK_TARGET_WARPS_PER_WGP = 16
 _GEMM_SPLITK_MAX = 8
 _GEMM_SPLITK_MAX_PART_BYTES = 16 * 1024 * 1024
 _GEMM_MIN_K_PER_SPLIT = 512
@@ -79,11 +81,12 @@ def _gemv_aligned(inp: LinearPlanInputs, *, is_multi: bool) -> bool:
     return is_multi or inp.bs_len_align >= 4
 
 
-def _gemv_common_valid(arch: AmdArchTuning, inp: LinearPlanInputs) -> tuple[int, int] | None:
+def _gemv_common_valid(
+    arch: AmdArchTuning, inp: LinearPlanInputs, *, is_multi: bool = False
+) -> tuple[int, int] | None:
     """Validate shared AMD prepared GEMV bounds; return ``(blocks_per_row, weight_bytes)``."""
     if (
-        not 1 <= inp.rows <= arch.gemv_max_rows.limit
-        or inp.out_features <= 0
+        inp.out_features <= 0
         or inp.in_features <= 0
         or inp.block_size not in VALID_BLOCK_SIZES
         or inp.in_features % inp.block_size != 0
@@ -92,6 +95,21 @@ def _gemv_common_valid(arch: AmdArchTuning, inp: LinearPlanInputs) -> tuple[int,
     ):
         return None
     blocks_per_row = inp.in_features // inp.block_size
+    # Single-projection GEMV yields to WMMA GEMM above gemv_max_rows; multi-projection LDS GEMV
+    # shares x_q in LDS across 2-4 projections (no fused GEMM exists), so keep LDS multi-GEMV
+    # fused up to GEMV_MULTIWARP_MAX_ROWS while non-LDS multi-GEMV yields to WMMA above limit.
+    max_rows = (
+        GEMV_MULTIWARP_MAX_ROWS
+        if (
+            is_multi
+            and arch.gemv_max_rows.limit > 0
+            and inp.block_size == 256
+            and lds_gemv_supported(blocks_per_row, inp.rows)
+        )
+        else arch.gemv_max_rows.limit
+    )
+    if not 1 <= inp.rows <= max_rows:
+        return None
     if inp.stream_bytes is not None:
         if inp.stream_bytes < 4 or inp.stream_bytes % 4 != 0 or (inp.stream_bytes >> 2) >= 2**31:
             return None
@@ -101,27 +119,6 @@ def _gemv_common_valid(arch: AmdArchTuning, inp: LinearPlanInputs) -> tuple[int,
         if weight_bytes < 4 or (weight_bytes >> 2) >= 2**31:
             return None
     return blocks_per_row, weight_bytes
-
-
-def _gemv_tile_eligible(
-    cfg: WarpTileConfig,
-    *,
-    block_size: int,
-    rows: int,
-    blocks_per_row: int,
-    allow_splitk: bool,
-    allow_lds: bool,
-) -> bool:
-    if cfg.variant == "splitk":
-        return (
-            allow_splitk
-            and block_size == 256
-            and 1 <= rows <= GEMV_MULTIWARP_MAX_ROWS
-            and resolve_splitk_warps(blocks_per_row, cfg.warps_k) > 0
-        )
-    if cfg.variant == "lds":
-        return allow_lds and block_size == 256 and lds_gemv_supported(blocks_per_row, rows)
-    return True
 
 
 def _build_wave_launch(
@@ -178,75 +175,65 @@ def _resolve_gemv_spec(
     *,
     is_multi: bool,
     allow_multiwarp: bool,
-) -> AmdGemvMultiWarpLaunch | AmdGemvLaunch:
+) -> AmdGemvMultiWarpLaunch | AmdGemvLaunch | None:
     """Resolve AMD prepared GEMV launch spec mechanically from pre-validated ``bounds``."""
     blocks_per_row, weight_bytes = bounds
     sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
-    allow_mw = allow_multiwarp and (inp.stream_bytes is None or inp.stream_bytes >= 8)
-
-    def _eligible(cfg: WarpTileConfig) -> bool:
-        return _gemv_tile_eligible(
-            cfg,
-            block_size=inp.block_size,
-            rows=inp.rows,
-            blocks_per_row=blocks_per_row,
-            allow_splitk=allow_mw and not is_multi,
-            allow_lds=allow_mw,
-        )
-
-    has_measured = any(entry.wave_cost is not None for entry in arch.gemv.tiles)
-    has_lds = any(
-        entry.config.variant == "lds" and _eligible(entry.config) for entry in arch.gemv.tiles
-    )
-    has_splitk = any(
-        entry.config.variant == "splitk" and _eligible(entry.config) for entry in arch.gemv.tiles
-    )
-    has_wave = any(
-        entry.config.variant == "wave" and _eligible(entry.config) for entry in arch.gemv.tiles
+    allow_mw = (
+        allow_multiwarp
+        and inp.block_size == 256
+        and (inp.stream_bytes is None or inp.stream_bytes >= 8)
     )
 
-    def _pred(cfg: WarpTileConfig) -> bool:
-        if not _eligible(cfg):
-            return False
-        if not has_measured:
-            # Analytical prior does not encode wave32 vs multi-warp LDS reuse; prefer LDS when
-            # legal and intra-CTA Split-K when 1-warp-per-row cannot fill 1 WGP wave.
-            if has_lds and cfg.variant == "wave":
-                return False
-            if (not has_lds) and has_splitk and has_wave:
-                want_splitk = inp.out_features < sms * _GEMV_TARGET_WARPS_PER_WGP
-                return (cfg.variant == "splitk") if want_splitk else (cfg.variant == "wave")
-        return True
+    if allow_mw:
+        lds = arch.gemv_lds
+        lds_can = lds_gemv_supported(blocks_per_row, inp.rows)
+        splitk_can = (not is_multi) and resolve_splitk_warps(
+            blocks_per_row, MULTIWARP_SPLITK_MAX_WARPS
+        ) > 0
+        latency_warps = sms * _RDNA4_LATENCY_WARPS_PER_WGP
 
-    chosen, _ = select_splitk_tile(
-        arch.gemv,
-        rows=1,
-        cols=inp.out_features,
-        k=inp.in_features,
-        num_multiprocessors=sms,
-        target_warps_per_mp=_GEMV_TARGET_WARPS_PER_WGP,
-        max_splits=1,
-        predicate=_pred,
-    )
-    if chosen.variant == "splitk":
-        wk = resolve_splitk_warps(blocks_per_row, chosen.warps_k)
-        return AmdGemvSplitkLaunch(
-            block_m=inp.rows,
-            num_warps=wk,
-            bpw_k=resolve_splitk_bpw(blocks_per_row, wk),
-        )
-    if chosen.variant == "lds":
-        tile_b = resolve_lds_tile_b(blocks_per_row, inp.rows)
-        rpw = chosen.block_n // chosen.warps_n
-        return AmdGemvLdsLaunch(
-            block_m=inp.rows,
-            num_warps=clamp_lds_warps(blocks_per_row, chosen.warps_n),
-            rows_per_warp=1 if tile_b > 0 else rpw,
-            tile_b=tile_b,
-        )
+        # 1. Multi-warp LDS when legal and wide enough to fill >= 75% of RDNA4's latency knee
+        #    (or unconditionally for multi-proj, which has no Split-K kernel). Step rows_per_warp
+        #    down toward 1 until CTAs fill 100% of the latency knee (mirrors NVIDIA GEMV).
+        if lds_can:
+            lds_nw = clamp_lds_warps(blocks_per_row, lds.warps_n)
+            lds_ctas_r1 = (inp.out_features + lds_nw - 1) // lds_nw
+            if (not splitk_can) or lds_ctas_r1 * lds_nw * 4 >= latency_warps * 3:
+                tile_b = resolve_lds_tile_b(blocks_per_row, inp.rows)
+                rpw = 1 if tile_b > 0 else (lds.block_n // lds.warps_n)
+                while rpw > 1:
+                    cta_n = lds_nw * rpw
+                    if ((inp.out_features + cta_n - 1) // cta_n) * lds_nw >= latency_warps:
+                        break
+                    rpw //= 2
+                return AmdGemvLdsLaunch(
+                    block_m=inp.rows, num_warps=lds_nw, rows_per_warp=rpw, tile_b=tile_b
+                )
+
+        # 2. Narrow-N intra-CTA Split-K: only when 1 warp/row cannot saturate target_warps.
+        #    Scale warps_k up until out_features * warps_k fills the WGP warp target (floor at 4
+        #    avoids under-occupied wk=2 on general bpr while resolve_splitk_warps still falls
+        #    back to wk=2 for bpr in (4, 6)).
+        target_warps = sms * _GEMV_TARGET_WARPS_PER_WGP
+        if splitk_can and inp.out_features < target_warps:
+            target_wk = 4
+            while (
+                target_wk << 1
+            ) <= MULTIWARP_SPLITK_MAX_WARPS and inp.out_features * target_wk < target_warps:
+                target_wk <<= 1
+            wk = resolve_splitk_warps(blocks_per_row, target_wk)
+            return AmdGemvSplitkLaunch(
+                block_m=inp.rows, num_warps=wk, bpw_k=resolve_splitk_bpw(blocks_per_row, wk)
+            )
+
+    # 3. 1-warp wave fallback (bs != 256, bpr < 3, rows > 4 & bpr > 16, or 4B-aligned bitstreams).
+    #    Rows above gemv_max_rows (e.g. 4B-aligned bs=256 multi-proj M=7..8) yield to WMMA GEMM.
+    if inp.rows > arch.gemv_max_rows.limit:
+        return None
     return _build_wave_launch(
         inp,
-        chosen,
+        arch.gemv.select(block_size=inp.block_size),
         blocks_per_row=blocks_per_row,
         weight_bytes=weight_bytes,
         allow_splitk=not is_multi,
@@ -260,7 +247,7 @@ def _select_gemv_launch(
     is_multi: bool,
 ) -> AmdGemvMultiWarpLaunch | AmdGemvLaunch | None:
     """Validate bounds once and resolve an alignment-legal AMD prepared GEMV launch spec."""
-    bounds = _gemv_common_valid(arch, inp)
+    bounds = _gemv_common_valid(arch, inp, is_multi=is_multi)
     if bounds is None:
         return None
     spec = _resolve_gemv_spec(
@@ -328,7 +315,7 @@ def _select_gemm_launch(
         cols=inp.out_features,
         k=inp.in_features,
         num_multiprocessors=sms,
-        target_warps_per_mp=_GEMM_SPLITK_TARGET_WARPS_PER_WGP,
+        target_warps_per_mp=_RDNA4_LATENCY_WARPS_PER_WGP,
         max_splits=lambda t: max_sk if t.block_m <= GEMM_SPLITK_MAX_BLOCK_M else 1,
         pow2=True,
         predicate=_tile_fits_i32,
@@ -409,7 +396,7 @@ class AmdBackend:
         if arch is None or inp.block_size <= 0:
             return ()
         candidates: list[CompileCandidate] = []
-        bounds = _gemv_common_valid(arch, inp)
+        bounds = _gemv_common_valid(arch, inp, is_multi=inp.num_projs > 1)
 
         def _cand(name: str, spec: AmdLaunchSpec) -> CompileCandidate:
             return CompileCandidate(

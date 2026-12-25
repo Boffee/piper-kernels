@@ -18,8 +18,7 @@ from torch.nn import functional as F  # noqa: N812
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
-from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
-from piper_kernels.ops._linear.convrot.trellis.contracts import LinearPlanInputs
+from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 from ._helpers import (
@@ -215,11 +214,11 @@ def _assert_hip_graph_replay(
             ("m2-n65-bs256-5bpw-b64-bf16", 2, 65, 512, 256, 64, 160, False, _BF16),
             ("m1-n65-bs256-55bpw-b64-fp16", 1, 65, 512, 256, 64, 176, False, _FP16),
             ("m4-n129-bs256-gs64-6bpw-bf16", 4, 129, 512, 256, 64, 192, False, _BF16),
-            ("m8-n129-bs256-gs64-6bpw-bf16", 8, 129, 512, 256, 64, 192, False, _BF16),
+            ("m6-n129-bs256-gs64-6bpw-bf16", 6, 129, 512, 256, 64, 192, False, _BF16),
             ("m2-n77-bs32-var-bf16", 2, 77, 512, 32, 16, None, True, _BF16),
             ("m3-n65-bs128-var-fp16", 3, 65, 512, 128, 16, None, True, _FP16),
             ("m4-n129-bs256-var-bf16", 4, 129, 512, 256, 256, None, True, _BF16),
-            ("m8-n129-bs256-var-fp32", 8, 129, 512, 256, 256, None, True, _FP32),
+            ("m6-n129-bs256-var-fp32", 6, 129, 512, 256, 256, None, True, _FP32),
             ("m1-n65-bs128-bpb96-6bpw-bf16", 1, 65, 512, 128, 64, 96, False, _BF16),
         )
     ),
@@ -488,18 +487,24 @@ def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None
             ("unpadded-1024x512-m1-fast-bpr2", 1024, 512, 1, _K_GEMV, 1024),
             ("padded-2048x512-m1-fast-bpr2", 2048, 512, 1, _K_GEMV, 2304),
             ("padded-2048x512-m4-gemv", 2048, 512, 4, _K_GEMV, 2304),
-            ("shallow-2048x512-m8-wmma", 2048, 512, 8, _K_GEMM, None),
+            ("shallow-2048x512-above-gemv-wmma", 2048, 512, None, _K_GEMM, None),
             ("padded-4096x2048-m1-lds-gemv", 4096, 2048, 1, _K_LDS, 260),
-            ("padded-4096x2048-m8-lds-gemv", 4096, 2048, 8, _K_LDS, 260),
+            ("padded-4096x2048-m6-lds-gemv", 4096, 2048, 6, _K_LDS, 260),
             ("unpadded-6144x2048-m1-lds-gemv", 6144, 2048, 1, _K_LDS, 384),
-            ("unpadded-6144x2048-m8-lds-gemv", 6144, 2048, 8, _K_LDS, 384),
+            ("unpadded-6144x2048-m6-lds-gemv", 6144, 2048, 6, _K_LDS, 384),
         )
     ),
 )
 def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
-    monkeypatch: pytest.MonkeyPatch, spec: tuple[int, int, int, str, int | None]
+    monkeypatch: pytest.MonkeyPatch, spec: tuple[int, int, int | None, str, int | None]
 ) -> None:
-    out_f, in_f, rows, expected_k, expected_grid_n = spec
+    out_f, in_f, rows_opt, expected_k, expected_grid_n = spec
+    if rows_opt is None:
+        arch = amd_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(torch.device("cuda")))
+        assert arch is not None
+        rows = arch.gemv_max_rows.limit + 1
+    else:
+        rows = rows_opt
     w, decoded = _make_var_pair(out_f, in_f, seed=1420 + out_f + rows)
     torch.manual_seed(1430 + rows)
     x = torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.1
@@ -529,85 +534,74 @@ def test_gpu_rdna4_padded_grid_dispatch_and_int8_parity(
     "spec",
     _spec_params(
         (
-            ("wgp-scaled-256x8192-m1-bf16", 256, 8192, 1, _BF16),
-            ("wgp-scaled-256x8192-m3-bf16", 256, 8192, 3, _BF16),
-            ("wgp-scaled-256x8192-m5-bf16", 256, 8192, 5, _BF16),
-            ("wgp-scaled-256x8192-m6-fp16", 256, 8192, 6, _FP16),
-            ("wgp-scaled-256x8192-m8-fp32", 256, 8192, 8, _FP32),
-            ("wgp-scaled-256x4096-m1-fp16", 256, 4096, 1, _FP16),
-            ("wgp-scaled-256x4096-m4-fp32", 256, 4096, 4, _FP32),
-            ("lds-512x4096-m1-bf16", 512, 4096, 1, _BF16),
-            ("wgp-scaled-256x3072-bpw3-bf16", 256, 3072, 1, _BF16),
-            ("splitk-odd-n17-k2048-m2", 17, 2048, 2, _BF16),
-            ("splitk-128x8192-m3-bf16", 128, 8192, 3, _BF16),
-            ("splitk-128x8192-m7-bf16", 128, 8192, 7, _BF16),
-            ("lds-r1-2048x4096-m1-bf16", 2048, 4096, 1, _BF16),
-            ("lds-r1-2048x4096-m3-bf16", 2048, 4096, 3, _BF16),
-            ("lds-r1-2048x4096-m4-fp16", 2048, 4096, 4, _FP16),
-            ("lds-r1-2048x4096-m5-bf16", 2048, 4096, 5, _BF16),
-            ("lds-r1-2048x4096-m6-bf16", 2048, 4096, 6, _BF16),
-            ("lds-r1-2048x4096-m7-fp16", 2048, 4096, 7, _FP16),
-            ("lds-r1-2048x4096-m8-fp32", 2048, 4096, 8, _FP32),
-            ("lds-r1-odd-n2051-k1024-bf16", 2051, 1024, 1, _BF16),
-            ("lds-r1-odd-n517-k1024-m6-bf16", 517, 1024, 6, _BF16),
-            ("lds-r1-1024x3072-bpr12-bf16", 1024, 3072, 1, _BF16),
-            ("lds-r2-4096x4096-m1-bf16", 4096, 4096, 1, _BF16),
-            ("lds-r2-8192x2048-m1-fp32", 8192, 2048, 1, _FP32),
-            ("lds-r1-6144x2048-m6-bf16", 6144, 2048, 6, _BF16),
-            ("lds-r2-2048x8192-bpr32-bf16", 2048, 8192, 1, _BF16),
-            ("lds-r2-2048x6144-bpr24-bf16", 2048, 6144, 1, _BF16),
-            ("lds-bpr3-odd-n517-k768-m1", 517, 768, 1, _BF16),
-            ("lds-bpr10-k2560-m4", 2048, 2560, 4, _BF16),
-            ("lds-bpr15-odd-n517-k3840-m8", 517, 3840, 8, _FP16),
-            ("lds-bpr21-k5376-m4", 1024, 5376, 4, _BF16),
-            ("lds-bpr26-k6656-m1", 4640, 6656, 1, _BF16),
-            ("lds-bpr26-odd-n10001-r2-m1", 10001, 6656, 1, _BF16),
-            ("wave-bpr26-odd-n1029-m6", 1029, 6656, 6, _FP16),
-            ("lds-large-n20480-k2560-m1", 20480, 2560, 1, _BF16),
-            ("lds-tiled-bpr33-rem1-k8448-m1", 1024, 8448, 1, _BF16),
-            ("lds-tiled-bpr49-h2-rem1-k12544-m1", 1024, 12544, 1, _BF16),
-            ("lds-tiled-bpr51-h2-k13056-m1", 1024, 13056, 1, _BF16),
-            ("lds-tiled-bpr56-k14336-m4", 1024, 14336, 4, _BF16),
-            ("lds-tiled-bpr64-rem0-k16384-m1", 1024, 16384, 1, _BF16),
-            ("lds-tiled-bpr78-odd-n1029-k19968-m1", 1029, 19968, 1, _BF16),
-            ("lds-tiled-bpr78-k19968-m4-fp32", 1024, 19968, 4, _FP32),
-            ("wave-bpr78-k19968-m6", 1024, 19968, 6, _BF16),
-            ("splitk-gen-bpr26-n256-m1", 256, 6656, 1, _BF16),
-            ("splitk-gen-bpr78-n256-m4", 256, 19968, 4, _BF16),
-            ("splitk-gen-bpr78-n256-m8", 256, 19968, 8, _BF16),
+            ("wgp-scaled-256x8192-m1-bf16", 256, 8192, 1, _BF16, None),
+            ("wgp-scaled-256x8192-m3-bf16", 256, 8192, 3, _BF16, None),
+            ("wgp-scaled-256x8192-m5-bf16", 256, 8192, 5, _BF16, None),
+            ("wgp-scaled-256x8192-m6-fp16", 256, 8192, 6, _FP16, None),
+            ("wgp-scaled-256x8192-m6-fp32", 256, 8192, 6, _FP32, None),
+            ("wgp-scaled-256x4096-m1-fp16", 256, 4096, 1, _FP16, None),
+            ("wgp-scaled-256x4096-m4-fp32", 256, 4096, 4, _FP32, None),
+            ("lds-512x4096-m1-bf16", 512, 4096, 1, _BF16, _K_LDS),
+            ("wgp-scaled-256x3072-bpw3-bf16", 256, 3072, 1, _BF16, None),
+            ("splitk-odd-n17-k2048-m2", 17, 2048, 2, _BF16, _K_SPLITK),
+            ("splitk-64x14336-wk16-m1-bf16", 64, 14336, 1, _BF16, _K_SPLITK),
+            ("splitk-128x8192-m3-bf16", 128, 8192, 3, _BF16, _K_SPLITK),
+            ("splitk-128x8192-m6-bf16", 128, 8192, 6, _BF16, _K_SPLITK),
+            ("lds-r1-768x4096-m1-bf16", 768, 4096, 1, _BF16, _K_LDS),
+            ("lds-r1-768x4096-m3-bf16", 768, 4096, 3, _BF16, _K_LDS),
+            ("lds-r1-768x4096-m4-fp16", 768, 4096, 4, _FP16, _K_LDS),
+            ("lds-r1-768x4096-m5-bf16", 768, 4096, 5, _BF16, _K_LDS),
+            ("lds-r1-768x4096-m6-bf16", 768, 4096, 6, _BF16, _K_LDS),
+            ("lds-r1-768x4096-m6-fp16", 768, 4096, 6, _FP16, _K_LDS),
+            ("lds-r1-768x4096-m6-fp32", 768, 4096, 6, _FP32, _K_LDS),
+            ("lds-r2-odd-n2051-k1024-bf16", 2051, 1024, 1, _BF16, _K_LDS),
+            ("lds-r1-odd-n765-k1024-m6-bf16", 765, 1024, 6, _BF16, _K_LDS),
+            ("lds-r2-1024x3072-bpr12-bf16", 1024, 3072, 1, _BF16, _K_LDS),
+            ("lds-r2-4096x4096-m1-bf16", 4096, 4096, 1, _BF16, _K_LDS),
+            ("lds-r2-8192x2048-m1-fp32", 8192, 2048, 1, _FP32, _K_LDS),
+            ("lds-r2-6144x2048-m6-bf16", 6144, 2048, 6, _BF16, _K_LDS),
+            ("lds-r2-2048x8192-bpr32-m1-bf16", 2048, 8192, 1, _BF16, _K_LDS),
+            ("lds-r2-2048x6144-bpr24-m1-bf16", 2048, 6144, 1, _BF16, _K_LDS),
+            ("lds-bpr3-odd-n765-k768-m1", 765, 768, 1, _BF16, _K_LDS),
+            ("lds-bpr10-k2560-m4", 2048, 2560, 4, _BF16, _K_LDS),
+            ("lds-bpr15-odd-n1029-k3840-m6", 1029, 3840, 6, _FP16, _K_LDS),
+            ("lds-bpr21-k5376-m4", 1024, 5376, 4, _BF16, _K_LDS),
+            ("lds-bpr26-k6656-m1", 4640, 6656, 1, _BF16, _K_LDS),
+            ("lds-bpr26-odd-n10001-r2-m1", 10001, 6656, 1, _BF16, _K_LDS),
+            ("wave-bpr26-odd-n1029-m6", 1029, 6656, 6, _FP16, _K_GEMV),
+            ("lds-large-n20480-k2560-m1", 20480, 2560, 1, _BF16, _K_LDS),
+            ("lds-tiled-bpr33-rem1-k8448-m1", 1024, 8448, 1, _BF16, _K_LDS),
+            ("lds-tiled-bpr49-h2-rem1-k12544-m1", 1024, 12544, 1, _BF16, _K_LDS),
+            ("lds-tiled-bpr51-h2-k13056-m1", 1024, 13056, 1, _BF16, _K_LDS),
+            ("lds-tiled-bpr56-k14336-m4", 1024, 14336, 4, _BF16, _K_LDS),
+            ("lds-tiled-bpr64-rem0-k16384-m1", 1024, 16384, 1, _BF16, _K_LDS),
+            ("lds-tiled-bpr78-odd-n1029-k19968-m1", 1029, 19968, 1, _BF16, _K_LDS),
+            ("lds-tiled-bpr78-k19968-m4-fp32", 1024, 19968, 4, _FP32, _K_LDS),
+            ("wave-bpr78-k19968-m6", 1024, 19968, 6, _BF16, _K_GEMV),
+            ("splitk-gen-bpr26-n128-m1", 128, 6656, 1, _BF16, _K_SPLITK),
+            ("splitk-gen-bpr78-n128-m4", 128, 19968, 4, _BF16, _K_SPLITK),
+            ("splitk-gen-bpr78-n256-m6", 256, 19968, 6, _BF16, _K_SPLITK),
         )
     ),
 )
 def test_gpu_rdna4_multiwarp_prepared_gemv_bit_exact_parity(
-    spec: tuple[int, int, int, torch.dtype],
+    spec: tuple[int, int, int, torch.dtype, str | None],
 ) -> None:
-    out_f, in_f, rows, dtype = spec
+    out_f, in_f, rows, dtype, expected_k_opt = spec
     w, decoded = _make_var_pair(out_f, in_f, dtype=dtype, seed=1600 + out_f + in_f + rows)
     torch.manual_seed(1620 + rows)
     x = torch.randn(rows, in_f, dtype=dtype, device="cuda") * 0.1
     prepared = prepare_input(x, w)
+    if expected_k_opt is None:
+        num_wgps = torch.cuda.get_device_properties(x.device).multi_processor_count
+        lds_ok = amd_tuning.lds_gemv_supported(in_f // 256, rows)
+        expected_k = _K_LDS if (lds_ok and out_f >= num_wgps * 12) else _K_SPLITK
+    else:
+        expected_k = expected_k_opt
 
-    num_wgps = torch.cuda.get_device_properties(x.device).multi_processor_count
-    plan = amd_backend.BACKEND.plan_prepared(
-        LinearPlanInputs(
-            target=AcceleratorTarget.from_device(x.device),
-            rows=rows,
-            out_features=out_f,
-            in_features=in_f,
-            block_size=256,
-            num_sms=num_wgps,
-        )
-    )
-    assert plan is not None
-    cfg_name = type(plan.config).__name__
-    resolved_k = (
-        _K_SPLITK
-        if cfg_name == "AmdGemvSplitkLaunch"
-        else (_K_LDS if cfg_name == "AmdGemvLdsLaunch" else _K_GEMV)
-    )
     for bias in _bias_variants(out_f, dtype, scale=0.05):
         actual, launched = record_triton_launches(lambda b=bias: linear(prepared, w, b))
-        assert launched == [resolved_k], launched
+        assert launched == [expected_k], launched
         _assert_int8_parity(actual, F.linear(x, decoded, bias), dtype)
 
 
@@ -640,11 +634,11 @@ def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
         assert torch.equal(sl_out, ref[:, sl_start:sl_end])
 
     # 2. 4B-aligned bitstream falls back to 1-warp GEMV; 2B-aligned block_scales stays on Split-K.
-    for in_f, shift_bs, offset, mod, expected_k, seed in (
-        (4096, True, 4, 8, _K_GEMV, 1688),
-        (8192, False, 2, 4, _K_SPLITK, 1689),
+    for out_f, in_f, shift_bs, offset, mod, expected_k, seed in (
+        (256, 4096, True, 4, 8, _K_GEMV, 1688),
+        (128, 8192, False, 2, 4, _K_SPLITK, 1689),
     ):
-        base = _make_var_weight(256, in_f, seed=seed)
+        base = _make_var_weight(out_f, in_f, seed=seed)
         src = base.bitstreams if shift_bs else base.block_scales
         shifted = torch.zeros(src.numel() + offset, dtype=torch.uint8, device="cuda")[
             offset:
@@ -669,7 +663,7 @@ def test_gpu_rdna4_multiwarp_prepared_edge_cases_and_fallback() -> None:
     for out_f, in_f, rows_u, expected_k in (
         (1029, 6656, 4, _K_LDS),
         (1024, 19968, 4, _K_LDS),
-        (256, 19968, 4, _K_SPLITK),
+        (128, 19968, 4, _K_SPLITK),
     ):
         w_u = make_weight(
             out_f,
@@ -718,7 +712,7 @@ def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
         for out, (_, dec), b_i in zip(outs, pairs, bs, strict=True):
             assert torch.equal(out, F.linear(x, dec, b_i))
 
-    # 2. Dynamic compile across M=1,2,4,8 and HIP graph replay on Split-K & LDS at M=1,6.
+    # 2. Dynamic compile across M=1,2,4,6 and HIP graph replay on Split-K & LDS at M=1,6.
     w_sk, dec_sk = _make_var_pair(256, 8192, seed=1750)
     w_lds, dec_lds = _make_var_pair(2048, 4096, seed=1751)
     bias_lds = torch.randn(2048, dtype=_BF16, device="cuda") * 0.05
@@ -726,7 +720,7 @@ def test_gpu_rdna4_multiwarp_multi_proj_compile_and_hip_graph() -> None:
     def _prep_lds(t: torch.Tensor) -> torch.Tensor:
         return linear(prepare_input(t, w_lds), w_lds, bias_lds)
 
-    _assert_dynamic_compile_single_graph(_prep_lds, (2, 4, 8), in_f=4096)
+    _assert_dynamic_compile_single_graph(_prep_lds, (2, 4, 6), in_f=4096)
     for rows_g in (1, 6):
         for w_g, dec_g, bias_g, in_f in (
             (w_sk, dec_sk, None, 8192),
@@ -818,6 +812,8 @@ def test_gpu_rdna4_gluon_w8a8_k_stagger_bit_exact() -> None:
     # (M=16/64/256/512), k_chunks=1/2/4 (512x128 uses bk=64), Split-K (M=16, N=4096 -> sk=2,
     # bps=9/17 -> 8/16 buckets), uniform 2-D, and variable-row across bs=64/128/256.
     cases: tuple[tuple[int, int, int, int, bool, int], ...] = (
+        (7, 1031, 1024, 256, False, 1899),
+        (8, 2048, 2048, 256, True, 1900),
         (16, 1031, 1024, 256, False, 1901),
         (64, 1031, 2304, 256, False, 1902),
         (64, 1024, 2304, 256, True, 1903),
@@ -827,6 +823,8 @@ def test_gpu_rdna4_gluon_w8a8_k_stagger_bit_exact() -> None:
         (64, 1024, 8192, 256, True, 1907),
         (512, 4096, 2048, 256, False, 1908),
         (512, 4096, 2304, 256, True, 1909),
+        (768, 2048, 2048, 256, False, 1916),
+        (1024, 2048, 2048, 256, True, 1917),
         (64, 517, 2176, 128, False, 1910),
         (256, 1031, 2176, 128, False, 1911),
         (64, 517, 4224, 128, True, 1912),
@@ -834,7 +832,11 @@ def test_gpu_rdna4_gluon_w8a8_k_stagger_bit_exact() -> None:
         (256, 1031, 2048, 64, True, 1914),
         (64, 517, 4160, 64, True, 1915),
     )
+    arch = amd_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(torch.device("cuda")))
+    assert arch is not None
     for rows, out_f, in_f, bs, uniform_2d, seed in cases:
+        if not arch.gemv_max_rows.limit < rows <= arch.gemm_max_rows.limit:
+            continue
         gs = 256 if bs == 256 else 64
         if uniform_2d:
             w = make_weight(

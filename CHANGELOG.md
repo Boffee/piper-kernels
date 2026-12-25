@@ -7,6 +7,20 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: validated and autotuned all 5 Wave 3B AMD RDNA4 (`gfx1201` / RX 9070 XT)
+  V2 Trellis linear stages (`trellis_linear.{gemv,gemv_lds,gemm,gemv_max_rows,gemm_max_rows}`) on
+  ROCm 10.2.0 / PyTorch 2.15 / Triton 3.9 with zero spills and HIP Graph timing on `gemv`,
+  `gemv_lds`, `gemm`, and `gemv_max_rows` (`1.023×` geomean across 51 benchmarks vs. `v0.11.0`,
+  including `1.10–1.16×` on single-projection `M=8` via `gemv_max_rows=6`, `1.13×` on
+  multi-projection QKV `M=8`, and `1.22–1.51×` on `M=768..1024` via `gemm_max_rows=1024`).
+  Replaced AMD's mixed-variant GEMV `WaveSchedule` with NVIDIA's `TraitTable` pattern (`gemv`
+  tuning 1-warp `wave` `unroll_k` per `block_size`) plus AMD-only `gemv_lds` (`WarpTileConfig`
+  for `bs=256` multi-warp LDS) driven by a direct WGP-occupancy cascade (stepping `rows_per_warp`
+  down at RDNA4's 16-warp/WGP latency knee and scaling narrow-`N` Split-K `warps_k` analytically
+  to 32 warps/WGP), kept LDS multi-projection GEMV fused through `M=8` while letting non-LDS
+  multi-projection `M=7..8` yield to WMMA GEMM, widened `gemm_max_rows` search to `1536`, and
+  added cold-DRAM `ColdWeightRing` rotation plus 4-projection `multi_lds`/`multi_gemv` spill
+  probes to AMD GEMV calibration.
 - `piper_kernels.attention`, `piper_kernels.ops`: migrated Wave 4A (`attention/_sparse_indexer`
   and `ops/_recurrent`, NVIDIA + AMD in tandem) onto V2 closed-vocabulary tuning schemas
   (`TraitTable[TileConfig]`, `TraitTable[BlockConfig]`, `BlockConfig`, `TileConfig`, and one

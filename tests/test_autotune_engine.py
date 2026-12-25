@@ -1840,13 +1840,14 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     for backend_name, stage_id, exp_pair in (
         ("cuda", "trellis_linear.gemm", (True, True)),
         ("hip", "trellis_linear.gemm", (True, False)),
+        ("hip", "trellis_linear.gemv", (True, False)),
+        ("hip", "trellis_linear.gemv_lds", (True, False)),
         ("cuda", "moe_router.simt", (True, False)),
         ("hip", "moe_router.simt", (True, False)),
     ):
         st = by_key[(backend_name, stage_id)]
         assert (st.use_cuda_graph, st.cold_l2) == exp_pair, (backend_name, stage_id)
     hip_a = (
-        "trellis_linear.gemv",
         "trellis_kv.frozen",
         "trellis_kv.reduce",
         "hyper_connections.m1",
