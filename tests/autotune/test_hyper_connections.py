@@ -134,7 +134,7 @@ def _install_hc_plan_capture(
         )
 
     def _capture_calib(tag: str) -> Any:
-        def _fn(tensors: tuple[Any, ...], *args: Any) -> torch.Tensor:
+        def _fn(tensors: tuple[Any, ...], *args: Any, **_kwargs: Any) -> torch.Tensor:
             captured.append((tag, args[-1]))
             return tensors[-1]
 
@@ -258,9 +258,15 @@ def _install_meta_hc_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     def _meta_tc_down(
-        _dev: torch.device, calib_m: int, calib_rank: int, *, seed: int
+        _dev: torch.device,
+        calib_m: int,
+        calib_rank: int,
+        *,
+        seed: int,
+        flat_dim: int = 8192,
+        split_k: int = 16,
     ) -> tuple[torch.Tensor, ...]:
-        del seed
+        del seed, flat_dim, split_k
         return (torch.empty((calib_m, calib_rank), dtype=torch.bfloat16, device=meta),)
 
     def _meta_tc_up(
@@ -385,3 +391,103 @@ def test_hyper_connections_wave_schedule_spill_probes_are_kernel_scoped(
         assert unaligned_log
         assert captured
         assert all(kind in ("tc", "int8_tc") for kind, _ in captured)
+        assert harness.calibrate is not None
+        cal = harness.calibrate(
+            (sample_tile.block_m, sample_tile.block_n),
+            sample_tile,
+            lambda fn: (fn(), 1.0)[1],
+        )
+        assert cal.wave_ms > 0.0
+        assert cal.cta_ms is not None
+        assert cal.cta_ms >= cal.wave_ms
+        if stage_defn.stage_id.endswith("_down"):
+            assert cal.k_ref == hc_harness.CALIB_FLAT_DIM
+            assert cal.split_fixed_ms is not None
+            assert cal.split_slope_ms is not None
+        else:
+            assert cal.k_ref is None
+            assert cal.split_fixed_ms is None
+            assert cal.split_slope_ms is None
+
+
+def test_hyper_connections_wave_ring_rotates_weight_slot_for_bf16_and_int8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ColdWeightRing extracts and rotates the owning weight tensor slot (1=BF16, 2=INT8)."""
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    seen_weights: list[torch.Tensor] = []
+    rotated_slots: list[torch.Tensor] = []
+
+    class _FakeRing:
+        def __init__(self, _dev: torch.device, *, dtype: torch.dtype) -> None:
+            self.dtype = dtype
+
+        def views(self, primary: torch.Tensor, *, max_slots: int = 64) -> tuple[torch.Tensor, ...]:
+            assert max_slots >= 256
+            seen_weights.append(primary)
+            return (primary, primary + 1.0)
+
+    monkeypatch.setattr(hc_harness, "ColdWeightRing", _FakeRing)
+    monkeypatch.setattr(hc_harness, "device_multiprocessor_count", lambda _d: 32)
+    monkeypatch.setattr(
+        hc_harness,
+        "make_tc_down_calib_tensors",
+        lambda _d, m, r, *, seed, flat_dim=8192, split_k=16: (
+            torch.zeros((1,), dtype=torch.bfloat16),
+            torch.full((r, flat_dim), 7.0, dtype=torch.bfloat16),
+            torch.zeros((1,), dtype=torch.bfloat16),
+            torch.zeros((1,), dtype=torch.float32),
+            torch.zeros((1,), dtype=torch.int32),
+            torch.zeros((m, r), dtype=torch.bfloat16),
+        ),
+    )
+    monkeypatch.setattr(
+        hc_harness,
+        "make_int8_tc_down_calib_tensors",
+        lambda _d, m, r, *, seed, flat_dim=8192, split_k=16: (
+            torch.zeros((1,), dtype=torch.int8),
+            torch.zeros((1,), dtype=torch.float32),
+            torch.full((r, flat_dim), 9, dtype=torch.int8),
+            torch.zeros((1,), dtype=torch.float32),
+            torch.zeros((1,), dtype=torch.bfloat16),
+            torch.zeros((split_k, m, r), dtype=torch.float32),
+            torch.zeros((1,), dtype=torch.bfloat16),
+            torch.zeros((m, r), dtype=torch.int8),
+            torch.zeros((m,), dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(
+        hc_harness,
+        "run_tc_down_calib",
+        lambda ts, _t, _c, *, split_k=16: (rotated_slots.append(ts[1]), ts[-1])[1],
+    )
+    monkeypatch.setattr(
+        hc_harness,
+        "run_int8_tc_down_calib",
+        lambda ts, _t, _c, *, split_k=16, run_reduce=False: (
+            rotated_slots.append(ts[2]),
+            ts[-1],
+        )[1],
+    )
+    tok = engine._BENCHMARKING.set(True)
+    try:
+        for stage_defn, expected_val, expected_dtype in (
+            (amd_hc_stages.TC_DOWN, 7.0, torch.bfloat16),
+            (amd_hc_stages.INT8_TC_DOWN, 9, torch.int8),
+        ):
+            seen_weights.clear()
+            rotated_slots.clear()
+            h = stage_defn.prepare(torch.device("cuda:0"), gfx1201)
+            tile = amd_hc_stages.amd_tuning.ARCH_TUNINGS["gfx1201"].tc_down.tiles[0].config
+            runner = h.runners((tile.block_m, tile.block_n))
+            assert callable(runner)
+            runner(tile)
+            assert len(seen_weights) == 1
+            assert seen_weights[0].dtype is expected_dtype
+            assert float(seen_weights[0][0, 0].item()) == expected_val
+            assert [float(w[0, 0].item()) for w in rotated_slots] == [
+                expected_val,
+                expected_val + 1.0,
+            ]
+    finally:
+        engine._BENCHMARKING.reset(tok)

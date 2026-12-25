@@ -222,6 +222,7 @@ class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
     tiles: tuple[WaveTile[TileT], ...]
     k_ref: int | None = None
     _scaled_costs: tuple[int, ...] = field(init=False, repr=False, compare=False)
+    _has_two_term: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         areas = [
@@ -231,12 +232,15 @@ class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
         ]
         min_area = min((a for a in areas if a > 0), default=1)
         costs: list[int] = []
+        has_cta = False
         for entry in self.tiles:
             if not isinstance(entry, WaveTile) or not isinstance(
                 entry.config, (TileConfig, WarpTileConfig)
             ):
                 costs.append(0)
                 continue
+            if entry._scaled_cta_cost is not None:
+                has_cta = True
             area = entry.config.block_m * entry.config.block_n
             if entry.wave_cost is None:
                 wc_scaled = (
@@ -248,6 +252,12 @@ class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
                 wc_scaled = entry._scaled_wave_cost or 0
             costs.append(wc_scaled)
         object.__setattr__(self, "_scaled_costs", tuple(costs))
+        object.__setattr__(self, "_has_two_term", self.k_ref is not None or has_cta)
+
+    @property
+    def has_two_term_costs(self) -> bool:
+        """Return True when this schedule carries calibrated 2-term hardware costs (Dynamo-safe)."""
+        return self._has_two_term
 
 
 @dataclass(frozen=True, slots=True)

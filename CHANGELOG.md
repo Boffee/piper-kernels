@@ -7,6 +7,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning`, `piper_kernels.ops`, `piper_kernels.attention`: wired the L0 2-term
+  hardware roofline + Split-K calibrator (`make_wave_calibrator` with `ColdWeightRing`) across all
+  4 `hyper_connections` `WaveSchedule` stages (`tc_down`, `tc_up`, `int8_tc_down`, `int8_tc_up`),
+  added Dynamo-safe `WaveSchedule.has_two_term_costs` so planners use physical WGPs for 2-term
+  schedules without `SymFloat` graph restarts, fixed AMD RDNA4 spill-probe coverage in `recurrent`
+  (scoping M=1 SGPR checks to `head_dim <= 128`, skipping FP32 IEEE 64×64 matmuls on both CUDA and
+  HIP, and enabling unaligned-stride VGPR/scratch probes on HIP), and autotuned all 22 Wave 4A/4B
+  `gfx1201` stages (`sparse_indexer.*`, `recurrent.*`, `hyper_connections.*`) on RX 9070 XT with
+  zero spills (`1.043×` cold-L2 HIP-Graph geomean across 41 benchmark shapes: `hc_tc` `1.119×` up
+  to `2.10×`, `mhc_proj` `1.057×` up to `1.10×`, `rec_gdn` `1.039×` up to `1.29×`,
+  `sparse_indexer` `1.038×` up to `1.12×`, `rec_conv1d` `1.016×`, `hc_m1` `1.012×`, `hc_int8_tc`
+  `1.010×` up to `1.09×`, and `hc_int8_m1` `1.008×`).
 - `piper_kernels._tuning`, `piper_kernels.ops`, `piper_kernels.attention`: replaced the 1-term
   `WaveSchedule` wave-cost heuristic and hardcoded target-wave / Split-K constants with a measured
   2-term Little's-Law roofline (`wave_cost` + `cta_cost`) and 2-point NNLS Split-K reduction model

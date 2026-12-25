@@ -11,30 +11,79 @@
     },
     "score_hist": {
       "traits": ["head_dim"],
-      "entries": {
-        "head_dim=128": {"block_size": 128, "num_warps": 4, "num_stages": 2},
-        "head_dim=256": {"block_size": 128, "num_warps": 8, "num_stages": 1}
-      }
+      "entries": {"head_dim=128": {"block_size": 128, "num_warps": 4, "num_stages": 2}, "head_dim=256": {"block_size": 128, "num_warps": 8, "num_stages": 1}}
     },
     "radix_scan": {"block_size": 2048, "num_warps": 4},
     "radix_finalize": {
       "traits": ["block_size"],
-      "entries": {
-        "block_size=2048": {"block_size": 1024, "num_warps": 8},
-        "block_size=4096": {"block_size": 1024, "num_warps": 16}
-      }
+      "entries": {"block_size=2048": {"block_size": 1024, "num_warps": 8}, "block_size=4096": {"block_size": 1024, "num_warps": 16}}
     }
   },
   "gfx1201": {
     "inherits": "gfx1200",
-    "provenance": {"source": "manual"},
+    "provenance": {
+      "source": "manual",
+      "score": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "34ef2713",
+        "src_hash": "066a5a72a21f",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "score_hist": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "34ef2713",
+        "src_hash": "066a5a72a21f",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "radix_scan": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "34ef2713",
+        "src_hash": "066a5a72a21f",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "radix_finalize": {
+        "source": "autotuned",
+        "gpu": "AMD Radeon RX 9070 XT",
+        "arch": "gfx1201",
+        "torch": "2.15.0+rocm10.2.0",
+        "triton": "3.9.0",
+        "git": "34ef2713",
+        "src_hash": "066a5a72a21f",
+        "zero_spill": true,
+        "cuda_graph": true
+      }
+    },
     "score": {
       "traits": ["dtype"],
       "entries": {
-        "dtype=int8": {"block_m": 64, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 2},
-        "dtype=bfloat16": {"block_m": 64, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 2},
-        "dtype=float32": {"block_m": 64, "block_n": 64, "block_k": 32, "num_warps": 4, "num_stages": 2}
+        "dtype=int8": {"block_m": 64, "block_n": 128, "block_k": 64, "num_stages": 1},
+        "dtype=bfloat16": {"block_m": 64, "block_n": 128, "block_k": 64, "num_stages": 1},
+        "dtype=float32": {"block_m": 64, "block_n": 64, "block_k": 32}
       }
+    },
+    "score_hist": {
+      "traits": ["head_dim"],
+      "entries": {"head_dim=128": {"block_size": 128, "num_warps": 4, "num_stages": 2}, "head_dim=256": {"block_size": 128, "num_warps": 8}}
+    },
+    "radix_scan": {"block_size": 2048, "num_warps": 4},
+    "radix_finalize": {
+      "traits": ["block_size"],
+      "entries": {"block_size=2048": {"block_size": 1024, "num_warps": 8}, "block_size=4096": {"block_size": 1024, "num_warps": 16}}
     }
   }
 }
