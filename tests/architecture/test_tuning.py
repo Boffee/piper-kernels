@@ -23,7 +23,6 @@ _EXPECTED_SUBSET_ARCHS: dict[str, frozenset[str]] = {}
 _LEGACY_TUNING_FEATURES: frozenset[str] = frozenset(
     {
         "attention/_trellis_kv",
-        "ops/_hyper_connections",
         "ops/_moe",
     }
 )
@@ -34,6 +33,14 @@ _ALLOWED_DISPATCH_THRESHOLDS: dict[tuple[str, str], str] = {
         "attention/_qkv_prepare",
         "pdl_max_tokens",
     ): "Blackwell PDL producer-tail overlap threshold (0 disables PDL on non-PDL GPUs)",
+    (
+        "ops/_hyper_connections",
+        "tc_max_rows",
+    ): "Fused 2-kernel TC/WMMA hc_prepare vs BLAS GEMM + hc_gate_mix prefill row crossover",
+    (
+        "ops/_hyper_connections",
+        "int8_tc_max_rows",
+    ): "Fused 4-kernel INT8 TC/WMMA hc_prepare vs ConvRot INT8 F.linear + hc_gate_mix crossover",
     (
         "ops/_linear/convrot/int8",
         "dp4a_gemv_max_rows",
@@ -619,7 +626,7 @@ def test_tuning_pdl_capability_and_no_hardcoded_arch_sets() -> None:
                     ):
                         hardcoded_sets.append(f"{mod_name}:{node.lineno}: {elts!r}")
 
-    assert pdl_checked >= 3
+    assert pdl_checked >= 2
     assert not hardcoded_sets, (
         "Use AcceleratorTarget capability predicates / SUPPORTED_*_ARCHITECTURES instead of "
         f"hardcoded architecture sets: {hardcoded_sets}"

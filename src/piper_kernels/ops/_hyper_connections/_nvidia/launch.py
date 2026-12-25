@@ -29,12 +29,15 @@ class NvidiaInt8M1Launch:
     down_block_n: int
     down_block_k: int
     down_num_warps: int
+    down_num_stages: int
     down_one_shot: bool
     reduce_block_r: int
     reduce_num_warps: int
+    reduce_num_stages: int
     up_block_h: int
     up_block_r_u32: int
     up_num_warps: int
+    up_num_stages: int
     use_pdl: bool
 
 
@@ -90,7 +93,7 @@ def launch_int8_m1(
             one_shot=spec.down_one_shot,
             use_pdl=spec.use_pdl,
             num_warps=spec.down_num_warps,
-            num_stages=2,
+            num_stages=spec.down_num_stages,
             **pdl_opts,
         )
         hc_reduce_rot_quant_kernel[(1,)](
@@ -120,7 +123,7 @@ def launch_int8_m1(
             accelerator_backend="cuda",
             use_pdl=spec.use_pdl,
             num_warps=spec.reduce_num_warps,
-            num_stages=2,
+            num_stages=spec.reduce_num_stages,
             **pdl_opts,
         )
         hc_up_mix_int8_m1_nvidia_kernel[(triton.cdiv(operands.hidden_dim, spec.up_block_h),)](
@@ -141,7 +144,7 @@ def launch_int8_m1(
             block_h=spec.up_block_h,
             block_r_u32=spec.up_block_r_u32,
             num_warps=spec.up_num_warps,
-            num_stages=2,
+            num_stages=spec.up_num_stages,
             **pdl_opts,
         )
 

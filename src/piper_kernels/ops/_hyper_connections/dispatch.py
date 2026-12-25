@@ -20,11 +20,11 @@ from piper_kernels._triton.runtime import (
     supports_device,
 )
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._tuning import clamp_pow2_block_size
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
-from ._amd.backend import BACKEND as _AMD_VENDOR
 from ._hc_int8_dispatch import apply_hc_prologue_standalone, run_hc_prepare_int8
-from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
+from ._planning import row_norm_warps
 from .contracts import (
     HC_PREPARE_MAX_STREAMS,
     MHC_RMS_PROJ_MAX_STREAMS,
@@ -51,7 +51,6 @@ from .kernels import (
 from .reference import _autocast_disabled
 from .validation import HcPrologue, StreamStepSpec
 
-_HC_MIX_SMALL_ROWS_MAX = 16
 _STREAM_NORM_SINGLE_PASS_MAX_DIM = 8192
 
 
@@ -70,21 +69,38 @@ def resolve_backend(
     if backend is not None:
         return backend
     if target.is_nvidia_cuda:
-        return _NVIDIA_VENDOR
+        from ._nvidia.backend import BACKEND  # noqa: PLC0415
+
+        return BACKEND
     if target.is_amd_hip:
-        return _AMD_VENDOR
+        from ._amd.backend import BACKEND  # noqa: PLC0415
+
+        return BACKEND
     raise ValueError(f"hyper_connections has no native backend for {target}")
 
 
 def _select_row_block_h(
-    total_rows: int | torch.SymInt, *, large_block_h: int = 512
+    total_rows: int | torch.SymInt,
+    *,
+    hidden_dim: int,
+    device: torch.device,
+    large_block_h: int = 512,
 ) -> tuple[int, int]:
-    """Select ``(block_h, num_warps)`` without introducing symbolic shape guards."""
+    """Select ``(block_h, num_warps)`` from GPU occupancy without symbolic shape guards."""
     if torch.compiler.is_compiling() or isinstance(total_rows, torch.SymInt):
         return 256, 4
-    if total_rows <= _HC_MIX_SMALL_ROWS_MAX:
-        return 128, 2
-    return large_block_h, 4
+    num_mps = device_multiprocessor_count(device)
+    block_h = max(
+        128,
+        clamp_pow2_block_size(
+            large_block_h,
+            items=hidden_dim,
+            parallel_groups=int(total_rows),
+            num_multiprocessors=num_mps,
+            target_ctas_per_mp=2,
+        ),
+    )
+    return block_h, min(4, max(2, block_h // 64))
 
 
 def can_launch_hc_gate_mix(gate: torch.Tensor, x: torch.Tensor) -> bool:
@@ -116,12 +132,12 @@ def hc_gate_mix_triton(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     leading_shape = x.shape[:-2]
     total_rows = math.prod(leading_shape) if leading_shape else 1
     out = torch.empty((*leading_shape, hidden_dim), dtype=x.dtype, device=x.device)
-    block_h, num_warps = _select_row_block_h(total_rows)
+    hidden_int = int(hidden_dim)
+    block_h, num_warps = _select_row_block_h(total_rows, hidden_dim=hidden_int, device=x.device)
 
     static_groups = (
         int(num_groups) if (not isinstance(num_groups, torch.SymInt) and num_groups <= 8) else 0
     )
-    hidden_int = int(hidden_dim)
     grid = (total_rows, triton.cdiv(hidden_int, block_h))
     with device_context(x.device):
         hc_gate_mix_kernel[grid](
@@ -395,8 +411,9 @@ def _launch_hc_prepare_tc(
 
     n_tiles = triton.cdiv(ops.n_down, plan_tc.down_block_n)
     m_tiles = triton.cdiv(ops.total_rows, plan_tc.block_m)
+    m_tiles_up = triton.cdiv(ops.total_rows, plan_tc.up_block_m)
     grid_down = (n_tiles, m_tiles, plan_tc.split_k)
-    grid_up = (triton.cdiv(ops.hidden_dim, plan_tc.up_block_h), m_tiles)
+    grid_up = (triton.cdiv(ops.hidden_dim, plan_tc.up_block_h), m_tiles_up)
 
     # Keep FP16 bottleneck activations in FP32 so values > 65,504 rescale cleanly inside up_proj.
     h_act = torch.empty(
@@ -457,13 +474,6 @@ def _launch_hc_prepare_tc(
             num_stages=plan_tc.down_num_stages,
             **pdl_opts,
         )
-        # FP32 h_act doubles register footprint vs BF16; cap block_r at 128 for block_m > 16
-        # to keep SM occupancy high on wide tiles (AMD already caps up_block_r <= 128).
-        up_block_r = (
-            min(plan_tc.up_block_r, 128)
-            if (scale_h_fp32 and plan_tc.block_m > 16)
-            else plan_tc.up_block_r
-        )
         hc_up_mix_packed_tc_kernel[grid_up](
             h_act,
             ops.up_weight,
@@ -479,10 +489,10 @@ def _launch_hc_prepare_tc(
             block_g=ops.block_g,
             scale_h_fp32=scale_h_fp32,
             has_up_bias=ops.has_up_bias,
-            r_fits=ops.rank <= up_block_r,
-            block_m=plan_tc.block_m,
+            r_fits=ops.rank <= plan_tc.up_block_r,
+            block_m=plan_tc.up_block_m,
             block_h=plan_tc.up_block_h,
-            block_r=up_block_r,
+            block_r=plan_tc.up_block_r,
             use_pdl=plan_tc.use_pdl,
             num_warps=plan_tc.up_num_warps,
             num_stages=plan_tc.up_num_stages,
@@ -682,7 +692,9 @@ def mhc_prepare_triton(
 
     block_g = max(2, triton.next_power_of_2(num_streams))
     block_s = 64 if block_g <= 4 else 16
-    gather_block_h, gather_warps = _select_row_block_h(total_rows)
+    gather_block_h, gather_warps = _select_row_block_h(
+        total_rows, hidden_dim=hidden_dim, device=device
+    )
 
     with device_context(device):
         mhc_rms_proj_kernel[(triton.cdiv(total_rows, proj_plan.block_m),)](
@@ -769,15 +781,7 @@ def _collapse_leading_row_stride(
 
 def _select_norm_row_schedule(hidden_dim: int, *, dual_read: bool = False) -> tuple[int, int]:
     block_h = max(16, triton.next_power_of_2(hidden_dim))
-    if block_h <= 256:
-        num_warps = 2
-    elif block_h <= 1024:
-        num_warps = 4
-    elif block_h <= (2048 if dual_read else 4096):
-        num_warps = 8
-    else:
-        num_warps = 16
-    return block_h, num_warps
+    return block_h, row_norm_warps(block_h, dual_read=dual_read)
 
 
 def _apply_composed_rms_norm(
@@ -885,7 +889,9 @@ def stream_combine_triton(
     combine_out = torch.empty(
         (*leading_shape, hidden_dim), dtype=combine_dtype, device=streams.device
     )
-    block_h, num_warps = _select_row_block_h(total_rows)
+    block_h, num_warps = _select_row_block_h(
+        total_rows, hidden_dim=hidden_dim, device=streams.device
+    )
     grid = (total_rows, triton.cdiv(hidden_dim, block_h))
     with device_context(streams.device):
         stream_combine_kernel[grid](
@@ -1225,6 +1231,8 @@ def stream_step_triton(
         )
         block_h, num_warps = _select_row_block_h(
             total_rows,
+            hidden_dim=hidden_dim,
+            device=streams.device,
             large_block_h=256 if (strides.res_mode_int == 2 and block_g >= 8) else 512,
         )
         grid = (total_rows, triton.cdiv(hidden_dim, block_h))

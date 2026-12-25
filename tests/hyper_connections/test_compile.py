@@ -19,13 +19,15 @@ from torch._higher_order_ops.triton_kernel_wrap import identify_accessed_tensors
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_multiprocessor_count
 from piper_kernels.ops._hyper_connections._amd import backend as amd_backend
+from piper_kernels.ops._hyper_connections._amd import tuning as amd_tuning
 from piper_kernels.ops._hyper_connections._amd.kernels import (
     hc_down_int8_m1_amd_kernel,
     hc_up_mix_int8_m1_amd_kernel,
 )
 from piper_kernels.ops._hyper_connections._nvidia import backend as nv_backend
+from piper_kernels.ops._hyper_connections._nvidia import tuning as nv_tuning
 from piper_kernels.ops._hyper_connections._nvidia.kernels import (
     hc_down_int8_m1_nvidia_kernel,
     hc_up_mix_int8_m1_nvidia_kernel,
@@ -173,9 +175,7 @@ def _backend_for(accel: AcceleratorTarget) -> HyperConnectionsBackend:
 
 
 def _reference_sm_count(accel: AcceleratorTarget) -> int:
-    if accel.is_amd_hip:
-        return 16 if accel.architecture == "gfx1200" else 32
-    return 170 if accel.supports_tma else 80
+    return resolve_multiprocessor_count(accel)
 
 
 def _compile(
@@ -620,7 +620,7 @@ def test_hc_prepare_kernels_compile_zero_spills(
         if smoke
         else (("*bf16", "*bf16", False), ("*fp16", "*fp32", True))
     )
-    for bm_tc, plan in tc_plans.items():
+    for plan in tc_plans.values():
         down_variants = [("*bf16", "*bf16", plan.split_k, plan.down_block_k)]
         if not smoke:
             down_variants.extend(
@@ -645,7 +645,7 @@ def test_hc_prepare_kernels_compile_zero_spills(
                 has_inj=has_inj,
                 has_inj_bias=has_inj,
                 split_k=split_k,
-                block_m=bm_tc,
+                block_m=plan.block_m,
                 block_n=plan.down_block_n,
                 block_k=block_k,
                 accelerator_backend=accel.backend,
@@ -661,7 +661,6 @@ def test_hc_prepare_kernels_compile_zero_spills(
             )
 
         for tc_ptr, h_ptr, scale_h_fp32 in up_variants:
-            up_br = min(plan.up_block_r, 128) if (scale_h_fp32 and bm_tc > 16) else plan.up_block_r
             sig = (
                 f"{h_ptr}: h_act_ptr; {tc_ptr}: w_up_ptr x_ptr up_bias_ptr out_ptr; "
                 "i32: total_rows rank hidden_dim sx_row sw_up_row"
@@ -671,10 +670,10 @@ def test_hc_prepare_kernels_compile_zero_spills(
                 num_streams=4,
                 block_g=4,
                 scale_h_fp32=scale_h_fp32,
-                r_fits=rank <= up_br,
-                block_m=bm_tc,
+                r_fits=rank <= plan.up_block_r,
+                block_m=plan.up_block_m,
                 block_h=plan.up_block_h,
-                block_r=up_br,
+                block_r=plan.up_block_r,
                 use_pdl=plan.use_pdl,
             )
             _compile(
@@ -722,7 +721,7 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             use_pdl=spec.use_pdl,
         ),
         spec.down_num_warps,
-        2,
+        spec.down_num_stages,
     ).asm["ptx"]
     assert "0f4b400000" in ptx_down.lower()
     assert "prmt.b32" in ptx_down
@@ -735,7 +734,7 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
         spec.reduce_block_r,
         spec.use_pdl,
         spec.reduce_num_warps,
-        2,
+        spec.reduce_num_stages,
     ).asm["ptx"]
     ptx_up = _compile(
         hc_up_mix_int8_m1_nvidia_kernel,
@@ -750,7 +749,7 @@ def test_hc_prepare_int8_m1_nvidia_kernels_compile_zero_spills_and_pdl(
             block_r_u32=spec.up_block_r_u32,
         ),
         spec.up_num_warps,
-        2,
+        spec.up_num_stages,
     ).asm["ptx"]
     for ptx in (ptx_down, ptx_red, ptx_up):
         assert ("griddepcontrol" in ptx) is accel.supports_pdl
@@ -802,7 +801,7 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             block_k=spec.down_block_k,
         ),
         spec.down_num_warps,
-        1,
+        spec.down_num_stages,
         hip_fences=True,
     ).asm["amdgcn"]
     assert "0x4b400000" in asm_down.lower()
@@ -823,7 +822,7 @@ def test_hc_prepare_int8_m1_amd_kernels_compile_zero_spills_and_isa(
             block_h=spec.up_block_h,
         ),
         spec.up_num_warps,
-        1,
+        spec.up_num_stages,
         hip_fences=True,
     ).asm["amdgcn"]
     for asm in (asm_down, asm_up):
@@ -912,20 +911,136 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         plan.reduce_num_stages,
         hip_fences=True,
     )
-    _compile(
-        hc_up_mix_int8_tc_kernel,
-        target,
-        _flags(
-            "has_up_bias",
-            num_streams=4,
-            block_g=4,
-            r_fits=plan.up_block_r >= 256,
-            block_m=plan.block_m,
-            block_h=plan.up_block_h,
-            block_r=plan.up_block_r,
-            use_pdl=plan.use_pdl,
-        ),
-        plan.up_num_warps,
-        plan.up_num_stages,
-        hip_fences=True,
+    for r_fits in (True, False) if plan.up_block_r >= 256 else (False,):
+        _compile(
+            hc_up_mix_int8_tc_kernel,
+            target,
+            _flags(
+                "has_up_bias",
+                num_streams=4,
+                block_g=4,
+                r_fits=r_fits,
+                block_m=plan.up_block_m,
+                block_h=plan.up_block_h,
+                block_r=plan.up_block_r,
+                use_pdl=plan.use_pdl,
+            ),
+            plan.up_num_warps,
+            plan.up_num_stages,
+            hip_fences=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        _p(_SM120, id="cuda-120"),
+        _p(_GFX1201, marks=REQUIRES_LINUX_HIP, id="hip-gfx1201"),
+    ],
+)
+def test_hc_prepare_shipped_wave_tiles_compile_zero_spills(target: GPUTarget) -> None:
+    """Compile every shipped WaveSchedule tile on primary targets (covering large-M tiles)."""
+    accel = AcceleratorTarget.from_compiler_target(target)
+    tbl: Any = (
+        amd_tuning.ARCH_TUNINGS[accel.architecture]
+        if accel.is_amd_hip
+        else nv_tuning.ARCH_TUNINGS[accel.architecture]
     )
+    use_pdl = (not accel.is_amd_hip) and accel.supports_pdl
+
+    tc_down_sig = (
+        "*bf16: x_ptr w_down_ptr w_inj_ptr down_bias_ptr inj_bias_ptr inj_out_ptr h_act_ptr; "
+        "*fp32: partials_ptr; *i32: done_cnt_ptr; "
+        "i32: total_rows rank num_streams flat_dim n_down sx_row sw_down_row sw_inj_row; "
+        "fp32: down_scale"
+    )
+    for entry in tbl.tc_down.tiles:
+        cfg = entry.config
+        _compile(
+            hc_down_tc_kernel,
+            target,
+            _flags(
+                "use_silu has_down_bias has_inj has_inj_bias",
+                split_k=16,
+                block_m=cfg.block_m,
+                block_n=cfg.block_n,
+                block_k=cfg.block_k,
+                accelerator_backend=accel.backend,
+                use_pdl=use_pdl,
+            ),
+            cfg.num_warps,
+            cfg.num_stages,
+            sig=tc_down_sig,
+        )
+
+    for entry in tbl.tc_up.tiles:
+        cfg = entry.config
+        for tc_ptr, h_ptr, scale_h_fp32 in (
+            ("*bf16", "*bf16", False),
+            ("*fp16", "*fp32", True),
+        ):
+            sig = (
+                f"{h_ptr}: h_act_ptr; {tc_ptr}: w_up_ptr x_ptr up_bias_ptr out_ptr; "
+                "i32: total_rows rank hidden_dim sx_row sw_up_row"
+            )
+            _compile(
+                hc_up_mix_packed_tc_kernel,
+                target,
+                _flags(
+                    "has_up_bias",
+                    num_streams=4,
+                    block_g=4,
+                    scale_h_fp32=scale_h_fp32,
+                    r_fits=False,
+                    block_m=cfg.block_m,
+                    block_h=max(1, min(16, cfg.block_n // 4)),
+                    block_r=cfg.block_k,
+                    use_pdl=use_pdl,
+                ),
+                cfg.num_warps,
+                cfg.num_stages,
+                sig=sig,
+                attrs=_UP_MIX_PACKED_TC_ATTRS,
+            )
+
+    for entry in tbl.int8_tc_down.tiles:
+        cfg = entry.config
+        _compile(
+            hc_down_int8_tc_kernel,
+            target,
+            {
+                "inject_mode": 1,
+                "split_k": 16,
+                "block_m": cfg.block_m,
+                "block_n": cfg.block_n,
+                "block_k": cfg.block_k,
+                "use_pdl": use_pdl,
+                "num_streams": 4,
+                "hidden_dim": 2048,
+                "one_shot": False,
+            },
+            cfg.num_warps,
+            cfg.num_stages,
+            hip_fences=True,
+        )
+
+    for entry in tbl.int8_tc_up.tiles:
+        cfg = entry.config
+        for r_fits in (True, False) if cfg.block_k >= 256 else (False,):
+            _compile(
+                hc_up_mix_int8_tc_kernel,
+                target,
+                _flags(
+                    "has_up_bias",
+                    num_streams=4,
+                    block_g=4,
+                    r_fits=r_fits,
+                    block_m=cfg.block_m,
+                    block_h=max(1, min(16, cfg.block_n // 4)),
+                    block_r=cfg.block_k,
+                    use_pdl=use_pdl,
+                ),
+                cfg.num_warps,
+                cfg.num_stages,
+                hip_fences=True,
+            )

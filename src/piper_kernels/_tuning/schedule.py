@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 
-from .configs import TileConfig, TileLike, WarpTileConfig, WaveSchedule
+from .configs import (
+    WAVE_COST_SCALE,
+    TileConfig,
+    TileLike,
+    WarpTileConfig,
+    WaveSchedule,
+    analytical_wave_cost,
+)
 
-
-def analytical_wave_cost(tile: TileLike, min_area: int) -> float:
-    """Return the deterministic roofline wave-cost prior ``sqrt(area / min_area)``."""
-    if min_area <= 0:
-        raise ValueError(f"min_area must be positive, got {min_area!r}")
-    return math.sqrt((tile.block_m * tile.block_n) / min_area)
+# Fixed-point integer Split-K overhead matching 0.002 * WAVE_COST_SCALE.
+_SPLIT_K_OVERHEAD_SCALED = 2_000
 
 
 def select_tile[TileT: (TileConfig, WarpTileConfig)](
@@ -33,11 +35,10 @@ def select_tile[TileT: (TileConfig, WarpTileConfig)](
     eff_cols = max(1, cols)
     eff_batch = max(1, batch)
     wave_slots = max(1, num_multiprocessors)
-    min_area = min((e.config.block_m * e.config.block_n for e in schedule.tiles), default=1)
 
     best: TileT | None = None
-    best_key: tuple[float, float, int] | None = None
-    for entry in schedule.tiles:
+    best_key: tuple[int, int, int] | None = None
+    for entry, cost_scaled in zip(schedule.tiles, schedule._scaled_costs, strict=True):
         cfg = entry.config
         if predicate is not None and not predicate(cfg):
             continue
@@ -47,12 +48,7 @@ def select_tile[TileT: (TileConfig, WarpTileConfig)](
             * ((eff_cols + cfg.block_n - 1) // cfg.block_n)
         )
         waves = (ctas + wave_slots - 1) // wave_slots
-        cost = (
-            float(entry.wave_cost)
-            if entry.wave_cost is not None
-            else analytical_wave_cost(cfg, min_area)
-        )
-        key = (waves * cost, cost, -(cfg.block_m * cfg.block_n))
+        key = (waves * cost_scaled, cost_scaled, -(cfg.block_m * cfg.block_n))
         if best_key is None or key < best_key:
             best = cfg
             best_key = key
@@ -83,9 +79,6 @@ def clamp_pow2_block_size(
     return block_size
 
 
-_SPLIT_K_WAVE_OVERHEAD = 0.002
-
-
 def _split_k_candidates(limit: int, *, pow2: bool) -> list[int]:
     if not pow2:
         return list(range(1, limit + 1))
@@ -97,27 +90,26 @@ def _split_k_candidates(limit: int, *, pow2: bool) -> list[int]:
     return out
 
 
-def _splitk_wave_cost(
+def _splitk_wave_cost_num(
     *,
     base_ctas: int,
     total_k_tiles: int,
     split_k: int,
     num_mps: int,
     target_waves: int,
-    wave_cost: float,
-) -> float:
-    """Return dimensionless wave-time cost for ``(base_ctas, total_k_tiles, split_k)``.
+    cost_scaled: int,
+) -> int:
+    """Return exact integer numerator for wave-time cost over denominator ``total_k_tiles``.
 
     Models both per-SM latency hiding (up to ``target_waves`` resident CTAs/SM) and SM-wave tail
     quantization on ``num_mps`` physical SMs/CUs, plus a ``block_k``-invariant per-split
-    reduction/partials overhead in fractional 1-wave units.
+    reduction/partials overhead in fractional 1-wave units (``0.002 * (split_k - 1)``).
     """
     sm_waves = (base_ctas * split_k + num_mps - 1) // num_mps
     eff_waves = max(target_waves, sm_waves)
     k_tiles_per_cta = (total_k_tiles + split_k - 1) // split_k
-    k_frac = k_tiles_per_cta / total_k_tiles
-    split_overhead = 0.0 if split_k == 1 else _SPLIT_K_WAVE_OVERHEAD * (split_k - 1)
-    return eff_waves * (k_frac * wave_cost + split_overhead)
+    split_overhead = 0 if split_k == 1 else _SPLIT_K_OVERHEAD_SCALED * (split_k - 1)
+    return eff_waves * (k_tiles_per_cta * cost_scaled + split_overhead * total_k_tiles)
 
 
 def _best_split_k(
@@ -127,36 +119,37 @@ def _best_split_k(
     limit: int,
     num_mps: int,
     target_waves: int,
-    wave_cost: float,
+    cost_scaled: int,
     pow2: bool,
-) -> tuple[int, float]:
+) -> tuple[int, int]:
     if limit <= 1 or base_ctas >= num_mps * target_waves:
         return (
             1,
-            _splitk_wave_cost(
+            _splitk_wave_cost_num(
                 base_ctas=base_ctas,
                 total_k_tiles=total_k_tiles,
                 split_k=1,
                 num_mps=num_mps,
                 target_waves=target_waves,
-                wave_cost=wave_cost,
+                cost_scaled=cost_scaled,
             ),
         )
     best_s = 1
-    best_cost = float("inf")
+    best_num: int | None = None
     for s in _split_k_candidates(limit, pow2=pow2):
-        cost = _splitk_wave_cost(
+        num = _splitk_wave_cost_num(
             base_ctas=base_ctas,
             total_k_tiles=total_k_tiles,
             split_k=s,
             num_mps=num_mps,
             target_waves=target_waves,
-            wave_cost=wave_cost,
+            cost_scaled=cost_scaled,
         )
-        if cost < best_cost:
+        if best_num is None or num < best_num:
             best_s = s
-            best_cost = cost
-    return best_s, best_cost
+            best_num = num
+    assert best_num is not None
+    return best_s, best_num
 
 
 def plan_split_k(
@@ -201,7 +194,7 @@ def plan_split_k(
         limit=limit,
         num_mps=num_mps,
         target_waves=target_waves,
-        wave_cost=1.0,
+        cost_scaled=WAVE_COST_SCALE,
         pow2=pow2,
     )
     return best_s
@@ -240,11 +233,11 @@ def select_splitk_tile[TileT: (TileConfig, WarpTileConfig)](
     eff_k = max(1, k)
     eff_batch = max(1, batch)
     num_mps = max(1, num_multiprocessors)
-    min_area = min((e.config.block_m * e.config.block_n for e in schedule.tiles), default=1)
 
     best: tuple[TileT, int] | None = None
-    best_key: tuple[float, int, float, int] | None = None
-    for entry in schedule.tiles:
+    best_rat: tuple[int, int] | None = None
+    best_tie: tuple[int, int, int] | None = None
+    for entry, cost_scaled in zip(schedule.tiles, schedule._scaled_costs, strict=True):
         cfg = entry.config
         if predicate is not None and not predicate(cfg):
             continue
@@ -258,27 +251,29 @@ def select_splitk_tile[TileT: (TileConfig, WarpTileConfig)](
         tile_target_waves = (
             max(1, target_warps_per_mp // max(1, cfg.num_warps)) if target_warps_per_mp > 0 else 1
         )
-        cost = (
-            float(entry.wave_cost)
-            if entry.wave_cost is not None
-            else analytical_wave_cost(cfg, min_area)
-        )
         tile_max_splits = max_splits if isinstance(max_splits, int) else max_splits(cfg)
         if tile_max_splits <= 0:
             raise ValueError(f"max_splits must be positive for {cfg!r}, got {tile_max_splits!r}")
-        split_k, total_time = _best_split_k(
+        split_k, time_num = _best_split_k(
             base_ctas=base_ctas,
             total_k_tiles=total_k_tiles,
             limit=min(tile_max_splits, total_k_tiles),
             num_mps=num_mps,
             target_waves=tile_target_waves,
-            wave_cost=cost,
+            cost_scaled=cost_scaled,
             pow2=pow2,
         )
-        key = (total_time, split_k, cost, -(cfg.block_m * cfg.block_n))
-        if best_key is None or key < best_key:
+        tie = (split_k, cost_scaled, -(cfg.block_m * cfg.block_n))
+        if best_rat is None or best_tie is None:
+            is_better = True
+        else:
+            lhs = time_num * best_rat[1]
+            rhs = best_rat[0] * total_k_tiles
+            is_better = lhs < rhs or (lhs == rhs and tie < best_tie)
+        if is_better:
             best = (cfg, split_k)
-            best_key = key
+            best_rat = (time_num, total_k_tiles)
+            best_tie = tie
     if best is None:
         raise ValueError("No eligible tile found in WaveSchedule")
     return best

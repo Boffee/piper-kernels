@@ -1,67 +1,79 @@
-"""Shared GPU workload harnesses, fixtures, and rule builders for Hyper-Connections autotuning."""
+"""Shared V2 GPU harnesses, spill probes, and stage registration for Hyper-Connections."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache, partial
+from types import ModuleType
+from typing import Any
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops import Norm
-from piper_kernels.ops._hyper_connections._tuning import (
-    MhcProjConfig,
-    MhcProjRule,
-    match_mhc_proj_config,
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    device_multiprocessor_count,
+    resolve_compute_unit_count,
 )
-from piper_kernels.ops._hyper_connections.contracts import HyperConnectionsBackend
+from piper_kernels._tuning import (
+    BlockConfig,
+    DispatchThreshold,
+    TileConfig,
+    TraitValue,
+    WaveSchedule,
+    WaveTile,
+)
+from piper_kernels.ops import Norm
+from piper_kernels.ops._hyper_connections.contracts import (
+    MHC_PROJ_DTYPES,
+    HyperConnectionsBackend,
+)
 from piper_kernels.ops._hyper_connections.dispatch import (
     hc_gate_mix_triton,
     hc_prepare_int8_triton,
     hc_prepare_triton,
     mhc_prepare_triton,
 )
-from piper_kernels.ops._hyper_connections.kernels import mhc_rms_proj_kernel
+from piper_kernels.ops._hyper_connections.kernels import (
+    hc_down_int8_tc_kernel,
+    hc_down_m1_kernel,
+    hc_down_tc_kernel,
+    hc_up_mix_int8_tc_kernel,
+    hc_up_mix_m1_kernel,
+    hc_up_mix_packed_tc_kernel,
+    mhc_rms_proj_kernel,
+)
 from piper_kernels.ops._hyper_connections.validation import HcPrologue
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
+from .._v2 import (
+    WaveTileShape,
+    prepare_fixed_field,
+    prepare_trait_field,
+    register_fixed_stage,
+    register_threshold_stage,
+    register_trait_stage,
+    register_wave_schedule_stage,
+)
 from ..engine import (
-    CandidateFamily,
-    Refine,
     StageDefinition,
     StageHarness,
-    StageReport,
-    VendorPlugin,
     all_launched_spills,
-    build_workload_stage_harness,
-    compress_rules,
-    register_stage,
+    resolve_prod_tuning,
     unaligned_spills,
 )
-
-MHC_PROJ_SHAPES: tuple[tuple[bool, bool, int], ...] = (
-    (False, False, 32),
-    (False, False, 64),
-    (False, True, 32),
-    (False, True, 64),
-    (True, False, 32),
-    (True, False, 64),
-)
-
-MHC_PROJ_SPACE: tuple[CandidateFamily[MhcProjConfig], ...] = (
-    CandidateFamily(
-        MhcProjConfig,
-        axes={
-            "block_m": (16, 32, 64),
-            "block_k": (32, 64),
-            "num_warps": (2, 4, 8),
-            "num_stages": Refine(
-                (1, 2),
-                coarse=lambda t, s, _v: 1 if (t.is_amd_hip or s[0]) else 2,
-            ),
-        },
-    ),
+from ._calib import (
+    CALIB_NUM_STREAMS,
+    CALIB_UP_TARGET_WAVES,
+    make_int8_tc_down_calib_tensors,
+    make_int8_tc_up_calib_tensors,
+    make_tc_down_calib_tensors,
+    make_tc_up_calib_tensors,
+    run_int8_tc_down_calib,
+    run_int8_tc_up_calib,
+    run_tc_down_calib,
+    run_tc_up_calib,
+    zero_tail_grid,
 )
 
 
@@ -82,6 +94,7 @@ class HcPrepareWorkloadSpec:
     rank: int
     has_inject: bool = False
     with_norm_prologue: bool = False
+    dtype: torch.dtype = torch.bfloat16
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,24 +133,93 @@ class MhcPrepareFixture:
     bias: torch.Tensor
 
 
-def make_hc_prepare_fixture(
-    dev: torch.device,
-    spec: HcPrepareWorkloadSpec,
+M1_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=4096, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=4096, rank=512, has_inject=True),
+)
+
+M1_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=4096, rank=512, has_inject=True),
+)
+
+TC_DOWN_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
+    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(
+        rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True, dtype=torch.float16
+    ),
+    HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=256, has_inject=False),
+)
+
+TC_UP_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
+    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
+    HcPrepareWorkloadSpec(
+        rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True, dtype=torch.float16
+    ),
+    HcPrepareWorkloadSpec(
+        rows=16, num_streams=4, hidden_dim=2048, rank=512, has_inject=False, dtype=torch.float16
+    ),
+)
+
+INT8_M1_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=4096, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=5120, rank=256, has_inject=True),
+)
+
+INT8_M1_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2560, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
+)
+
+INT8_TC_DOWN_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
+    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=32, num_streams=4, hidden_dim=2560, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+)
+
+# Covers both rank=256 (r_fits=True one-shot) and rank=512 (r_fits=False looped) under unaligned
+# compilation; hc_up_mix_int8_tc_kernel marks total_rows do_not_specialize so rows=16 suffices.
+INT8_TC_UP_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
+    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
+)
+
+
+def _probe_kernel_spills(
+    target: AcceleratorTarget,
+    probes: Sequence[Callable[[], object]],
     *,
-    seed: int,
-) -> HcPrepareFixture:
-    """Allocate a deterministic synthetic ``hc_prepare`` workload on ``dev``."""
-    gen = torch.Generator(device="cpu").manual_seed(seed)
+    kernels: Sequence[object],
+    widen_i64: Sequence[str] | None = None,
+) -> int:
+    """Return max live + unaligned spills across ``probes`` matching CI's zero-scratch contract."""
+    live = all_launched_spills(target, probes, kernels=kernels, include_amd_sgpr=False)
+    if widen_i64 is None:
+        unaligned = (
+            unaligned_spills(target, probe, kernels=kernels, include_amd_sgpr=False)
+            for probe in probes
+        )
+    else:
+        unaligned = (
+            unaligned_spills(
+                target, probe, kernels=kernels, widen_i64=widen_i64, include_amd_sgpr=False
+            )
+            for probe in probes
+        )
+    return max(live, *unaligned)
+
+
+def _make_hc_common_tensors(
+    dev: torch.device, spec: HcPrepareWorkloadSpec, gen: torch.Generator
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     flat_dim = spec.num_streams * spec.hidden_dim
-    dtype = torch.bfloat16
+    dtype = spec.dtype
     x = torch.randn((spec.rows, spec.num_streams, spec.hidden_dim), generator=gen, dtype=dtype).to(
         dev
-    )
-    down_w = (torch.randn((spec.rank, flat_dim), generator=gen) * (flat_dim**-0.5)).to(
-        device=dev, dtype=dtype
-    )
-    up_w = (torch.randn((flat_dim, spec.rank), generator=gen) * (spec.rank**-0.5)).to(
-        device=dev, dtype=dtype
     )
     down_b = (torch.randn((spec.rank,), generator=gen) * 0.05).to(device=dev, dtype=dtype)
     up_b = (torch.randn((flat_dim,), generator=gen) * 0.05).to(device=dev, dtype=dtype)
@@ -152,6 +234,22 @@ def make_hc_prepare_fixture(
         (torch.randn((spec.num_streams,), generator=gen) * 0.05).to(device=dev, dtype=dtype)
         if spec.has_inject
         else None
+    )
+    return x, down_b, up_b, inj_w, inj_b
+
+
+def make_hc_prepare_fixture(
+    dev: torch.device, spec: HcPrepareWorkloadSpec, *, seed: int
+) -> HcPrepareFixture:
+    """Allocate a deterministic synthetic ``hc_prepare`` workload on ``dev``."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    flat_dim = spec.num_streams * spec.hidden_dim
+    x, down_b, up_b, inj_w, inj_b = _make_hc_common_tensors(dev, spec, gen)
+    down_w = (torch.randn((spec.rank, flat_dim), generator=gen) * (flat_dim**-0.5)).to(
+        device=dev, dtype=spec.dtype
+    )
+    up_w = (torch.randn((flat_dim, spec.rank), generator=gen) * (spec.rank**-0.5)).to(
+        device=dev, dtype=spec.dtype
     )
     return HcPrepareFixture(
         x=x,
@@ -165,46 +263,28 @@ def make_hc_prepare_fixture(
 
 
 def make_hc_prepare_int8_fixture(
-    dev: torch.device,
-    spec: HcPrepareWorkloadSpec,
-    *,
-    seed: int,
+    dev: torch.device, spec: HcPrepareWorkloadSpec, *, seed: int
 ) -> HcPrepareInt8Fixture:
     """Allocate a deterministic synthetic ConvRot INT8 ``hc_prepare`` workload on ``dev``."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     flat_dim = spec.num_streams * spec.hidden_dim
-    dtype = torch.bfloat16
-    x = torch.randn((spec.rows, spec.num_streams, spec.hidden_dim), generator=gen, dtype=dtype).to(
-        dev
-    )
+    x, down_b, up_b, inj_w, inj_b = _make_hc_common_tensors(dev, spec, gen)
     down_q = torch.randint(-64, 65, (spec.rank, flat_dim), generator=gen, dtype=torch.int8).to(dev)
     down_s = torch.full((spec.rank,), 0.01 / (flat_dim**0.5), dtype=torch.float32, device=dev)
     up_q = torch.randint(-64, 65, (flat_dim, spec.rank), generator=gen, dtype=torch.int8).to(dev)
     up_s = torch.full((flat_dim,), 0.01 / (spec.rank**0.5), dtype=torch.float32, device=dev)
-    down_w = ConvRotInt8Tensor.from_quantized(down_q, down_s, group_size=256, logical_dtype=dtype)
+    down_w = ConvRotInt8Tensor.from_quantized(
+        down_q, down_s, group_size=256, logical_dtype=spec.dtype
+    )
     up_w = ConvRotInt8Tensor.from_quantized(
-        up_q, up_s, group_size=_up_group_size(spec.rank), logical_dtype=dtype
-    )
-    down_b = (torch.randn((spec.rank,), generator=gen) * 0.05).to(device=dev, dtype=dtype)
-    up_b = (torch.randn((flat_dim,), generator=gen) * 0.05).to(device=dev, dtype=dtype)
-    inj_w = (
-        (torch.randn((spec.num_streams, flat_dim), generator=gen) * (flat_dim**-0.5)).to(
-            device=dev, dtype=dtype
-        )
-        if spec.has_inject
-        else None
-    )
-    inj_b = (
-        (torch.randn((spec.num_streams,), generator=gen) * 0.05).to(device=dev, dtype=dtype)
-        if spec.has_inject
-        else None
+        up_q, up_s, group_size=_up_group_size(spec.rank), logical_dtype=spec.dtype
     )
     prologue = (
         HcPrologue(
             residual=None,
             residual_scale=None,
             residual_scale_mode="identity",
-            norm=Norm.rms(torch.ones((spec.hidden_dim,), dtype=dtype, device=dev)),
+            norm=Norm.rms(torch.ones((spec.hidden_dim,), dtype=spec.dtype, device=dev)),
         )
         if spec.with_norm_prologue
         else None
@@ -224,20 +304,24 @@ def make_hc_prepare_int8_fixture(
 def make_mhc_prepare_fixture(
     dev: torch.device,
     *,
-    use_ieee_dot: bool,
-    split_fp32_w: bool,
-    block_n: int,
+    dtype_key: str,
+    block_size: int,
     rows: int = 128,
     hidden_dim: int = 2048,
+    x_dtype_override: torch.dtype | None = None,
     seed: int,
 ) -> MhcPrepareFixture:
-    """Allocate a deterministic synthetic ``mhc_prepare`` workload matching ``mhc_proj`` shape."""
+    """Allocate a deterministic synthetic ``mhc_prepare`` workload for a ``TraitTable`` key."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    num_streams = 4 if block_n <= 32 else 6
+    num_streams = 4 if block_size <= 32 else 6
     flat_dim = num_streams * hidden_dim
     out_dim = num_streams * (num_streams + 2)
-    x_dtype = torch.float32 if use_ieee_dot else torch.bfloat16
-    w_dtype = torch.float32 if (use_ieee_dot or split_fp32_w) else torch.bfloat16
+    x_dtype = (
+        x_dtype_override
+        if x_dtype_override is not None
+        else (torch.float32 if dtype_key == "float32" else torch.bfloat16)
+    )
+    w_dtype = torch.float32 if dtype_key in ("float32", "bfloat16_fp32w") else torch.bfloat16
     x = torch.randn((rows, num_streams, hidden_dim), generator=gen, dtype=x_dtype).to(dev)
     w = (torch.randn((out_dim, flat_dim), generator=gen) * (flat_dim**-0.5)).to(
         device=dev, dtype=w_dtype
@@ -300,181 +384,507 @@ def run_mhc_prepare_fixture(
     return branch_in
 
 
-def _active_hc_spill_specs(
-    spill_workloads: Sequence[HcPrepareWorkloadSpec],
-    cfg: object,
-) -> list[HcPrepareWorkloadSpec]:
-    max_rows: int | None = getattr(cfg, "max_fused_rows", None)
-    return [s for s in spill_workloads if max_rows is None or s.rows <= max_rows]
-
-
-def build_hc_stage_harness[CfgT](
+def _build_m1_workload_harness[CfgT: (TileConfig, BlockConfig), FixtureT](
     dev: torch.device,
     target: AcceleratorTarget,
+    make_be: Callable[[CfgT], HyperConnectionsBackend],
     *,
     workloads: Sequence[HcPrepareWorkloadSpec],
-    spill_workloads: Sequence[HcPrepareWorkloadSpec],
-    make_be: Callable[[CfgT], HyperConnectionsBackend],
-    seed_base: int = 100,
+    spill_specs: Sequence[HcPrepareWorkloadSpec],
+    make_fixture: Callable[[torch.device, HcPrepareWorkloadSpec, int], FixtureT],
+    run_fixture: Callable[[FixtureT, HyperConnectionsBackend], torch.Tensor],
+    spill_kernels: Sequence[object],
+    seed_base: int,
 ) -> StageHarness[str, CfgT]:
-    """Build a Model C harness for unquantized ``hc_prepare`` stages."""
-    return build_workload_stage_harness(
-        target,
-        workloads=workloads,
-        spill_workloads=partial(_active_hc_spill_specs, spill_workloads),
-        make_be=make_be,
-        make_fixture=lambda spec, seed: make_hc_prepare_fixture(dev, spec, seed=seed),
-        run_fixture=run_hc_prepare_fixture,
-        seed_base=seed_base,
-        spill_seed=lambda spec: seed_base + 500 + spec.rows + spec.hidden_dim + spec.rank,
-    )
+    @cache
+    def _bench_fixtures() -> tuple[FixtureT, ...]:
+        return tuple(make_fixture(dev, spec, seed_base + idx) for idx, spec in enumerate(workloads))
 
-
-def build_int8_stage_harness[CfgT](
-    dev: torch.device,
-    target: AcceleratorTarget,
-    *,
-    workloads: Sequence[HcPrepareWorkloadSpec],
-    spill_workloads: Sequence[HcPrepareWorkloadSpec],
-    make_be: Callable[[CfgT], HyperConnectionsBackend],
-    seed_base: int = 200,
-) -> StageHarness[str, CfgT]:
-    """Build a Model C harness for ConvRot INT8 ``hc_prepare`` stages."""
-    return build_workload_stage_harness(
-        target,
-        workloads=workloads,
-        spill_workloads=partial(_active_hc_spill_specs, spill_workloads),
-        make_be=make_be,
-        make_fixture=lambda spec, seed: make_hc_prepare_int8_fixture(dev, spec, seed=seed),
-        run_fixture=run_hc_prepare_int8_fixture,
-        seed_base=seed_base,
-        spill_seed=lambda spec: seed_base + 500 + spec.rows + spec.hidden_dim + spec.rank,
-    )
-
-
-def build_mhc_proj_rules(
-    report: StageReport[tuple[bool, bool, int], MhcProjConfig],
-) -> tuple[MhcProjRule, ...]:
-    """Losslessly compress ``(use_ieee_dot, split_fp32_w, block_n)`` winners into rules."""
-    if not report.results:
-        raise ValueError("build_mhc_proj_rules received empty results")
-    compressed = compress_rules(
-        report.results,
-        exact_key=lambda shape: (shape[0], shape[1]),
-        range_key=lambda shape: shape[2],
-    )
-    return tuple(
-        MhcProjRule(
-            use_ieee_dot=key[0],
-            split_fp32_w=key[1],
-            max_block_n=bound,
-            cfg=cfg,
+    @cache
+    def _spill_fixtures() -> tuple[FixtureT, ...]:
+        return tuple(
+            make_fixture(dev, spec, seed_base + 500 + spec.hidden_dim + spec.rank)
+            for spec in spill_specs
         )
-        for key, bound, cfg in compressed
+
+    def spills(_shape: str, cfg: CfgT) -> int:
+        be = make_be(cfg)
+        return _probe_kernel_spills(
+            target,
+            [partial(run_fixture, fix, be) for fix in _spill_fixtures()],
+            kernels=spill_kernels,
+        )
+
+    def runners(_shape: str) -> list[Callable[[CfgT], torch.Tensor]]:
+        return [lambda cfg, fix=fix: run_fixture(fix, make_be(cfg)) for fix in _bench_fixtures()]
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+def _build_wave_harness[FixtureT](  # noqa: PLR0913
+    dev: torch.device,
+    target: AcceleratorTarget,
+    *,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], HyperConnectionsBackend],
+    stage_field: str,
+    max_rows_field: str,
+    min_fused_rows: int,
+    is_up: bool,
+    make_calib: Callable[[torch.device, int, int, int], tuple[Any, ...]],
+    run_calib: Callable[[tuple[Any, ...], AcceleratorTarget, TileConfig], torch.Tensor],
+    spill_specs: Sequence[HcPrepareWorkloadSpec],
+    make_spill_fixture: Callable[[torch.device, HcPrepareWorkloadSpec, int], FixtureT],
+    run_spill_fixture: Callable[[FixtureT, HyperConnectionsBackend], torch.Tensor],
+    spill_kernel: object,
+    seed_base: int,
+) -> StageHarness[WaveTileShape, TileConfig]:
+    """Unified saturated 1-wave calibration + unaligned spill harness for all 4 TC stages."""
+    prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+    tile_spec = tuning.SCHEMA.stages[stage_field].tile
+    live_mps = device_multiprocessor_count(dev) if dev.type == "cuda" else 0
+    eff_cus = resolve_compute_unit_count(target, live_mps)
+    max_bm = max(tile_spec.block_m_values)
+    max_bn = max(tile_spec.block_n_values)
+    if is_up:
+        m_tiles, d1_tiles = zero_tail_grid(eff_cus * CALIB_UP_TARGET_WAVES, max_dim1_tiles=256)
+        calib_dim0, calib_dim1 = m_tiles * max_bm, d1_tiles * (max_bn // CALIB_NUM_STREAMS)
+    else:
+        # Down kernels launch CALIB_DOWN_SPLIT_K (16) K-splits -> exact 16 full waves/CU.
+        m_tiles, d1_tiles = zero_tail_grid(eff_cus, max_dim1_tiles=16)
+        calib_dim0, calib_dim1 = m_tiles * max_bm, d1_tiles * max_bn
+
+    @cache
+    def _calib_tensors() -> tuple[Any, ...]:
+        return make_calib(dev, calib_dim0, calib_dim1, seed_base + 1)
+
+    @cache
+    def _make_be(cfg: TileConfig) -> HyperConnectionsBackend:
+        cur_limit = getattr(prod, max_rows_field).limit
+        return make_backend(
+            replace(
+                prod,
+                **{
+                    stage_field: WaveSchedule(tiles=(WaveTile(config=cfg),)),
+                    max_rows_field: DispatchThreshold(limit=max(cur_limit, min_fused_rows)),
+                },
+            )
+        )
+
+    @cache
+    def _spill_fixtures() -> tuple[FixtureT, ...]:
+        return tuple(
+            make_spill_fixture(dev, spec, seed_base + 500 + idx)
+            for idx, spec in enumerate(spill_specs)
+        )
+
+    def spills(_shape: WaveTileShape, cfg: TileConfig) -> int:
+        be = _make_be(cfg)
+        return _probe_kernel_spills(
+            target,
+            [partial(run_spill_fixture, fix, be) for fix in _spill_fixtures()],
+            kernels=(spill_kernel,),
+        )
+
+    return StageHarness(
+        runners=lambda _shape: lambda cfg: run_calib(_calib_tensors(), target, cfg),
+        spills=spills,
+    )
+
+
+def _build_threshold_harness[FixtureT](
+    dev: torch.device,
+    target: AcceleratorTarget,
+    *,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], HyperConnectionsBackend],
+    stage_field: str,
+    make_specs: Callable[[int], Sequence[HcPrepareWorkloadSpec]],
+    make_fixture: Callable[[torch.device, HcPrepareWorkloadSpec, int], FixtureT],
+    run_fixture: Callable[[FixtureT, HyperConnectionsBackend], torch.Tensor],
+    seed_base: int,
+) -> StageHarness[int, bool]:
+    prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+
+    @cache
+    def _make_be(rows: int, enabled: bool) -> HyperConnectionsBackend:
+        limit = rows if enabled else 0
+        return make_backend(replace(prod, **{stage_field: DispatchThreshold(limit=limit)}))
+
+    @cache
+    def _fixtures(rows: int) -> tuple[FixtureT, ...]:
+        return tuple(
+            make_fixture(dev, spec, seed_base + rows * 31 + idx)
+            for idx, spec in enumerate(make_specs(rows))
+        )
+
+    def spills(rows: int, enabled: bool) -> int:
+        be = _make_be(rows, enabled)
+        return all_launched_spills(
+            target,
+            [partial(run_fixture, fix, be) for fix in _fixtures(rows)],
+            include_amd_sgpr=False,
+        )
+
+    def runners(rows: int) -> list[Callable[[bool], torch.Tensor]]:
+        return [
+            lambda enabled, fix=fix, m=rows: run_fixture(fix, _make_be(m, enabled))
+            for fix in _fixtures(rows)
+        ]
+
+    return StageHarness(runners=runners, spills=spills)
+
+
+def _tc_max_rows_specs(rows: int) -> tuple[HcPrepareWorkloadSpec, ...]:
+    return (
+        HcPrepareWorkloadSpec(rows=rows, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+        HcPrepareWorkloadSpec(
+            rows=rows, num_streams=4, hidden_dim=2048, rank=512, has_inject=False
+        ),
+    )
+
+
+def _int8_tc_max_rows_specs(rows: int) -> tuple[HcPrepareWorkloadSpec, ...]:
+    return (
+        HcPrepareWorkloadSpec(rows=rows, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+        HcPrepareWorkloadSpec(
+            rows=rows,
+            num_streams=4,
+            hidden_dim=2048,
+            rank=256,
+            has_inject=True,
+            with_norm_prologue=True,
+        ),
     )
 
 
 def build_mhc_proj_harness(
     dev: torch.device,
     target: AcceleratorTarget,
+    make_be: Callable[[tuple[TraitValue, ...], TileConfig], HyperConnectionsBackend],
     *,
-    make_be: Callable[[tuple[bool, bool, int], MhcProjConfig], HyperConnectionsBackend],
     seed_base: int = 500,
-) -> StageHarness[tuple[bool, bool, int], MhcProjConfig]:
-    """Build a Model C harness for ``hyper_connections.mhc_proj`` rules."""
+) -> StageHarness[tuple[TraitValue, ...], TileConfig]:
+    """Build a V2 ``TraitTable`` harness for ``hyper_connections.mhc_proj``."""
 
     @cache
-    def _fixture(shape: tuple[bool, bool, int], rows: int) -> MhcPrepareFixture:
-        use_ieee, split_fp32, block_n = shape
+    def _fixture(
+        key: tuple[TraitValue, ...], rows: int, x_dtype_override: torch.dtype | None = None
+    ) -> MhcPrepareFixture:
+        dtype_key, block_size = str(key[0]), int(key[1])
+        seed = (
+            seed_base
+            + rows
+            + block_size
+            + MHC_PROJ_DTYPES.index(dtype_key) * 97
+            + (17 if x_dtype_override is not None else 0)
+        )
         return make_mhc_prepare_fixture(
             dev,
-            use_ieee_dot=use_ieee,
-            split_fp32_w=split_fp32,
-            block_n=block_n,
+            dtype_key=dtype_key,
+            block_size=block_size,
             rows=rows,
-            seed=seed_base + rows + block_n + (2 if use_ieee else 0) + (1 if split_fp32 else 0),
+            x_dtype_override=x_dtype_override,
+            seed=seed,
         )
 
-    def spills(shape: tuple[bool, bool, int], cfg: MhcProjConfig) -> int:
-        probe = partial(run_mhc_prepare_fixture, _fixture(shape, 128), make_be(shape, cfg))
-        return max(
-            all_launched_spills(target, probe),
-            unaligned_spills(target, probe, kernels=(mhc_rms_proj_kernel,)),
+    def spills(key: tuple[TraitValue, ...], cfg: TileConfig) -> int:
+        be = make_be(key, cfg)
+        probes = [partial(run_mhc_prepare_fixture, _fixture(key, 128), be)]
+        # Also probe float16 + FP32-weight dynamic-rescale branch tested by test_compile.py.
+        if str(key[0]) == "bfloat16_fp32w":
+            probes.append(partial(run_mhc_prepare_fixture, _fixture(key, 128, torch.float16), be))
+        return _probe_kernel_spills(
+            target,
+            probes,
+            kernels=(mhc_rms_proj_kernel,),
+            widen_i64=("total_rows", "sx_row", "sw_out"),
         )
 
-    def _run(
-        fix: MhcPrepareFixture, shape: tuple[bool, bool, int], cfg: MhcProjConfig
-    ) -> torch.Tensor:
-        return run_mhc_prepare_fixture(fix, make_be(shape, cfg))
+    def _run(fix: MhcPrepareFixture, key: tuple[TraitValue, ...], cfg: TileConfig) -> torch.Tensor:
+        return run_mhc_prepare_fixture(fix, make_be(key, cfg))
 
-    def runners(
-        shape: tuple[bool, bool, int],
-    ) -> list[Callable[[MhcProjConfig], torch.Tensor]]:
-        return [partial(_run, _fixture(shape, rows), shape) for rows in (64, 256)]
+    def runners(key: tuple[TraitValue, ...]) -> list[Callable[[TileConfig], torch.Tensor]]:
+        return [partial(_run, _fixture(key, rows), key) for rows in (64, 256)]
 
     return StageHarness(runners=runners, spills=spills)
 
 
-def _mhc_proj_rule(shape: tuple[bool, bool, int], cfg: MhcProjConfig) -> MhcProjRule:
-    return MhcProjRule(
-        use_ieee_dot=shape[0],
-        split_fp32_w=shape[1],
-        max_block_n=shape[2],
-        cfg=cfg,
-    )
-
-
-def register_mhc_proj_stage[ArchT, BackendT: HyperConnectionsBackend](
-    vendor: VendorPlugin[ArchT, BackendT],
+def register_shared_stages(
     *,
-    description: str,
-    seed_base: int,
-) -> StageDefinition[tuple[bool, bool, int], MhcProjConfig]:
-    """Register the shared ``hyper_connections.mhc_proj`` stage for one vendor backend."""
+    backends: tuple[str, ...],
+    tuning: ModuleType,
+    make_backend: Callable[[Any], HyperConnectionsBackend],
+    vendor_label: str,
+    int8_m1_down_kernel: object,
+    int8_m1_up_kernel: object,
+) -> tuple[
+    StageDefinition[str, TileConfig],
+    StageDefinition[str, BlockConfig],
+    StageDefinition[WaveTileShape, TileConfig],
+    StageDefinition[WaveTileShape, TileConfig],
+    StageDefinition[int, bool],
+    StageDefinition[str, TileConfig],
+    StageDefinition[str, BlockConfig],
+    StageDefinition[WaveTileShape, TileConfig],
+    StageDefinition[WaveTileShape, TileConfig],
+    StageDefinition[int, bool],
+    StageDefinition[tuple[TraitValue, ...], TileConfig],
+]:
+    """Register all 11 cross-vendor V2 Hyper-Connections stages for one accelerator backend."""
+    common: dict[str, Any] = {
+        "backends": backends,
+        "tuning": tuning,
+        "use_cuda_graph": True,
+        "cold_l2": True,
+    }
 
-    def _prepare(
-        dev: torch.device, target: AcceleratorTarget
-    ) -> StageHarness[tuple[bool, bool, int], MhcProjConfig]:
-        make_be = vendor.rules_backend(target, "mhc_proj", _mhc_proj_rule, prepend=True)
-        return build_mhc_proj_harness(dev, target, make_be=make_be, seed_base=seed_base)
+    def _mk_hc(d: torch.device, s: HcPrepareWorkloadSpec, seed: int) -> HcPrepareFixture:
+        return make_hc_prepare_fixture(d, s, seed=seed)
 
-    return register_stage(
-        StageDefinition[tuple[bool, bool, int], MhcProjConfig](
-            stage_id="hyper_connections.mhc_proj",
-            backends=vendor.backends,
-            description=description,
-            tuning=vendor.tuning,
-            rules_field="mhc_proj",
-            shapes=MHC_PROJ_SHAPES,
-            space=MHC_PROJ_SPACE,
-            spill_key=lambda s, c: (s, c),
-            prod_cfg=lambda arch, s: match_mhc_proj_config(
-                arch.mhc_proj, use_ieee_dot=s[0], split_fp32_w=s[1], block_n=s[2]
+    def _mk_int8(d: torch.device, s: HcPrepareWorkloadSpec, seed: int) -> HcPrepareInt8Fixture:
+        return make_hc_prepare_int8_fixture(d, s, seed=seed)
+
+    def _hc_io(
+        is_int8: bool,
+    ) -> tuple[
+        Callable[[torch.device, HcPrepareWorkloadSpec, int], Any],
+        Callable[[Any, HyperConnectionsBackend], torch.Tensor],
+    ]:
+        if is_int8:
+            return _mk_int8, run_hc_prepare_int8_fixture
+        return _mk_hc, run_hc_prepare_fixture
+
+    def _reg_fixed(
+        field: str, desc: str, *, is_int8: bool, kernel: object, seed_base: int
+    ) -> StageDefinition[str, Any]:
+        mk, run = _hc_io(is_int8)
+        return register_fixed_stage(
+            stage_id=f"hyper_connections.{field}",
+            description=desc,
+            stage_field=field,
+            prepare=prepare_fixed_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field=field,
+                build_harness=lambda dev, tgt, be: _build_m1_workload_harness(
+                    dev,
+                    tgt,
+                    be,
+                    workloads=INT8_M1_WORKLOADS if is_int8 else M1_WORKLOADS,
+                    spill_specs=INT8_M1_SPILL_SPECS if is_int8 else M1_SPILL_SPECS,
+                    make_fixture=mk,
+                    run_fixture=run,
+                    spill_kernels=(kernel,),
+                    seed_base=seed_base,
+                ),
             ),
-            build_rules=build_mhc_proj_rules,
-            candidate_rule=_mhc_proj_rule,
-            prepare=_prepare,
-            coarse_anchor_only=False,
+            **common,
         )
+
+    def _reg_wave(
+        field: str,
+        desc: str,
+        *,
+        is_int8: bool,
+        is_up: bool,
+        make_calib: Callable[[torch.device, int, int, int], tuple[Any, ...]],
+        run_calib_ref: Callable[
+            [], Callable[[tuple[Any, ...], AcceleratorTarget, TileConfig], Any]
+        ],
+        spill_specs: Sequence[HcPrepareWorkloadSpec],
+        kernel: object,
+        seed_base: int,
+    ) -> StageDefinition[WaveTileShape, TileConfig]:
+        mk, run = _hc_io(is_int8)
+        return register_wave_schedule_stage(
+            stage_id=f"hyper_connections.{field}",
+            description=desc,
+            stage_field=field,
+            prepare=lambda dev, tgt: _build_wave_harness(
+                dev,
+                tgt,
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field=field,
+                max_rows_field="int8_tc_max_rows" if is_int8 else "tc_max_rows",
+                min_fused_rows=32 if is_up else 64,
+                is_up=is_up,
+                make_calib=make_calib,
+                run_calib=run_calib_ref(),
+                spill_specs=spill_specs,
+                make_spill_fixture=mk,
+                run_spill_fixture=run,
+                spill_kernel=kernel,
+                seed_base=seed_base,
+            ),
+            **common,
+        )
+
+    def _reg_threshold(
+        field: str,
+        desc: str,
+        *,
+        is_int8: bool,
+        seed_base: int,
+        enable_reason: str,
+        disable_reason: str,
+    ) -> StageDefinition[int, bool]:
+        mk, run = _hc_io(is_int8)
+        return register_threshold_stage(
+            stage_id=f"hyper_connections.{field}",
+            description=desc,
+            stage_field=field,
+            prepare=lambda dev, tgt: _build_threshold_harness(
+                dev,
+                tgt,
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field=field,
+                make_specs=_int8_tc_max_rows_specs if is_int8 else _tc_max_rows_specs,
+                make_fixture=mk,
+                run_fixture=run,
+                seed_base=seed_base,
+            ),
+            enable_reason=enable_reason,
+            disable_reason=disable_reason,
+            **common,
+        )
+
+    return (
+        _reg_fixed(
+            "m1_down",
+            f"Tune {vendor_label} M=1 hc_down_m1_kernel TileConfig with L0 analytical Split-K.",
+            is_int8=False,
+            kernel=hc_down_m1_kernel,
+            seed_base=100,
+        ),
+        _reg_fixed(
+            "m1_up",
+            f"Tune {vendor_label} M=1 hc_up_mix_m1_kernel BlockConfig (up_block_h, warps, stages).",
+            is_int8=False,
+            kernel=hc_up_mix_m1_kernel,
+            seed_base=120,
+        ),
+        _reg_wave(
+            "tc_down",
+            f"Tune {vendor_label} small-batch TC/WMMA hc_down_tc_kernel WaveSchedule.",
+            is_int8=False,
+            is_up=False,
+            make_calib=lambda d, m, r, seed: make_tc_down_calib_tensors(d, m, r, seed=seed),
+            run_calib_ref=lambda: run_tc_down_calib,
+            spill_specs=TC_DOWN_SPILL_SPECS,
+            kernel=hc_down_tc_kernel,
+            seed_base=200,
+        ),
+        _reg_wave(
+            "tc_up",
+            f"Tune {vendor_label} small-batch TC/WMMA hc_up_mix_packed_tc_kernel WaveSchedule.",
+            is_int8=False,
+            is_up=True,
+            make_calib=lambda d, m, h, seed: make_tc_up_calib_tensors(d, m, h, seed=seed),
+            run_calib_ref=lambda: lambda ts, _t, cfg: run_tc_up_calib(ts, cfg),
+            spill_specs=TC_UP_SPILL_SPECS,
+            kernel=hc_up_mix_packed_tc_kernel,
+            seed_base=250,
+        ),
+        _reg_threshold(
+            "tc_max_rows",
+            f"Tune {vendor_label} fused TC hc_prepare vs BLAS + hc_gate_mix row crossover.",
+            is_int8=False,
+            seed_base=280,
+            enable_reason="fused 2-kernel TC/WMMA hc_prepare",
+            disable_reason="BLAS GEMM + hc_gate_mix prefill",
+        ),
+        _reg_fixed(
+            "int8_m1_down",
+            f"Tune {vendor_label} M=1 ConvRot INT8 down_proj TileConfig.",
+            is_int8=True,
+            kernel=int8_m1_down_kernel,
+            seed_base=300,
+        ),
+        _reg_fixed(
+            "int8_m1_up",
+            f"Tune {vendor_label} M=1 ConvRot INT8 up_mix BlockConfig.",
+            is_int8=True,
+            kernel=int8_m1_up_kernel,
+            seed_base=320,
+        ),
+        _reg_wave(
+            "int8_tc_down",
+            f"Tune {vendor_label} small-batch ConvRot INT8 hc_down_int8_tc_kernel WaveSchedule.",
+            is_int8=True,
+            is_up=False,
+            make_calib=lambda d, m, r, seed: make_int8_tc_down_calib_tensors(d, m, r, seed=seed),
+            run_calib_ref=lambda: run_int8_tc_down_calib,
+            spill_specs=INT8_TC_DOWN_SPILL_SPECS,
+            kernel=hc_down_int8_tc_kernel,
+            seed_base=400,
+        ),
+        _reg_wave(
+            "int8_tc_up",
+            f"Tune {vendor_label} small-batch ConvRot INT8 hc_up_mix_int8_tc_kernel WaveSchedule.",
+            is_int8=True,
+            is_up=True,
+            make_calib=lambda d, m, h, seed: make_int8_tc_up_calib_tensors(d, m, h, seed=seed),
+            run_calib_ref=lambda: run_int8_tc_up_calib,
+            spill_specs=INT8_TC_UP_SPILL_SPECS,
+            kernel=hc_up_mix_int8_tc_kernel,
+            seed_base=450,
+        ),
+        _reg_threshold(
+            "int8_tc_max_rows",
+            f"Tune {vendor_label} fused ConvRot INT8 TC hc_prepare vs ConvRot INT8 F.linear.",
+            is_int8=True,
+            seed_base=480,
+            enable_reason="fused 4-kernel ConvRot INT8 TC/WMMA hc_prepare",
+            disable_reason="ConvRot INT8 F.linear + hc_gate_mix prefill",
+        ),
+        register_trait_stage(
+            stage_id="hyper_connections.mhc_proj",
+            description=(
+                f"Tune {vendor_label} mhc_rms_proj_kernel TraitTable[TileConfig] across "
+                "(dtype, block_size)."
+            ),
+            stage_field="mhc_proj",
+            prepare=prepare_trait_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="mhc_proj",
+                build_harness=build_mhc_proj_harness,
+            ),
+            **common,
+        ),
     )
 
 
 __all__ = [
-    "MHC_PROJ_SHAPES",
-    "MHC_PROJ_SPACE",
+    "INT8_M1_SPILL_SPECS",
+    "INT8_M1_WORKLOADS",
+    "INT8_TC_DOWN_SPILL_SPECS",
+    "INT8_TC_UP_SPILL_SPECS",
+    "M1_SPILL_SPECS",
+    "M1_WORKLOADS",
+    "TC_DOWN_SPILL_SPECS",
+    "TC_UP_SPILL_SPECS",
     "HcPrepareFixture",
     "HcPrepareInt8Fixture",
     "HcPrepareWorkloadSpec",
     "MhcPrepareFixture",
-    "build_hc_stage_harness",
-    "build_int8_stage_harness",
     "build_mhc_proj_harness",
-    "build_mhc_proj_rules",
     "make_hc_prepare_fixture",
     "make_hc_prepare_int8_fixture",
+    "make_int8_tc_down_calib_tensors",
+    "make_int8_tc_up_calib_tensors",
     "make_mhc_prepare_fixture",
-    "register_mhc_proj_stage",
+    "make_tc_down_calib_tensors",
+    "make_tc_up_calib_tensors",
+    "register_shared_stages",
     "run_hc_prepare_fixture",
     "run_hc_prepare_int8_fixture",
+    "run_int8_tc_down_calib",
+    "run_int8_tc_up_calib",
     "run_mhc_prepare_fixture",
+    "run_tc_down_calib",
+    "run_tc_up_calib",
 ]

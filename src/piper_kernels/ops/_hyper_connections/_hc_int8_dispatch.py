@@ -24,6 +24,7 @@ from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocess
 from piper_kernels._validation import in_fake_mode
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
+from ._planning import row_norm_warps
 from .contracts import (
     HC_PREPARE_INT8_MAX_RANK,
     HC_PREPARE_INT8_MAX_STREAMS,
@@ -273,15 +274,7 @@ def _select_prologue_schedule(hidden_dim: int) -> tuple[bool, int, int]:
     if hidden_dim > _PROLOGUE_SINGLE_PASS_MAX_DIM:
         return False, _PROLOGUE_TWO_PASS_BLOCK_D, 4
     block_d = max(16, triton.next_power_of_2(hidden_dim))
-    if block_d <= 256:
-        num_warps = 2
-    elif block_d <= 1024:
-        num_warps = 4
-    elif block_d <= 4096:
-        num_warps = 8
-    else:
-        num_warps = 16
-    return True, block_d, num_warps
+    return True, block_d, row_norm_warps(block_d)
 
 
 def _can_launch_hc_prologue(x: torch.Tensor, prologue: HcPrologue) -> bool:
@@ -777,7 +770,7 @@ def _launch_int8_tc(  # noqa: PLR0913
             **pdl_opts,
         )
         hc_up_mix_int8_tc_kernel[
-            (triton.cdiv(hidden_dim, plan.up_block_h), triton.cdiv(total_rows, plan.block_m))
+            (triton.cdiv(hidden_dim, plan.up_block_h), triton.cdiv(total_rows, plan.up_block_m))
         ](
             hq,
             hs,
@@ -794,7 +787,7 @@ def _launch_int8_tc(  # noqa: PLR0913
             block_g=block_g_up,
             has_up_bias=up_bias is not None,
             r_fits=rank <= plan.up_block_r,
-            block_m=plan.block_m,
+            block_m=plan.up_block_m,
             block_h=plan.up_block_h,
             block_r=plan.up_block_r,
             use_pdl=plan.use_pdl,
@@ -908,6 +901,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
                 n_down=m1_n_down,
                 total_rows=1,
             ),
+            num_sms=0 if is_dynamic else device_multiprocessor_count(device),
         )
         if _can_launch_m1(m1_plan.align_bytes, down_weight, up_weight, inject_weight=inject_weight):
             x_mat = _materialize_streams()

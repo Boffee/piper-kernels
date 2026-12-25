@@ -149,6 +149,8 @@ def serialize_tuning_value(value: object) -> object:
     if is_dataclass(value) and not isinstance(value, type):
         out: dict[str, object] = {}
         for f in fields(value):
+            if not f.init:
+                continue
             val = getattr(value, f.name)
             if f.default is not MISSING and val == f.default:
                 continue
