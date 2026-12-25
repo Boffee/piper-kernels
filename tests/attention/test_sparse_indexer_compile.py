@@ -25,7 +25,7 @@ from piper_kernels.attention._sparse_indexer.contracts import (
     SparseIndexerScoreInputs,
 )
 from piper_kernels.attention._sparse_indexer.dispatch import (
-    fused_score_hist_launch_params,
+    fused_score_hist_geometry,
     select_radix_plan,
     select_score_plan,
 )
@@ -106,6 +106,7 @@ def _amd_radix_plan(
     top_k: int = 2048,
     k_blocks: int = 131072,
     max_chunk_rows: int = 1,
+    d_idx: int = 128,
 ) -> SparseIndexerRadixPlan:
     plan = select_radix_plan(
         AcceleratorTarget("hip", arch),
@@ -114,6 +115,7 @@ def _amd_radix_plan(
             k_blocks=k_blocks,
             top_k=top_k,
             q_chunk=max_chunk_rows,
+            d_idx=d_idx,
         ),
         num_sms=num_wgps,
     )
@@ -137,13 +139,11 @@ def test_amd_score_hist_compiles_zero_spills(
     d_idx: int,
 ) -> None:
     """Verify AMD RDNA4 score_hist (compute_hist=False + lds_only_fences) has 0 spills."""
-    plan = _amd_radix_plan(arch, num_wgps)
+    plan = _amd_radix_plan(arch, num_wgps, d_idx=d_idx)
     assert plan.fused_score_hist_splits > 0
     assert h_idx <= plan.fused_score_hist_max_h
     block_k = plan.fused_score_hist_block_k
-    block_h, block_d, d_chunks, num_warps, num_stages = fused_score_hist_launch_params(
-        h_idx, d_idx, block_k
-    )
+    block_h, block_d, d_chunks = fused_score_hist_geometry(h_idx, d_idx)
     _compile_zero_spills(
         sparse_indexer_score_hist_kernel,
         {
@@ -163,7 +163,11 @@ def test_amd_score_hist_compiles_zero_spills(
             "use_pdl": False,
         },
         hip_target(arch),
-        {"num_warps": num_warps, "num_stages": num_stages, **_AMD_LDS_OPTS},
+        {
+            "num_warps": plan.fused_score_hist_warps,
+            "num_stages": plan.fused_score_hist_stages,
+            **_AMD_LDS_OPTS,
+        },
         context=f"{arch}-score-hist-h{h_idx}-d{d_idx}-nohist",
     )
 
@@ -393,20 +397,33 @@ def test_nvidia_portable_lds_radix_kernels_compile_zero_spills(
 ) -> None:
     """Verify portable LDS-atomic radix_hist, 1-tile (up to 16K), and no-cand finalize on CUDA."""
     target = cuda_target(arch)
+    accel = AcceleratorTarget("cuda", f"sm{arch}")
+    nv_plan = select_radix_plan(
+        accel,
+        SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=32768, top_k=256, q_chunk=1, d_idx=128),
+    )
+    radix_common: dict[str, object] = {
+        "has_q_offsets": True,
+        "has_num_key_blocks": True,
+        "hist_bits": hist_bits,
+        "block_n": hist_bn,
+        "use_pdl": use_pdl,
+    }
     hist_compiled = _compile_zero_spills(
         sparse_indexer_radix_hist_kernel,
-        {
-            "has_q_offsets": True,
-            "has_num_key_blocks": True,
-            "hist_bits": hist_bits,
-            "block_n": hist_bn,
-            "use_pdl": use_pdl,
-        },
+        radix_common,
         target,
-        {"num_warps": 8},
+        {"num_warps": nv_plan.hist_warps},
         align_ptrs=True,
         is_gluon=True,
         context=f"sm{arch}-radix-hist-hb{hist_bits}-bn{hist_bn}",
+    )
+    _compile_zero_spills(
+        sparse_indexer_radix_filter_kernel,
+        radix_common,
+        target,
+        {"num_warps": nv_plan.filter_warps},
+        context=f"sm{arch}-radix-filter-hb{hist_bits}-bn{hist_bn}",
     )
     # Verify the post-zero barrier is hoisted out of the K-tile inner loop (0 in-loop bar.sync).
     ptx_lines = hist_compiled.asm["ptx"].splitlines()
@@ -454,34 +471,42 @@ def test_nvidia_portable_lds_radix_kernels_compile_zero_spills(
                 "use_pdl": use_pdl,
             },
             target,
-            {"num_warps": 8},
+            {"num_warps": nv_plan.finalize_warps},
             context=f"sm{arch}-finalize-no-cand-workspace",
         )
-        block_h, block_d, d_chunks, num_warps, num_stages = fused_score_hist_launch_params(
-            4, 128, 128
-        )
-        score_hist_compiled = _compile_zero_spills(
-            sparse_indexer_score_hist_kernel,
-            {
-                "has_weights": True,
-                "has_q_offsets": True,
-                "has_num_key_blocks": True,
-                "exact_h": block_h == 4,
-                "exact_d": block_d * d_chunks == 128,
-                "hist_bits": hist_bits,
-                "block_h": block_h,
-                "block_k": 128,
-                "block_d": block_d,
-                "d_chunks": d_chunks,
-                "compute_hist": True,
-                "hist_block": 1024,
-                "wait_zero_pdl": use_pdl,
-                "use_pdl": use_pdl,
-            },
-            target,
-            {"num_warps": num_warps, "num_stages": num_stages},
-            context=f"sm{arch}-score-hist-fused-hb{hist_bits}",
-        )
-        score_ptx = score_hist_compiled.asm["ptx"]
-        assert "red.global.gpu.relaxed.add.u32" in score_ptx
-        assert "atom.global.gpu.acq_rel" not in score_ptx
+        for d_idx in (128, 256):
+            sh_plan = select_radix_plan(
+                accel,
+                SparseIndexerRadixInputs(
+                    max_chunk_rows=1, k_blocks=32768, top_k=256, q_chunk=1, d_idx=d_idx
+                ),
+            )
+            block_h, block_d, d_chunks = fused_score_hist_geometry(4, d_idx)
+            score_hist_compiled = _compile_zero_spills(
+                sparse_indexer_score_hist_kernel,
+                {
+                    "has_weights": True,
+                    "has_q_offsets": True,
+                    "has_num_key_blocks": True,
+                    "exact_h": block_h == 4,
+                    "exact_d": block_d * d_chunks == d_idx,
+                    "hist_bits": hist_bits,
+                    "block_h": block_h,
+                    "block_k": sh_plan.fused_score_hist_block_k,
+                    "block_d": block_d,
+                    "d_chunks": d_chunks,
+                    "compute_hist": True,
+                    "hist_block": 1024,
+                    "wait_zero_pdl": use_pdl,
+                    "use_pdl": use_pdl,
+                },
+                target,
+                {
+                    "num_warps": sh_plan.fused_score_hist_warps,
+                    "num_stages": sh_plan.fused_score_hist_stages,
+                },
+                context=f"sm{arch}-score-hist-fused-d{d_idx}-hb{hist_bits}",
+            )
+            score_ptx = score_hist_compiled.asm["ptx"]
+            assert "red.global.gpu.relaxed.add.u32" in score_ptx
+            assert "atom.global.gpu.acq_rel" not in score_ptx

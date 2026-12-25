@@ -23,17 +23,20 @@ from piper_kernels._triton.runtime import (
     device_context,
     supports_device,
 )
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 
 from . import kernels
 from ._amd.backend import BACKEND as _AMD_BACKEND
 from ._nvidia.backend import BACKEND as _NVIDIA_BACKEND
-from ._tuning import next_pow2
+from ._planning import next_pow2
 from .contracts import (
     CONV1D_STEP_MAX_SEQ_LEN,
     GDN_CHUNK_MAX_DK,
     GDN_CHUNK_MIN_SEQ_LEN,
+    GDN_CHUNK_PREP_BLOCK_T,
+    GDN_CHUNK_PREP_WARPS,
     GDN_CHUNK_SIZE,
+    GDN_CHUNK_TRIL_WARPS,
     GDN_FUSED_CONV_MAX_K,
     GDN_RECURRENT_MAX_DK,
     CausalConv1dInputs,
@@ -132,7 +135,11 @@ def launch_causal_conv1d(
     state_idx_arg = state_indices if has_state_indices else None
 
     be = select_recurrent_backend(target, backend)
-    plan = be.plan_conv1d(target, CausalConv1dInputs(channels=channels, seq_len=seq_len))
+    plan = be.plan_conv1d(
+        target,
+        CausalConv1dInputs(channels=channels, seq_len=seq_len, batch=batch),
+        num_sms=device_multiprocessor_count(x.device),
+    )
     block_c = plan.block_c
 
     conv_common_args = (
@@ -168,7 +175,6 @@ def launch_causal_conv1d(
         "has_state": has_state,
         "pow2_ring": pow2_ring,
         "has_state_indices": has_state_indices,
-        "block_c": block_c,
     }
 
     with device_context(x.device):
@@ -176,17 +182,20 @@ def launch_causal_conv1d(
             kernels.causal_conv1d_step_kernel[(batch, _cdiv(channels, block_c))](
                 *conv_common_args,
                 commit_x=commit,
+                block_c=block_c,
                 num_warps=plan.step_warps,
                 **conv_common_kwargs,
             )
             return output
 
+        prefill_block_c = plan.prefill_block_c
         grid_prefill = (
-            _cdiv(channels, block_c) * batch,
+            _cdiv(channels, prefill_block_c) * batch,
             _cdiv(seq_len, plan.prefill_block_t),
         )
         kernels.causal_conv1d_prefill_kernel[grid_prefill](
             *conv_common_args,
+            block_c=prefill_block_c,
             block_t=plan.prefill_block_t,
             num_warps=plan.prefill_warps,
             **conv_common_kwargs,
@@ -374,8 +383,9 @@ def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_
             d_v=d_v,
             has_rms_norm=want_norm,
             seq_len=seq_len,
-            n_h=n_h,
+            parallel_heads=batch * h_v,
         ),
+        num_sms=device_multiprocessor_count(query.device),
     )
     block_v = rec_plan.block_v
     num_warps = rec_plan.num_warps
@@ -640,7 +650,7 @@ def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
     scan_slice_k = 64 if scan_has_k2 else block_k
     plan = spec.backend.plan_gdn_chunk(
         spec.target,
-        GdnChunkInputs(dtype=_dtype_key(dtype), block_k=block_k, d_v=d_v, n_h=n_h),
+        GdnChunkInputs(dtype=_dtype_key(dtype), block_k=block_k, d_v=d_v),
     )
     fuse_norm = spec.out_norm is not None and plan.out_block_v >= d_v
     # Preserve FP32 activations until post-pass RMSNorm runs when out_block_v < d_v.
@@ -672,7 +682,7 @@ def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
 
     with device_context(device):
         # Stage 0: Coalesce and optionally L2-normalize Q and K once across H_k heads.
-        kernels.gdn_prepare_qk_kernel[(batch * h_k, _cdiv(seq_len, plan.prep_block_t))](
+        kernels.gdn_prepare_qk_kernel[(batch * h_k, _cdiv(seq_len, GDN_CHUNK_PREP_BLOCK_T))](
             query,
             key,
             q_prep,
@@ -687,9 +697,9 @@ def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
             *q_prep.stride()[:3],
             *k_prep.stride()[:3],
             use_qk_l2norm=spec.use_qk_l2norm,
-            block_t=plan.prep_block_t,
+            block_t=GDN_CHUNK_PREP_BLOCK_T,
             block_k=block_k,
-            num_warps=4,
+            num_warps=GDN_CHUNK_PREP_WARPS,
         )
 
         # Stage 1A + 1B: Chunk cumsum G, strictly lower A, and 64x64 T = (I + A)^{-1}.
@@ -730,7 +740,7 @@ def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
             t_buf,
             *a_buf.stride()[:3],
             *t_buf.stride()[:3],
-            num_warps=plan.tril_warps,
+            num_warps=GDN_CHUNK_TRIL_WARPS,
             **fence_opts,
         )
 
@@ -763,7 +773,7 @@ def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
             chunk_size=GDN_CHUNK_SIZE,
             block_d=plan.wy_block_d,
             num_warps=plan.wy_warps,
-            num_stages=1,
+            num_stages=plan.wy_stages,
             **fence_opts,
         )
 
@@ -1118,7 +1128,7 @@ def launch_softplus_decay_gates(
     beta_out = torch.empty(b.shape, dtype=torch.float32, device=b.device)
 
     block_h = max(16, min(1024, next_pow2(num_heads)))
-    num_warps = 1 if block_h <= 64 else (2 if block_h <= 256 else 4)
+    gate_warps = 1 if block_h <= 64 else (2 if block_h <= 256 else 4)
     has_dt_bias = dt_bias is not None
     has_decay_lower_bound = decay_lower_bound is not None
     decay_lower_bound_val = 0.0 if decay_lower_bound is None else decay_lower_bound
@@ -1154,7 +1164,7 @@ def launch_softplus_decay_gates(
             has_decay_lower_bound=has_decay_lower_bound,
             allow_neg_eigval=allow_neg_eigval,
             block_h=block_h,
-            num_warps=num_warps,
+            num_warps=gate_warps,
         )
     return g_out, beta_out
 

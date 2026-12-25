@@ -7,6 +7,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`, `piper_kernels.ops`: migrated Wave 4A (`attention/_sparse_indexer`
+  and `ops/_recurrent`, NVIDIA + AMD in tandem) onto V2 closed-vocabulary tuning schemas
+  (`TraitTable[TileConfig]`, `TraitTable[BlockConfig]`, `BlockConfig`, `TileConfig`, and one
+  allowlisted `DispatchThreshold` `split_v_norm_max_seq_len`), shrinking `_LEGACY_TUNING_FEATURES`
+  (5 → 3) and retiring `ops/_recurrent/_tuning.py` plus per-feature `VENDOR_STAGES`. Replaced
+  `sparse_indexer`'s NVIDIA K-reuse and PDL tuning knobs with analytical SM-occupancy `q_subs`,
+  hardware `target_supports_pdl`, and LLC-derived AMD grid-swap sizing, and narrowed index offsets
+  from `int64` to `int32` in `gdn_chunk_output_kernel` to eliminate the 16 B `sm120` register
+  spill for `n_h > 1, block_v = 128` BF16 chunked GDN (`1.005×` cold-L2 CUDA-Graph geomean on
+  `sparse_indexer` up to `1.21×` on `H=64` prefill, `1.04×` geomean on `recurrent` up to `1.57×`
+  at `B=32 d_k=64` and `1.04×` on `n_h=3` chunked BF16 on RTX 5090; 0 B spills across offline
+  `sm80`–`sm121`/`gfx1200`–`gfx1201` compile matrices).
 - `piper_kernels.attention`, `piper_kernels.ops`: validated and autotuned all 5 Wave 3A AMD RDNA4
   (`gfx1201` / RX 9070 XT) V2 stages (`convrot_int8_piper.{query,key,value}` and
   `convrot_int8_linear.{gemm,multi_gemm}`) on ROCm 10.2.0 / PyTorch 2.15 / Triton 3.9 with zero

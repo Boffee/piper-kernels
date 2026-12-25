@@ -1,4 +1,4 @@
-"""AMD RDNA4 tuning schema, invariants, and JSON loader for ``sparse_indexer``."""
+"""AMD RDNA4 V2 closed-vocabulary tuning schema and loader for ``sparse_indexer``."""
 
 from __future__ import annotations
 
@@ -7,104 +7,117 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
-
-from .._tuning import (
-    RADIX_BLOCK_N_VALUES,
-    SCORE_BLOCK_K_VALUES,
-    SCORE_STAGE_VALUES,
-    WARP_COUNTS,
-    validate_int_bounds,
-    validate_int_choice,
+from piper_kernels._tuning import (
+    BlockConfig,
+    BlockSpec,
+    LeafConfig,
+    TileConfig,
+    TileSpec,
+    TraitTable,
+    TraitTableSpec,
+    TraitValue,
+    TuningSchema,
 )
 
-
-@dataclass(frozen=True, slots=True)
-class AmdScoreConfig:
-    """AMD RDNA4 score kernel tiling, warp, pipelining, and L2 grid-order knobs."""
-
-    block_k: int
-    num_warps: int
-    fp32_num_warps: int
-    num_stages: int
-    swap_grid_key_bytes_threshold: int
-
-
-@dataclass(frozen=True, slots=True)
-class AmdRadixConfig:
-    """AMD RDNA4 radix top-k and CU-scaled decode score schedule knobs.
-
-    ``finalize_warps`` applies for ``top_k <= 512`` (``finalize_reg_cap=2048``); larger
-    ``top_k > 512`` uses the fixed 16-warp ``finalize_reg_cap=4096, block_n=1024`` zero-spill
-    schedule. Single-tile 4x8-bit LDS radix covers ``K_blocks <= 16384`` (32 warps at 16K) and
-    parallel LDS-atomic 11-bit radix covers all ``K_blocks > 16384`` (skipping filter with
-    ``cand_cap=0`` when ``top_k > 2048``).
-    """
-
-    block_n: int
-    split_ctas_per_cu: int
-    fused_score_block_k: int
-    hist_warps: int
-    filter_warps: int
-    finalize_warps: int
+from ..contracts import RADIX_FINALIZE_REG_CAPS, SCORE_DTYPES, SCORE_HIST_HEAD_DIMS
 
 
 @dataclass(frozen=True, slots=True)
 class AmdArchTuning:
-    """Complete per-GPU AMD RDNA4 tuning table for ``sparse_indexer``."""
+    """Complete per-GPU AMD RDNA4 V2 tuning table for ``sparse_indexer``."""
 
-    score: AmdScoreConfig
-    radix: AmdRadixConfig
-
-
-def _validate_score_config(cfg: AmdScoreConfig, *, label: str) -> None:
-    validate_int_choice(cfg.block_k, SCORE_BLOCK_K_VALUES, label=label, field_name="block_k")
-    for field_name, val in (("num_warps", cfg.num_warps), ("fp32_num_warps", cfg.fp32_num_warps)):
-        validate_int_choice(val, WARP_COUNTS, label=label, field_name=field_name)
-    validate_int_choice(cfg.num_stages, SCORE_STAGE_VALUES, label=label, field_name="num_stages")
-    validate_int_bounds(
-        cfg.swap_grid_key_bytes_threshold,
-        minimum=0,
-        label=label,
-        field_name="swap_grid_key_bytes_threshold",
-    )
+    score: TraitTable[TileConfig]
+    score_hist: TraitTable[BlockConfig]
+    radix_scan: BlockConfig
+    radix_finalize: TraitTable[BlockConfig]
 
 
-def _validate_radix_config(cfg: AmdRadixConfig, *, label: str) -> None:
-    validate_int_choice(cfg.block_n, RADIX_BLOCK_N_VALUES, label=label, field_name="block_n")
-    validate_int_bounds(
-        cfg.split_ctas_per_cu,
-        minimum=1,
-        maximum=16,
-        label=label,
-        field_name="split_ctas_per_cu",
-    )
-    validate_int_choice(
-        cfg.fused_score_block_k,
-        SCORE_BLOCK_K_VALUES,
-        label=label,
-        field_name="fused_score_block_k",
-    )
-    for field_name, val in (
-        ("hist_warps", cfg.hist_warps),
-        ("filter_warps", cfg.filter_warps),
-        ("finalize_warps", cfg.finalize_warps),
-    ):
-        validate_int_choice(val, WARP_COUNTS, label=label, field_name=field_name)
+def _check_score_entry(key: tuple[TraitValue, ...], cfg: LeafConfig, _arch: str | None) -> None:
+    assert isinstance(cfg, TileConfig)
+    (dtype_key,) = key
+    if dtype_key == "float32":
+        if cfg.block_k != 32:
+            raise ValueError(f"score[float32] requires block_k=32 on RDNA4, got {cfg.block_k}")
+    elif cfg.block_k != 64:
+        raise ValueError(f"score[{dtype_key}] requires block_k=64 on RDNA4, got {cfg.block_k}")
+
+
+def _check_score_hist_entry(
+    key: tuple[TraitValue, ...], cfg: LeafConfig, _arch: str | None
+) -> None:
+    assert isinstance(cfg, BlockConfig)
+    (head_dim,) = key
+    if head_dim == 256 and cfg.num_stages > 1:
+        raise ValueError(
+            f"score_hist[head_dim=256] (4-chunk Q) requires num_stages=1, got {cfg.num_stages}"
+        )
+
+
+def _check_finalize_entry(key: tuple[TraitValue, ...], cfg: LeafConfig, _arch: str | None) -> None:
+    assert isinstance(cfg, BlockConfig)
+    (reg_cap,) = key
+    if reg_cap == 4096 and (cfg.block_size != 1024 or cfg.num_warps != 16):
+        raise ValueError(
+            "radix_finalize[block_size=4096] requires block_size=1024, num_warps=16 "
+            f"for 0 VGPR/SGPR spills on RDNA4, got {(cfg.block_size, cfg.num_warps)}"
+        )
+    if reg_cap == 2048 and cfg.num_warps not in (4, 8):
+        raise ValueError(
+            f"radix_finalize[block_size=2048] requires num_warps in (4, 8), got {cfg.num_warps}"
+        )
+
+
+SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
+    arch_type=AmdArchTuning,
+    supported_archs=SUPPORTED_AMD_ARCHITECTURES,
+    stages={
+        "score": TraitTableSpec(
+            traits=("dtype",),
+            keys=tuple((dt,) for dt in SCORE_DTYPES),
+            leaf=TileSpec(
+                block_m_values=(64,),
+                block_n_values=(64, 128),
+                block_k_values=(32, 64),
+                num_warps_values=(4, 8),
+                num_stages_values=(1, 2),
+            ),
+            key_check=_check_score_entry,
+        ),
+        "score_hist": TraitTableSpec(
+            traits=("head_dim",),
+            keys=tuple((hd,) for hd in SCORE_HIST_HEAD_DIMS),
+            leaf=BlockSpec(
+                block_size_values=(64, 128),
+                num_warps_values=(4, 8),
+                num_stages_values=(1, 2),
+            ),
+            key_check=_check_score_hist_entry,
+        ),
+        "radix_scan": BlockSpec(
+            block_size_values=(1024, 2048),
+            num_warps_values=(4, 8),
+        ),
+        "radix_finalize": TraitTableSpec(
+            traits=("block_size",),
+            keys=tuple((rc,) for rc in RADIX_FINALIZE_REG_CAPS),
+            leaf=BlockSpec(
+                block_size_values=(1024,),
+                num_warps_values=(4, 8, 16),
+            ),
+            key_check=_check_finalize_entry,
+        ),
+    },
+)
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
-    """Validate physical and ABI invariants for an AMD RDNA4 ``sparse_indexer`` tuning table."""
-    if arch is not None and arch not in SUPPORTED_AMD_ARCHITECTURES:
-        raise ValueError(f"Unsupported AMD architecture {arch!r}")
-    label = arch or "amd"
-    _validate_score_config(tuning.score, label=f"{label}.score")
-    _validate_radix_config(tuning.radix, label=f"{label}.radix")
+    """Validate physical and ABI invariants for an AMD RDNA4 ``sparse_indexer`` table."""
+    SCHEMA.validate(tuning, arch=arch)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset()
-ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(TUNING_DATA_PATH, AmdArchTuning)
+ARCH_TUNINGS: Mapping[str, AmdArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
@@ -114,11 +127,10 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
 
 __all__ = [
     "ARCH_TUNINGS",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "AmdArchTuning",
-    "AmdRadixConfig",
-    "AmdScoreConfig",
     "resolve_arch_tuning",
     "validate_tuning",
 ]

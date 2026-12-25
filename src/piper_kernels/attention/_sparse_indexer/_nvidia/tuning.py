@@ -1,4 +1,4 @@
-"""NVIDIA tuning schema, invariants, and JSON loader for ``sparse_indexer``."""
+"""NVIDIA SM8x/SM12x V2 closed-vocabulary tuning schema and loader for ``sparse_indexer``."""
 
 from __future__ import annotations
 
@@ -7,128 +7,108 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
-
-from .._tuning import (
-    RADIX_BLOCK_N_VALUES,
-    SCORE_BLOCK_K_VALUES,
-    SCORE_STAGE_VALUES,
-    WARP_COUNTS,
-    validate_int_bounds,
-    validate_int_choice,
+from piper_kernels._tuning import (
+    BlockConfig,
+    BlockSpec,
+    LeafConfig,
+    TileConfig,
+    TileSpec,
+    TraitTable,
+    TraitTableSpec,
+    TraitValue,
+    TuningSchema,
 )
 
-_H64_Q_SUBS_VALUES: tuple[int, ...] = (1, 2, 4, 8, 16)
-_H4_Q_SUBS_VALUES: tuple[int, ...] = (1, 2, 4)
-_H16_BLOCK_Q_VALUES: tuple[int, ...] = (4, 8)
-_HIST_BITS_VALUES: tuple[int, ...] = (10, 11)
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaScoreConfig:
-    """NVIDIA score kernel tiling, K-reuse, warp, and pipelining knobs."""
-
-    single_h_block_k: int
-    single_h_num_stages: int
-    h32_prefill_warps: int
-    int8_h64_max_q_subs: int
-    int8_h4_q_subs: int
-    int8_h16_prefill_block_q: int
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaRadixConfig:
-    """NVIDIA radix top-k and fused decode score+hist schedule knobs."""
-
-    small_rows_block_n: int
-    split_ctas_per_sm: int
-    fused_wave_mult: int
-    fused_score_hist_block_k: int
-    hist_warps: int
-    small_rows_filter_warps: int
-    finalize_warps_large: int
-    hist_bits_large_topk: int
+from ..contracts import RADIX_FINALIZE_REG_CAPS, SCORE_DTYPES, SCORE_HIST_HEAD_DIMS
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaArchTuning:
-    """Complete per-GPU NVIDIA tuning table for ``sparse_indexer``."""
+    """Complete per-GPU NVIDIA V2 tuning table for ``sparse_indexer``."""
 
-    use_pdl: bool
-    score: NvidiaScoreConfig
-    radix: NvidiaRadixConfig
-
-
-def _validate_score_config(cfg: NvidiaScoreConfig, *, label: str) -> None:
-    validate_int_choice(
-        cfg.single_h_block_k, SCORE_BLOCK_K_VALUES, label=label, field_name="single_h_block_k"
-    )
-    validate_int_choice(
-        cfg.single_h_num_stages, SCORE_STAGE_VALUES, label=label, field_name="single_h_num_stages"
-    )
-    validate_int_choice(
-        cfg.h32_prefill_warps, WARP_COUNTS, label=label, field_name="h32_prefill_warps"
-    )
-    validate_int_choice(
-        cfg.int8_h64_max_q_subs, _H64_Q_SUBS_VALUES, label=label, field_name="int8_h64_max_q_subs"
-    )
-    validate_int_choice(
-        cfg.int8_h4_q_subs, _H4_Q_SUBS_VALUES, label=label, field_name="int8_h4_q_subs"
-    )
-    validate_int_choice(
-        cfg.int8_h16_prefill_block_q,
-        _H16_BLOCK_Q_VALUES,
-        label=label,
-        field_name="int8_h16_prefill_block_q",
-    )
+    score: TraitTable[TileConfig]
+    score_hist: TraitTable[BlockConfig]
+    radix_scan: BlockConfig
+    radix_finalize: TraitTable[BlockConfig]
 
 
-def _validate_radix_config(cfg: NvidiaRadixConfig, *, label: str) -> None:
-    validate_int_choice(
-        cfg.small_rows_block_n, RADIX_BLOCK_N_VALUES, label=label, field_name="small_rows_block_n"
-    )
-    validate_int_bounds(
-        cfg.split_ctas_per_sm, minimum=1, maximum=32, label=label, field_name="split_ctas_per_sm"
-    )
-    validate_int_bounds(
-        cfg.fused_wave_mult, minimum=1, maximum=16, label=label, field_name="fused_wave_mult"
-    )
-    validate_int_choice(
-        cfg.fused_score_hist_block_k,
-        SCORE_BLOCK_K_VALUES,
-        label=label,
-        field_name="fused_score_hist_block_k",
-    )
-    for field_name, val in (
-        ("hist_warps", cfg.hist_warps),
-        ("small_rows_filter_warps", cfg.small_rows_filter_warps),
-        ("finalize_warps_large", cfg.finalize_warps_large),
-    ):
-        validate_int_choice(val, WARP_COUNTS, label=label, field_name=field_name)
-    validate_int_choice(
-        cfg.hist_bits_large_topk,
-        _HIST_BITS_VALUES,
-        label=label,
-        field_name="hist_bits_large_topk",
-    )
+def _check_score_entry(key: tuple[TraitValue, ...], cfg: LeafConfig, _arch: str | None) -> None:
+    assert isinstance(cfg, TileConfig)
+    (dtype_key,) = key
+    if dtype_key == "int8":
+        if cfg.block_k != 64:
+            raise ValueError(f"score[int8] requires block_k=64 for INT8 MMA, got {cfg.block_k}")
+    elif dtype_key == "float32":
+        if cfg.block_n != 64 or cfg.block_k != 32 or cfg.num_stages > 2:
+            raise ValueError(
+                "score[float32] requires block_n=64, block_k=32, num_stages<=2, "
+                f"got {(cfg.block_n, cfg.block_k, cfg.num_stages)}"
+            )
+    elif cfg.block_k != 32:
+        raise ValueError(f"score[{dtype_key}] requires block_k=32 on NVIDIA, got {cfg.block_k}")
+
+
+def _check_score_hist_entry(
+    key: tuple[TraitValue, ...], cfg: LeafConfig, _arch: str | None
+) -> None:
+    assert isinstance(cfg, BlockConfig)
+    (head_dim,) = key
+    if head_dim == 256 and cfg.num_stages > 1:
+        raise ValueError(
+            f"score_hist[head_dim=256] (4-chunk Q) requires num_stages=1, got {cfg.num_stages}"
+        )
+
+
+SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
+    arch_type=NvidiaArchTuning,
+    supported_archs=SUPPORTED_NVIDIA_ARCHITECTURES,
+    stages={
+        "score": TraitTableSpec(
+            traits=("dtype",),
+            keys=tuple((dt,) for dt in SCORE_DTYPES),
+            leaf=TileSpec(
+                block_m_values=(64,),
+                block_n_values=(64, 128),
+                block_k_values=(32, 64),
+                num_warps_values=(4, 8),
+                num_stages_values=(2, 3),
+            ),
+            key_check=_check_score_entry,
+        ),
+        "score_hist": TraitTableSpec(
+            traits=("head_dim",),
+            keys=tuple((hd,) for hd in SCORE_HIST_HEAD_DIMS),
+            leaf=BlockSpec(
+                block_size_values=(64, 128),
+                num_warps_values=(4, 8),
+                num_stages_values=(1, 2),
+            ),
+            key_check=_check_score_hist_entry,
+        ),
+        "radix_scan": BlockSpec(
+            block_size_values=(1024, 2048),
+            num_warps_values=(4, 8),
+        ),
+        "radix_finalize": TraitTableSpec(
+            traits=("block_size",),
+            keys=tuple((rc,) for rc in RADIX_FINALIZE_REG_CAPS),
+            leaf=BlockSpec(
+                block_size_values=(1024, 2048),
+                num_warps_values=(4, 8),
+            ),
+        ),
+    },
+)
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
-    """Validate physical, ABI, and hardware-capability invariants for an NVIDIA tuning table."""
-    if arch is not None and arch not in SUPPORTED_NVIDIA_ARCHITECTURES:
-        raise ValueError(f"Unsupported NVIDIA architecture {arch!r}")
-    label = arch or "nvidia"
-    if not isinstance(tuning.use_pdl, bool):
-        raise ValueError(f"{label}: use_pdl must be a bool, got {tuning.use_pdl!r}")
-    if arch is not None and tuning.use_pdl and not AcceleratorTarget("cuda", arch).supports_pdl:
-        raise ValueError(f"{label}: use_pdl=True requires hardware PDL support")
-    _validate_score_config(tuning.score, label=f"{label}.score")
-    _validate_radix_config(tuning.radix, label=f"{label}.radix")
+    """Validate physical and ABI invariants for an NVIDIA ``sparse_indexer`` tuning table."""
+    SCHEMA.validate(tuning, arch=arch)
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset({"use_pdl"})
-ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(TUNING_DATA_PATH, NvidiaArchTuning)
+VENDOR_STAGES: frozenset[str] = frozenset()
+ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
@@ -136,13 +116,22 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
+def target_supports_pdl(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` enables hardware PDL overlap across indexer stages.
+
+    Lives in ``tuning.py`` (not ``backend.py``) to satisfy the role-purity boundary keeping
+    hardware capability predicates out of backend planners.
+    """
+    return target.supports_pdl
+
+
 __all__ = [
     "ARCH_TUNINGS",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "NvidiaArchTuning",
-    "NvidiaRadixConfig",
-    "NvidiaScoreConfig",
     "resolve_arch_tuning",
+    "target_supports_pdl",
     "validate_tuning",
 ]

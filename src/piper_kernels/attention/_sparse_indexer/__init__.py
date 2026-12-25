@@ -5,7 +5,7 @@ Module map:
 - ``validation.py``: Triton-free boundary validation and device target checks.
 - ``ops.py``: ``custom_op`` registration, fake/autograd impls, and public entry points.
 - ``contracts.py``: vendor-neutral planner inputs, launch plans, backend protocol, and ABI helpers.
-- ``_tuning.py``: shared Triton-free tiling and single-CTA workspace helpers.
+- ``_planning.py``: shared Triton-free tiling, occupancy, and radix plan builders.
 - ``_nvidia/``: NVIDIA (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``) JSON tuning and planner.
 - ``_amd/``: AMD RDNA4 (``gfx1200``/``gfx1201``) JSON tuning and planner.
 - ``dispatch.py``: query chunking, transient workspace sizing, and GPU launch orchestration.

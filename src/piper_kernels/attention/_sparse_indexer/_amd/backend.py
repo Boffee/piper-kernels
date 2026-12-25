@@ -1,20 +1,22 @@
-"""AMD RDNA4 1-shot planner backend bridging ``tuning.json`` to sparse indexer launch plans."""
+"""AMD RDNA4 1-shot V2 planner backend bridging ``tuning.json`` to sparse indexer launch plans."""
 
 from __future__ import annotations
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    resolve_compute_unit_count,
+    resolve_last_level_cache_bytes,
+)
 
-from .._tuning import (
-    floor_power_of_2,
+from .._planning import (
+    RadixVendorPolicy,
+    build_radix_plan,
     next_power_of_2,
-    resolve_parallel_cand_cap,
+    resolve_int8_q_subs,
     resolve_qh_tiling,
     resolve_score_block_d,
-    resolve_single_tile_block_n,
-    resolve_single_tile_warps,
 )
 from ..contracts import (
-    PARALLEL_HIST_MAX_TOP_K,
     SparseIndexerRadixInputs,
     SparseIndexerRadixPlan,
     SparseIndexerScoreInputs,
@@ -22,8 +24,18 @@ from ..contracts import (
 )
 from .tuning import AmdArchTuning, resolve_arch_tuning
 
-# 2-half register-resident single-tile 4x8-bit LDS radix covers K_blocks <= 16384 at 0 spills (32w).
-_AMD_SINGLE_TILE_MAX_K = 16384
+# Hardware wave32 budget (16 wave32/CU) and 32-warp single-tile ceiling (0 spills on RDNA4).
+_AMD_RADIX_POLICY = RadixVendorPolicy(
+    target_warps_per_cu=16,
+    single_tile_max_warps=32,
+    cand_topk_mult=8,
+    fused_score_hist_max_h=16,
+    fuse_hist_in_score=False,
+)
+# Maximum K-reuse Q sub-tiles per workgroup on RDNA4 single-D-tile INT8 score.
+_AMD_INT8_MAX_Q_SUBS = 4
+# Swap (K, Q) -> (Q, K) grid order once pooled keys exceed per-SE L2 budget (~LLC / 16).
+_AMD_SWAP_GRID_LLC_DIVISOR = 16
 
 
 class AmdSparseIndexerBackend:
@@ -40,58 +52,65 @@ class AmdSparseIndexerBackend:
         self,
         target: AcceleratorTarget,
         inputs: SparseIndexerScoreInputs,
+        *,
+        num_sms: int = 0,
     ) -> SparseIndexerScorePlan:
         """Resolve zero-spill AMD RDNA4 score tiling, INT8 K-reuse, and L2 grid order."""
         arch = self._resolve_arch(target)
         if arch is None:
             raise ValueError(f"sparse_indexer has no AMD RDNA4 tuning for {target}")
-        cfg = arch.score
+        cfg = arch.score.select(dtype=inputs.dtype_key)
 
         q_chunk = inputs.q_chunk
         k_blocks = inputs.k_blocks
         h_idx = inputs.h_idx
         d_idx = inputs.d_idx
         is_int8 = inputs.is_int8
-        is_fp32 = not is_int8 and inputs.is_fp32
 
         block_q, block_h = resolve_qh_tiling(q_chunk, h_idx)
         single_h_chunk = h_idx <= block_h
         key_bytes = k_blocks * d_idx * inputs.key_element_size
-        swap_grid = key_bytes > cfg.swap_grid_key_bytes_threshold
+        l2_threshold = resolve_last_level_cache_bytes(target) // _AMD_SWAP_GRID_LLC_DIVISOR
+        swap_grid = key_bytes > l2_threshold
 
         # Single-D-tile INT8 path on aligned D <= 128: H=4 prefill (Q >= 32) loads one
-        # [BLOCK_D, 64] key tile once and sweeps floor_pow2(Q // 16) sub-tiles (capped at 4;
-        # pinned at block_k=64, 4w, 2s for 0 VGPR spills); small-M (<= 16) uses single D-tile.
+        # [BLOCK_D, 64] key tile once and sweeps q_subs sub-tiles (clamped for CU occupancy
+        # and capped at 4; pinned at block_k <= 64, 4w, 2s for 0 VGPR spills).
         single_d_int8 = is_int8 and single_h_chunk and d_idx <= 128 and (d_idx % 16) == 0
         if single_d_int8 and block_h == 4 and block_q == 16 and k_blocks > 64 and q_chunk >= 32:
-            return SparseIndexerScorePlan(
+            eff_cus = resolve_compute_unit_count(target, num_sms)
+            q_subs = resolve_int8_q_subs(
+                batch=inputs.batch,
+                q_chunk=q_chunk,
                 block_q=16,
-                block_h=4,
-                block_k=64,
-                block_d=max(32, next_power_of_2(d_idx)),
-                num_warps=4,
-                num_stages=2,
-                swap_grid=swap_grid,
-                q_subs=min(4, floor_power_of_2(q_chunk // 16)),
+                k_blocks=k_blocks,
+                block_k=min(cfg.block_n, 64),
+                eff_cus=eff_cus,
+                max_q_subs=_AMD_INT8_MAX_Q_SUBS,
             )
+            if q_subs > 1:
+                return SparseIndexerScorePlan(
+                    block_q=16,
+                    block_h=4,
+                    block_k=min(cfg.block_n, 64),
+                    block_d=max(32, next_power_of_2(d_idx)),
+                    num_warps=min(cfg.num_warps, 4),
+                    num_stages=min(cfg.num_stages, 2),
+                    swap_grid=swap_grid,
+                    q_subs=q_subs,
+                )
 
         block_d = (
             max(32, next_power_of_2(d_idx))
             if (single_d_int8 and (block_q * block_h) <= 16)
-            else resolve_score_block_d(
-                d_idx,
-                is_int8=is_int8,
-                is_fp32=is_fp32,
-                float_max_block_d=32 if is_fp32 else 64,
-            )
+            else resolve_score_block_d(d_idx, is_int8=is_int8, max_block_d=cfg.block_k)
         )
-
         return SparseIndexerScorePlan(
             block_q=block_q,
             block_h=block_h,
-            block_k=cfg.block_k,
+            block_k=cfg.block_n,
             block_d=block_d,
-            num_warps=cfg.fp32_num_warps if is_fp32 else cfg.num_warps,
+            num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
             swap_grid=swap_grid,
         )
@@ -107,66 +126,13 @@ class AmdSparseIndexerBackend:
         arch = self._resolve_arch(target)
         if arch is None:
             raise ValueError(f"sparse_indexer has no AMD RDNA4 tuning for {target}")
-        cfg = arch.radix
-
-        max_chunk_rows = inputs.max_chunk_rows
-        k_blocks = inputs.k_blocks
-        top_k = inputs.top_k
-        q_chunk = inputs.q_chunk
-
-        # ROCm reports WGP count in multi_processor_count on RDNA4 (2 CUs per WGP; e.g., 32 WGPs
-        # = 64 CUs on gfx1201). Scale by 2x so single-row decode saturates all CUs.
-        eff_cus = max(32, num_sms * 2)
-        rows = max(1, max_chunk_rows)
-        can_fuse_q1 = q_chunk == 1
-        fused_bk = cfg.fused_score_block_k
-        num_k_tiles = (k_blocks + fused_bk - 1) // fused_bk
-        per_row_cu_cap = max(1, eff_cus // rows)
-        fused_splits = min(per_row_cu_cap, max(1, num_k_tiles)) if can_fuse_q1 else 0
-
-        # Single-tile 4x8-bit LDS radix covers K <= 16384 for all rows (2-half 32-warp schedule at
-        # block_n=16384 stays 0 VGPR / 0 SGPR spill on RDNA4); parallel 11-bit LDS radix covers
-        # all K > 16384 (with cand_cap=0 skipping filter when top_k > PARALLEL_HIST_MAX_TOP_K).
-        if k_blocks <= _AMD_SINGLE_TILE_MAX_K:
-            block_n = resolve_single_tile_block_n(k_blocks)
-            num_splits = 1
-            cand_cap = 0
-            single_tile_warps = 32 if block_n >= 16384 else resolve_single_tile_warps(block_n)
-        else:
-            block_n = cfg.block_n
-            split_cap = 128 if rows <= 1 else (64 if rows <= 4 else (32 if rows <= 16 else 16))
-            target_ctas = eff_cus * cfg.split_ctas_per_cu
-            by_cus = max(2, (target_ctas + rows - 1) // rows)
-            num_splits = min(split_cap, k_blocks // block_n, by_cus)
-            cand_cap = (
-                resolve_parallel_cand_cap(rows, k_blocks, top_k, topk_mult=8)
-                if top_k <= PARALLEL_HIST_MAX_TOP_K
-                else 0
-            )
-            single_tile_warps = 4
-
-        # Large top_k (> 512, e.g. DSA top_k=2048) widens finalize_reg_cap to 4096 with 16 warps
-        # and keeps finalize_block_n=1024 so finalize stays 0 VGPR / 0 SGPR spill on RDNA4 even
-        # under specialized scalar arguments. With LDS-atomic radix_hist, hist_bits=11 is faster
-        # than 10-bit and halves candidate counts; AMD runs score_hist with compute_hist=False
-        # followed by the standalone LDS-atomic radix_hist launch.
-        large_topk = top_k > 512
-
-        return SparseIndexerRadixPlan(
-            num_splits=num_splits,
-            cand_cap=cand_cap,
-            block_n=block_n,
-            finalize_block_n=1024,
-            finalize_reg_cap=4096 if large_topk else 2048,
-            hist_warps=cfg.hist_warps,
-            filter_warps=cfg.filter_warps,
-            finalize_warps=16 if large_topk else cfg.finalize_warps,
-            single_tile_warps=single_tile_warps,
-            hist_bits=11 if num_splits >= 2 else 10,
-            fused_score_hist_splits=fused_splits,
-            fused_score_hist_max_h=16 if fused_splits > 0 else 0,
-            fused_score_hist_block_k=fused_bk,
-            fuse_hist_in_score=False,
+        return build_radix_plan(
+            arch.score_hist,
+            arch.radix_scan,
+            arch.radix_finalize,
+            inputs,
+            _AMD_RADIX_POLICY,
+            eff_cus=max(32, resolve_compute_unit_count(target, num_sms)),
         )
 
 

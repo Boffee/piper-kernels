@@ -732,7 +732,7 @@ def _accum_qh_tile(
 ):
     dot_ty = q_head_base.dtype.element_ty
     for k_start in range(0, d_k, block_k):
-        offs_k = k_start + tl.arange(0, block_k).to(tl.int64)
+        offs_k = k_start + tl.arange(0, block_k)
         k_mask = offs_k < d_k
         q_k = tl.load(
             q_head_base + offs_t[:, None] * stride_qt + offs_k[None, :],
@@ -777,7 +777,7 @@ def _accum_intra_step(
     dot_ty = q_head_base.dtype.element_ty
     qk = tl.zeros([chunk_size, chunk_size], dtype=tl.float32)
     for k_start in range(0, d_k, block_k):
-        offs_k = k_start + tl.arange(0, block_k).to(tl.int64)
+        offs_k = k_start + tl.arange(0, block_k)
         k_mask = offs_k < d_k
         q_k = tl.load(
             q_head_base + offs_t[:, None] * stride_qt + offs_k[None, :],
@@ -875,10 +875,10 @@ def gdn_chunk_output_kernel(
     hv = bh % h_v
     hk = hv // gqa_ratio
 
-    offs_i = tl.arange(0, chunk_size).to(tl.int64)
-    offs_t = c * chunk_size + offs_i
+    offs_i = tl.arange(0, chunk_size)
+    offs_t = (c.to(tl.int32) * chunk_size + offs_i).to(tl.int64)
     t_mask = offs_t < seq_len
-    offs_v = pid_v * block_v + tl.arange(0, block_v).to(tl.int64)
+    offs_v = pid_v.to(tl.int32) * block_v + tl.arange(0, block_v)
     v_mask = offs_v < d_v
 
     if has_g:
@@ -974,8 +974,9 @@ def gdn_chunk_output_kernel(
         )
     out = out * scale
     if fuse_norm:
+        offs_v64 = offs_v.to(tl.int64)
         nw_val = (
-            tl.load(nw_ptr + hv * stride_nwh + offs_v * stride_nw, mask=v_mask, other=0.0).to(
+            tl.load(nw_ptr + hv * stride_nwh + offs_v64 * stride_nw, mask=v_mask, other=0.0).to(
                 tl.float32
             )
             + norm_weight_offset
@@ -988,7 +989,7 @@ def gdn_chunk_output_kernel(
                 + b * stride_zb
                 + offs_t[:, None] * stride_zt
                 + hv * stride_zh
-                + offs_v[None, :] * stride_zd,
+                + offs_v64[None, :] * stride_zd,
                 mask=t_mask[:, None] & v_mask[None, :],
                 other=0.0,
             ).to(tl.float32)

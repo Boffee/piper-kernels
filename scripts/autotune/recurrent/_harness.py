@@ -1,124 +1,45 @@
-"""Shared GPU workload harnesses, fixtures, spill probes, and rule builders for recurrent ops."""
+"""Shared V2 GPU harnesses, fixtures, and spill probes for recurrent op autotuning."""
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cache, partial
+from types import ModuleType
+from typing import Any
 
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import BlockConfig, DispatchThreshold, TileConfig, TraitValue
 from piper_kernels.ops import Norm
-from piper_kernels.ops._recurrent._tuning import (
-    Conv1dConfig,
-    Conv1dRule,
-    GdnChunkConfig,
-    GdnChunkRule,
-    GdnRecurrentConfig,
-    GdnRecurrentRule,
-    match_conv1d_config,
-    match_gdn_chunk_config,
-    match_gdn_recurrent_config,
-)
 from piper_kernels.ops._recurrent.contracts import RecurrentBackend
 from piper_kernels.ops._recurrent.dispatch import launch_causal_conv1d, launch_gated_delta_net
 from piper_kernels.ops._recurrent.kernels import (
+    causal_conv1d_commit_state_kernel,
+    causal_conv1d_prefill_kernel,
+    causal_conv1d_step_kernel,
     gdn_chunk_output_kernel,
     gdn_chunk_state_scan_kernel,
     gdn_chunk_wy_kernel,
     gdn_recurrent_kernel,
 )
 
+from .._v2 import (
+    prepare_fixed_field,
+    prepare_trait_field,
+    register_fixed_stage,
+    register_threshold_stage,
+    register_trait_stage,
+)
 from ..engine import (
-    CandidateFamily,
-    Guard,
-    Refine,
-    SpaceEntry,
     StageDefinition,
     StageHarness,
-    StageReport,
-    VendorPlugin,
     all_launched_spills,
-    bound_sort_key,
-    collapse_runs,
-    compress_rules,
+    build_workload_stage_harness,
     is_benchmarking,
-    prune_identical_tiers,
-    prune_subsumed_rules,
-    register_stage,
+    resolve_prod_tuning,
     unaligned_spills,
-)
-
-CONV1D_SHAPES: tuple[int, ...] = (256, 1024)
-
-type GdnRecurrentShape = tuple[int, int, bool, int | None, int | None]
-type GdnChunkShape = tuple[str, int, int, int | None]
-
-GDN_RECURRENT_SPACE: tuple[SpaceEntry[GdnRecurrentConfig], ...] = (
-    CandidateFamily(
-        GdnRecurrentConfig,
-        name="GdnRecurrentConfig[split_v_norm]",
-        when=Guard(
-            "has_rms_norm split-V tiling (block_v < d_v) with optional wait-free split-V norm",
-            lambda _t, s: s[2] is True,
-        ),
-        axes={
-            "block_v": lambda _t, s: tuple(bv for bv in (16, 32, 64) if bv < s[1]),
-            "num_warps": (2, 4, 8),
-            "fuse_norm_split_v": (False, True),
-        },
-    ),
-    CandidateFamily(
-        GdnRecurrentConfig,
-        name="GdnRecurrentConfig[inline_norm]",
-        when=Guard(
-            "has_rms_norm full-head inline RMSNorm (block_v == d_v) for block_k <= 128",
-            lambda _t, s: s[2] is True and s[0] <= 128 and s[1] in (32, 64, 128),
-        ),
-        axes={
-            "block_v": lambda _t, s: (s[1],),
-            "num_warps": lambda _t, s: (2, 4, 8) if s[1] <= 64 else (4, 8, 16),
-            "fuse_norm_split_v": False,
-        },
-    ),
-    CandidateFamily(
-        GdnRecurrentConfig,
-        name="GdnRecurrentConfig[no_norm]",
-        when=Guard(
-            "no output RMSNorm uses split-V tiling without split-V norm barrier",
-            lambda _t, s: s[2] is False,
-        ),
-        axes={
-            "block_v": (16, 32, 64),
-            "num_warps": (2, 4, 8),
-            "fuse_norm_split_v": False,
-        },
-    ),
-)
-
-GDN_CHUNK_FP32_FAMILY: CandidateFamily[GdnChunkConfig] = CandidateFamily(
-    GdnChunkConfig,
-    name="GdnChunkConfig[fp32]",
-    when=Guard(
-        "FP32 chunked prefill uses single-stage FP32-safe scan/output tiles",
-        lambda _t, s: s[0] == "float32",
-    ),
-    axes={
-        "prep_block_t": (8, 16),
-        "tril_warps": 2,
-        "wy_block_d": 64,
-        "wy_warps": (4, 8),
-        "scan_block_v": (16, 32),
-        "scan_warps": Refine((4, 8), coarse=8),
-        "scan_stages": 1,
-        "out_pre_decay_q": False,
-        "out_block_k": (32, 64),
-        "out_block_v": (32, 64),
-        "out_warps": Refine((4, 8), coarse=8),
-        "out_stages": 1,
-    },
 )
 
 _DTYPE_BY_KEY: dict[str, torch.dtype] = {
@@ -128,36 +49,14 @@ _DTYPE_BY_KEY: dict[str, torch.dtype] = {
 }
 
 
-def resolve_max_seq_len(max_seq_len: int | None, *, fallback: int = 4) -> int:
-    """Resolve an optional ``max_seq_len`` rule bound into a concrete benchmark ``seq_len``."""
-    return max_seq_len if max_seq_len is not None else fallback
+@dataclass(frozen=True, slots=True)
+class Conv1dWorkloadSpec:
+    """Declarative shape spec for one ``launch_causal_conv1d`` benchmark workload."""
 
-
-def resolve_max_n_h(max_n_h: int | None, *, fallback: int = 3) -> int:
-    """Resolve an optional ``max_n_h`` rule bound into a concrete benchmark ``n_h``."""
-    return max_n_h if max_n_h is not None else fallback
-
-
-def default_gdn_recurrent_workloads(shape: GdnRecurrentShape) -> tuple[GdnWorkloadSpec, ...]:
-    """Return stateful single- and multi-batch decode workloads for one recurrent GDN shape."""
-    block_k, d_v, has_rms_norm, max_seq_len, max_n_h = shape
-    seq_len = resolve_max_seq_len(max_seq_len)
-    n_h = resolve_max_n_h(max_n_h)
-    h_k, h_v = (16, 32) if d_v >= 128 else (8, 24)
-    single = GdnWorkloadSpec(
-        batch=1,
-        seq_len=seq_len,
-        h_k=h_k,
-        h_v=h_v,
-        d_k=block_k,
-        d_v=d_v,
-        n_h=n_h,
-        has_state=True,
-        commit=True,
-        has_rms_norm=has_rms_norm,
-        has_conv=True,
-    )
-    return (single, replace(single, batch=8 if seq_len == 1 else 4))
+    batch: int
+    seq_len: int
+    channels: int
+    commit: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +122,19 @@ class GdnFixture:
     conv_state_snapshot: torch.Tensor | None = None
 
 
+CONV1D_STEP_WORKLOADS: tuple[Conv1dWorkloadSpec, ...] = (
+    Conv1dWorkloadSpec(batch=16, seq_len=4, channels=256),
+    Conv1dWorkloadSpec(batch=16, seq_len=4, channels=1024),
+    Conv1dWorkloadSpec(batch=16, seq_len=4, channels=4096),
+)
+
+CONV1D_PREFILL_WORKLOADS: tuple[Conv1dWorkloadSpec, ...] = (
+    Conv1dWorkloadSpec(batch=4, seq_len=132, channels=256),
+    Conv1dWorkloadSpec(batch=4, seq_len=132, channels=1024),
+    Conv1dWorkloadSpec(batch=4, seq_len=132, channels=4096),
+)
+
+
 def gdn_parity_check(ref: torch.Tensor, out: torch.Tensor) -> bool:
     """Dtype-aware parity check for recurrent and chunked GDN outputs."""
     if not bool(torch.isfinite(out).all()):
@@ -240,12 +152,7 @@ def make_conv1d_fixture(
     commit: bool,
     seed: int,
 ) -> Conv1dFixture:
-    """Allocate a deterministic, idempotent ring-buffer ``causal_conv1d`` fixture on ``dev``.
-
-    Uses ``kernel_size=4`` (``state_len=3``), ``ring_size=8``, and ``conv_state_pos=3`` so
-    step (``seq_len=4``) and prefill (``seq_len=132``, ``132 % 8 == 4``) read history slots
-    ``{0, 1, 2}`` and write disjoint slots ``{3, 4, 5, 6}`` / ``{4, 5, 6}`` across repeats.
-    """
+    """Allocate a deterministic, idempotent ring-buffer ``causal_conv1d`` fixture on ``dev``."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     kernel_size = 4
     ring_size = 8
@@ -301,7 +208,6 @@ def _make_kvb(
     d_v: int,
     n_h: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Allocate 4-D/3-D (``n_h == 1``) or 5-D/4-D (``n_h > 1``) key, value, and beta tensors."""
     nh_dim = (n_h,) if n_h > 1 else ()
     key = (torch.randn((batch, length, h_k, *nh_dim, d_k), generator=gen) * 0.25).to(
         device=dev, dtype=dtype
@@ -368,7 +274,8 @@ def make_gdn_fixture(
         conv_c = (
             spec.h_k * spec.d_k + spec.h_k * spec.n_h * spec.d_k + spec.h_v * spec.n_h * spec.d_v
         )
-        ring_size = 8
+        # Size ring_size >= (K - 1) + seq_len (pow2) so fused conv stays active across sweeps.
+        ring_size = 1 << (max(8, spec.seq_len + 3) - 1).bit_length()
         conv_weight = (torch.randn((conv_c, 4), generator=gen) * 0.25).to(device=dev, dtype=dtype)
         conv_bias = (torch.randn((conv_c,), generator=gen) * 0.05).to(device=dev, dtype=dtype)
         conv_state = (torch.randn((spec.batch, ring_size, conv_c), generator=gen) * 0.25).to(
@@ -468,278 +375,200 @@ def run_gdn_fixture(fix: GdnFixture, backend: RecurrentBackend) -> torch.Tensor:
     )
 
 
-def make_gdn_recurrent_spill_specs(
-    shapes: Sequence[GdnRecurrentShape],
-) -> Callable[[GdnRecurrentShape], tuple[GdnWorkloadSpec, ...]]:
-    """Build a spill-probe spec factory covering commit, pending-replay, and ``n_h=1``/``3``."""
-    nh1_siblings = frozenset((bk, dv, norm, sl) for bk, dv, norm, sl, nh in shapes if nh == 1)
-
-    def _specs(shape: GdnRecurrentShape) -> tuple[GdnWorkloadSpec, ...]:
-        block_k, d_v, has_rms_norm, max_seq_len, max_n_h = shape
-        seq_len = resolve_max_seq_len(max_seq_len)
-        n_h_values = (
-            (1,)
-            if max_n_h == 1
-            else ((3,) if (block_k, d_v, has_rms_norm, max_seq_len) in nh1_siblings else (3, 1))
-        )
-        specs: list[GdnWorkloadSpec] = []
-        for n_h in n_h_values:
-            base = GdnWorkloadSpec(
+def _recurrent_workloads(head_dim: int) -> tuple[GdnWorkloadSpec, ...]:
+    if head_dim == 64:
+        return (
+            GdnWorkloadSpec(
                 batch=1,
-                seq_len=seq_len,
+                seq_len=1,
                 h_k=8,
                 h_v=24,
-                d_k=block_k,
-                d_v=d_v,
-                n_h=n_h,
+                d_k=64,
+                d_v=64,
                 has_state=True,
                 commit=True,
-                has_rms_norm=has_rms_norm,
+                has_rms_norm=True,
                 has_conv=True,
-            )
-            specs.append(base)
-            if max_seq_len is None:
-                specs.append(replace(base, commit=False, has_pending=True, update_pending=True))
-            else:
-                specs.append(replace(base, has_pending=True, has_conv=False))
-        return tuple(specs)
-
-    return _specs
-
-
-def build_conv1d_rules(report: StageReport[int, Conv1dConfig]) -> tuple[Conv1dRule, ...]:
-    """Compress ordered channel-tier winners into minimal ``Conv1dRule`` rows."""
-    return tuple(
-        Conv1dRule(max_channels=bound, cfg=cfg)
-        for _exact, bound, cfg in compress_rules(
-            report.results,
-            exact_key=lambda _channels: 0,
-            range_key=int,
-        )
-    )
-
-
-def build_gdn_recurrent_rules(
-    report: StageReport[GdnRecurrentShape, GdnRecurrentConfig],
-) -> tuple[GdnRecurrentRule, ...]:
-    """Compress recurrent shape winners into minimal lossless ``GdnRecurrentRule`` rows."""
-    by_bk: dict[
-        int,
-        dict[bool, dict[int, dict[int | None, list[tuple[int | None, GdnRecurrentConfig]]]]],
-    ] = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: defaultdict(list))))
-    for res in report.results:
-        block_k, d_v, has_rms_norm, max_seq_len, max_n_h = res.shape
-        by_bk[block_k][has_rms_norm][d_v][max_seq_len].append((max_n_h, res.winner))
-
-    ordered_bks = sorted(by_bk)
-    rules: list[GdnRecurrentRule] = []
-    for bk_idx, block_k in enumerate(ordered_bks):
-        rule_bk = None if bk_idx == len(ordered_bks) - 1 else block_k
-        norm_map = by_bk[block_k]
-        has_fallback = False in norm_map
-        for has_norm in (True, False):
-            if has_norm not in norm_map:
-                continue
-            rule_norm: bool | None = True if (has_norm and has_fallback) else None
-            dv_map = norm_map[has_norm]
-            dv_rows: dict[
-                int | None, tuple[tuple[int | None, int | None, GdnRecurrentConfig], ...]
-            ] = {}
-            for d_v, sl_map in dv_map.items():
-                sl_runs = {sl: tuple(collapse_runs(entries)) for sl, entries in sl_map.items()}
-                kept_sls = prune_identical_tiers(sl_runs)
-                rows: list[tuple[int | None, int | None, GdnRecurrentConfig]] = []
-                for sl_idx, sl_key in enumerate(kept_sls):
-                    rule_sl = None if sl_idx == len(kept_sls) - 1 else sl_key
-                    for nh_bound, cfg in sl_runs[sl_key]:
-                        rows.append((rule_sl, nh_bound, cfg))
-                dv_rows[d_v] = tuple(rows)
-            kept_dvs = prune_identical_tiers(dv_rows)
-            for dv_idx, dv_key in enumerate(kept_dvs):
-                assert dv_key is not None
-                # Keep finite max_d_v on has_rms_norm=True buckets when a fallback bucket exists so
-                # oversized d_v (e.g. d_v=160) falls through safely to split-V tiling.
-                rule_dv = None if (dv_idx == len(kept_dvs) - 1 and rule_norm is None) else dv_key
-                for rule_sl, nh_bound, cfg in dv_rows[dv_key]:
-                    rules.append(
-                        GdnRecurrentRule(
-                            max_block_k=rule_bk,
-                            max_d_v=rule_dv,
-                            has_rms_norm=rule_norm,
-                            max_seq_len=rule_sl,
-                            max_n_h=nh_bound,
-                            cfg=cfg,
-                        )
-                    )
-
-    return tuple(
-        prune_subsumed_rules(
-            rules,
-            exact=lambda r: r.has_rms_norm,
-            bounds=lambda r: (r.max_block_k, r.max_d_v, r.max_seq_len, r.max_n_h),
-            cfg=lambda r: r.cfg,
-        )
-    )
-
-
-def build_gdn_chunk_rules(
-    report: StageReport[GdnChunkShape, GdnChunkConfig],
-    *,
-    dtype_order: Sequence[str],
-) -> tuple[GdnChunkRule, ...]:
-    """Build lossless ``GdnChunkRule`` rows with the final dtype emitted as ``dtype=None``."""
-    by_dtype: dict[
-        str,
-        dict[int, dict[int, list[tuple[int | None, GdnChunkConfig]]]],
-    ] = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
-    for res in report.results:
-        dtype_key, block_k, d_v, max_n_h = res.shape
-        by_dtype[dtype_key][block_k][d_v].append((max_n_h, res.winner))
-
-    active_dtypes = [dt for dt in dtype_order if dt in by_dtype]
-    rules: list[GdnChunkRule] = []
-    for dt_idx, dtype_key in enumerate(active_dtypes):
-        rule_dtype = None if dt_idx == len(active_dtypes) - 1 else dtype_key
-        bk_map = by_dtype[dtype_key]
-        ordered_bks = sorted(bk_map)
-        for bk_idx, block_k in enumerate(ordered_bks):
-            rule_bk = None if bk_idx == len(ordered_bks) - 1 else block_k
-            dv_runs: dict[int | None, tuple[tuple[int | None, GdnChunkConfig], ...]] = {
-                d_v: tuple(collapse_runs(entries)) for d_v, entries in bk_map[block_k].items()
-            }
-            kept_dvs = prune_identical_tiers(dv_runs)
-            for dv_idx, dv_key in enumerate(kept_dvs):
-                rule_dv = None if dv_idx == len(kept_dvs) - 1 else dv_key
-                for nh_bound, cfg in dv_runs[dv_key]:
-                    rules.append(
-                        GdnChunkRule(
-                            dtype=rule_dtype,
-                            max_block_k=rule_bk,
-                            max_d_v=rule_dv,
-                            max_n_h=nh_bound,
-                            cfg=cfg,
-                        )
-                    )
-
-    return tuple(
-        prune_subsumed_rules(
-            rules,
-            exact=lambda r: r.dtype,
-            bounds=lambda r: (r.max_block_k, r.max_d_v, r.max_n_h),
-            cfg=lambda r: r.cfg,
-        )
-    )
-
-
-def build_conv1d_harness(
-    dev: torch.device,
-    target: AcceleratorTarget,
-    *,
-    make_be: Callable[[int, Conv1dConfig], RecurrentBackend],
-) -> StageHarness[int, Conv1dConfig]:
-    """Build a Model C harness covering step, prefill, and commit ``causal_conv1d`` kernels."""
-
-    @cache
-    def _fixtures(channels: int) -> tuple[Conv1dFixture, Conv1dFixture]:
-        step_fix = make_conv1d_fixture(
-            dev, batch=16, seq_len=4, channels=channels, commit=True, seed=100 + channels
-        )
-        prefill_fix = make_conv1d_fixture(
-            dev, batch=4, seq_len=132, channels=channels, commit=True, seed=200 + channels
-        )
-        return step_fix, prefill_fix
-
-    def spills(channels: int, cfg: Conv1dConfig) -> int:
-        be = make_be(channels, cfg)
-        step_fix, prefill_fix = _fixtures(channels)
-        return all_launched_spills(
-            target,
-            [
-                partial(run_conv1d_fixture, step_fix, be),
-                partial(run_conv1d_fixture, prefill_fix, be),
-            ],
-        )
-
-    def _run(fix: Conv1dFixture, channels: int, cfg: Conv1dConfig) -> torch.Tensor:
-        return run_conv1d_fixture(fix, make_be(channels, cfg))
-
-    def runners(channels: int) -> list[Callable[[Conv1dConfig], torch.Tensor]]:
-        step_fix, prefill_fix = _fixtures(channels)
-        return [partial(_run, step_fix, channels), partial(_run, prefill_fix, channels)]
-
-    return StageHarness(runners=runners, spills=spills)
-
-
-def _gdn_recurrent_unaligned_variants(
-    shape: GdnRecurrentShape,
-    cfg: GdnRecurrentConfig,
-) -> tuple[tuple[dict[str, str], dict[str, object]], ...]:
-    """Return unaligned/i64 AST variants mirroring Triton's ``equal_to_1`` specialization."""
-    _, d_v, has_rms_norm, max_seq_len, max_n_h = shape
-    # Rules scoped to max_seq_len == 1 only run with seq_len == 1, which Triton always
-    # specializes via equal_to_1; only multi-step (max_seq_len is None) rules see seq_len: i32.
-    paged_sig: dict[str, str] = (
-        {"seq_len": "i32", "state_idx_ptr": "*i32"}
-        if max_seq_len is None
-        else {"state_idx_ptr": "*i32"}
-    )
-    variants: list[tuple[dict[str, str], dict[str, object]]] = [
-        ({}, {}),
-        (paged_sig, {"has_state_indices": True}),
-    ]
-    if has_rms_norm:
-        variants.append((paged_sig, {"has_state_indices": True, "use_qk_l2norm": False}))
-    if max_n_h is None:
-        extra_const: dict[str, object] = {"has_decay_lower_bound": True}
-        if has_rms_norm and (cfg.block_v >= d_v or cfg.fuse_norm_split_v):
-            extra_const["norm_before_gate"] = False
-        variants.append(({}, extra_const))
-    return tuple(variants)
-
-
-def build_gdn_recurrent_harness(
-    dev: torch.device,
-    target: AcceleratorTarget,
-    *,
-    workloads_for_shape: Callable[[GdnRecurrentShape], Sequence[GdnWorkloadSpec]],
-    spill_specs_for_shape: Callable[[GdnRecurrentShape], Sequence[GdnWorkloadSpec]],
-    make_be: Callable[[GdnRecurrentShape, GdnRecurrentConfig], RecurrentBackend],
-    seed_base: int,
-) -> StageHarness[GdnRecurrentShape, GdnRecurrentConfig]:
-    """Build a Model C harness for recurrent GDN decode with unaligned CUDA/HIP spill probes."""
-
-    @cache
-    def _spill_fixture(spec: GdnWorkloadSpec) -> GdnFixture:
-        return make_gdn_fixture(
-            dev,
-            spec,
-            seed=(
-                seed_base
-                + 500
-                + spec.batch
-                + spec.seq_len
-                + spec.d_k
-                + spec.d_v
-                + spec.n_h * 13
-                + int(spec.has_rms_norm) * 7
-                + int(spec.has_conv) * 31
-                + int(spec.has_pending) * 53
-                + int(spec.update_pending) * 71
+            ),
+            GdnWorkloadSpec(
+                batch=8,
+                seq_len=1,
+                h_k=8,
+                h_v=24,
+                d_k=64,
+                d_v=64,
+                has_state=True,
+                commit=True,
+                has_rms_norm=True,
+                has_conv=True,
+            ),
+            GdnWorkloadSpec(
+                batch=32,
+                seq_len=1,
+                h_k=8,
+                h_v=24,
+                d_k=64,
+                d_v=64,
+                has_state=True,
+                commit=True,
+                has_rms_norm=True,
+                has_conv=True,
+            ),
+            GdnWorkloadSpec(
+                batch=4,
+                seq_len=4,
+                h_k=8,
+                h_v=24,
+                d_k=64,
+                d_v=128,
+                has_state=True,
+                commit=True,
+                has_rms_norm=True,
+                has_conv=True,
             ),
         )
-
-    def spills(shape: GdnRecurrentShape, cfg: GdnRecurrentConfig) -> int:
-        be = make_be(shape, cfg)
-        specs = spill_specs_for_shape(shape)
-        probes = [partial(run_gdn_fixture, _spill_fixture(spec), be) for spec in specs]
-        max_seq_len = shape[3]
-        # Match tests/recurrent/test_compile.py: specialized M=1 conv+norm decode enforces 0 AMDGPU
-        # SGPR spills even with unaligned i32 strides (contiguous and paged), while unaligned i64 /
-        # multi-step / pending replay enforces 0 VGPR/scratch spills across both CUDA and HIP.
-        runtime_spills = all_launched_spills(
-            target, probes, include_amd_sgpr=target.is_amd_hip and max_seq_len == 1
+    if head_dim == 128:
+        return (
+            GdnWorkloadSpec(
+                batch=1,
+                seq_len=1,
+                h_k=16,
+                h_v=32,
+                d_k=128,
+                d_v=128,
+                has_state=True,
+                commit=True,
+                has_rms_norm=True,
+                has_conv=True,
+            ),
+            GdnWorkloadSpec(
+                batch=8,
+                seq_len=1,
+                h_k=16,
+                h_v=32,
+                d_k=128,
+                d_v=128,
+                has_state=True,
+                commit=True,
+                has_rms_norm=True,
+                has_conv=True,
+            ),
+            GdnWorkloadSpec(
+                batch=4,
+                seq_len=4,
+                h_k=8,
+                h_v=24,
+                d_k=128,
+                d_v=64,
+                n_h=3,
+                has_state=True,
+                commit=True,
+                has_rms_norm=True,
+                has_conv=True,
+            ),
         )
-        variants = _gdn_recurrent_unaligned_variants(shape, cfg)
+    return (
+        GdnWorkloadSpec(
+            batch=1,
+            seq_len=1,
+            h_k=16,
+            h_v=32,
+            d_k=256,
+            d_v=128,
+            has_state=True,
+            commit=True,
+            has_rms_norm=True,
+            has_conv=True,
+        ),
+        GdnWorkloadSpec(
+            batch=8,
+            seq_len=4,
+            h_k=16,
+            h_v=32,
+            d_k=256,
+            d_v=128,
+            has_state=True,
+            commit=True,
+            has_rms_norm=False,
+            has_conv=True,
+        ),
+    )
+
+
+def _recurrent_spill_specs(head_dim: int) -> tuple[GdnWorkloadSpec, ...]:
+    d_v_main = 128 if head_dim >= 128 else 64
+    specs: list[GdnWorkloadSpec] = [
+        GdnWorkloadSpec(
+            batch=8,
+            seq_len=1,
+            h_k=16,
+            h_v=32,
+            d_k=head_dim,
+            d_v=d_v_main,
+            n_h=1,
+            has_state=True,
+            commit=True,
+            has_rms_norm=True,
+            has_conv=True,
+        ),
+        GdnWorkloadSpec(
+            batch=8,
+            seq_len=4,
+            h_k=16,
+            h_v=32,
+            d_k=head_dim,
+            d_v=d_v_main,
+            n_h=3,
+            has_state=True,
+            commit=False,
+            has_rms_norm=True,
+            has_conv=True,
+            has_pending=True,
+            update_pending=True,
+        ),
+        GdnWorkloadSpec(
+            batch=1,
+            seq_len=1,
+            h_k=8,
+            h_v=24,
+            d_k=head_dim,
+            d_v=128,
+            n_h=1,
+            has_state=True,
+            commit=True,
+            has_rms_norm=True,
+            has_conv=True,
+        ),
+    ]
+    return tuple(specs)
+
+
+def _build_recurrent_harness(
+    dev: torch.device,
+    target: AcceleratorTarget,
+    make_be: Callable[[tuple[TraitValue, ...], BlockConfig], RecurrentBackend],
+) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
+    @cache
+    def _fixture(spec: GdnWorkloadSpec, seed: int) -> GdnFixture:
+        return make_gdn_fixture(dev, spec, seed=seed)
+
+    def spills(key: tuple[TraitValue, ...], cfg: BlockConfig) -> int:
+        head_dim = int(key[0])
+        be = make_be(key, cfg)
+        specs = _recurrent_spill_specs(head_dim)
+        probes = [
+            partial(run_gdn_fixture, _fixture(spec, 500 + head_dim + idx * 31), be)
+            for idx, spec in enumerate(specs)
+        ]
+        runtime_spills = all_launched_spills(
+            target, probes, kernels=(gdn_recurrent_kernel,), include_amd_sgpr=False
+        )
+        variants = (
+            ({}, {}),
+            ({"state_idx_ptr": "*i32"}, {"has_state_indices": True}),
+            ({"state_idx_ptr": "*i32"}, {"has_state_indices": True, "use_qk_l2norm": False}),
+            ({}, {"has_decay_lower_bound": True, "norm_before_gate": False}),
+        )
         unaligned = max(
             unaligned_spills(
                 target,
@@ -750,7 +579,7 @@ def build_gdn_recurrent_harness(
             )
             for probe in probes
         )
-        if target.is_amd_hip and max_seq_len == 1:
+        if target.is_amd_hip:
             m1_sgpr = max(
                 (
                     unaligned_spills(
@@ -765,316 +594,418 @@ def build_gdn_recurrent_harness(
                         include_amd_sgpr=True,
                     )
                     for spec, probe in zip(specs, probes, strict=True)
-                    if not spec.has_pending
+                    if spec.seq_len == 1 and not spec.has_pending
                 ),
                 default=0,
             )
             unaligned = max(unaligned, m1_sgpr)
         return max(runtime_spills, unaligned)
 
-    def _run(fix: GdnFixture, shape: GdnRecurrentShape, cfg: GdnRecurrentConfig) -> torch.Tensor:
-        return run_gdn_fixture(fix, make_be(shape, cfg))
-
-    def runners(shape: GdnRecurrentShape) -> list[Callable[[GdnRecurrentConfig], torch.Tensor]]:
+    def runners(key: tuple[TraitValue, ...]) -> list[Callable[[BlockConfig], torch.Tensor]]:
+        head_dim = int(key[0])
+        fixtures = [
+            _fixture(spec, 300 + head_dim + idx * 17)
+            for idx, spec in enumerate(_recurrent_workloads(head_dim))
+        ]
         return [
-            partial(
-                _run,
-                make_gdn_fixture(
-                    dev,
-                    spec,
-                    seed=seed_base + idx * 17 + spec.d_k + spec.d_v + spec.seq_len + spec.n_h * 5,
-                ),
-                shape,
-            )
-            for idx, spec in enumerate(workloads_for_shape(shape))
+            lambda cfg, fix=fix, k=key: run_gdn_fixture(fix, make_be(k, cfg)) for fix in fixtures
         ]
 
     return StageHarness(runners=runners, spills=spills, check=gdn_parity_check)
 
 
-def build_gdn_chunk_harness(
+def _build_split_v_norm_threshold_harness(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    make_be: Callable[[GdnChunkShape, GdnChunkConfig], RecurrentBackend],
-    probe_fp16_with_bf16: bool = False,
-) -> StageHarness[GdnChunkShape, GdnChunkConfig]:
-    """Build a Model C harness covering all 6 chunked GDN prefill kernels."""
+    tuning: ModuleType,
+    make_backend: Callable[[Any], RecurrentBackend],
+) -> StageHarness[int, bool]:
+    prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
 
     @cache
-    def _spill_fixture(dtype_key: str, block_k: int, d_v: int, n_h: int) -> GdnFixture:
-        return make_gdn_fixture(
-            dev,
+    def _make_be(seq_len: int, enabled: bool) -> RecurrentBackend:
+        return make_backend(
+            replace(
+                prod,
+                split_v_norm_max_seq_len=DispatchThreshold(limit=seq_len if enabled else 0),
+            )
+        )
+
+    @cache
+    def _fixtures(seq_len: int) -> tuple[GdnFixture, ...]:
+        specs = (
             GdnWorkloadSpec(
-                batch=2,
-                seq_len=128,
-                h_k=4,
-                h_v=16,
-                d_k=block_k,
-                d_v=d_v,
-                n_h=n_h,
-                dtype_key=dtype_key,
+                batch=1,
+                seq_len=seq_len,
+                h_k=16,
+                h_v=32,
+                d_k=128,
+                d_v=128,
                 has_state=True,
                 commit=True,
                 has_rms_norm=True,
+                has_conv=True,
             ),
-            seed=900 + block_k + d_v + n_h * 19 + len(dtype_key),
+            GdnWorkloadSpec(
+                batch=8 if seq_len == 1 else 4,
+                seq_len=seq_len,
+                h_k=16,
+                h_v=32,
+                d_k=128,
+                d_v=128,
+                has_state=True,
+                commit=True,
+                has_rms_norm=True,
+                has_conv=True,
+            ),
+        )
+        return tuple(
+            make_gdn_fixture(dev, spec, seed=600 + seq_len * 31 + idx)
+            for idx, spec in enumerate(specs)
         )
 
-    def spills(shape: GdnChunkShape, cfg: GdnChunkConfig) -> int | None:
-        dtype_key, block_k, d_v, max_n_h = shape
-        # FP32 64x64 TF32/IEEE chunked matmuls unconditionally spill on CUDA regardless of
-        # GdnChunkConfig; enforce zero spills strictly on 16-bit LLM inference dtypes.
-        if dtype_key == "float32" and target.is_nvidia_cuda:
-            return None
-        be = make_be(shape, cfg)
-        n_h = resolve_max_n_h(max_n_h)
-        probe_dtypes = (
-            ("bfloat16", "float16")
-            if (probe_fp16_with_bf16 and dtype_key == "bfloat16")
-            else (dtype_key,)
+    def spills(seq_len: int, enabled: bool) -> int:
+        be = _make_be(seq_len, enabled)
+        return all_launched_spills(
+            target,
+            [partial(run_gdn_fixture, fix, be) for fix in _fixtures(seq_len)],
+            kernels=(gdn_recurrent_kernel,),
+            include_amd_sgpr=target.is_amd_hip and seq_len == 1,
         )
-        probes = [
-            partial(run_gdn_fixture, _spill_fixture(dt, block_k, d_v, n_h), be)
-            for dt in probe_dtypes
+
+    def runners(seq_len: int) -> list[Callable[[bool], torch.Tensor]]:
+        return [
+            lambda enabled, fix=fix, sl=seq_len: run_gdn_fixture(fix, _make_be(sl, enabled))
+            for fix in _fixtures(seq_len)
         ]
-        runtime_spills = all_launched_spills(target, probes)
-        if target.is_nvidia_cuda:
-            out_variants: list[tuple[dict[str, str], dict[str, object]]] = [({}, {})]
-            if cfg.out_block_v >= d_v:
-                out_variants.append(
-                    (
-                        {"o_ptr": "*fp32"},
-                        {"fuse_norm": False, "has_norm_weight": False, "has_norm_gate": False},
-                    )
-                )
-            if max_n_h is None:
-                out_variants.append(
-                    ({}, {"has_decay_lower_bound": True, "norm_before_gate": False})
-                )
-            cuda_unaligned = max(
-                max(
-                    unaligned_spills(target, probe, kernels=(gdn_chunk_wy_kernel,)),
-                    unaligned_spills(
-                        target,
-                        probe,
-                        kernels=(gdn_chunk_state_scan_kernel,),
-                        variants=(({"state_idx_ptr": "*i32"}, {"has_state_indices": True}),),
-                    ),
-                    unaligned_spills(
-                        target,
-                        probe,
-                        kernels=(gdn_chunk_output_kernel,),
-                        variants=tuple(out_variants),
-                    ),
-                )
-                for probe in probes
-            )
-            return max(runtime_spills, cuda_unaligned)
-        return runtime_spills
 
-    def _run(fix: GdnFixture, shape: GdnChunkShape, cfg: GdnChunkConfig) -> torch.Tensor:
-        return run_gdn_fixture(fix, make_be(shape, cfg))
+    return StageHarness(runners=runners, spills=spills, check=gdn_parity_check)
 
-    def runners(shape: GdnChunkShape) -> list[Callable[[GdnChunkConfig], torch.Tensor]]:
-        dtype_key, block_k, d_v, max_n_h = shape
-        n_h = resolve_max_n_h(max_n_h)
-        fix = make_gdn_fixture(
-            dev,
+
+def _chunk_workloads_for_key(
+    stage: str, key: tuple[TraitValue, ...]
+) -> tuple[GdnWorkloadSpec, ...]:
+    dtype_key = str(key[0])
+    if stage == "gdn_chunk_scan":
+        d_k = int(key[1])
+        return (
             GdnWorkloadSpec(
                 batch=2,
                 seq_len=512,
                 h_k=8,
                 h_v=24,
-                d_k=block_k,
-                d_v=d_v,
-                n_h=n_h,
+                d_k=d_k,
+                d_v=128,
+                n_h=1,
                 dtype_key=dtype_key,
                 has_state=True,
                 commit=True,
                 has_rms_norm=True,
             ),
-            seed=700 + block_k + d_v + n_h * 11 + len(dtype_key),
+            GdnWorkloadSpec(
+                batch=2,
+                seq_len=512,
+                h_k=8,
+                h_v=24,
+                d_k=d_k,
+                d_v=64,
+                n_h=3,
+                dtype_key=dtype_key,
+                has_state=True,
+                commit=True,
+                has_rms_norm=True,
+            ),
         )
-        return [partial(_run, fix, shape)]
+    return (
+        GdnWorkloadSpec(
+            batch=2,
+            seq_len=512,
+            h_k=8,
+            h_v=24,
+            d_k=128,
+            d_v=128,
+            n_h=1,
+            dtype_key=dtype_key,
+            has_state=True,
+            commit=True,
+            has_rms_norm=True,
+        ),
+        GdnWorkloadSpec(
+            batch=2,
+            seq_len=512,
+            h_k=8,
+            h_v=24,
+            d_k=128,
+            d_v=128,
+            n_h=3,
+            dtype_key=dtype_key,
+            has_state=True,
+            commit=True,
+            has_rms_norm=True,
+        ),
+    )
+
+
+def _build_chunk_trait_harness[CfgT: (BlockConfig, TileConfig)](
+    dev: torch.device,
+    target: AcceleratorTarget,
+    make_be: Callable[[tuple[TraitValue, ...], CfgT], RecurrentBackend],
+    *,
+    stage: str,
+    kernel: object,
+    seed_base: int,
+) -> StageHarness[tuple[TraitValue, ...], CfgT]:
+    @cache
+    def _fixture(spec: GdnWorkloadSpec, seed: int) -> GdnFixture:
+        return make_gdn_fixture(dev, spec, seed=seed)
+
+    def spills(key: tuple[TraitValue, ...], cfg: CfgT) -> int | None:
+        dtype_key = str(key[0])
+        # FP32 64x64 IEEE chunked matmuls unconditionally spill on CUDA; enforce 0 spills on 16-bit.
+        if dtype_key == "float32" and target.is_nvidia_cuda:
+            return None
+        be = make_be(key, cfg)
+        specs = _chunk_workloads_for_key(stage, key)
+        spill_specs = [replace(s, seq_len=128, h_k=4, h_v=16) for s in specs]
+        if stage in ("gdn_chunk_wy", "gdn_chunk_scan") and dtype_key == "bfloat16":
+            spill_specs.append(replace(spill_specs[0], dtype_key="float16"))
+        probes = [
+            partial(run_gdn_fixture, _fixture(s, seed_base + 500 + idx * 19), be)
+            for idx, s in enumerate(spill_specs)
+        ]
+        runtime_spills = all_launched_spills(target, probes, kernels=(kernel,))
+        if not target.is_nvidia_cuda:
+            return runtime_spills
+        variants: tuple[tuple[dict[str, str], dict[str, object]], ...]
+        if stage == "gdn_chunk_scan":
+            variants = (({"state_idx_ptr": "*i32"}, {"has_state_indices": True}),)
+        elif stage == "gdn_chunk_output":
+            variants = (
+                ({}, {}),
+                ({}, {"has_decay_lower_bound": True, "norm_before_gate": False}),
+                (
+                    {"o_ptr": "*fp32"},
+                    {"fuse_norm": False, "has_norm_weight": False, "has_norm_gate": False},
+                ),
+            )
+        else:
+            variants = (({}, {}),)
+        cuda_unaligned = max(
+            unaligned_spills(target, probe, kernels=(kernel,), variants=variants)
+            for probe in probes
+        )
+        return max(runtime_spills, cuda_unaligned)
+
+    def runners(key: tuple[TraitValue, ...]) -> list[Callable[[CfgT], torch.Tensor]]:
+        specs = _chunk_workloads_for_key(stage, key)
+        fixtures = [_fixture(s, seed_base + idx * 23) for idx, s in enumerate(specs)]
+        return [
+            lambda cfg, fix=fix, k=key: run_gdn_fixture(fix, make_be(k, cfg)) for fix in fixtures
+        ]
 
     return StageHarness(runners=runners, spills=spills, check=gdn_parity_check)
 
 
-def register_conv1d_stage[ArchT, BackendT: RecurrentBackend](
-    vendor: VendorPlugin[ArchT, BackendT],
+def register_shared_stages(
     *,
-    description: str,
-    space: tuple[SpaceEntry[Conv1dConfig], ...],
-) -> StageDefinition[int, Conv1dConfig]:
-    """Register the shared ``recurrent.conv1d`` stage for one vendor backend."""
-
-    def _prepare(dev: torch.device, target: AcceleratorTarget) -> StageHarness[int, Conv1dConfig]:
-        make_be = vendor.rules_backend(target, "conv1d", lambda _c, cfg: Conv1dRule(cfg=cfg))
-        return build_conv1d_harness(dev, target, make_be=make_be)
-
-    return register_stage(
-        StageDefinition[int, Conv1dConfig](
-            stage_id="recurrent.conv1d",
-            backends=vendor.backends,
-            description=description,
-            tuning=vendor.tuning,
-            rules_field="conv1d",
-            shapes=CONV1D_SHAPES,
-            space=space,
-            spill_key=lambda _channels, cfg: cfg,
-            prod_cfg=lambda arch, channels: match_conv1d_config(
-                arch.conv1d.rules, channels=channels
+    backends: tuple[str, ...],
+    tuning: ModuleType,
+    make_backend: Callable[[Any], RecurrentBackend],
+    vendor_label: str,
+) -> tuple[
+    StageDefinition[str, BlockConfig],
+    StageDefinition[str, TileConfig],
+    StageDefinition[tuple[TraitValue, ...], BlockConfig],
+    StageDefinition[int, bool],
+    StageDefinition[tuple[TraitValue, ...], BlockConfig],
+    StageDefinition[tuple[TraitValue, ...], BlockConfig],
+    StageDefinition[tuple[TraitValue, ...], TileConfig],
+]:
+    """Register all 7 cross-vendor V2 recurrent autotune stages for one backend."""
+    return (
+        register_fixed_stage(
+            stage_id="recurrent.conv1d_step",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} causal_conv1d step/commit BlockConfig across narrow and "
+                "wide channel workloads."
             ),
-            build_rules=build_conv1d_rules,
-            candidate_rule=lambda channels, cfg: Conv1dRule(max_channels=channels, cfg=cfg),
-            prepare=_prepare,
-            coarse_anchor_only=False,
-        )
-    )
-
-
-def register_gdn_recurrent_stage[ArchT, BackendT: RecurrentBackend](
-    vendor: VendorPlugin[ArchT, BackendT],
-    *,
-    description: str,
-    shapes: Sequence[GdnRecurrentShape],
-    seed_base: int,
-    workloads_for_shape: Callable[
-        [GdnRecurrentShape], Sequence[GdnWorkloadSpec]
-    ] = default_gdn_recurrent_workloads,
-    space: tuple[SpaceEntry[GdnRecurrentConfig], ...] = GDN_RECURRENT_SPACE,
-    spill_specs_for_shape: Callable[[GdnRecurrentShape], Sequence[GdnWorkloadSpec]] | None = None,
-    use_cuda_graph: bool = True,
-) -> StageDefinition[GdnRecurrentShape, GdnRecurrentConfig]:
-    """Register the shared ``recurrent.gdn_recurrent`` stage for one vendor backend."""
-    resolved_spill_specs = (
-        make_gdn_recurrent_spill_specs(shapes)
-        if spill_specs_for_shape is None
-        else spill_specs_for_shape
-    )
-
-    def _prepare(
-        dev: torch.device, target: AcceleratorTarget
-    ) -> StageHarness[GdnRecurrentShape, GdnRecurrentConfig]:
-        make_be = vendor.rules_backend(
-            target, "gdn_recurrent", lambda _s, cfg: GdnRecurrentRule(cfg=cfg)
-        )
-        return build_gdn_recurrent_harness(
-            dev,
-            target,
-            workloads_for_shape=workloads_for_shape,
-            spill_specs_for_shape=resolved_spill_specs,
-            make_be=make_be,
-            seed_base=seed_base,
-        )
-
-    return register_stage(
-        StageDefinition[GdnRecurrentShape, GdnRecurrentConfig](
+            tuning=tuning,
+            stage_field="conv1d_step",
+            prepare=prepare_fixed_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="conv1d_step",
+                build_harness=lambda dev, tgt, make_be: build_workload_stage_harness(
+                    tgt,
+                    workloads=CONV1D_STEP_WORKLOADS,
+                    spill_workloads=(*CONV1D_STEP_WORKLOADS, CONV1D_PREFILL_WORKLOADS[-1]),
+                    make_be=make_be,
+                    make_fixture=lambda spec, seed: make_conv1d_fixture(
+                        dev,
+                        batch=spec.batch,
+                        seq_len=spec.seq_len,
+                        channels=spec.channels,
+                        commit=spec.commit,
+                        seed=seed,
+                    ),
+                    run_fixture=run_conv1d_fixture,
+                    seed_base=100,
+                    spill_kernels=(causal_conv1d_step_kernel, causal_conv1d_commit_state_kernel),
+                ),
+            ),
+        ),
+        register_fixed_stage(
+            stage_id="recurrent.conv1d_prefill",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} causal_conv1d prefill TileConfig across narrow and wide "
+                "channel workloads."
+            ),
+            tuning=tuning,
+            stage_field="conv1d_prefill",
+            prepare=prepare_fixed_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="conv1d_prefill",
+                build_harness=lambda dev, tgt, make_be: build_workload_stage_harness(
+                    tgt,
+                    workloads=CONV1D_PREFILL_WORKLOADS,
+                    spill_workloads=CONV1D_PREFILL_WORKLOADS,
+                    make_be=make_be,
+                    make_fixture=lambda spec, seed: make_conv1d_fixture(
+                        dev,
+                        batch=spec.batch,
+                        seq_len=spec.seq_len,
+                        channels=spec.channels,
+                        commit=spec.commit,
+                        seed=seed,
+                    ),
+                    run_fixture=run_conv1d_fixture,
+                    seed_base=200,
+                    spill_kernels=(causal_conv1d_prefill_kernel,),
+                ),
+            ),
+        ),
+        register_trait_stage(
             stage_id="recurrent.gdn_recurrent",
-            backends=vendor.backends,
-            description=description,
-            tuning=vendor.tuning,
-            rules_field="gdn_recurrent",
-            shapes=shapes,
-            space=space,
-            spill_key=lambda s, cfg: (s[0], s[1], s[2], s[3] is None, s[4] is None, cfg),
-            prod_cfg=lambda arch, s: match_gdn_recurrent_config(
-                arch.gdn_recurrent.rules,
-                block_k=s[0],
-                d_v=s[1],
-                has_rms_norm=s[2],
-                seq_len=resolve_max_seq_len(s[3]),
-                n_h=resolve_max_n_h(s[4]),
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} recurrent GDN decode TraitTable[BlockConfig] across "
+                "head_dim in (64, 128, 256)."
             ),
-            build_rules=build_gdn_recurrent_rules,
-            candidate_rule=lambda s, cfg: GdnRecurrentRule(
-                max_block_k=s[0],
-                max_d_v=s[1],
-                has_rms_norm=s[2],
-                max_seq_len=s[3],
-                max_n_h=s[4],
-                cfg=cfg,
+            tuning=tuning,
+            stage_field="gdn_recurrent",
+            prepare=prepare_trait_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="gdn_recurrent",
+                build_harness=_build_recurrent_harness,
             ),
-            prepare=_prepare,
-            coarse_anchor_only=False,
-            use_cuda_graph=use_cuda_graph,
-        )
-    )
-
-
-def register_gdn_chunk_stage[ArchT, BackendT: RecurrentBackend](
-    vendor: VendorPlugin[ArchT, BackendT],
-    *,
-    description: str,
-    shapes: Sequence[GdnChunkShape],
-    dtype_order: Sequence[str],
-    space: tuple[SpaceEntry[GdnChunkConfig], ...],
-    probe_fp16_with_bf16: bool = False,
-) -> StageDefinition[GdnChunkShape, GdnChunkConfig]:
-    """Register the shared ``recurrent.gdn_chunk`` stage for one vendor backend."""
-
-    def _prepare(
-        dev: torch.device, target: AcceleratorTarget
-    ) -> StageHarness[GdnChunkShape, GdnChunkConfig]:
-        make_be = vendor.rules_backend(target, "gdn_chunk", lambda _s, cfg: GdnChunkRule(cfg=cfg))
-        return build_gdn_chunk_harness(
-            dev, target, make_be=make_be, probe_fp16_with_bf16=probe_fp16_with_bf16
-        )
-
-    return register_stage(
-        StageDefinition[GdnChunkShape, GdnChunkConfig](
-            stage_id="recurrent.gdn_chunk",
-            backends=vendor.backends,
-            description=description,
-            tuning=vendor.tuning,
-            rules_field="gdn_chunk",
-            shapes=shapes,
-            space=space,
-            spill_key=lambda s, cfg: (s[0], s[1], s[2], s[3] is None, cfg),
-            prod_cfg=lambda arch, s: match_gdn_chunk_config(
-                arch.gdn_chunk.rules,
-                dtype=s[0],
-                block_k=s[1],
-                d_v=s[2],
-                n_h=resolve_max_n_h(s[3]),
+            use_cuda_graph=True,
+            cold_l2=True,
+        ),
+        register_threshold_stage(
+            stage_id="recurrent.split_v_norm_max_seq_len",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} serial last-CTA split-V RMSNorm vs parallel rms_norm_triton "
+                "sequence-length crossover threshold."
             ),
-            build_rules=lambda report: build_gdn_chunk_rules(report, dtype_order=dtype_order),
-            candidate_rule=lambda s, cfg: GdnChunkRule(
-                dtype=s[0], max_block_k=s[1], max_d_v=s[2], max_n_h=s[3], cfg=cfg
+            tuning=tuning,
+            stage_field="split_v_norm_max_seq_len",
+            prepare=lambda dev, tgt: _build_split_v_norm_threshold_harness(
+                dev, tgt, tuning=tuning, make_backend=make_backend
             ),
-            prepare=_prepare,
-            coarse_anchor_only=False,
-        )
+            enable_reason="fused last-CTA split-V RMSNorm epilogue",
+            disable_reason="separate parallel rms_norm_triton launch",
+            use_cuda_graph=True,
+            cold_l2=True,
+        ),
+        register_trait_stage(
+            stage_id="recurrent.gdn_chunk_wy",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} chunked GDN WY kernel TraitTable[BlockConfig] across "
+                "FP32 and 16-bit (BF16/FP16)."
+            ),
+            tuning=tuning,
+            stage_field="gdn_chunk_wy",
+            prepare=prepare_trait_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="gdn_chunk_wy",
+                build_harness=lambda dev, tgt, make_be: _build_chunk_trait_harness(
+                    dev,
+                    tgt,
+                    make_be,
+                    stage="gdn_chunk_wy",
+                    kernel=gdn_chunk_wy_kernel,
+                    seed_base=700,
+                ),
+            ),
+        ),
+        register_trait_stage(
+            stage_id="recurrent.gdn_chunk_scan",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} chunked GDN state-scan TraitTable[BlockConfig] across "
+                "(dtype, head_dim)."
+            ),
+            tuning=tuning,
+            stage_field="gdn_chunk_scan",
+            prepare=prepare_trait_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="gdn_chunk_scan",
+                build_harness=lambda dev, tgt, make_be: _build_chunk_trait_harness(
+                    dev,
+                    tgt,
+                    make_be,
+                    stage="gdn_chunk_scan",
+                    kernel=gdn_chunk_state_scan_kernel,
+                    seed_base=800,
+                ),
+            ),
+        ),
+        register_trait_stage(
+            stage_id="recurrent.gdn_chunk_output",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} chunked GDN output TraitTable[TileConfig] across "
+                "FP32, BF16, and FP16 (with optional pre_decay_q variant)."
+            ),
+            tuning=tuning,
+            stage_field="gdn_chunk_output",
+            prepare=prepare_trait_field(
+                tuning=tuning,
+                make_backend=make_backend,
+                stage_field="gdn_chunk_output",
+                build_harness=lambda dev, tgt, make_be: _build_chunk_trait_harness(
+                    dev,
+                    tgt,
+                    make_be,
+                    stage="gdn_chunk_output",
+                    kernel=gdn_chunk_output_kernel,
+                    seed_base=900,
+                ),
+            ),
+        ),
     )
 
 
 __all__ = [
-    "CONV1D_SHAPES",
-    "GDN_CHUNK_FP32_FAMILY",
-    "GDN_RECURRENT_SPACE",
+    "CONV1D_PREFILL_WORKLOADS",
+    "CONV1D_STEP_WORKLOADS",
     "Conv1dFixture",
-    "GdnChunkShape",
+    "Conv1dWorkloadSpec",
     "GdnFixture",
-    "GdnRecurrentShape",
     "GdnWorkloadSpec",
-    "bound_sort_key",
-    "build_conv1d_harness",
-    "build_conv1d_rules",
-    "build_gdn_chunk_harness",
-    "build_gdn_chunk_rules",
-    "build_gdn_recurrent_harness",
-    "build_gdn_recurrent_rules",
-    "default_gdn_recurrent_workloads",
     "gdn_parity_check",
     "make_conv1d_fixture",
     "make_gdn_fixture",
-    "make_gdn_recurrent_spill_specs",
-    "register_conv1d_stage",
-    "register_gdn_chunk_stage",
-    "register_gdn_recurrent_stage",
-    "resolve_max_n_h",
-    "resolve_max_seq_len",
+    "register_shared_stages",
     "run_conv1d_fixture",
     "run_gdn_fixture",
 ]

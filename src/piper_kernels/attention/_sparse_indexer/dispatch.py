@@ -16,7 +16,7 @@ from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocess
 from . import kernels
 from ._amd.backend import BACKEND as _AMD_VENDOR
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
-from ._tuning import next_power_of_2
+from ._planning import next_power_of_2
 from .contracts import (
     SparseIndexerBackend,
     SparseIndexerRadixInputs,
@@ -57,10 +57,11 @@ def select_score_plan(
     target: AcceleratorTarget,
     inputs: SparseIndexerScoreInputs,
     *,
+    num_sms: int = 0,
     backend: SparseIndexerBackend | None = None,
 ) -> SparseIndexerScorePlan:
     """Resolve the vendor score launch plan for ``target`` and ``inputs``."""
-    return _resolve_backend(target, backend).plan_score(target, inputs)
+    return _resolve_backend(target, backend).plan_score(target, inputs, num_sms=num_sms)
 
 
 def select_radix_plan(
@@ -74,20 +75,12 @@ def select_radix_plan(
     return _resolve_backend(target, backend).plan_radix(target, inputs, num_sms=num_sms)
 
 
-def fused_score_hist_launch_params(
-    h_idx: int,
-    d_idx: int,
-    block_k: int,
-) -> tuple[int, int, int, int, int]:
-    """Return ``(block_h, block_d, d_chunks, num_warps, num_stages)`` for fused score+hist."""
+def fused_score_hist_geometry(h_idx: int, d_idx: int) -> tuple[int, int, int]:
+    """Return structural ``(block_h, block_d, d_chunks)`` geometry for fused score+hist."""
     block_h = max(16, next_power_of_2(h_idx))
     d_chunks = 1 if d_idx <= 128 else 4
     block_d = max(32, next_power_of_2(d_idx)) if d_chunks == 1 else 64
-    # Zero-spill schedule across sm80/86/89/120/121 & gfx1200/1201: D<=128 uses 4w/2s;
-    # D>128 (4x64 chunks) uses 4w/1s at BK=64 and 8w/1s at BK=128.
-    num_warps = 8 if (d_chunks > 1 and block_k > 64) else 4
-    num_stages = 1 if d_chunks > 1 else 2
-    return block_h, block_d, d_chunks, num_warps, num_stages
+    return block_h, block_d, d_chunks
 
 
 def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
@@ -165,6 +158,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     q_chunk_cap = max(1, max_rows // batch)
     q_chunk_size = min(seq_q, q_chunk_cap)
 
+    num_sms = device_multiprocessor_count(device)
     is_int8_keys = key.dtype is torch.int8
     is_fp32_score = not is_int8_keys and query.dtype is torch.float32
     score_plan = select_score_plan(
@@ -176,7 +170,9 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
             d_idx=d_idx,
             is_int8=is_int8_keys,
             is_fp32=is_fp32_score,
+            batch=batch,
         ),
+        num_sms=num_sms,
         backend=backend,
     )
 
@@ -209,8 +205,9 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
             k_blocks=k_blocks,
             top_k=top_k,
             q_chunk=q_chunk_size,
+            d_idx=d_idx,
         ),
-        num_sms=device_multiprocessor_count(device),
+        num_sms=num_sms,
         backend=backend,
     )
 
@@ -307,9 +304,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
             # 1. Score chunk into sortable uint32 scores (and optional fused Pass-0 histogram).
             if use_fused_score:
                 fused_bk = radix_plan.fused_score_hist_block_k
-                fused_bh, fused_bd, fused_d_chunks, fused_warps, fused_stages = (
-                    fused_score_hist_launch_params(h_idx, d_idx, fused_bk)
-                )
+                fused_bh, fused_bd, fused_d_chunks = fused_score_hist_geometry(h_idx, d_idx)
                 h_arg = hist_buf if hist_buf is not None else out_counts
                 h_stride = hist_buf.stride(0) if hist_buf is not None else 0
                 kernels.sparse_indexer_score_hist_kernel[
@@ -361,8 +356,8 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
                     hist_block=1024,
                     wait_zero_pdl=use_pdl_zero_hist,
                     use_pdl=use_pdl,
-                    num_warps=fused_warps,
-                    num_stages=fused_stages,
+                    num_warps=radix_plan.fused_score_hist_warps,
+                    num_stages=radix_plan.fused_score_hist_stages,
                     **(lds_opts if not use_fused_hist else {}),
                     **pdl_opts,
                 )
@@ -709,7 +704,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
 
 
 __all__ = [
-    "fused_score_hist_launch_params",
+    "fused_score_hist_geometry",
     "select_radix_plan",
     "select_score_plan",
     "sparse_indexer_topk_dispatch",

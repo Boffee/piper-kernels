@@ -1,85 +1,60 @@
 {
   "gfx1200": {
     "provenance": {"source": "manual"},
-    "conv1d": {
-      "rules": [
-        {"max_channels": 256, "cfg": {"block_c": 64, "step_warps": 2, "prefill_block_t": 16, "prefill_warps": 4}},
-        {"cfg": {"block_c": 128, "step_warps": 4, "prefill_block_t": 16, "prefill_warps": 4}}
-      ]
-    },
+    "conv1d_step": {"block_size": 128, "num_warps": 4},
+    "conv1d_prefill": {"block_m": 16, "block_n": 128, "num_warps": 4, "num_stages": 1},
     "gdn_recurrent": {
-      "rules": [
-        {"max_block_k": 64, "max_d_v": 32, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 2}},
-        {"max_block_k": 64, "max_d_v": 64, "has_rms_norm": true, "cfg": {"block_v": 64, "num_warps": 4}},
-        {"max_block_k": 64, "max_d_v": 128, "has_rms_norm": true, "cfg": {"block_v": 128, "num_warps": 8}},
-        {"max_block_k": 64, "cfg": {"block_v": 32, "num_warps": 2}},
-        {"max_block_k": 128, "max_d_v": 32, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 8}},
-        {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "cfg": {"block_v": 64, "num_warps": 8}},
-        {"max_block_k": 128, "max_d_v": 128, "has_rms_norm": true, "max_seq_len": 1, "cfg": {"block_v": 128, "num_warps": 16}},
-        {"max_block_k": 128, "max_d_v": 128, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 4, "fuse_norm_split_v": true}},
-        {"max_block_k": 128, "max_seq_len": 3, "cfg": {"block_v": 64, "num_warps": 8}},
-        {"max_block_k": 128, "cfg": {"block_v": 32, "num_warps": 4}},
-        {"cfg": {"block_v": 32, "num_warps": 8}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_size": 64, "num_warps": 4},
+        "head_dim=128": {"block_size": 32, "num_warps": 4},
+        "head_dim=256": {"block_size": 32, "num_warps": 8}
+      }
     },
-    "gdn_chunk": {
-      "rules": [
-        {"dtype": "float32", "max_d_v": 32, "cfg": {"wy_warps": 4, "out_block_k": 32, "out_block_v": 32}},
-        {"dtype": "float32", "cfg": {"wy_warps": 4, "out_block_k": 32, "out_block_v": 64}},
-        {"max_block_k": 64, "max_d_v": 64, "cfg": {"wy_block_d": 64, "scan_block_v": 16, "scan_warps": 4, "out_block_v": 64}},
-        {"max_block_k": 64, "cfg": {"wy_block_d": 128, "scan_block_v": 16, "scan_warps": 4, "out_block_v": 128}},
-        {"max_d_v": 64, "cfg": {"wy_block_d": 128, "scan_block_v": 64, "scan_warps": 8, "out_block_v": 64}},
-        {"cfg": {"wy_block_d": 128, "scan_block_v": 64, "scan_warps": 8, "out_block_v": 128}}
-      ]
+    "split_v_norm_max_seq_len": {"limit": 16},
+    "gdn_chunk_wy": {
+      "traits": ["dtype"],
+      "entries": {
+        "dtype=float32": {"block_size": 64, "num_warps": 4},
+        "dtype=bfloat16": {"block_size": 128, "num_warps": 8}
+      }
+    },
+    "gdn_chunk_scan": {
+      "traits": ["dtype", "head_dim"],
+      "entries": {
+        "dtype=float32,head_dim=64": {"block_size": 16, "num_warps": 8},
+        "dtype=float32,head_dim=128": {"block_size": 16, "num_warps": 8},
+        "dtype=bfloat16,head_dim=64": {"block_size": 16, "num_warps": 4},
+        "dtype=bfloat16,head_dim=128": {"block_size": 64, "num_warps": 8}
+      }
+    },
+    "gdn_chunk_output": {
+      "traits": ["dtype"],
+      "entries": {
+        "dtype=float32": {"block_m": 64, "block_n": 64, "block_k": 32, "num_warps": 8, "num_stages": 1},
+        "dtype=bfloat16": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 1},
+        "dtype=float16": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 1}
+      }
     }
   },
   "gfx1201": {
     "inherits": "gfx1200",
-    "provenance": {
-      "source": "manual",
-      "conv1d": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"},
-      "gdn_recurrent": {
-        "source": "autotuned",
-        "gpu": "AMD Radeon RX 9070 XT",
-        "arch": "gfx1201",
-        "torch": "2.15.0+rocm10.2.0",
-        "triton": "3.9.0",
-        "git": "b1bfccdb",
-        "src_hash": "7a27c502aa97",
-        "zero_spill": true,
-        "cuda_graph": true
-      },
-      "gdn_chunk": {"source": "autotuned", "gpu": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "torch": "2.15.0+rocm10.2.0", "triton": "3.9.0", "git": "a6f68c68"}
-    },
-    "conv1d": {
-      "rules": [
-        {"max_channels": 256, "cfg": {"block_c": 64, "step_warps": 2, "prefill_block_t": 16, "prefill_warps": 4}},
-        {"cfg": {"block_c": 128, "step_warps": 4, "prefill_block_t": 16, "prefill_warps": 4}}
-      ]
-    },
+    "provenance": {"source": "manual"},
     "gdn_recurrent": {
-      "rules": [
-        {"max_block_k": 64, "max_d_v": 32, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 2}},
-        {"max_block_k": 64, "max_d_v": 128, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 2, "fuse_norm_split_v": true}},
-        {"max_block_k": 64, "cfg": {"block_v": 32, "num_warps": 2}},
-        {"max_block_k": 128, "max_d_v": 32, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 4}},
-        {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "max_seq_len": 1, "cfg": {"block_v": 64, "num_warps": 8}},
-        {"max_block_k": 128, "max_d_v": 64, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 4, "fuse_norm_split_v": true}},
-        {"max_block_k": 128, "max_d_v": 128, "has_rms_norm": true, "max_seq_len": 1, "cfg": {"block_v": 32, "num_warps": 8, "fuse_norm_split_v": true}},
-        {"max_block_k": 128, "max_d_v": 128, "has_rms_norm": true, "cfg": {"block_v": 32, "num_warps": 4, "fuse_norm_split_v": true}},
-        {"max_block_k": 128, "cfg": {"block_v": 32, "num_warps": 2}},
-        {"cfg": {"block_v": 32, "num_warps": 4}}
-      ]
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_size": 32, "num_warps": 2},
+        "head_dim=128": {"block_size": 64, "num_warps": 8},
+        "head_dim=256": {"block_size": 32, "num_warps": 4}
+      }
     },
-    "gdn_chunk": {
-      "rules": [
-        {"dtype": "float32", "max_d_v": 32, "cfg": {"prep_block_t": 16, "out_block_k": 32, "out_block_v": 32}},
-        {"dtype": "float32", "cfg": {"prep_block_t": 16, "wy_warps": 4, "out_block_k": 32, "out_block_v": 32}},
-        {"max_block_k": 64, "max_d_v": 64, "cfg": {"scan_warps": 4}},
-        {"max_block_k": 64, "cfg": {"prep_block_t": 16, "scan_warps": 4, "out_block_k": 32}},
-        {"max_d_v": 64, "cfg": {"wy_block_d": 128, "scan_warps": 4, "out_block_v": 128}},
-        {"cfg": {"wy_block_d": 128, "scan_block_v": 64, "out_block_v": 128}}
-      ]
+    "gdn_chunk_output": {
+      "traits": ["dtype"],
+      "entries": {
+        "dtype=float32": {"block_m": 64, "block_n": 32, "block_k": 32, "num_warps": 8, "num_stages": 1},
+        "dtype=bfloat16": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 1},
+        "dtype=float16": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 1}
+      }
     }
   }
 }
