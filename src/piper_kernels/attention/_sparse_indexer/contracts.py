@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-SHARED_STAGES: frozenset[str] = frozenset({"score", "radix"})
+SHARED_STAGES: frozenset[str] = frozenset({"score", "score_hist", "radix_scan", "radix_finalize"})
+
+type ScoreDtypeKey = Literal["int8", "bfloat16", "float32"]
+
+SCORE_DTYPES: tuple[ScoreDtypeKey, ...] = ("int8", "bfloat16", "float32")
+SCORE_HIST_HEAD_DIMS: tuple[int, ...] = (128, 256)
+RADIX_FINALIZE_REG_CAPS: tuple[int, ...] = (2048, 4096)
 
 # Maximum top_k handled by Stage 3 in-register tl.sort on compacted candidates.
 PARALLEL_HIST_MAX_TOP_K = 2048
-# Default maximum K_blocks handled by single-tile 4x8-bit LDS radix (0 workspace).
+# Default maximum K_blocks handled by single-tile 4x8-bit LDS radix (0 workspace) for
+# small-top_k decode where fused score+hist parallel already wins above 8K.
 SINGLE_TILE_MAX_K = 8192
+# Maximum K_blocks handled by 2-half register-resident single-tile 4x8-bit LDS radix.
+SINGLE_TILE_TWO_HALF_MAX_K = 16384
 
 
 def hist_workspace_stride(hist_bits: int) -> int:
@@ -30,6 +39,14 @@ class SparseIndexerScoreInputs:
     d_idx: int
     is_int8: bool = False
     is_fp32: bool = False
+    batch: int = 1
+
+    @property
+    def dtype_key(self) -> ScoreDtypeKey:
+        """Return the canonical ``TraitTable`` dtype key (16-bit floats share ``"bfloat16"``)."""
+        if self.is_int8:
+            return "int8"
+        return "float32" if self.is_fp32 else "bfloat16"
 
     @property
     def key_element_size(self) -> int:
@@ -47,6 +64,7 @@ class SparseIndexerRadixInputs:
     k_blocks: int
     top_k: int
     q_chunk: int = 1
+    d_idx: int = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,10 +99,12 @@ class SparseIndexerRadixPlan:
     filter_warps: int
     finalize_warps: int
     single_tile_warps: int
-    hist_bits: int = 10
+    hist_bits: int = 11
     fused_score_hist_splits: int = 0
     fused_score_hist_max_h: int = 0
     fused_score_hist_block_k: int = 128
+    fused_score_hist_warps: int = 4
+    fused_score_hist_stages: int = 2
     fuse_hist_in_score: bool = True
     use_pdl: bool = False
 
@@ -101,6 +121,8 @@ class SparseIndexerBackend(Protocol):
         self,
         target: AcceleratorTarget,
         inputs: SparseIndexerScoreInputs,
+        *,
+        num_sms: int = 0,
     ) -> SparseIndexerScorePlan: ...
 
     def plan_radix(
@@ -114,8 +136,13 @@ class SparseIndexerBackend(Protocol):
 
 __all__ = [
     "PARALLEL_HIST_MAX_TOP_K",
+    "RADIX_FINALIZE_REG_CAPS",
+    "SCORE_DTYPES",
+    "SCORE_HIST_HEAD_DIMS",
     "SHARED_STAGES",
     "SINGLE_TILE_MAX_K",
+    "SINGLE_TILE_TWO_HALF_MAX_K",
+    "ScoreDtypeKey",
     "SparseIndexerBackend",
     "SparseIndexerRadixInputs",
     "SparseIndexerRadixPlan",

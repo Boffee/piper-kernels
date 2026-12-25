@@ -21,6 +21,9 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops._recurrent._amd import backend as amd_backend
 from piper_kernels.ops._recurrent._nvidia import backend as nv_backend
 from piper_kernels.ops._recurrent.contracts import (
+    GDN_CHUNK_PREP_BLOCK_T,
+    GDN_CHUNK_PREP_WARPS,
+    GDN_CHUNK_TRIL_WARPS,
     CausalConv1dInputs,
     GdnChunkInputs,
     GdnChunkPlan,
@@ -213,9 +216,13 @@ def _make_spec(
     return ASTSource(fn, sig, constexprs=constexprs), num_warps, num_stages, lds_only_fences
 
 
-def _prep_spec(sched: GdnChunkPlan, *, n_h: int = 1) -> _CompileSpec:
-    cx: dict[str, object] = {"use_qk_l2norm": True, "block_t": sched.prep_block_t, "block_k": 128}
-    return _make_spec(gdn_prepare_qk_kernel, _PREP_SIG, cx, 4, n_h=n_h)
+def _prep_spec(*, n_h: int = 1) -> _CompileSpec:
+    cx: dict[str, object] = {
+        "use_qk_l2norm": True,
+        "block_t": GDN_CHUNK_PREP_BLOCK_T,
+        "block_k": 128,
+    }
+    return _make_spec(gdn_prepare_qk_kernel, _PREP_SIG, cx, GDN_CHUNK_PREP_WARPS, n_h=n_h)
 
 
 def _kkt_spec(
@@ -246,7 +253,13 @@ def _wy_spec(sched: GdnChunkPlan, *, allow_neg_eigval: bool = False, n_h: int = 
         "block_d": sched.wy_block_d,
     }
     return _make_spec(
-        gdn_chunk_wy_kernel, _WY_SIG, cx, sched.wy_warps, 1, sched.lds_only_fences, n_h=n_h
+        gdn_chunk_wy_kernel,
+        _WY_SIG,
+        cx,
+        sched.wy_warps,
+        sched.wy_stages,
+        sched.lds_only_fences,
+        n_h=n_h,
     )
 
 
@@ -333,8 +346,8 @@ def _gate_spec(*, dl: bool = False, allow_neg_eigval: bool = False) -> _CompileS
 def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget, smoke: bool) -> None:
     accel = AcceleratorTarget.from_compiler_target(target)
     be = _backend_for(accel)
-    narrow = be.plan_conv1d(accel, CausalConv1dInputs(channels=256, seq_len=64))
-    wide = be.plan_conv1d(accel, CausalConv1dInputs(channels=1024, seq_len=64))
+    narrow = be.plan_conv1d(accel, CausalConv1dInputs(channels=256, seq_len=64, batch=1))
+    wide = be.plan_conv1d(accel, CausalConv1dInputs(channels=4096, seq_len=132, batch=16))
     ring_modes = (True,) if smoke else (True, False)
     base_cx: dict[str, object] = {
         "has_bias": True,
@@ -359,7 +372,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget, smoke: boo
                 **base_cx,
                 "pow2_ring": pow2_ring,
                 "block_t": plan.prefill_block_t,
-                "block_c": plan.block_c,
+                "block_c": plan.prefill_block_c,
             }
             _compile(causal_conv1d_prefill_kernel, _CONV_SIG, plan.prefill_warps, pref_cx)
     for pow2_ring in ring_modes:
@@ -401,7 +414,7 @@ def _build_rec_spec(
             d_v=opts.d_v,
             has_rms_norm=opts.has_rms_norm,
             seq_len=opts.seq_len,
-            n_h=opts.n_h,
+            parallel_heads=32,
         ),
     )
     fuse_norm = opts.has_rms_norm and sched.block_v >= opts.d_v
@@ -474,8 +487,8 @@ def _gdn_zero_spill_spec_groups(target: GPUTarget) -> dict[str, list[_CompileSpe
     accel = AcceleratorTarget.from_compiler_target(target)
     be = _backend_for(accel)
 
-    def _plan(dtype: GdnDtypeKey, bk: int, d_v: int, *, n_h: int = 1) -> GdnChunkPlan:
-        return be.plan_gdn_chunk(accel, GdnChunkInputs(dtype=dtype, block_k=bk, d_v=d_v, n_h=n_h))
+    def _plan(dtype: GdnDtypeKey, bk: int, d_v: int) -> GdnChunkPlan:
+        return be.plan_gdn_chunk(accel, GdnChunkInputs(dtype=dtype, block_k=bk, d_v=d_v))
 
     def _conv(bk: int, **kw: Any) -> _CompileSpec:
         return _build_rec_spec(target, accel, be, _RecOpts(bk, **kw))
@@ -489,16 +502,14 @@ def _gdn_zero_spill_spec_groups(target: GPUTarget) -> dict[str, list[_CompileSpe
         )
 
     s_bf16, s_fp16 = _plan("bfloat16", 128, 128), _plan("float16", 128, 128)
-    s_dp_v64 = _plan("bfloat16", 128, 64, n_h=3)
-    s_dp_v128 = _plan("bfloat16", 128, 128, n_h=3)
-    s_dp_fp16 = _plan("float16", 128, 128, n_h=3)
+    s_dp_v64 = _plan("bfloat16", 128, 64)
     dp_norm_kw: dict[str, Any] = {
         "has_rms_norm": True,
         "n_h": 3,
         "has_decay_lower_bound": True,
         "norm_before_gate": False,
     }
-    dp_v128_fused = s_dp_v128.out_block_v >= 128
+    dp_v128_fused = s_bf16.out_block_v >= 128
     dp_v128_sig = _OUT_SIG if dp_v128_fused else {**_OUT_SIG, "o_ptr": "*fp32"}
 
     recurrent_specs = [
@@ -509,11 +520,11 @@ def _gdn_zero_spill_spec_groups(target: GPUTarget) -> dict[str, list[_CompileSpe
         _rec(64, d_v=64, fused=True),
     ]
     chunk_prep_specs = [
-        _prep_spec(s_bf16),
+        _prep_spec(),
         _kkt_spec(s_bf16),
         (
             ASTSource(gdn_chunk_solve_tril_kernel, _TRIL_SIG, constexprs={}),
-            s_bf16.tril_warps,
+            GDN_CHUNK_TRIL_WARPS,
             None,
             s_bf16.lds_only_fences,
         ),
@@ -546,16 +557,16 @@ def _gdn_zero_spill_spec_groups(target: GPUTarget) -> dict[str, list[_CompileSpe
         _conv(128, d_v=64, has_rms_norm=True, n_h=3, use_qk_l2norm=False),
     ]
     dp_chunk_specs = [
-        _prep_spec(s_dp_v64, n_h=3),
+        _prep_spec(n_h=3),
         _kkt_spec(s_dp_v64, dl=True, allow_neg_eigval=True, n_h=3),
         _wy_spec(s_dp_v64, allow_neg_eigval=True, n_h=3),
         _scan_spec(s_dp_v64, 128, n_h=3),
         _out_spec(_OUT_SIG, s_dp_v64, fused_norm=True, norm_before_gate=False, dl=True, n_h=3),
-        _scan_spec(s_dp_v128, 128, n_h=3),
+        _scan_spec(s_bf16, 128, n_h=3),
         _out_spec(
-            dp_v128_sig, s_dp_v128, fused_norm=dp_v128_fused, norm_before_gate=False, dl=True, n_h=3
+            dp_v128_sig, s_bf16, fused_norm=dp_v128_fused, norm_before_gate=False, dl=True, n_h=3
         ),
-        _out_spec({**_OUT_FP16_SIG, "o_ptr": "*fp32"}, s_dp_fp16, fused_norm=False, dl=True, n_h=3),
+        _out_spec({**_OUT_FP16_SIG, "o_ptr": "*fp32"}, s_fp16, fused_norm=False, dl=True, n_h=3),
         _gate_spec(dl=True, allow_neg_eigval=True),
     ]
     if target.backend == "hip":
@@ -584,7 +595,9 @@ def _gdn_zero_spill_spec_groups(target: GPUTarget) -> dict[str, list[_CompileSpe
             _conv(64, d_v=64, has_rms_norm=True, use_qk_l2norm=False),
             _conv(64, d_v=64),
             _conv(64, d_v=32, has_rms_norm=True, pow2_ring=False),
+            _conv(128, d_v=32, has_rms_norm=True),
             _conv(256),
+            _conv(256, d_v=32, has_rms_norm=True),
         ],
         "conv_recurrent_spec_verify": [
             _verify(128, has_rms_norm=True, force_split_v_norm=True, o_tmp_dtype="*bf16"),
@@ -748,3 +761,26 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills() -> None:
             check_lds_only_fences=lds_only_fences and not constants["fuse_norm_split_v"],
             context=f"{target.arch}-{label}",
         )
+
+
+def test_gdn_chunk_output_widens_v_indices_for_i32_norm_strides() -> None:
+    """Fused RMSNorm epilogue widens V indices to i64 before multiplying i32 norm/gate strides."""
+    target = cuda_target(120)
+    accel = AcceleratorTarget.from_compiler_target(target)
+    plan = _backend_for(accel).plan_gdn_chunk(accel, GdnChunkInputs("bfloat16", 128, 128))
+    i32_norm_sig = {**_OUT_SIG, "stride_nw": "i32", "stride_zd": "i32"}
+    source, num_warps, num_stages, lds_only_fences = _out_spec(i32_norm_sig, plan, fused_norm=True)
+    compiled = compile_and_assert_zero_spills(
+        source,
+        target,
+        _compile_options(num_warps, num_stages, lds_only_fences),
+        context="sm120-chunk-out-i32-norm-strides",
+    )
+    ttir_lines = compiled.asm["ttir"].splitlines()
+    bv = plan.out_block_v
+    assert any(
+        "arith.extsi" in line and f"tensor<{bv}xi32> to tensor<{bv}xi64>" in line
+        for line in ttir_lines
+    )
+    assert any("arith.muli" in line and f": tensor<{bv}xi64>" in line for line in ttir_lines)
+    assert any("arith.muli" in line and f": tensor<1x{bv}xi64>" in line for line in ttir_lines)

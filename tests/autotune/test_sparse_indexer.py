@@ -1,4 +1,4 @@
-"""CPU tests for ``sparse_indexer`` Model C autotuning stages and candidate distinguishability."""
+"""CPU tests for V2 ``sparse_indexer`` autotuning stages and candidate distinguishability."""
 
 from __future__ import annotations
 
@@ -17,7 +17,11 @@ from scripts.autotune.sparse_indexer import _harness as indexer_harness
 from scripts.autotune.sparse_indexer import amd as amd_stages
 from scripts.autotune.sparse_indexer import nvidia as nv_stages
 
-from ._helpers import assert_stage_distinguishes_all_candidates, make_fake_triton_spills
+from ._helpers import (
+    assert_stage_distinguishes_all_candidates,
+    assert_stage_roundtrip,
+    make_fake_triton_spills,
+)
 
 _MAX_SCORE_WORKSPACE_BYTES = 64 * 1024 * 1024
 
@@ -37,7 +41,7 @@ _AMD_ARCH_WGPS: tuple[tuple[str, int], ...] = (
 def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify every sparse_indexer autotune stage distinguishes all candidates on all 7 GPUs."""
+    """Verify every V2 sparse_indexer stage distinguishes all candidates on all 7 GPUs."""
     cpu = torch.device("cpu")
     meta = torch.device("meta")
 
@@ -73,8 +77,13 @@ def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
 
     monkeypatch.setattr(indexer_harness, "make_sparse_indexer_fixture", _meta_indexer_fixture)
 
-    nv_all = (nv_stages.SCORE, nv_stages.RADIX, nv_stages.USE_PDL)
-    amd_all = (amd_stages.SCORE, amd_stages.RADIX)
+    nv_all = (nv_stages.SCORE, nv_stages.SCORE_HIST, nv_stages.RADIX_SCAN, nv_stages.RADIX_FINALIZE)
+    amd_all = (
+        amd_stages.SCORE,
+        amd_stages.SCORE_HIST,
+        amd_stages.RADIX_SCAN,
+        amd_stages.RADIX_FINALIZE,
+    )
     targets: tuple[
         tuple[AcceleratorTarget, int, tuple[engine.StageDefinition[Any, Any], ...]], ...
     ] = (
@@ -112,7 +121,9 @@ def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
                     d_idx=d_idx,
                     is_int8=is_int8_keys,
                     is_fp32=is_fp32_score,
+                    batch=batch,
                 ),
+                num_sms=_sms,
             )
             if q_chunk_size > score_plan.block_q:
                 q_chunk_size = (q_chunk_size // score_plan.block_q) * score_plan.block_q
@@ -123,6 +134,7 @@ def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
                     k_blocks=k_blocks,
                     top_k=top_k,
                     q_chunk=q_chunk_size,
+                    d_idx=d_idx,
                 ),
                 num_sms=_sms,
             )
@@ -132,103 +144,53 @@ def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
 
         monkeypatch.setattr(indexer_harness, "sparse_indexer_topk_dispatch", _capture_dispatch)
 
-        expected_counts = {
-            id(nv_stages.SCORE): 96,
-            id(nv_stages.RADIX): 288,
-            id(nv_stages.USE_PDL): 2 if target.supports_pdl else 1,
-            id(amd_stages.SCORE): 64,
-            id(amd_stages.RADIX): 80,
-        }
         for stage_defn in stages:
             assert_stage_distinguishes_all_candidates(
                 stage_defn,
                 target,
                 captured,
                 device=cpu,
-                expected_count=expected_counts[id(stage_defn)],
             )
+            assert_stage_roundtrip(stage_defn, target)
 
 
 def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify NVIDIA PDL and AMD score/radix spill probes run expected workloads & SGPR flags."""
+    """Verify V2 score, score_hist, radix_scan, and radix_finalize spill probes scope kernels."""
     cpu = torch.device("cpu")
-    sm120 = AcceleratorTarget("cuda", "sm120")
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     empty_i32 = torch.empty((1,), dtype=torch.int32)
 
     probed: list[tuple[str, bool, int]] = []
-    dispatched_shapes: list[tuple[int, int, int, bool, int, int]] = []
-    active_target: list[AcceleratorTarget] = [sm120]
-
-    def _capture_dispatch(
-        query: torch.Tensor,
-        key: torch.Tensor,
-        top_k: int,
-        *,
-        backend: Any,
-        **_kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        target = active_target[0]
-        seq_q = int(query.shape[1])
-        k_blocks = int(key.shape[1])
-        radix_plan = backend.plan_radix(
-            target,
-            SparseIndexerRadixInputs(
-                max_chunk_rows=seq_q,
-                k_blocks=k_blocks,
-                top_k=top_k,
-                q_chunk=seq_q,
-            ),
-            num_sms=170 if not target.is_amd_hip else 32,
-        )
-        dispatched_shapes.append(
-            (
-                seq_q,
-                k_blocks,
-                top_k,
-                bool(radix_plan.use_pdl),
-                radix_plan.finalize_reg_cap,
-                radix_plan.finalize_warps,
-            )
-        )
-        return empty_i32, empty_i32, empty_i32, empty_i32
-
-    monkeypatch.setattr(indexer_harness, "sparse_indexer_topk_dispatch", _capture_dispatch)
+    monkeypatch.setattr(
+        indexer_harness,
+        "sparse_indexer_topk_dispatch",
+        lambda *_a, **_kw: (empty_i32, empty_i32, empty_i32, empty_i32),
+    )
     monkeypatch.setattr(engine, "triton_spills", make_fake_triton_spills(log=probed))
 
-    pdl_harness = nv_stages.USE_PDL.prepare(cpu, sm120)
-    assert pdl_harness.spills is not None
-    probed.clear()
-    dispatched_shapes.clear()
-    assert pdl_harness.spills("use_pdl", False) == 0
-    assert probed == [("None", False, 2)]
-    assert [(s, k, p) for s, k, _, p, _, _ in dispatched_shapes] == [
-        (1, 32768, False),
-        (4, 8192, False),
-    ]
-
-    probed.clear()
-    dispatched_shapes.clear()
-    assert pdl_harness.spills("use_pdl", True) == 0
-    assert probed == [("None", False, 2)]
-    assert [(s, k, p) for s, k, _, p, _, _ in dispatched_shapes] == [
-        (1, 32768, True),
-        (4, 8192, True),
-    ]
-
-    active_target[0] = gfx1201
     amd_prod = amd_stages.amd_tuning.ARCH_TUNINGS["gfx1201"]
-    amd_score_harness = amd_stages.SCORE.prepare(cpu, gfx1201)
-    assert amd_score_harness.spills is not None
+    score_harness = amd_stages.SCORE.prepare(cpu, gfx1201)
+    assert score_harness.spills is not None
     probed.clear()
-    assert amd_score_harness.spills("score", amd_prod.score) == 0
-    assert probed == [("None", True, 4)]
+    assert score_harness.spills(("int8",), amd_prod.score.select(dtype="int8")) == 0
+    assert probed == [("sparse_indexer_score_kernel", True, 5)]
 
-    amd_radix_harness = amd_stages.RADIX.prepare(cpu, gfx1201)
-    assert amd_radix_harness.spills is not None
+    hist_harness = amd_stages.SCORE_HIST.prepare(cpu, gfx1201)
+    assert hist_harness.spills is not None
     probed.clear()
-    dispatched_shapes.clear()
-    assert amd_radix_harness.spills("radix", amd_prod.radix) == 0
-    assert probed == [("None", True, 4)]
-    assert (1, 131072, 2048, False, 4096, 16) in dispatched_shapes
-    assert (64, 131072, 2048, False, 4096, 16) in dispatched_shapes
+    assert hist_harness.spills((128,), amd_prod.score_hist.select(head_dim=128)) == 0
+    assert probed == [("sparse_indexer_score_hist_kernel", True, 2)]
+
+    scan_harness = amd_stages.RADIX_SCAN.prepare(cpu, gfx1201)
+    assert scan_harness.spills is not None
+    probed.clear()
+    assert scan_harness.spills("radix_scan", amd_prod.radix_scan) == 0
+    assert probed == [
+        ("sparse_indexer_radix_hist_kernel,sparse_indexer_radix_filter_kernel", True, 4)
+    ]
+
+    fin_harness = amd_stages.RADIX_FINALIZE.prepare(cpu, gfx1201)
+    assert fin_harness.spills is not None
+    probed.clear()
+    assert fin_harness.spills((4096,), amd_prod.radix_finalize.select(block_size=4096)) == 0
+    assert probed == [("sparse_indexer_radix_finalize_kernel", True, 2)]

@@ -7,7 +7,17 @@ from typing import Literal, Protocol
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-SHARED_STAGES: frozenset[str] = frozenset({"conv1d", "gdn_recurrent", "gdn_chunk"})
+SHARED_STAGES: frozenset[str] = frozenset(
+    {
+        "conv1d_step",
+        "conv1d_prefill",
+        "gdn_recurrent",
+        "split_v_norm_max_seq_len",
+        "gdn_chunk_wy",
+        "gdn_chunk_scan",
+        "gdn_chunk_output",
+    }
+)
 
 CONV1D_STEP_MAX_SEQ_LEN = 16
 GDN_CHUNK_SIZE = 64
@@ -17,7 +27,18 @@ GDN_CHUNK_MAX_DK = 128
 GDN_RECURRENT_MAX_DK = 256
 GDN_FUSED_CONV_MAX_K = 4
 
+# Fixed launch constants for untuned chunked prefill utility kernels (prepare_qk, solve_tril).
+GDN_CHUNK_PREP_BLOCK_T = 16
+GDN_CHUNK_PREP_WARPS = 4
+GDN_CHUNK_TRIL_WARPS = 2
+
 type GdnDtypeKey = Literal["float16", "bfloat16", "float32"]
+type GdnPrecisionKey = Literal["float32", "bfloat16"]
+
+GDN_RECURRENT_HEAD_DIMS: tuple[int, ...] = (64, 128, 256)
+GDN_CHUNK_HEAD_DIMS: tuple[int, ...] = (64, 128)
+GDN_CHUNK_DTYPES: tuple[GdnDtypeKey, ...] = ("float32", "bfloat16", "float16")
+GDN_CHUNK_PRECISION_DTYPES: tuple[GdnPrecisionKey, ...] = ("float32", "bfloat16")
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +47,7 @@ class CausalConv1dInputs:
 
     channels: int
     seq_len: int = 1
+    batch: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +56,7 @@ class CausalConv1dPlan:
 
     block_c: int
     step_warps: int
+    prefill_block_c: int
     prefill_block_t: int
     prefill_warps: int
 
@@ -46,7 +69,7 @@ class GdnRecurrentInputs:
     d_v: int
     has_rms_norm: bool = False
     seq_len: int = 1
-    n_h: int = 1
+    parallel_heads: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,19 +89,17 @@ class GdnChunkInputs:
     dtype: GdnDtypeKey
     block_k: int
     d_v: int
-    n_h: int = 1
 
 
 @dataclass(frozen=True, slots=True)
 class GdnChunkPlan:
     """Target-aware launch schedule for chunked GDN prefill kernels."""
 
-    prep_block_t: int = 8
-    tril_warps: int = 2
     wy_block_d: int = 64
     wy_warps: int = 8
+    wy_stages: int = 1
     scan_block_v: int = 16
-    scan_warps: int = 8
+    scan_warps: int = 4
     scan_stages: int = 1
     out_pre_decay_q: bool = False
     out_block_k: int = 64
@@ -95,12 +116,16 @@ class RecurrentBackend(Protocol):
         self,
         target: AcceleratorTarget,
         inputs: CausalConv1dInputs,
+        *,
+        num_sms: int = 0,
     ) -> CausalConv1dPlan: ...
 
     def plan_gdn_recurrent(
         self,
         target: AcceleratorTarget,
         inputs: GdnRecurrentInputs,
+        *,
+        num_sms: int = 0,
     ) -> GdnRecurrentPlan: ...
 
     def plan_gdn_chunk(
@@ -112,10 +137,17 @@ class RecurrentBackend(Protocol):
 
 __all__ = [
     "CONV1D_STEP_MAX_SEQ_LEN",
+    "GDN_CHUNK_DTYPES",
+    "GDN_CHUNK_HEAD_DIMS",
     "GDN_CHUNK_MAX_DK",
     "GDN_CHUNK_MIN_SEQ_LEN",
+    "GDN_CHUNK_PRECISION_DTYPES",
+    "GDN_CHUNK_PREP_BLOCK_T",
+    "GDN_CHUNK_PREP_WARPS",
     "GDN_CHUNK_SIZE",
+    "GDN_CHUNK_TRIL_WARPS",
     "GDN_FUSED_CONV_MAX_K",
+    "GDN_RECURRENT_HEAD_DIMS",
     "GDN_RECURRENT_MAX_DK",
     "SHARED_STAGES",
     "CausalConv1dInputs",
@@ -123,6 +155,7 @@ __all__ = [
     "GdnChunkInputs",
     "GdnChunkPlan",
     "GdnDtypeKey",
+    "GdnPrecisionKey",
     "GdnRecurrentInputs",
     "GdnRecurrentPlan",
     "RecurrentBackend",

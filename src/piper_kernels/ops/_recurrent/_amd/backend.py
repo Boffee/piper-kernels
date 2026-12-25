@@ -1,8 +1,8 @@
-"""AMD RDNA4 1-shot planner backend bridging ``tuning.json`` to recurrent launch plans."""
+"""AMD RDNA4 1-shot V2 planner backend bridging ``tuning.json`` to recurrent launch plans."""
 
 from __future__ import annotations
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_compute_unit_count
 
 from .._planning import build_conv1d_plan, build_gdn_chunk_plan, build_gdn_recurrent_plan
 from ..contracts import (
@@ -14,6 +14,8 @@ from ..contracts import (
     GdnRecurrentPlan,
 )
 from .tuning import AmdArchTuning, resolve_arch_tuning
+
+_AMD_MIN_RECURRENT_BLOCK_V = 32
 
 
 class AmdRecurrentBackend:
@@ -32,19 +34,35 @@ class AmdRecurrentBackend:
         self,
         target: AcceleratorTarget,
         inputs: CausalConv1dInputs,
+        *,
+        num_sms: int = 0,
     ) -> CausalConv1dPlan:
-        """Resolve ``causal_conv1d`` channel tile and warp schedule for ``target``."""
+        """Resolve ``causal_conv1d`` occupancy-clamped channel tile and warp schedule."""
         arch = self._resolve_arch(target)
-        return build_conv1d_plan(arch.conv1d.rules, inputs)
+        return build_conv1d_plan(
+            arch.conv1d_step,
+            arch.conv1d_prefill,
+            inputs,
+            eff_cus=resolve_compute_unit_count(target, num_sms),
+        )
 
     def plan_gdn_recurrent(
         self,
         target: AcceleratorTarget,
         inputs: GdnRecurrentInputs,
+        *,
+        num_sms: int = 0,
     ) -> GdnRecurrentPlan:
         """Resolve zero-spill RDNA4 recurrent GDN decode schedule for ``target``."""
         arch = self._resolve_arch(target)
-        return build_gdn_recurrent_plan(arch.gdn_recurrent.rules, inputs, lds_only_fences=True)
+        return build_gdn_recurrent_plan(
+            arch.gdn_recurrent,
+            arch.split_v_norm_max_seq_len,
+            inputs,
+            eff_cus=resolve_compute_unit_count(target, num_sms),
+            min_block_v=_AMD_MIN_RECURRENT_BLOCK_V,
+            lds_only_fences=True,
+        )
 
     def plan_gdn_chunk(
         self,
@@ -53,7 +71,13 @@ class AmdRecurrentBackend:
     ) -> GdnChunkPlan:
         """Resolve zero-spill RDNA4 chunked GDN prefill schedule for ``target``."""
         arch = self._resolve_arch(target)
-        return build_gdn_chunk_plan(arch.gdn_chunk.rules, inputs, lds_only_fences=True)
+        return build_gdn_chunk_plan(
+            arch.gdn_chunk_wy,
+            arch.gdn_chunk_scan,
+            arch.gdn_chunk_output,
+            inputs,
+            lds_only_fences=True,
+        )
 
 
 def make_backend(arch: AmdArchTuning | None = None) -> AmdRecurrentBackend:

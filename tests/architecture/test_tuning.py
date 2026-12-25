@@ -22,11 +22,9 @@ _EXPECTED_SUBSET_ARCHS: dict[str, frozenset[str]] = {}
 # Every new or migrated V2 feature MUST pass both Side A (data) and Side B (code) walls.
 _LEGACY_TUNING_FEATURES: frozenset[str] = frozenset(
     {
-        "attention/_sparse_indexer",
         "attention/_trellis_kv",
         "ops/_hyper_connections",
         "ops/_moe",
-        "ops/_recurrent",
     }
 )
 
@@ -60,6 +58,10 @@ _ALLOWED_DISPATCH_THRESHOLDS: dict[tuple[str, str], str] = {
         "ops/_moe_router",
         "fused_simt_max_rows",
     ): "Single-launch O(M*E*H) fused SIMT vs 2-stage O(E*H) Split-K TC crossover",
+    (
+        "ops/_recurrent",
+        "split_v_norm_max_seq_len",
+    ): "Serial last-CTA split-V RMSNorm epilogue vs parallel rms_norm_triton launch crossover",
 }
 
 _KNOB_NAME_RE = re.compile(
@@ -617,7 +619,7 @@ def test_tuning_pdl_capability_and_no_hardcoded_arch_sets() -> None:
                     ):
                         hardcoded_sets.append(f"{mod_name}:{node.lineno}: {elts!r}")
 
-    assert pdl_checked >= 4
+    assert pdl_checked >= 3
     assert not hardcoded_sets, (
         "Use AcceleratorTarget capability predicates / SUPPORTED_*_ARCHITECTURES instead of "
         f"hardcoded architecture sets: {hardcoded_sets}"

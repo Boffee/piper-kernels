@@ -14,6 +14,7 @@ from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import DispatchThreshold
 from piper_kernels.ops import (
     GraphWorkspace,
     Norm,
@@ -278,16 +279,7 @@ def _make_nvidia_split_v_backend(target: AcceleratorTarget) -> Any:
     nv_arch = resolve_nvidia_tuning(target)
     assert nv_arch is not None
     return make_nvidia_backend(
-        replace(
-            nv_arch,
-            gdn_recurrent=replace(
-                nv_arch.gdn_recurrent,
-                rules=tuple(
-                    replace(r, cfg=replace(r.cfg, fuse_norm_split_v=True))
-                    for r in nv_arch.gdn_recurrent.rules
-                ),
-            ),
-        )
+        replace(nv_arch, split_v_norm_max_seq_len=DispatchThreshold(limit=16))
     )
 
 
@@ -1404,6 +1396,30 @@ def test_gated_delta_net_chunked_strong_decay_and_adversarial_keys(
             )
             assert torch.isfinite(o_c).all()
             assert torch.isfinite(st_c).all()
+
+            # FP16 strong decay + large state: pre_decay_q=True would underflow Q*exp(G) to FP16 0.
+            gen_sd = torch.Generator(device="cpu").manual_seed(787)
+            q_sd = torch.randn((1, 64, 1, 128), generator=gen_sd).to(
+                device=device, dtype=torch.float16
+            )
+            k_sd = torch.zeros((1, 64, 1, 128), device=device, dtype=torch.float16)
+            v_sd = torch.zeros((1, 64, 1, 128), device=device, dtype=torch.float16)
+            st_sd = (torch.randn((1, 1, 128, 128), generator=gen_sd) * 5000.0).to(device=device)
+            nw_sd = torch.ones((128,), device=device, dtype=torch.float16)
+            _assert_gdn_parity(
+                (
+                    q_sd,
+                    k_sd,
+                    v_sd,
+                    torch.full((1, 64, 1), -0.35, device=device),
+                    torch.zeros((1, 64, 1), device=device),
+                ),
+                use_qk_l2norm=False,
+                norm=Norm.rms(nw_sd, eps=1e-6),
+                state=st_sd,
+                commit=False,
+                tol=(2e-2, 2e-2),
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2822,7 +2838,7 @@ def test_gated_delta_product_mistral5_fused_conv_prefill_decode_mtp_parity(
         )
         cpos = (cpos + 22) % ring_size
 
-        # Stage 2: Single-token fused decode (1 kernel launch).
+        # Stage 2: Single-token fused-conv + fused-gate decode (inline or split-V RMSNorm).
         inp_d, norm_d = _step(1, 2)
         _, ran_d = _assert_gdn_parity(
             inp_d,
@@ -2836,7 +2852,10 @@ def test_gated_delta_product_mistral5_fused_conv_prefill_decode_mtp_parity(
             launches=True,
             **common,
         )
-        assert ran_d == ["gdn_recurrent_kernel"], ran_d
+        assert ran_d in (
+            ["gdn_recurrent_kernel"],
+            ["gdn_recurrent_kernel", "rms_norm_kernel"],
+        ), ran_d
         cpos = (cpos + 1) % ring_size
 
         # Stage 3: Two back-to-back 4-token MTP speculative verify rounds with update_pending=True.
