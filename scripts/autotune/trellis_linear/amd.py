@@ -7,6 +7,7 @@ from dataclasses import replace
 from functools import cache
 
 import torch
+from triton.backends.compiler import GPUTarget
 
 from piper_kernels._triton.targets import (
     GFX1201_INT8_ACCUMULATOR_SEED,
@@ -14,16 +15,30 @@ from piper_kernels._triton.targets import (
     device_multiprocessor_count,
     gfx1201_int8_accumulator_seed,
 )
-from piper_kernels._tuning import DispatchThreshold, WarpTileConfig, WaveSchedule, WaveTile
+from piper_kernels._tuning import (
+    DispatchThreshold,
+    TraitTable,
+    TraitValue,
+    WarpTileConfig,
+    WaveSchedule,
+    WaveTile,
+)
 from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backend
 from piper_kernels.ops._linear.convrot.trellis._amd import launch as amd_launch
 from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 
-from .._v2 import register_threshold_stage, register_wave_schedule_stage
+from .._precompile import is_capturing
+from .._v2 import (
+    register_fixed_stage,
+    register_threshold_stage,
+    register_trait_stage,
+    register_wave_schedule_stage,
+)
 from ..engine import (
     ColdWeightRing,
     StageHarness,
     all_launched_spills,
+    compiled_spills,
     resolve_prod_tuning,
 )
 from ._harness import (
@@ -45,14 +60,6 @@ _AMD_GEMM_TILE_SHAPES: tuple[tuple[int, int], ...] = (
     (128, 64),
     (256, 64),
     (512, 128),
-)
-# Canonical prepared AMD GEMV variant/tile entries calibrated for select_splitk_tile.
-_AMD_GEMV_TILE_SHAPES: tuple[tuple[str, int, int], ...] = (
-    ("splitk", 8, 1),
-    ("lds", 8, 8),
-    ("lds", 8, 16),
-    ("lds", 8, 32),
-    ("wave", 8, 1),
 )
 _GEMM_CALIB_WAVES = 4
 _GEMM_CALIB_K = 4096
@@ -184,7 +191,7 @@ GEMM = register_wave_schedule_stage(
 
 
 # ---------------------------------------------------------------------------
-# AMD Prepared W8A8 GEMV WaveSchedule (writable -> gemv: splitk / lds / wave)
+# AMD Prepared W8A8 GEMV (writable -> gemv TraitTable + gemv_lds WarpTileConfig)
 # ---------------------------------------------------------------------------
 
 
@@ -221,79 +228,120 @@ def _append_layout_probes(
             probes.append(_make_prepared_probe(launch_fn, fix, bs_t, roff, bias, spec))
 
 
-def _probe_amd_gemv_spills(
+def _make_amd_multi_gemv_spill_probe(
+    target: AcceleratorTarget,
+) -> Callable[[amd_launch.AmdGemvLdsLaunch | amd_launch.AmdGemvLaunch, int, int], int]:
+    """Build a memoized 4-projection offline spill probe for AMD multi-LDS and multi-wave GEMV."""
+    assert target.architecture is not None
+    gpu_target = GPUTarget("hip", target.architecture, 32)
+    captured: set[tuple[object, int, int]] = set()
+    memo: dict[tuple[object, int, int], int] = {}
+
+    def _probe(
+        spec: amd_launch.AmdGemvLdsLaunch | amd_launch.AmdGemvLaunch, bs: int, k: int
+    ) -> int:
+        key = (spec, bs, k)
+        capturing = is_capturing()
+        if capturing:
+            if key in captured:
+                return 0
+            captured.add(key)
+        elif key in memo:
+            return memo[key]
+
+        worst = 0
+        for has_roff in (True, False):
+            compiled = amd_launch.compile_spec(
+                gpu_target,
+                torch.bfloat16,
+                torch.float32,
+                spec=spec,
+                block_size=bs,
+                in_features=k,
+                num_projs=4,
+                has_row_offsets=has_roff,
+            )
+            worst = max(worst, compiled_spills(compiled, include_amd_sgpr=True))
+        if not capturing:
+            memo[key] = worst
+        return worst
+
+    return _probe
+
+
+def _probe_amd_wave_spills(
     target: AcceleratorTarget,
     fixture_fn: Callable[[int, int, int], tuple[PreparedLinearFixture, torch.Tensor]],
+    multi_probe: Callable[[amd_launch.AmdGemvLdsLaunch | amd_launch.AmdGemvLaunch, int, int], int],
+    bs: int,
     cfg: WarpTileConfig,
 ) -> int:
     probes: list[Callable[[], object]] = []
-    if cfg.variant == "splitk":
-        for rows in (1, 4, 8):
-            for k in (2048, 4096, 8192):
-                bpr = k // 256
-                wk = amd_tuning.resolve_splitk_warps(bpr, cfg.warps_k)
-                if wk <= 0:
-                    continue
-                fix, bias = fixture_fn(256, rows, k)
-                spec = amd_launch.AmdGemvSplitkLaunch(
-                    block_m=rows, num_warps=wk, bpw_k=amd_tuning.resolve_splitk_bpw(bpr, wk)
-                )
-                _append_layout_probes(
-                    probes,
-                    amd_launch.launch_gemv_multiwarp_splitk,
-                    fix,
-                    ((None, spec), (bias, spec)),
-                )
-        return all_launched_spills(target, probes)
+    worst_multi = 0
+    k = max(4096, 32 * bs)
+    for rows in (1, 4, 8):
+        fix, bias = fixture_fn(bs, rows, k)
+        base_spec = amd_launch.AmdGemvLaunch(
+            block_m=rows, grid_n=256, split_k=1, unroll_k=cfg.num_stages
+        )
+        _append_layout_probes(
+            probes,
+            amd_launch.launch_gemv,
+            fix,
+            (
+                (None, base_spec),
+                (bias, base_spec),
+                (None, replace(base_spec, split_k=2)),
+                (bias, replace(base_spec, split_k=2)),
+            ),
+        )
+        worst_multi = max(worst_multi, multi_probe(base_spec, bs, k))
+    return max(all_launched_spills(target, probes), worst_multi)
 
-    if cfg.variant == "lds":
-        rpw = cfg.block_n // cfg.warps_n
-        for rows, ks in ((1, (1024, 4096, 8192)), (4, (4096, 8192)), (8, (4096,))):
-            for k in ks:
-                bpr = k // 256
-                tile_b = amd_tuning.resolve_lds_tile_b(bpr, rows)
-                fix, bias = fixture_fn(256, rows, k)
+
+def _probe_amd_lds_spills(
+    target: AcceleratorTarget,
+    fixture_fn: Callable[[int, int, int], tuple[PreparedLinearFixture, torch.Tensor]],
+    multi_probe: Callable[[amd_launch.AmdGemvLdsLaunch | amd_launch.AmdGemvLaunch, int, int], int],
+    cfg: WarpTileConfig,
+) -> int:
+    probes: list[Callable[[], object]] = []
+    peak_rpw = cfg.block_n // cfg.warps_n
+    worst_multi = 0
+    for rows, ks in ((1, (1024, 4096, 8192, 16384)), (4, (4096, 8192, 16384)), (8, (4096,))):
+        for k in ks:
+            bpr = k // 256
+            tile_b = amd_tuning.resolve_lds_tile_b(bpr, rows)
+            # Runtime steps rows_per_warp down toward 1 at mid-N and forces 1 on tiled LDS;
+            # probe both rpw=1 (multi_row=False) and peak_rpw (multi_row=True when > 1).
+            rpws = (1,) if (tile_b > 0 or peak_rpw == 1) else (1, peak_rpw)
+            fix, bias = fixture_fn(256, rows, k)
+            nw = amd_tuning.clamp_lds_warps(bpr, cfg.warps_n)
+            for rpw in rpws:
                 spec = amd_launch.AmdGemvLdsLaunch(
-                    block_m=rows,
-                    num_warps=amd_tuning.clamp_lds_warps(bpr, cfg.warps_n),
-                    rows_per_warp=1 if tile_b > 0 else rpw,
-                    tile_b=tile_b,
+                    block_m=rows, num_warps=nw, rows_per_warp=rpw, tile_b=tile_b
                 )
                 _append_layout_probes(
                     probes, amd_launch.launch_gemv_multiwarp_lds, fix, ((None, spec), (bias, spec))
                 )
-        return all_launched_spills(target, probes)
-
-    for bs in (256, 128, 64):
-        for rows in (1, 4, 8):
-            fix, bias = fixture_fn(bs, rows, max(4096, 32 * bs))
-            base_spec = amd_launch.AmdGemvLaunch(
-                block_m=rows, grid_n=256, split_k=1, unroll_k=cfg.num_stages
-            )
-            _append_layout_probes(
-                probes,
-                amd_launch.launch_gemv,
-                fix,
-                ((None, base_spec), (bias, base_spec), (None, replace(base_spec, split_k=2))),
-            )
-    return all_launched_spills(target, probes)
+                worst_multi = max(worst_multi, multi_probe(spec, 256, k))
+    return max(all_launched_spills(target, probes), worst_multi)
 
 
 def _prepare_amd_gemv(
     dev: torch.device, target: AcceleratorTarget
-) -> StageHarness[tuple[str, int, int], WarpTileConfig]:
+) -> StageHarness[tuple[TraitValue, ...], WarpTileConfig]:
     prod = resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
     num_sms = max(1, device_multiprocessor_count(dev))
-    # 128 * num_sms is an exact multiple of (block_n * target_waves) for every legal
-    # splitk / lds / wave candidate, giving zero wave-tail bias across all variants.
     calib_n = 128 * num_sms
 
     @cache
-    def make_be(cfg: WarpTileConfig) -> amd_backend.AmdBackend:
+    def make_be(bs: int, cfg: WarpTileConfig) -> amd_backend.AmdBackend:
+        entries = {**prod.gemv.entries, (bs,): cfg}
         return amd_backend.make_backend(
             replace(
                 prod,
-                gemv=WaveSchedule(tiles=(WaveTile(cfg),)),
+                gemv=TraitTable(traits=prod.gemv.traits, entries=entries),
                 gemv_max_rows=DispatchThreshold(
                     limit=max(prod.gemv_max_rows.limit, amd_tuning.GEMV_MULTIWARP_MAX_ROWS)
                 ),
@@ -307,49 +355,137 @@ def _prepare_amd_gemv(
         )
         return fix, torch.zeros(256, device=dev, dtype=torch.bfloat16)
 
+    ring = ColdWeightRing(dev, dtype=torch.uint8)
+    multi_probe = _make_amd_multi_gemv_spill_probe(target)
+
     def runners(
-        shape: tuple[str, int, int],
+        key: tuple[TraitValue, ...],
     ) -> list[Callable[[WarpTileConfig], torch.Tensor]]:
-        expected = "gemv" if shape[0] == "wave" else "gemv_multiwarp"
+        bs = int(key[0])
+        # At bs=256, wave runs for rows>4 & bpr>16 (e.g. M=6 K=5376/8192) or 4B-aligned bitstreams.
+        workloads: tuple[tuple[int, int, int], ...] = (
+            ((6, 5376, 8), (6, 8192, 8), (1, 4096, 4))
+            if bs == 256
+            else ((1, 4096, 8), (4, 4096, 8))
+        )
         out: list[Callable[[WarpTileConfig], torch.Tensor]] = []
-        # Include K=8192 (bpr=32) alongside K=4096 (bpr=16) so splitk warps_k in {4, 8, 16}
-        # resolve to distinct warp counts without aliasing.
-        for rows, k in ((1, 4096), (4, 4096), (1, 8192)):
+        for rows, k, align in workloads:
+            fix = make_prepared_fixture(
+                dev,
+                rows=rows,
+                out_features=calib_n,
+                in_features=k,
+                block_size=bs,
+                seed=400 + bs + rows * 31 + k + align,
+            )
+            inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
+            if align < 8:
+                inp = replace(inp, bs_len_align=align)
+            out.append(
+                make_cached_plan_runner(
+                    lambda cfg, _bs=bs: make_be(_bs, cfg),
+                    fix,
+                    inp,
+                    label="AMD GEMV",
+                    expected_plan="gemv",
+                    bitstream_ring=ring.views(fix.bitstreams, max_slots=48),
+                )
+            )
+        return out
+
+    return StageHarness(
+        runners=runners,
+        spills=lambda key, cfg: _probe_amd_wave_spills(
+            target, _spill_fixture, multi_probe, int(key[0]), cfg
+        ),
+    )
+
+
+def _prepare_amd_gemv_lds(
+    dev: torch.device, target: AcceleratorTarget
+) -> StageHarness[str, WarpTileConfig]:
+    prod = resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
+    num_sms = max(1, device_multiprocessor_count(dev))
+    calib_n = 128 * num_sms
+
+    @cache
+    def make_be(cfg: WarpTileConfig) -> amd_backend.AmdBackend:
+        return amd_backend.make_backend(
+            replace(
+                prod,
+                gemv_lds=cfg,
+                gemv_max_rows=DispatchThreshold(
+                    limit=max(prod.gemv_max_rows.limit, amd_tuning.GEMV_MULTIWARP_MAX_ROWS)
+                ),
+            )
+        )
+
+    @cache
+    def _spill_fixture(bs: int, rows: int, k: int) -> tuple[PreparedLinearFixture, torch.Tensor]:
+        fix = make_prepared_fixture(
+            dev, rows=rows, out_features=256, in_features=k, block_size=bs, seed=940 + bs + rows + k
+        )
+        return fix, torch.zeros(256, device=dev, dtype=torch.bfloat16)
+
+    ring = ColdWeightRing(dev, dtype=torch.uint8)
+    multi_probe = _make_amd_multi_gemv_spill_probe(target)
+
+    def runners(_shape: str) -> list[Callable[[WarpTileConfig], torch.Tensor]]:
+        out: list[Callable[[WarpTileConfig], torch.Tensor]] = []
+        for rows, k in ((1, 4096), (2, 5376), (4, 4096), (1, 8192)):
             fix = make_prepared_fixture(
                 dev,
                 rows=rows,
                 out_features=calib_n,
                 in_features=k,
                 block_size=256,
-                seed=400 + rows * 31 + k + calib_n,
+                seed=450 + rows * 31 + k + calib_n,
             )
             inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
             out.append(
-                make_cached_plan_runner(make_be, fix, inp, label="AMD GEMV", expected_plan=expected)
+                make_cached_plan_runner(
+                    make_be,
+                    fix,
+                    inp,
+                    label="AMD GEMV LDS",
+                    expected_plan="gemv_multiwarp",
+                    bitstream_ring=ring.views(fix.bitstreams, max_slots=48),
+                )
             )
         return out
 
     return StageHarness(
         runners=runners,
-        spills=lambda _s, cfg: _probe_amd_gemv_spills(target, _spill_fixture, cfg),
+        spills=lambda _s, cfg: _probe_amd_lds_spills(target, _spill_fixture, multi_probe, cfg),
     )
 
 
-GEMV = register_wave_schedule_stage(
+GEMV = register_trait_stage(
     stage_id="trellis_linear.gemv",
     backends=("hip",),
     description=(
-        "Tune AMD RDNA4 Trellis gemv WaveSchedule[WarpTileConfig] (splitk / lds / wave) "
-        "and wave_cost under HIP Graphs."
+        "Tune AMD RDNA4 Trellis 1-warp wave gemv TraitTable[WarpTileConfig] per block_size "
+        "under cold-DRAM HIP Graphs with zero-spill verification."
     ),
     tuning=amd_tuning,
     stage_field="gemv",
-    tile_shapes=_AMD_GEMV_TILE_SHAPES,
-    work_scale=lambda tile: float(tile.block_n),
-    prune_dominated=False,
     prepare=_prepare_amd_gemv,
     use_cuda_graph=True,
-    cold_l2=True,
+    cold_l2=False,
+)
+
+GEMV_LDS = register_fixed_stage(
+    stage_id="trellis_linear.gemv_lds",
+    backends=("hip",),
+    description=(
+        "Tune AMD RDNA4 Trellis bs=256 multi-warp LDS gemv_lds WarpTileConfig "
+        "under cold-DRAM HIP Graphs with zero-spill verification."
+    ),
+    tuning=amd_tuning,
+    stage_field="gemv_lds",
+    prepare=_prepare_amd_gemv_lds,
+    use_cuda_graph=True,
+    cold_l2=False,
 )
 
 
@@ -403,5 +539,6 @@ __all__ = [
     "GEMM",
     "GEMM_MAX_ROWS",
     "GEMV",
+    "GEMV_LDS",
     "GEMV_MAX_ROWS",
 ]

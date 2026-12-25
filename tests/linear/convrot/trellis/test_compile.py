@@ -60,6 +60,10 @@ def _id_params(cases: Iterable[tuple[Any, ...]]) -> list[object]:
     return [pytest.param(*case[1:], id=case[0]) for case in cases]
 
 
+def _ast_const(src: ASTSource, name: str) -> object:
+    return src.constants[(src.fn.arg_names.index(name),)]
+
+
 def _capture_compile_asts(
     target: GPUTarget,
     *,
@@ -175,7 +179,9 @@ def test_rdna4_trellis_policy_contract() -> None:
                         )
 
     gfx1201 = hip_target()
-    # All block sizes route through GEMV up to gemv_max_rows (8) and switch to WMMA at M = 9.
+    tbl = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    gemv_lim = tbl.gemv_max_rows.limit
+    # All block sizes route through GEMV up to gemv_max_rows and switch to WMMA above it.
     for out_f, in_f, bs in (
         (4096, 4096, 256),
         (14336, 4096, 256),
@@ -185,10 +191,10 @@ def test_rdna4_trellis_policy_contract() -> None:
         (4096, 4096, 64),
     ):
         assert "gemv" in _capture_compile_asts(
-            gfx1201, rows=8, out_features=out_f, input_features=in_f, block_size=bs
+            gfx1201, rows=gemv_lim, out_features=out_f, input_features=in_f, block_size=bs
         )
         assert "gemm" in _capture_compile_asts(
-            gfx1201, rows=9, out_features=out_f, input_features=in_f, block_size=bs
+            gfx1201, rows=gemv_lim + 1, out_features=out_f, input_features=in_f, block_size=bs
         )
 
     # Shallow-K wide-N bs=256: fast_bpr2 at M=1, regular wave GEMV at M=4.
@@ -197,13 +203,10 @@ def test_rdna4_trellis_policy_contract() -> None:
             gfx1201, rows=rows, out_features=2048, input_features=512, block_size=256
         )
         assert "gemv" in ks
-        fast_idx = (ks["gemv"].fn.arg_names.index("fast_bpr2"),)
-        assert ks["gemv"].constants[fast_idx] is expect_fast_bpr2
+        assert _ast_const(ks["gemv"], "fast_bpr2") is expect_fast_bpr2
 
-    # Validate AMD V2 tuning invariants reject invalid WMMA/LDS/GEMV tiles or missing fallbacks.
-    tbl = amd_tuning.ARCH_TUNINGS["gfx1201"]
+    # Validate AMD V2 tuning invariants reject invalid WMMA/LDS/GEMV tiles or missing traits.
     base_tile = tbl.gemm.tiles[0].config
-    wave_entry = next(e for e in tbl.gemv.tiles if e.config.variant == "wave")
     bad_gemm_tiles = (
         replace(base_tile, block_m=48),
         replace(base_tile, block_n=48),
@@ -221,27 +224,18 @@ def test_rdna4_trellis_policy_contract() -> None:
             base_tile, block_m=256, block_n=64, block_k=128, warps_m=4, warps_n=2, num_stages=2
         ),
     )
-    bad_gemv_tiles = (
+    bad_gemv_lds_tiles = (
+        WarpTileConfig(block_m=8, block_n=64, block_k=256, warps_m=1, warps_n=8, warps_k=1),
+        WarpTileConfig(block_m=8, block_n=12, block_k=256, warps_m=1, warps_n=8, warps_k=1),
         WarpTileConfig(
-            block_m=8, block_n=2, block_k=256, warps_m=1, warps_n=1, warps_k=8, variant="splitk"
-        ),
-        WarpTileConfig(
-            block_m=8, block_n=1, block_k=256, warps_m=1, warps_n=1, warps_k=6, variant="splitk"
-        ),
-        WarpTileConfig(
-            block_m=8, block_n=64, block_k=256, warps_m=1, warps_n=8, warps_k=1, variant="lds"
-        ),
-        WarpTileConfig(
-            block_m=8,
-            block_n=1,
-            block_k=64,
-            warps_m=1,
-            warps_n=1,
-            warps_k=1,
-            num_stages=8,
-            variant="wave",
+            block_m=8, block_n=16, block_k=256, warps_m=1, warps_n=8, warps_k=1, num_stages=2
         ),
     )
+    bad_wave_cfg = WarpTileConfig(
+        block_m=8, block_n=1, block_k=64, warps_m=1, warps_n=1, warps_k=1, num_stages=8
+    )
+    bad_gemv_entries = {**tbl.gemv.entries, (256,): bad_wave_cfg}
+    missing_gemv_entries = {k: v for k, v in tbl.gemv.entries.items() if k != (64,)}
     invalid_tables = [
         ("non-empty", replace(tbl, gemm=WaveSchedule(tiles=()))),
         (
@@ -250,25 +244,21 @@ def test_rdna4_trellis_policy_contract() -> None:
         ),
         ("wave_cost", replace(tbl, gemm=WaveSchedule(tiles=(WaveTile(base_tile, wave_cost=0.0),)))),
         (
-            "wave",
-            replace(
-                tbl,
-                gemv=WaveSchedule(
-                    tiles=tuple(e for e in tbl.gemv.tiles if e.config.variant != "wave")
-                ),
-            ),
+            "missing",
+            replace(tbl, gemv=TraitTable(traits=tbl.gemv.traits, entries=missing_gemv_entries)),
         ),
-        ("gemm_max_rows", replace(tbl, gemm_max_rows=DispatchThreshold(limit=8))),
+        (
+            "num_stages",
+            replace(tbl, gemv=TraitTable(traits=tbl.gemv.traits, entries=bad_gemv_entries)),
+        ),
+        ("gemm_max_rows", replace(tbl, gemm_max_rows=DispatchThreshold(limit=gemv_lim))),
         *(
             ("invalid|AMD GEMM", replace(tbl, gemm=WaveSchedule(tiles=(WaveTile(bad),))))
             for bad in bad_gemm_tiles
         ),
         *(
-            (
-                "invalid|AMD .* GEMV",
-                replace(tbl, gemv=WaveSchedule(tiles=(WaveTile(bad), wave_entry))),
-            )
-            for bad in bad_gemv_tiles
+            ("invalid|AMD LDS GEMV|block_n|num_stages", replace(tbl, gemv_lds=bad))
+            for bad in bad_gemv_lds_tiles
         ),
     ]
     for pattern, bad_tbl in invalid_tables:
@@ -379,11 +369,9 @@ _MULTI_GEMV_CASES = (
 @pytest.mark.parametrize(
     ("target", "rows", "out_features", "block_size", "num_projs", "bias_dtype"),
     [
-        *(
-            _target_param(arch, *case[1:], cid=case[0])
-            for arch in (120, "gfx1201")
-            for case in _MULTI_GEMV_CASES
-        ),
+        *(_target_param(120, *case[1:], cid=case[0]) for case in _MULTI_GEMV_CASES),
+        *(_target_param("gfx1201", *case[1:], cid=case[0]) for case in _MULTI_GEMV_CASES[:2]),
+        _target_param("gfx1201", 6, 4096, 256, 2, _FP32, cid="m6-bs256-p2-fp32bias"),
         _target_param(80, *_MULTI_GEMV_CASES[0][1:], cid=_MULTI_GEMV_CASES[0][0]),
         _target_param(80, *_MULTI_GEMV_CASES[2][1:], cid=_MULTI_GEMV_CASES[2][0]),
         *(
@@ -468,10 +456,10 @@ def test_trellis_sm120_regimes_compile_without_spills(
             ("m1-14336x4096", 1, 14336, 4096, 256, "gemv"),
             ("m2-4096x4096-bn2", 2, 4096, 4096, 256, "gemv"),
             ("m4-2688-bs128", 4, 4096, 2688, 128, "gemv"),
-            ("m8-4096x4096-bs256", 8, 4096, 4096, 256, "gemv"),
-            ("m8-14336x4096-bs256", 8, 14336, 4096, 256, "gemv"),
-            ("m8-4096x14336-bn2", 8, 4096, 14336, 256, "gemv"),
-            ("m8-64x65536-bs128-splitk", 8, 64, 65536, 128, "gemv"),
+            ("m6-4096x4096-bs256", 6, 4096, 4096, 256, "gemv"),
+            ("m6-14336x4096-bs256", 6, 14336, 4096, 256, "gemv"),
+            ("m6-4096x14336-bn2", 6, 4096, 14336, 256, "gemv"),
+            ("m6-64x65536-bs128-splitk", 6, 64, 65536, 128, "gemv"),
             ("m4-odd-n-bs32", 4, 77, 512, 32, "gemv"),
             ("m16-odd-n-bs32-decode", 16, 77, 128, 32, "decode"),
         )
@@ -499,6 +487,8 @@ def test_trellis_rdna4_regimes_compile_without_spills(
 
 
 _RDNA4_GLUON_BASE_CASES = (
+    ("gfx1201-m7-bs256-bf16-nobias", "gfx1201", 7, 256, _BF16, None),
+    ("gfx1201-m8-bs128-bf16", "gfx1201", 8, 128, _BF16, _BF16),
     ("gfx1201-m9-bs64-bf16-nobias", "gfx1201", 9, 64, _BF16, None),
     ("gfx1201-m16-bs128-fp16", "gfx1201", 16, 128, _FP16, _FP16),
     ("gfx1201-m16-bs256-bf16-nobias", "gfx1201", 16, 256, _BF16, None),
@@ -516,10 +506,14 @@ _RDNA4_GLUON_BASE_CASES = (
     ("gfx1201-m512-bs128-bf16", "gfx1201", 512, 128, _BF16, _BF16),
     ("gfx1201-m512-bs256-bf16", "gfx1201", 512, 256, _BF16, _BF16),
     ("gfx1201-m512-bs64-fp16-nobias", "gfx1201", 512, 64, _FP16, None),
+    ("gfx1201-m768-bs256-bf16", "gfx1201", 768, 256, _BF16, _BF16),
+    ("gfx1201-m1024-bs256-bf16", "gfx1201", 1024, 256, _BF16, _BF16),
     ("gfx1200-m64-bs128-canary", "gfx1200", 64, 128, _BF16, _BF16),
 )
 
 _RDNA4_GLUON_SPLITK_HIGHCTA_CASES = (
+    ("gfx1201-m7-k4096-splitk-bs256-bf16", "gfx1201", 7, 2048, 4096, 256, _BF16, _BF16, True),
+    ("gfx1201-m8-shallow-k-bs256-bf16", "gfx1201", 8, 2048, 512, 256, _BF16, _BF16, False),
     ("gfx1201-m9-shallow-k-bs256-bf16", "gfx1201", 9, 2048, 512, 256, _BF16, _BF16, False),
     ("gfx1201-m9-k4096-splitk-bs128-bf16", "gfx1201", 9, 2048, 4096, 128, _BF16, _BF16, True),
     ("gfx1201-m9-wide-n-bs128-bf16", "gfx1201", 9, 16384, 4096, 128, _BF16, _BF16, False),
@@ -535,6 +529,8 @@ _RDNA4_GLUON_SPLITK_HIGHCTA_CASES = (
     ("gfx1201-m384-highcta-bf16", "gfx1201", 384, 4096, 4096, 256, _BF16, _BF16, False),
     ("gfx1201-m512-smalln-bf16", "gfx1201", 512, 2048, 4096, 256, _BF16, _BF16, False),
     ("gfx1201-m512-highcta-bf16", "gfx1201", 512, 8192, 4096, 256, _BF16, _BF16, False),
+    ("gfx1201-m768-highcta-bf16", "gfx1201", 768, 4096, 4096, 256, _BF16, _BF16, False),
+    ("gfx1201-m1024-highcta-bf16", "gfx1201", 1024, 4096, 4096, 256, _BF16, _BF16, False),
     ("gfx1200-m16-splitk-canary", "gfx1200", 16, 2048, 14336, 256, _BF16, _BF16, True),
 )
 
@@ -608,14 +604,14 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
     ("target", "rows", "block_size", "excluded_key"),
     [
         _target_param("gfx1201", 4, 256, "gemm", cid="gemm-m4"),
-        _target_param("gfx1201", 513, 256, "gemm", cid="gemm-m513"),
+        _target_param("gfx1201", 1025, 256, "gemm", cid="gemm-over-max"),
         _target_param("gfx1201", 16, 32, "gemm", cid="gemm-bs32"),
         _target_param(120, 8, 256, "gemm", cid="gemm-m8"),
         _target_param(120, 769, 256, "gemm", cid="gemm-over-max"),
         _target_param(120, 16, 32, "gemm", cid="gemm-bs32"),
         _target_param(120, 769, 64, "gemm", cid="gemm-over-max-bs64"),
         _target_param(120, 769, 128, "gemm", cid="gemm-over-max-bs128"),
-        _target_param("gfx1201", 9, 256, "gemv", cid="gemv-m9"),
+        _target_param("gfx1201", 7, 256, "gemv", cid="gemv-m7"),
         _target_param(120, 2, 32, "gemv", cid="gemv-bs32"),
         _target_param(120, 9, 256, "gemv", cid="gemv-m9"),
     ],
@@ -861,7 +857,7 @@ def test_nvidia_gemv_warp_broadcast_shares_x_loads_without_spills() -> None:
             ("m4-2688-bs128-bf16", "gfx1201", 4, 256, 2688, 128, _BF16, _BF16, False),
             ("m2-oddn-bs32-fp32-nobias", "gfx1201", 2, 77, 512, 32, _FP32, None, False),
             ("m4-n8192-bs256-nw2-bf16", "gfx1201", 4, 8192, 512, 256, _BF16, _BF16, False),
-            ("m8-n512-k1024-bs256-nw2-bf16", "gfx1201", 8, 512, 1024, 256, _BF16, _BF16, False),
+            ("m6-n512-k1024-bs256-nw2-bf16", "gfx1201", 6, 512, 1024, 256, _BF16, _BF16, False),
             ("m4-n65-k65536-splitk", "gfx1201", 4, 65, 65536, 256, _BF16, _FP32, True),
             ("gfx1200-splitk-canary", "gfx1200", 4, 65, 65536, 256, _BF16, _FP32, True),
         )
@@ -901,47 +897,419 @@ def test_trellis_rdna4_int8_gemv_compiles_without_spills(
     )
 
 
-_RDNA4_MULTIWARP_CASES = (
-    ("splitk-256x8192-m1-bf16", 1, 256, 8192, _BF16, None, 1, "gemv_multiwarp"),
-    ("splitk-256x8192-m4-fp32bias", 4, 256, 8192, _BF16, _FP32, 1, "gemv_multiwarp"),
-    ("splitk-256x8192-m6-bf16", 6, 256, 8192, _BF16, _BF16, 1, "gemv_multiwarp"),
-    ("splitk-256x8192-m8-fp32bias", 8, 256, 8192, _BF16, _FP32, 1, "gemv_multiwarp"),
-    ("splitk-256x4096-m1-fp16bias", 1, 256, 4096, _FP16, _FP16, 1, "gemv_multiwarp"),
-    ("splitk-256x3072-bpw3-m1", 1, 256, 3072, _BF16, None, 1, "gemv_multiwarp"),
-    ("splitk-256x16384-wk16-m1", 1, 256, 16384, _BF16, _BF16, 1, "gemv_multiwarp"),
-    ("lds-r1-2048x4096-m1", 1, 2048, 4096, _BF16, None, 1, "gemv_multiwarp"),
-    ("lds-r1-2048x4096-m4-fp32bias", 4, 2048, 4096, _BF16, _FP32, 1, "gemv_multiwarp"),
-    ("lds-r1-2048x4096-m5", 5, 2048, 4096, _BF16, None, 1, "gemv_multiwarp"),
-    ("lds-r1-2048x4096-m6-bias", 6, 2048, 4096, _BF16, _BF16, 1, "gemv_multiwarp"),
-    ("lds-r1-2048x4096-m8-fp32bias", 8, 2048, 4096, _BF16, _FP32, 1, "gemv_multiwarp"),
-    ("lds-r1-2048x1024-nw4-fp16", 1, 2048, 1024, _FP16, _FP16, 1, "gemv_multiwarp"),
-    ("lds-r1-2048x3072-bpr12-m1", 1, 2048, 3072, _BF16, None, 1, "gemv_multiwarp"),
-    ("lds-r2-4096x4096-m1-bias", 1, 4096, 4096, _BF16, _BF16, 1, "gemv_multiwarp"),
-    ("lds-r2-8192x2048-m1-fp32", 1, 8192, 2048, _FP32, _FP32, 1, "gemv_multiwarp"),
-    ("lds-r2-2048x8192-bpr32-m1", 1, 2048, 8192, _BF16, None, 1, "gemv_multiwarp"),
-    ("lds-r2-2048x6144-bpr24-m1", 1, 2048, 6144, _BF16, _BF16, 1, "gemv_multiwarp"),
-    ("lds-bpr3-k768-m1", 1, 2048, 768, _BF16, None, 1, "gemv_multiwarp"),
-    ("lds-bpr15-k3840-m8", 8, 4096, 3840, _FP16, _FP32, 1, "gemv_multiwarp"),
-    ("lds-bpr26-odd-n517-m4", 4, 517, 6656, _BF16, _BF16, 1, "gemv_multiwarp"),
-    ("lds-bpr26-n39936-m4", 4, 39936, 6656, _BF16, _BF16, 1, "gemv_multiwarp"),
-    ("lds-bpr26-n202752-m1", 1, 202752, 6656, _BF16, None, 1, "gemv_multiwarp"),
-    ("lds-tiled-bpr51-h2-k13056-m1", 1, 4096, 13056, _BF16, None, 1, "gemv_multiwarp"),
-    ("lds-tiled-bpr56-k14336-m4", 4, 4096, 14336, _BF16, _BF16, 1, "gemv_multiwarp"),
-    ("lds-tiled-bpr78-k19968-m1", 1, 6656, 19968, _BF16, None, 1, "gemv_multiwarp"),
-    ("lds-tiled-bpr78-k19968-m4", 4, 6656, 19968, _BF16, _FP32, 1, "gemv_multiwarp"),
-    ("lds-tiled-bpr78-odd-n517-m4", 4, 517, 19968, _FP16, _FP16, 1, "gemv_multiwarp"),
-    ("splitk-gen-bpr26-m1", 1, 256, 6656, _BF16, None, 1, "gemv_multiwarp"),
-    ("splitk-gen-bpr78-m4", 4, 256, 19968, _BF16, _FP32, 1, "gemv_multiwarp"),
-    ("splitk-gen-bpr78-m8", 8, 256, 19968, _BF16, None, 1, "gemv_multiwarp"),
-    ("multi-lds-r1-qsa-qkv-m1", 1, 5120, 2048, _BF16, None, 3, "gemv_multi_lds"),
-    ("multi-lds-r2-gdn-in-m1", 1, 10240, 2048, _BF16, _BF16, 3, "gemv_multi_lds"),
-    ("multi-lds-r2-qkvg-fp16-fp32bias", 1, 9216, 2048, _FP16, _FP32, 4, "gemv_multi_lds"),
-    ("multi-lds-r1-dual-m4", 4, 4096, 4096, _BF16, None, 2, "gemv_multi_lds"),
-    ("multi-lds-r1-qsa-qkv-m6", 6, 5120, 2048, _BF16, _BF16, 3, "gemv_multi_lds"),
-    ("multi-lds-r1-dual-m8", 8, 4096, 4096, _BF16, None, 2, "gemv_multi_lds"),
-    ("multi-lds-n39936-bpr26-m1", 1, 39936, 6656, _BF16, _BF16, 2, "gemv_multi_lds"),
-    ("multi-lds-n39936-bpr26-m4", 4, 39936, 6656, _BF16, None, 2, "gemv_multi_lds"),
-    ("multi-lds-tiled-bpr78-m1", 1, 13312, 19968, _BF16, None, 2, "gemv_multi_lds"),
+_AMD_K_SPLITK = "trellis_int8_dot4_splitk_gemv_amd_kernel"
+_AMD_K_LDS = "trellis_int8_dot4_lds_gemv_amd_kernel"
+_AMD_K_MULTI_LDS = "trellis_int8_dot4_multi_lds_gemv_amd_kernel"
+
+_RDNA4_MULTIWARP_CASES: tuple[
+    tuple[str, int, int, int, torch.dtype, torch.dtype | None, int, str, str, bool | None], ...
+] = (
+    (
+        "splitk-256x8192-m1-bf16",
+        1,
+        256,
+        8192,
+        _BF16,
+        None,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_SPLITK,
+        None,
+    ),
+    (
+        "splitk-256x8192-m4-fp32bias",
+        4,
+        256,
+        8192,
+        _BF16,
+        _FP32,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_SPLITK,
+        None,
+    ),
+    (
+        "splitk-256x8192-m6-bf16",
+        6,
+        256,
+        8192,
+        _BF16,
+        _BF16,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_SPLITK,
+        None,
+    ),
+    (
+        "splitk-256x8192-m6-fp32bias",
+        6,
+        256,
+        8192,
+        _BF16,
+        _FP32,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_SPLITK,
+        None,
+    ),
+    (
+        "splitk-256x4096-m1-fp16bias",
+        1,
+        256,
+        4096,
+        _FP16,
+        _FP16,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_SPLITK,
+        None,
+    ),
+    (
+        "splitk-256x3072-bpw3-m1",
+        1,
+        256,
+        3072,
+        _BF16,
+        None,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_SPLITK,
+        None,
+    ),
+    (
+        "splitk-256x16384-wk16-m1",
+        1,
+        256,
+        16384,
+        _BF16,
+        _BF16,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_SPLITK,
+        None,
+    ),
+    (
+        "splitk-64x14336-wk16-gen-m1",
+        1,
+        64,
+        14336,
+        _BF16,
+        None,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_SPLITK,
+        None,
+    ),
+    (
+        "splitk-64x14336-wk16-gen-m6-fp32bias",
+        6,
+        64,
+        14336,
+        _BF16,
+        _FP32,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_SPLITK,
+        None,
+    ),
+    (
+        "splitk-128x6656-wk8-gen-m1",
+        1,
+        128,
+        6656,
+        _BF16,
+        _BF16,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_SPLITK,
+        None,
+    ),
+    ("lds-r1-768x4096-m1", 1, 768, 4096, _BF16, None, 1, "gemv_multiwarp", _AMD_K_LDS, False),
+    (
+        "lds-r1-768x4096-m4-fp32bias",
+        4,
+        768,
+        4096,
+        _BF16,
+        _FP32,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        False,
+    ),
+    ("lds-r1-768x4096-m5", 5, 768, 4096, _BF16, None, 1, "gemv_multiwarp", _AMD_K_LDS, False),
+    ("lds-r1-768x4096-m6-bias", 6, 768, 4096, _BF16, _BF16, 1, "gemv_multiwarp", _AMD_K_LDS, False),
+    (
+        "lds-r1-768x4096-m6-fp32bias",
+        6,
+        768,
+        4096,
+        _BF16,
+        _FP32,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        False,
+    ),
+    (
+        "lds-r1-768x1024-nw4-fp16",
+        1,
+        768,
+        1024,
+        _FP16,
+        _FP16,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        False,
+    ),
+    (
+        "lds-r1-768x3072-bpr12-m1",
+        1,
+        768,
+        3072,
+        _BF16,
+        None,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        False,
+    ),
+    (
+        "lds-r2-4096x4096-m1-bias",
+        1,
+        4096,
+        4096,
+        _BF16,
+        _BF16,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        True,
+    ),
+    (
+        "lds-r2-8192x2048-m1-fp32",
+        1,
+        8192,
+        2048,
+        _FP32,
+        _FP32,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        True,
+    ),
+    (
+        "lds-r2-2048x8192-bpr32-m1",
+        1,
+        2048,
+        8192,
+        _BF16,
+        None,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        True,
+    ),
+    (
+        "lds-r2-2048x6144-bpr24-m1",
+        1,
+        2048,
+        6144,
+        _BF16,
+        _BF16,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        True,
+    ),
+    ("lds-bpr3-k768-m1", 1, 2048, 768, _BF16, None, 1, "gemv_multiwarp", _AMD_K_LDS, True),
+    ("lds-bpr15-k3840-m6", 6, 4096, 3840, _FP16, _FP32, 1, "gemv_multiwarp", _AMD_K_LDS, True),
+    (
+        "lds-bpr26-odd-n765-m4",
+        4,
+        765,
+        6656,
+        _BF16,
+        _BF16,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        False,
+    ),
+    ("lds-bpr26-n39936-m4", 4, 39936, 6656, _BF16, _BF16, 1, "gemv_multiwarp", _AMD_K_LDS, True),
+    ("lds-bpr26-n202752-m1", 1, 202752, 6656, _BF16, None, 1, "gemv_multiwarp", _AMD_K_LDS, True),
+    (
+        "lds-tiled-bpr51-h2-k13056-m1",
+        1,
+        4096,
+        13056,
+        _BF16,
+        None,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        False,
+    ),
+    (
+        "lds-tiled-bpr56-k14336-m4",
+        4,
+        4096,
+        14336,
+        _BF16,
+        _BF16,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        False,
+    ),
+    (
+        "lds-tiled-bpr78-k19968-m1",
+        1,
+        6656,
+        19968,
+        _BF16,
+        None,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        False,
+    ),
+    (
+        "lds-tiled-bpr78-k19968-m4",
+        4,
+        6656,
+        19968,
+        _BF16,
+        _FP32,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        False,
+    ),
+    (
+        "lds-tiled-bpr78-odd-n765-m4",
+        4,
+        765,
+        19968,
+        _FP16,
+        _FP16,
+        1,
+        "gemv_multiwarp",
+        _AMD_K_LDS,
+        False,
+    ),
+    ("splitk-gen-bpr26-m1", 1, 256, 6656, _BF16, None, 1, "gemv_multiwarp", _AMD_K_SPLITK, None),
+    ("splitk-gen-bpr78-m4", 4, 256, 19968, _BF16, _FP32, 1, "gemv_multiwarp", _AMD_K_SPLITK, None),
+    ("splitk-gen-bpr78-m6", 6, 256, 19968, _BF16, None, 1, "gemv_multiwarp", _AMD_K_SPLITK, None),
+    (
+        "multi-lds-r1-qsa-qkv-m1",
+        1,
+        768,
+        2048,
+        _BF16,
+        None,
+        3,
+        "gemv_multi_lds",
+        _AMD_K_MULTI_LDS,
+        False,
+    ),
+    (
+        "multi-lds-r2-gdn-in-m1",
+        1,
+        10240,
+        2048,
+        _BF16,
+        _BF16,
+        3,
+        "gemv_multi_lds",
+        _AMD_K_MULTI_LDS,
+        True,
+    ),
+    (
+        "multi-lds-r2-qkvg-fp16-fp32bias",
+        1,
+        9216,
+        2048,
+        _FP16,
+        _FP32,
+        4,
+        "gemv_multi_lds",
+        _AMD_K_MULTI_LDS,
+        True,
+    ),
+    (
+        "multi-lds-r1-dual-m4",
+        4,
+        768,
+        4096,
+        _BF16,
+        None,
+        2,
+        "gemv_multi_lds",
+        _AMD_K_MULTI_LDS,
+        False,
+    ),
+    (
+        "multi-lds-r2-qsa-qkv-m6",
+        6,
+        5120,
+        2048,
+        _BF16,
+        _BF16,
+        3,
+        "gemv_multi_lds",
+        _AMD_K_MULTI_LDS,
+        True,
+    ),
+    (
+        "multi-lds-r2-dual-m8",
+        8,
+        4096,
+        4096,
+        _BF16,
+        None,
+        2,
+        "gemv_multi_lds",
+        _AMD_K_MULTI_LDS,
+        True,
+    ),
+    (
+        "multi-lds-n39936-bpr26-m1",
+        1,
+        39936,
+        6656,
+        _BF16,
+        _BF16,
+        2,
+        "gemv_multi_lds",
+        _AMD_K_MULTI_LDS,
+        True,
+    ),
+    (
+        "multi-lds-n39936-bpr26-m4",
+        4,
+        39936,
+        6656,
+        _BF16,
+        None,
+        2,
+        "gemv_multi_lds",
+        _AMD_K_MULTI_LDS,
+        True,
+    ),
+    (
+        "multi-lds-tiled-bpr78-m1",
+        1,
+        13312,
+        19968,
+        _BF16,
+        None,
+        2,
+        "gemv_multi_lds",
+        _AMD_K_MULTI_LDS,
+        False,
+    ),
 )
 
 
@@ -956,6 +1324,8 @@ _RDNA4_MULTIWARP_CASES = (
         "bias_dtype",
         "num_projs",
         "expected_key",
+        "expected_fn",
+        "expected_multi_row",
     ),
     [
         *(
@@ -963,10 +1333,30 @@ _RDNA4_MULTIWARP_CASES = (
             for case in _RDNA4_MULTIWARP_CASES
         ),
         pytest.param(
-            "gfx1200", 1, 256, 8192, _BF16, None, 1, "gemv_multiwarp", id="gfx1200-splitk-canary"
+            "gfx1200",
+            1,
+            128,
+            8192,
+            _BF16,
+            None,
+            1,
+            "gemv_multiwarp",
+            _AMD_K_SPLITK,
+            None,
+            id="gfx1200-splitk-canary",
         ),
         pytest.param(
-            "gfx1200", 4, 2048, 4096, _BF16, _FP32, 1, "gemv_multiwarp", id="gfx1200-lds-canary"
+            "gfx1200",
+            4,
+            2048,
+            4096,
+            _BF16,
+            _FP32,
+            1,
+            "gemv_multiwarp",
+            _AMD_K_LDS,
+            True,
+            id="gfx1200-lds-canary",
         ),
         pytest.param(
             "gfx1200",
@@ -977,6 +1367,8 @@ _RDNA4_MULTIWARP_CASES = (
             None,
             3,
             "gemv_multi_lds",
+            _AMD_K_MULTI_LDS,
+            True,
             id="gfx1200-multi-lds-canary",
         ),
     ],
@@ -990,7 +1382,25 @@ def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
     bias_dtype: torch.dtype | None,
     num_projs: int,
     expected_key: str,
+    expected_fn: str,
+    expected_multi_row: bool | None,
 ) -> None:
+    sms = 16 if arch == "gfx1200" else 32
+    asts = _capture_compile_asts(
+        hip_target(arch),
+        rows=rows,
+        out_features=out_features,
+        input_features=in_features,
+        block_size=256,
+        input_dtype=dtype,
+        bias_dtype=bias_dtype,
+        num_sms=sms,
+        num_projs=num_projs,
+    )
+    assert expected_key in asts
+    assert asts[expected_key].fn.__name__ == expected_fn
+    if expected_multi_row is not None:
+        assert _ast_const(asts[expected_key], "multi_row") is expected_multi_row
     kernels = _compile_zero_spills(
         hip_target(arch),
         rows=rows,
@@ -999,13 +1409,9 @@ def test_rdna4_multiwarp_prepared_gemv_offline_compile_zero_spills_and_fences(
         block_size=256,
         input_dtype=dtype,
         bias_dtype=bias_dtype,
-        num_sms=16 if arch == "gfx1200" else 32,
+        num_sms=sms,
         num_projs=num_projs,
-        only_fns={
-            "trellis_int8_dot4_splitk_gemv_amd_kernel",
-            "trellis_int8_dot4_lds_gemv_amd_kernel",
-            "trellis_int8_dot4_multi_lds_gemv_amd_kernel",
-        },
+        only_fns={_AMD_K_SPLITK, _AMD_K_LDS, _AMD_K_MULTI_LDS},
     )
     assert expected_key in kernels
     amdgcn = kernels[expected_key].asm["amdgcn"]
@@ -1061,17 +1467,15 @@ def test_rdna4_gemv_policy_exclusions_and_sku_tiers() -> None:
         assert expected_key in ks, (rows, out_f, in_f, num_projs)
 
     # Multi-warp N/SM crossover scales with WGP count across RDNA4 SKUs.
-    lds_name = "trellis_int8_dot4_lds_gemv_amd_kernel"
-    splitk_name = "trellis_int8_dot4_splitk_gemv_amd_kernel"
     for arch, num_wgps, out_f, in_f, expected_name in (
-        ("gfx1200", 16, 256, 4096, lds_name),
-        ("gfx1200", 16, 176, 4096, splitk_name),
-        ("gfx1200", 14, 176, 4096, lds_name),
-        ("gfx1201", 32, 512, 4096, lds_name),
-        ("gfx1201", 32, 256, 4096, splitk_name),
-        ("gfx1201", 32, 2048, 2048, lds_name),
-        ("gfx1201", 32, 352, 2048, splitk_name),
-        ("gfx1201", 28, 352, 2048, lds_name),
+        ("gfx1200", 16, 256, 4096, _AMD_K_LDS),
+        ("gfx1200", 16, 176, 4096, _AMD_K_SPLITK),
+        ("gfx1200", 14, 176, 4096, _AMD_K_LDS),
+        ("gfx1201", 32, 512, 4096, _AMD_K_LDS),
+        ("gfx1201", 32, 256, 4096, _AMD_K_SPLITK),
+        ("gfx1201", 32, 2048, 2048, _AMD_K_LDS),
+        ("gfx1201", 32, 352, 2048, _AMD_K_SPLITK),
+        ("gfx1201", 28, 352, 2048, _AMD_K_LDS),
     ):
         ks = _capture_compile_asts(
             hip_target(arch),
@@ -1082,6 +1486,14 @@ def test_rdna4_gemv_policy_exclusions_and_sku_tiers() -> None:
             num_sms=num_wgps,
         )
         assert ks["gemv_multiwarp"].fn.__name__ == expected_name
+
+    # Split-K scales intra-CTA warps_k analytically with out_features / WGPs.
+    for out_f, in_f, expected_wk in ((64, 14336, 16), (128, 6656, 8), (256, 6656, 4)):
+        ks = _capture_compile_asts(
+            target, rows=1, out_features=out_f, input_features=in_f, block_size=256, num_sms=32
+        )
+        assert ks["gemv_multiwarp"].fn.__name__ == _AMD_K_SPLITK
+        assert _ast_const(ks["gemv_multiwarp"], "warps_k") == expected_wk
 
     # Tiled LDS shares one compiled specialization across arbitrary K (zero rem_b / bscale_mode).
     tiled_sigs = {

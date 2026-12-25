@@ -645,11 +645,14 @@ def test_rdna4_gluon_w8a8_policy_is_bounded() -> None:
         accel = AcceleratorTarget("hip", arch_name)
         arch = amd_tuning.resolve_arch_tuning(accel)
         assert arch is not None
-        assert (arch.gemv_max_rows.limit, arch.gemm_max_rows.limit) == (8, 512)
+        gemv_lim = arch.gemv_max_rows.limit
+        gemm_lim = arch.gemm_max_rows.limit
+        assert 1 <= gemv_lim <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS
+        assert gemv_lim < gemm_lim <= 1536
         tile_map = {(e.config.block_m, e.config.block_n): e.config for e in arch.gemm.tiles}
 
         for r, (bs, k), n in product(
-            (9, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512),
+            (gemv_lim + 1, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, gemm_lim),
             ((64, 4096), (128, 4096), (256, 4096), (256, 14336)),
             (256, 2048, 4096, 14336),
         ):
@@ -669,8 +672,8 @@ def test_rdna4_gluon_w8a8_policy_is_bounded() -> None:
             assert padded * n < 2**31
 
         for r, n, k, bs, sb in (
-            (8, 4096, 4096, 256, None),
-            (513, 4096, 4096, 256, None),
+            (gemv_lim, 4096, 4096, 256, None),
+            (gemm_lim + 1, 4096, 4096, 256, None),
             (16, 4096, 4608, 192, None),
             (16, 4096, 4096, 32, None),
             (129, 8, 16_777_216, 256, None),
@@ -715,6 +718,61 @@ def test_rdna4_gluon_w8a8_policy_is_bounded() -> None:
     assert tiny_sk_below is not None
     assert tiny_sk.split_k > 1
     assert tiny_sk_below.split_k == 1
+
+
+def test_rdna4_multi_gemv_stays_fused_and_prefers_lds() -> None:
+    """Verify multi-projection M=8 fusion, LDS preference over wave, and Split-K warps_k scaling."""
+    for arch_name in ("gfx1200", "gfx1201"):
+        accel = AcceleratorTarget("hip", arch_name)
+        arch = amd_tuning.resolve_arch_tuning(accel)
+        assert arch is not None
+        multi_inp = _plan_inp(
+            accel, amd_tuning.GEMV_MULTIWARP_MAX_ROWS, 4096, 4096, num_sms=32, num_projs=2
+        )
+        multi_plan = amd_backend.BACKEND.plan_multi(multi_inp)
+        assert multi_plan is not None
+        assert multi_plan.name == "gemv_multi_lds"
+        compile_cands = amd_backend.BACKEND.plan_compile_candidates(multi_inp)
+        assert any(cand.name == "gemv_multi_lds" for cand in compile_cands)
+
+        odd_inp = _plan_inp(accel, 1, 1807, 4096, num_sms=32, num_projs=3)
+        odd_plan = amd_backend.BACKEND.plan_multi(odd_inp)
+        assert odd_plan is not None
+        assert odd_plan.name == "gemv_multi_lds"
+
+        disabled_be = amd_backend.make_backend(replace(arch, gemv_max_rows=DispatchThreshold(0)))
+        assert disabled_be.plan_multi(multi_inp) is None
+
+    # On gfx1201 (gemv_max_rows=6), single-proj M=8, non-LDS multi-proj M=8, and 4B-aligned
+    # bs=256 multi-proj M=8 yield to WMMA GEMM, while 8B-aligned LDS multi-proj M=8 stays fused.
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    single_m8 = amd_backend.BACKEND.plan_prepared(_plan_inp(gfx1201, 8, 4096, 4096, num_sms=32))
+    assert single_m8 is not None
+    assert single_m8.name == "gemm"
+    non_lds_multi_m8 = _plan_inp(gfx1201, 8, 4096, 4096, block_size=128, num_sms=32, num_projs=2)
+    assert amd_backend.BACKEND.plan_multi(non_lds_multi_m8) is None
+    unaligned_lds_multi_m8 = _plan_inp(
+        gfx1201, 8, 4096, 4096, block_size=256, num_sms=32, num_projs=2, bs_len_align=4
+    )
+    assert amd_backend.BACKEND.plan_multi(unaligned_lds_multi_m8) is None
+    m8_multi_cands = amd_backend.BACKEND.plan_compile_candidates(
+        _plan_inp(gfx1201, 8, 4096, 4096, block_size=256, num_sms=32, num_projs=2)
+    )
+    assert [cand.name for cand in m8_multi_cands] == ["gemv_multi_lds"]
+
+    # Odd-N mid-width (N=517, M=4) stays on LDS rpw=1 without wave-tail flip-flops.
+    odd_mid = amd_backend.BACKEND.plan_prepared(_plan_inp(gfx1201, 4, 517, 6656, num_sms=32))
+    assert odd_mid is not None
+    assert odd_mid.name == "gemv_multiwarp"
+    assert type(odd_mid.config).__name__ == "AmdGemvLdsLaunch"
+    assert odd_mid.config.rows_per_warp == 1
+
+    # Narrow-N Split-K scales intra-CTA warps_k analytically with out_features / WGPs.
+    for out_f, in_f, exp_wk in ((64, 14336, 16), (128, 6656, 8), (256, 6656, 4)):
+        sk_plan = amd_backend.BACKEND.plan_prepared(_plan_inp(gfx1201, 1, out_f, in_f, num_sms=32))
+        assert sk_plan is not None
+        assert sk_plan.name == "gemv_multiwarp"
+        assert sk_plan.config.num_warps == exp_wk
 
 
 def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:

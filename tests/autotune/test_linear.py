@@ -224,36 +224,66 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
     ) == (12, {1}, {0}, [True, True, True])
 
 
-def test_amd_trellis_gemm_and_gemv_wave_schedule_roundtrip(
+def test_amd_trellis_v2_stages_roundtrip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify AMD Trellis GEMM/GEMV WaveSchedule roundtrip and single-tile GEMV autotune runners."""
+    """Verify AMD Trellis GEMV TraitTable, GEMV_LDS fixed tile, and GEMM WaveSchedule roundtrip."""
     amd_t = amd_linear_stages.amd_tuning
     for arch_name in ("gfx1200", "gfx1201"):
         target = AcceleratorTarget("hip", arch_name)
         base = amd_t.ARCH_TUNINGS[arch_name]
-        for stage, tiles in (
-            (amd_linear_stages.GEMM, base.gemm.tiles),
-            (amd_linear_stages.GEMV, base.gemv.tiles),
-        ):
-            shapes = stage.resolve_shapes(target)
-            results = tuple(
-                engine.ShapeResult(sh, e.config, 1.0, 0, e.config, 1.0, 1)
-                for sh, e in zip(shapes, tiles, strict=True)
-            )
-            patch = engine.build_stage_patch(
-                stage,
-                engine.StageReport(stage.stage_id, results, 0.0, 0.0, 0.0),
-            )
-            engine.validate_stage_patch(stage, target, patch)
-            assert isinstance(patch, WaveSchedule)
-            assert len(patch.tiles) == len(tiles)
-            assert min(t.wave_cost for t in patch.tiles if t.wave_cost is not None) == 1.0
 
-    # Exercise AMD GEMV harness runners across every single-tile variant (including splitk).
+        # 1. GEMV TraitTable[WarpTileConfig] (1-warp wave fallback per block_size)
+        gv_shapes = amd_linear_stages.GEMV.resolve_shapes(target)
+        gv_results = tuple(
+            engine.ShapeResult(sh, base.gemv.entries[sh], 1.0, 0, base.gemv.entries[sh], 1.0, 1)
+            for sh in gv_shapes
+        )
+        gv_patch = engine.build_stage_patch(
+            amd_linear_stages.GEMV,
+            engine.StageReport(amd_linear_stages.GEMV.stage_id, gv_results, 0.0, 0.0, 0.0),
+        )
+        engine.validate_stage_patch(amd_linear_stages.GEMV, target, gv_patch)
+        assert isinstance(gv_patch, TraitTable)
+        assert gv_patch == base.gemv
+
+        # 2. GEMV_LDS fixed WarpTileConfig (bs=256 multi-warp LDS peak tile)
+        lds_shapes = amd_linear_stages.GEMV_LDS.resolve_shapes(target)
+        lds_results = tuple(
+            engine.ShapeResult(sh, base.gemv_lds, 1.0, 0, base.gemv_lds, 1.0, 1)
+            for sh in lds_shapes
+        )
+        lds_patch = engine.build_stage_patch(
+            amd_linear_stages.GEMV_LDS,
+            engine.StageReport(amd_linear_stages.GEMV_LDS.stage_id, lds_results, 0.0, 0.0, 0.0),
+        )
+        engine.validate_stage_patch(amd_linear_stages.GEMV_LDS, target, lds_patch)
+        assert lds_patch == base.gemv_lds
+
+        # 3. GEMM WaveSchedule[WarpTileConfig]
+        gm_shapes = amd_linear_stages.GEMM.resolve_shapes(target)
+        gm_results = tuple(
+            engine.ShapeResult(sh, e.config, 1.0, 0, e.config, 1.0, 1)
+            for sh, e in zip(gm_shapes, base.gemm.tiles, strict=True)
+        )
+        gm_patch = engine.build_stage_patch(
+            amd_linear_stages.GEMM,
+            engine.StageReport(amd_linear_stages.GEMM.stage_id, gm_results, 0.0, 0.0, 0.0),
+        )
+        engine.validate_stage_patch(amd_linear_stages.GEMM, target, gm_patch)
+        assert isinstance(gm_patch, WaveSchedule)
+        assert len(gm_patch.tiles) == len(base.gemm.tiles)
+        assert min(t.wave_cost for t in gm_patch.tiles if t.wave_cost is not None) == 1.0
+
+    # Exercise AMD GEMV (wave) and GEMV_LDS runners.
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    base_gemv = amd_t.ARCH_TUNINGS["gfx1201"].gemv
+    base_amd = amd_t.ARCH_TUNINGS["gfx1201"]
     monkeypatch.setattr(amd_linear_stages, "device_multiprocessor_count", lambda _dev: 32)
+    monkeypatch.setattr(
+        amd_linear_stages,
+        "ColdWeightRing",
+        lambda *_a, **_kw: SimpleNamespace(views=lambda *_a, **_kw: ()),
+    )
     monkeypatch.setattr(
         amd_linear_stages,
         "make_prepared_fixture",
@@ -284,13 +314,85 @@ def test_amd_trellis_gemm_and_gemv_wave_schedule_roundtrip(
         return _call
 
     monkeypatch.setattr(amd_linear_stages, "make_cached_plan_runner", _check_runner)
-    harness = amd_linear_stages.GEMV.prepare(torch.device("cpu"), gfx1201)
-    for entry in base_gemv.tiles:
-        shape = (entry.config.variant or "", entry.config.block_m, entry.config.block_n)
-        for runner in harness.runners(shape):
-            runner(entry.config)
+    gemv_h = amd_linear_stages.GEMV.prepare(torch.device("cpu"), gfx1201)
+    for key, cfg in base_amd.gemv.entries.items():
+        for runner in gemv_h.runners(key):
+            runner(cfg)
+    lds_h = amd_linear_stages.GEMV_LDS.prepare(torch.device("cpu"), gfx1201)
+    for runner in lds_h.runners("gemv_lds"):
+        runner(base_amd.gemv_lds)
     assert "gemv_multiwarp" in planned_variants
     assert "gemv" in planned_variants
+
+
+def test_amd_trellis_gemv_and_lds_spill_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify AMD GEMV & GEMV_LDS spill probes cover single/4-proj, split_k, whole/tiled, rpw."""
+    amd_t = amd_linear_stages.amd_tuning
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    base_amd = amd_t.ARCH_TUNINGS["gfx1201"]
+    monkeypatch.setattr(amd_linear_stages, "device_multiprocessor_count", lambda _dev: 32)
+    monkeypatch.setattr(
+        amd_linear_stages,
+        "ColdWeightRing",
+        lambda *_a, **_kw: SimpleNamespace(views=lambda *_a, **_kw: ()),
+    )
+    monkeypatch.setattr(
+        amd_linear_stages,
+        "make_prepared_fixture",
+        lambda dev, *, rows, out_features, in_features, block_size, **_kw: SimpleNamespace(
+            input_qdata=torch.zeros((rows, in_features), dtype=torch.int8, device=dev),
+            input_scale=torch.ones(rows, dtype=torch.float32, device=dev),
+            bitstreams=torch.zeros(
+                out_features * (in_features // block_size) * 64, dtype=torch.uint8, device=dev
+            ),
+            block_scales=torch.zeros(
+                (out_features, in_features // block_size), dtype=torch.uint8, device=dev
+            ),
+            scale=torch.ones(out_features, dtype=torch.float32, device=dev),
+            row_offsets=torch.zeros(out_features + 1, dtype=torch.int32, device=dev),
+            output=torch.zeros((rows, out_features), dtype=torch.bfloat16, device=dev),
+            block_size=block_size,
+        ),
+    )
+    seen_wave_specs: list[Any] = []
+    seen_lds_specs: list[Any] = []
+    seen_multi_specs: list[tuple[Any, int, int, int]] = []
+    monkeypatch.setattr(
+        amd_linear_stages.amd_launch,
+        "launch_gemv",
+        lambda *_a, spec, **_kw: seen_wave_specs.append(spec),
+    )
+    monkeypatch.setattr(
+        amd_linear_stages.amd_launch,
+        "launch_gemv_multiwarp_lds",
+        lambda *_a, spec, **_kw: seen_lds_specs.append(spec),
+    )
+    monkeypatch.setattr(
+        amd_linear_stages,
+        "all_launched_spills",
+        lambda _t, probes: ([p() for p in probes], 0)[1],
+    )
+    monkeypatch.setattr(
+        amd_linear_stages.amd_launch,
+        "compile_spec",
+        lambda *_a, spec, block_size, in_features, num_projs, **_kw: (
+            seen_multi_specs.append((spec, block_size, in_features, num_projs)),
+            object(),
+        )[1],
+    )
+    monkeypatch.setattr(amd_linear_stages, "compiled_spills", lambda *_a, **_kw: 0)
+    gemv_sp_h = amd_linear_stages.GEMV.prepare(torch.device("cpu"), gfx1201)
+    assert gemv_sp_h.spills((256,), base_amd.gemv.entries[(256,)]) == 0
+    lds_sp_h = amd_linear_stages.GEMV_LDS.prepare(torch.device("cpu"), gfx1201)
+    assert lds_sp_h.spills("gemv_lds", base_amd.gemv_lds) == 0
+    assert {s.split_k for s in seen_wave_specs} == {1, 2}
+    assert {s.tile_b for s in seen_lds_specs} == {0, 16, 32}
+    assert {s.rows_per_warp for s in seen_lds_specs} == {
+        1,
+        base_amd.gemv_lds.block_n // base_amd.gemv_lds.warps_n,
+    }
+    assert {np_ for _, _, _, np_ in seen_multi_specs} == {4}
+    assert {s.tile_b for s, _, _, _ in seen_multi_specs if hasattr(s, "tile_b")} == {0, 16, 32}
 
 
 def test_amd_convrot_int8_gemm_wave_schedule_roundtrip(
@@ -778,12 +880,20 @@ def test_trellis_harnesses_force_stage_dispatch_and_verify_expected_plan(
         run(nv_gemm_cfg)
 
     amd_gemv_h = amd_linear_stages.GEMV.prepare(cpu, gfx1201)
-    for entry in low_amd.gemv.tiles:
-        shape = (entry.config.variant or "", entry.config.block_m, entry.config.block_n)
-        for run in amd_gemv_h.runners(shape):
-            run(entry.config)
+    for key, cfg in low_amd.gemv.entries.items():
+        for run in amd_gemv_h.runners(key):
+            run(cfg)
+    amd_lds_h = amd_linear_stages.GEMV_LDS.prepare(cpu, gfx1201)
+    for run in amd_lds_h.runners("gemv_lds"):
+        run(low_amd.gemv_lds)
     amd_gemm_cfg = low_amd.gemm.tiles[-1].config  # block_m=512 > saved gemm_max_rows=128
     for run in amd_linear_stages.GEMM.prepare(cpu, gfx1201).runners((512, 128)):
         run(amd_gemm_cfg)
 
-    assert {lbl for lbl, _, _ in seen} == {"NVIDIA GEMV", "NVIDIA GEMM", "AMD GEMV", "AMD GEMM"}
+    assert {lbl for lbl, _, _ in seen} == {
+        "NVIDIA GEMV",
+        "NVIDIA GEMM",
+        "AMD GEMV",
+        "AMD GEMV LDS",
+        "AMD GEMM",
+    }
