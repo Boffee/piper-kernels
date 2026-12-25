@@ -62,12 +62,13 @@ MINMAX_SCORE = register_wave_schedule_stage(
     backends=("hip",),
     description=(
         "Tune AMD RDNA4 FP32 min/max routing-score WaveSchedule[TileConfig] "
-        "with wave_cost calibration."
+        "with 2-term hardware occupancy calibration."
     ),
     tuning=amd_tuning,
     stage_field="minmax_score",
     prepare=_prepare_amd_minmax,
-    use_cuda_graph=False,
+    use_cuda_graph=True,
+    cold_l2=False,
 )
 
 ATTENTION = register_trait_stage(

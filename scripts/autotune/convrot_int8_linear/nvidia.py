@@ -106,8 +106,8 @@ GEMM = register_wave_schedule_stage(
     stage_id="convrot_int8_linear.gemm",
     backends=("cuda",),
     description=(
-        "Tune NVIDIA ConvRot INT8 gemm WaveSchedule[TileConfig] and wave_cost "
-        "under cold-L2 CUDA Graphs."
+        "Tune NVIDIA ConvRot INT8 gemm WaveSchedule[TileConfig] with 2-term hardware "
+        "occupancy calibration under cold-DRAM CUDA Graphs."
     ),
     tuning=nv_tuning,
     stage_field="gemm",

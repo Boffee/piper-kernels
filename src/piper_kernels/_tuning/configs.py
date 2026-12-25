@@ -178,19 +178,49 @@ def analytical_wave_cost(tile: TileLike, min_area: int) -> float:
     return math.sqrt((tile.block_m * tile.block_n) / min_area)
 
 
+def _scale_wave_cost(value: object, *, allow_zero: bool = False) -> int | None:
+    """Scale a finite numeric cost to ``WAVE_COST_SCALE`` micro-units (or ``None`` if unset/bad)."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not (val < float("inf")):
+        return None
+    if allow_zero:
+        return round(val * WAVE_COST_SCALE) if val >= 0.0 else None
+    return max(1, round(val * WAVE_COST_SCALE)) if val > 0.0 else None
+
+
 @dataclass(frozen=True, slots=True)
 class WaveTile[TileT: (TileConfig, WarpTileConfig)]:
-    """One zero-spill tile candidate paired with an optional measured relative wave latency."""
+    """One zero-spill tile paired with optional measured 2-term hardware cost parameters."""
 
     config: TileT
     wave_cost: float | None = None
+    cta_cost: float | None = None
+    split_fixed: float | None = None
+    split_slope: float | None = None
+    _scaled_wave_cost: int | None = field(init=False, repr=False, compare=False)
+    _scaled_cta_cost: int | None = field(init=False, repr=False, compare=False)
+    _scaled_split_fixed: int | None = field(init=False, repr=False, compare=False)
+    _scaled_split_slope: int | None = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_scaled_wave_cost", _scale_wave_cost(self.wave_cost))
+        object.__setattr__(self, "_scaled_cta_cost", _scale_wave_cost(self.cta_cost))
+        object.__setattr__(
+            self, "_scaled_split_fixed", _scale_wave_cost(self.split_fixed, allow_zero=True)
+        )
+        object.__setattr__(
+            self, "_scaled_split_slope", _scale_wave_cost(self.split_slope, allow_zero=True)
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
-    """Zero-spill 2-D tile schedule selected by wave-occupancy cost."""
+    """Zero-spill 2-D tile schedule selected by hardware occupancy-wave cost."""
 
     tiles: tuple[WaveTile[TileT], ...]
+    k_ref: int | None = None
     _scaled_costs: tuple[int, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -199,8 +229,7 @@ class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
             for e in self.tiles
             if isinstance(e, WaveTile) and isinstance(e.config, (TileConfig, WarpTileConfig))
         ]
-        positive_areas = [a for a in areas if a > 0]
-        min_area = min(positive_areas, default=1)
+        min_area = min((a for a in areas if a > 0), default=1)
         costs: list[int] = []
         for entry in self.tiles:
             if not isinstance(entry, WaveTile) or not isinstance(
@@ -208,22 +237,16 @@ class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
             ):
                 costs.append(0)
                 continue
-            wc = entry.wave_cost
             area = entry.config.block_m * entry.config.block_n
-            if wc is None:
-                if area > 0:
-                    val = analytical_wave_cost(entry.config, min_area)
-                    costs.append(max(1, round(val * WAVE_COST_SCALE)))
-                else:
-                    costs.append(0)
-            elif (
-                isinstance(wc, (int, float))
-                and not isinstance(wc, bool)
-                and 0.0 < wc < float("inf")
-            ):
-                costs.append(max(1, round(float(wc) * WAVE_COST_SCALE)))
+            if entry.wave_cost is None:
+                wc_scaled = (
+                    max(1, round(analytical_wave_cost(entry.config, min_area) * WAVE_COST_SCALE))
+                    if area > 0
+                    else 0
+                )
             else:
-                costs.append(0)
+                wc_scaled = entry._scaled_wave_cost or 0
+            costs.append(wc_scaled)
         object.__setattr__(self, "_scaled_costs", tuple(costs))
 
 

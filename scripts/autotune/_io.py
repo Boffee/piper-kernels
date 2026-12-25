@@ -43,6 +43,17 @@ class TournamentConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class WaveTileCalibration:
+    """Measured 2-term hardware latency parameters for one winning WaveTile."""
+
+    wave_ms: float
+    cta_ms: float | None = None
+    split_fixed_ms: float | None = None
+    split_slope_ms: float | None = None
+    k_ref: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ShapeResult[ShapeT, CfgT]:
     """Winning config, latency comparison, spill count, and rejection summary for one shape."""
 
@@ -55,6 +66,7 @@ class ShapeResult[ShapeT, CfgT]:
     evaluated: int
     rejected: Mapping[str, int] = field(default=_EMPTY_COUNTS)
     prod_rejected: str | None = None
+    calibration: WaveTileCalibration | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +436,11 @@ def report_to_dict(
                 "prod": None if r.prod_cfg is None else format_dataclass_literal(r.prod_cfg),
                 "prod_us": None if r.prod_ms is None else round(r.prod_ms * 1000, 3),
                 **({} if r.prod_rejected is None else {"prod_rejected": r.prod_rejected}),
+                **(
+                    {}
+                    if r.calibration is None
+                    else {"calibration": to_json_data(r.calibration, tag_types=tag_types)}
+                ),
                 "evaluated": r.evaluated,
                 "rejected": dict(r.rejected),
             }
@@ -465,6 +482,7 @@ __all__ = [
     "ShapeResult",
     "StageReport",
     "TournamentConfig",
+    "WaveTileCalibration",
     "compute_source_hash",
     "format_dataclass_literal",
     "format_tuning_json",

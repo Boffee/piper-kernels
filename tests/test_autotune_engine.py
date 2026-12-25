@@ -1842,6 +1842,10 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
         ("hip", "trellis_linear.gemm", (True, False)),
         ("hip", "trellis_linear.gemv", (True, False)),
         ("hip", "trellis_linear.gemv_lds", (True, False)),
+        ("hip", "convrot_int8_linear.gemm", (True, False)),
+        ("hip", "piper_attention.minmax_score", (True, False)),
+        ("cuda", "moe_router.tc", (True, False)),
+        ("hip", "moe_router.tc", (True, False)),
         ("cuda", "moe_router.simt", (True, False)),
         ("hip", "moe_router.simt", (True, False)),
     ):
@@ -1854,7 +1858,6 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     )
     hip_b = (
         "hyper_connections.int8_m1_down",
-        "moe_router.tc",
         "recurrent.gdn_recurrent",
     )
     for hip_id in (*hip_a, *hip_b):
@@ -2085,3 +2088,186 @@ def test_absent_wave_schedule_tile_still_enforces_parity_without_prod_reporting(
     assert res.prod_ms is None
     assert res.prod_rejected is None
     assert res.rejected.get("parity", 0) == 1
+
+
+def test_two_term_wave_calibrator_and_schedule_builder() -> None:
+    """Verify self-calibrating slope, NNLS Split-K fit, launch cancellation, and Pareto pruning."""
+    t32 = TileConfig(32, 32, 128, num_warps=4, num_stages=2)
+    t64 = TileConfig(64, 64, 128, num_warps=8, num_stages=2)
+    # t32 has a deep latency knee (cta/wave=6 -> T(4) < 2*T(1)), exercising (8, 16) step-up;
+    # t64 is already saturated at w=4 (cta/wave=1.5), exercising the (4, 8) fast path.
+    truth = {
+        t32: {"wave": 0.005, "cta": 0.030, "sf": 0.0015, "ss": 0.0006},
+        t64: {"wave": 0.012, "cta": 0.018, "sf": 0.0018, "ss": 0.0007},
+    }
+    last_probe: list[tuple[TileConfig, int, int, int | None, int]] = []
+
+    def _make_probe(
+        cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        n_launches = 4 if base_ctas <= 32 else 2
+
+        def _run() -> None:
+            last_probe.append((cfg, base_ctas, split_k, k, n_launches))
+
+        return _run, n_launches
+
+    def _sim_measure(fn: Callable[[], object]) -> float:
+        fn()
+        cfg, base_ctas, sk, raw_k, n_launches = last_probe[-1]
+        k_val = 4096 if raw_k is None else raw_k
+        p = truth[cfg]
+        sm_waves = (base_ctas * sk + 31) // 32
+        k_tiles = (k_val + cfg.block_k - 1) // cfg.block_k
+        k_per_cta = (k_tiles + sk - 1) // sk
+        body = max(p["cta"], sm_waves * p["wave"]) * (k_per_cta / (4096 // cfg.block_k))
+        red = 0.0 if sk == 1 else (p["sf"] + p["ss"] * sk * (base_ctas / 32.0))
+        launch_const = 0.002 if raw_k is not None else 0.0
+        return (body + red + launch_const) * n_launches
+
+    cal_fn = _v2.make_wave_calibrator(num_mps=32, make_probe=_make_probe, k_ref=4096)
+    cal32 = cal_fn((32, 32), t32, _sim_measure)
+    cal64 = cal_fn((64, 64), t64, _sim_measure)
+    assert any(p[3] is None for p in last_probe)
+    assert any(p[3] == 1024 for p in last_probe)
+    assert cal32.k_ref == 4096
+    assert cal64.k_ref == 4096
+    assert cal32.wave_ms == pytest.approx(0.005, rel=1e-6)
+    assert cal32.cta_ms == pytest.approx(0.030, rel=1e-6)
+    assert cal32.split_fixed_ms == pytest.approx(0.0015, rel=1e-6)
+    assert cal32.split_slope_ms == pytest.approx(0.0006, rel=1e-6)
+    assert cal64.wave_ms == pytest.approx(0.012, rel=1e-6)
+    assert cal64.cta_ms == pytest.approx(0.018, rel=1e-6)
+    assert cal64.split_fixed_ms == pytest.approx(0.0018, rel=1e-6)
+    assert cal64.split_slope_ms == pytest.approx(0.0007, rel=1e-6)
+
+    rep = engine.StageReport(
+        "cal_test",
+        (
+            engine.ShapeResult((32, 32), t32, 1.0, 0, t32, 1.0, 2, calibration=cal32),
+            engine.ShapeResult((64, 64), t64, 1.0, 0, t64, 1.0, 2, calibration=cal64),
+        ),
+        0.0,
+        0.0,
+        0.0,
+    )
+    sched = _v2.build_wave_schedule(rep, prune_dominated=False, label="cal_test")
+    assert sched.k_ref == 4096
+    bad_rep = engine.StageReport(
+        "bad_kref",
+        (
+            engine.ShapeResult((32, 32), t32, 1.0, 0, t32, 1.0, 2, calibration=cal32),
+            engine.ShapeResult(
+                (64, 64),
+                t64,
+                1.0,
+                0,
+                t64,
+                1.0,
+                2,
+                calibration=engine.WaveTileCalibration(
+                    wave_ms=cal64.wave_ms,
+                    cta_ms=cal64.cta_ms,
+                    split_fixed_ms=cal64.split_fixed_ms,
+                    split_slope_ms=cal64.split_slope_ms,
+                    k_ref=2048,
+                ),
+            ),
+        ),
+        0.0,
+        0.0,
+        0.0,
+    )
+    _expect_error(
+        "inconsistent calibration k_ref",
+        lambda: _v2.build_wave_schedule(bad_rep, prune_dominated=False, label="bad_kref"),
+    )
+    assert sched.tiles[0] == WaveTile(
+        t32, wave_cost=1.0, cta_cost=6.0, split_fixed=0.3, split_slope=0.12
+    )
+    assert sched.tiles[1] == WaveTile(
+        t64, wave_cost=2.4, cta_cost=3.6, split_fixed=0.36, split_slope=0.14
+    )
+    formatted = engine.format_report(rep)
+    assert "cta=" in formatted
+    assert "sk=" in formatted
+    as_dict = engine.report_to_dict(rep, stage_id="cal_test", patch=sched)
+    assert as_dict["results"][0]["calibration"]["cta_ms"] == pytest.approx(0.030, rel=1e-6)
+
+
+def test_two_term_calibrator_edge_cases_and_pareto_dominance() -> None:
+    """Verify flat-slope fallback, NNLS Split-K edge cases, and 2-inequality Pareto dominance."""
+    t32 = TileConfig(32, 32, 128, num_warps=4, num_stages=2)
+    t64_32 = TileConfig(64, 32, 128, num_warps=4, num_stages=2)
+    t64 = TileConfig(64, 64, 128, num_warps=8, num_stages=2)
+    last_probe: list[tuple[int, int, int]] = []
+
+    def _probe(
+        _cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        def _run() -> None:
+            last_probe.append((base_ctas, split_k, 4096 if k is None else k))
+
+        return _run, 1
+
+    cal_edge = _v2.make_wave_calibrator(
+        num_mps=32,
+        make_probe=_probe,
+        k_ref=4096,
+        supports_split_k=lambda c: c.block_m <= 32,
+    )
+
+    def _measure_nnls(fn: Callable[[], object]) -> float:
+        fn()
+        _base_ctas, sk, k_val = last_probe[-1]
+        if k_val == 4096:
+            return 32.0  # flat T -> steps to (16, 32) -> wave_ms = 32/32 = 1.0
+        b = max(32.0, sk * 1.0) * (((k_val // 128 + sk - 1) // sk) / 32.0)
+        return b + {1: 0.0, 2: 1.0, 4: 4.0}[sk]
+
+    res_nnls = cal_edge((32, 32), t32, _measure_nnls)
+    assert (res_nnls.wave_ms, res_nnls.cta_ms) == pytest.approx((1.0, 32.0))
+    assert (res_nnls.split_fixed_ms, res_nnls.split_slope_ms) == pytest.approx((0.0, 0.9))
+    res_unsplit = cal_edge((64, 64), t64, _measure_nnls)
+    assert res_unsplit.split_fixed_ms is None
+    assert res_unsplit.split_slope_ms is None
+
+    # Non-linear knee at w=4 (t_4 >= 2*t_1 yet t_8 < 1.5*t_4) must step to (8, 16).
+    knee_curve = {32: 14.2, 128: 33.8, 256: 39.9, 512: 74.8}
+    cal_knee = _v2.make_wave_calibrator(num_mps=32, make_probe=_probe)
+
+    def _measure_knee(fn: Callable[[], object]) -> float:
+        fn()
+        return knee_curve[last_probe[-1][0]]
+
+    res_knee = cal_knee((32, 32), t32, _measure_knee)
+    assert res_knee.cta_ms == pytest.approx(14.2)
+    assert res_knee.wave_ms == pytest.approx((74.8 - 39.9) / 8.0)
+
+    def _measure_decline(fn: Callable[[], object]) -> float:
+        fn()
+        base_ctas, sk, k_val = last_probe[-1]
+        if k_val == 4096:
+            return max(3.0, (base_ctas / 32.0) * 1.0)
+        b = max(3.0, sk * 1.0) * (((k_val // 128 + sk - 1) // sk) / 32.0)
+        return b + {1: 0.0, 2: 0.6, 4: 0.2}[sk]
+
+    res_dec = cal_edge((32, 32), t32, _measure_decline)
+    assert (res_dec.split_fixed_ms, res_dec.split_slope_ms) == pytest.approx((0.4, 0.0))
+
+    cal_sk_cheap = engine.WaveTileCalibration(
+        wave_ms=1.0, cta_ms=2.0, split_fixed_ms=0.1, split_slope_ms=0.05
+    )
+    cal_sk_pricey = engine.WaveTileCalibration(
+        wave_ms=1.0, cta_ms=2.0, split_fixed_ms=0.5, split_slope_ms=0.2
+    )
+    assert not _v2._tile_dominated(t32, 1.0, cal_sk_cheap, t64_32, 1.0, cal_sk_pricey)
+    assert _v2._tile_dominated(t32, 1.0, cal_sk_pricey, t64_32, 1.0, cal_sk_cheap)
+    assert not _v2._tile_dominated(
+        t64,
+        4.1,
+        engine.WaveTileCalibration(wave_ms=4.1, cta_ms=4.5),
+        t32,
+        1.0,
+        engine.WaveTileCalibration(wave_ms=1.0, cta_ms=5.0),
+    )

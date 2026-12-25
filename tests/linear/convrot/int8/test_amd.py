@@ -191,21 +191,21 @@ def test_rdna4_preparation_matmul_and_seed_policies() -> None:
         assert min(p.gemm_block_m, p.gemm_block_n, p.gemm_block_k) > 0
         assert p.gemm_num_stages >= 1
 
-    # Wave-occupancy tile selection scales smoothly from short batches to 128-row swizzled tiles.
+    # 2-term occupancy-wave selection scales smoothly from short batches to 128-row swizzled tiles.
     small = sel(t1, in_features=5376, rows=1, out_features=2048)
     assert (small.gemm_block_m, small.gemm_block_n, small.gemm_group_m) == (32, 32, 0)
     wide = sel(t1, in_features=5376, rows=1, out_features=4096)
-    assert (wide.gemm_block_m, wide.gemm_block_n, wide.gemm_group_m) == (16, 64, 0)
-    medium = sel(t1, in_features=5376, rows=512, out_features=1024)
+    assert (wide.gemm_block_m, wide.gemm_block_n, wide.gemm_group_m) == (32, 64, 0)
+    medium = sel(t1, in_features=5376, rows=256, out_features=1024)
     assert (medium.gemm_block_m, medium.gemm_block_n, medium.gemm_group_m) == (64, 64, 0)
     prefill = sel(t1, in_features=5376, rows=512, out_features=2048)
     assert (prefill.gemm_block_m, prefill.gemm_group_m) == (128, 8)
     large = sel(t1, in_features=5376, rows=4096, out_features=14336)
     assert (large.gemm_block_m, large.gemm_group_m) == (128, 8)
     assert large.gemm_block_n in (128, 256)
-    # WGP-to-CU scaling: num_sms=32 matches gfx1201's 64-CU default; num_sms=16 halves to 32 CUs.
-    assert sel(t1, in_features=5376, rows=512, out_features=1024, num_sms=32) == medium
-    half_gpu = sel(t1, in_features=5376, rows=512, out_features=1024, num_sms=16)
+    # Physical WGP scaling: num_sms=32 stays on 64x64 at 256x1024; 16 WGPs promotes to 128x128.
+    assert sel(t1, in_features=5376, rows=256, out_features=1024, num_sms=32) == medium
+    half_gpu = sel(t1, in_features=5376, rows=256, out_features=1024, num_sms=16)
     assert (half_gpu.gemm_block_m, half_gpu.gemm_group_m) == (128, 8)
     assert sel(t0, in_features=5376, rows=32, out_features=5376) == sel(t0, in_features=5376)
 
@@ -487,7 +487,7 @@ def test_amd_short_batch_projections_match_reference(rows: int, paired: bool) ->
     "spec",
     [
         (64, 256, 2560, False),
-        (65, 256, 2560, True),
+        (128, 256, 2560, True),
         (1024, 8192, 2048, True),
         (1024, 256, 320, False),
     ],

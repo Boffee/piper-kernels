@@ -153,14 +153,19 @@ def _gemm_max_split_k(
     *,
     blocks_per_row: int,
     weight_bytes: int,
+    calibrated: bool,
 ) -> int:
-    """Compute safe Split-K ceiling from partial-buffer budget, int32 bounds, and K depth."""
+    """Compute safe Split-K ceiling from partial-buffer budget and K depth."""
+    if blocks_per_row < 2:
+        return 1
+    max_sk_part = _GEMM_SPLITK_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)
+    if calibrated:
+        return max(1, min(_GEMM_SPLITK_MAX, max_sk_part, blocks_per_row))
     if weight_bytes < _GEMM_SPLITK_MIN_WEIGHT_BYTES:
         return 1
     min_blocks_per_split = max(2, (_GEMM_MIN_K_PER_SPLIT + inp.block_size - 1) // inp.block_size)
     if blocks_per_row < 2 * min_blocks_per_split:
         return 1
-    max_sk_part = _GEMM_SPLITK_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)
     return max(1, min(_GEMM_SPLITK_MAX, max_sk_part, blocks_per_row // min_blocks_per_split))
 
 
@@ -194,7 +199,10 @@ def _select_gemm_launch(
         return None
 
     sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
-    max_sk = _gemm_max_split_k(inp, blocks_per_row=blocks_per_row, weight_bytes=weight_bytes)
+    calibrated = arch.gemm.k_ref is not None
+    max_sk = _gemm_max_split_k(
+        inp, blocks_per_row=blocks_per_row, weight_bytes=weight_bytes, calibrated=calibrated
+    )
     chosen, split_k = select_splitk_tile(
         arch.gemm,
         rows=inp.rows,

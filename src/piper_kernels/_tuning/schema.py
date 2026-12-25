@@ -27,6 +27,26 @@ from .configs import (
 from .io import deserialize_leaf, read_raw_tuning_tables, resolve_raw_tuning
 
 _WAVE_COST_BASELINE_TOL = 1e-2
+_WAVE_TILE_MEASURED_FIELDS: tuple[str, ...] = (
+    "wave_cost",
+    "cta_cost",
+    "split_fixed",
+    "split_slope",
+)
+_WAVE_TILE_JSON_FIELDS: frozenset[str] = frozenset({"config", *_WAVE_TILE_MEASURED_FIELDS})
+
+
+def _check_opt_float(value: object, *, label: str, positive: bool) -> float | None:
+    if value is None:
+        return None
+    if type(value) is bool or not isinstance(value, (int, float)):
+        raise ValueError(f"{label}: expected float, got {value!r}")
+    val = float(value)
+    if not (abs(val) < float("inf")) or (val <= 0.0 if positive else val < 0.0):
+        kind = "positive" if positive else "non-negative"
+        raise ValueError(f"{label}: must be finite and {kind}, got {value!r}")
+    return val
+
 
 type ExtraCheck[CfgT] = Callable[[CfgT, str | None], None]
 
@@ -219,6 +239,38 @@ class WaveScheduleSpec:
     tile: TileSpec | WarpTileSpec
     max_tiles: int = MAX_WAVE_SCHEDULE_TILES
 
+    def _validate_tile_entry(
+        self,
+        entry: object,
+        *,
+        arch: str | None,
+        tile_label: str,
+        has_k_ref: bool,
+    ) -> tuple[tuple[str | None, int, int], float | None, bool]:
+        if not isinstance(entry, WaveTile):
+            raise ValueError(f"{tile_label}: expected WaveTile")
+        cfg = entry.config
+        self.tile.validate(cfg, arch=arch, label=tile_label)
+        wave_cost = _check_opt_float(
+            entry.wave_cost, label=f"{tile_label}: wave_cost", positive=True
+        )
+        cta_cost = _check_opt_float(entry.cta_cost, label=f"{tile_label}: cta_cost", positive=True)
+        if cta_cost is not None:
+            if wave_cost is None:
+                raise ValueError(f"{tile_label}: cta_cost requires measured wave_cost")
+            if cta_cost < wave_cost:
+                raise ValueError(
+                    f"{tile_label}: cta_cost ({cta_cost!r}) must be >= wave_cost ({wave_cost!r})"
+                )
+        if (entry.split_fixed is None) != (entry.split_slope is None):
+            raise ValueError(f"{tile_label}: split_fixed and split_slope must both be set or None")
+        sf = _check_opt_float(entry.split_fixed, label=f"{tile_label}: split_fixed", positive=False)
+        ss = _check_opt_float(entry.split_slope, label=f"{tile_label}: split_slope", positive=False)
+        has_split = sf is not None and ss is not None
+        if has_split and (not has_k_ref or wave_cost is None):
+            raise ValueError(f"{tile_label}: split_fixed/split_slope require k_ref and wave_cost")
+        return (cfg.variant, cfg.block_m, cfg.block_n), wave_cost, has_split
+
     def validate(self, schedule: object, *, arch: str | None = None, label: str = "tuning") -> None:
         if not isinstance(schedule, WaveSchedule):
             raise ValueError(f"{label}: expected WaveSchedule, got {type(schedule).__name__}")
@@ -227,34 +279,33 @@ class WaveScheduleSpec:
             raise ValueError(f"{label}: WaveSchedule must be non-empty")
         if len(tiles) > self.max_tiles:
             raise ValueError(f"{label}: WaveSchedule has {len(tiles)} tiles (max {self.max_tiles})")
+        if schedule.k_ref is not None and (type(schedule.k_ref) is not int or schedule.k_ref <= 0):
+            raise ValueError(f"{label}: k_ref must be a positive int, got {schedule.k_ref!r}")
         seen: set[tuple[str | None, int, int]] = set()
         measured_costs: list[float] = []
-        omitted_count = 0
+        any_split = False
         for idx, entry in enumerate(tiles):
-            if not isinstance(entry, WaveTile):
-                raise ValueError(f"{label}.tiles[{idx}]: expected WaveTile")
-            cfg = entry.config
-            self.tile.validate(cfg, arch=arch, label=f"{label}.tiles[{idx}]")
-            key = (cfg.variant, cfg.block_m, cfg.block_n)
+            key, cost, has_split = self._validate_tile_entry(
+                entry,
+                arch=arch,
+                tile_label=f"{label}.tiles[{idx}]",
+                has_k_ref=schedule.k_ref is not None,
+            )
             if key in seen:
                 raise ValueError(f"{label}: duplicate WaveSchedule tile shape {key}")
             seen.add(key)
-            if entry.wave_cost is None:
-                omitted_count += 1
-            else:
-                cost = entry.wave_cost
-                if (
-                    type(cost) is bool
-                    or not isinstance(cost, (int, float))
-                    or not (0.0 < cost < float("inf"))
-                ):
-                    raise ValueError(
-                        f"{label}.tiles[{idx}]: wave_cost must be finite and positive, got {cost!r}"
-                    )
-                measured_costs.append(float(cost))
-        if measured_costs and omitted_count:
+            if cost is not None:
+                measured_costs.append(cost)
+            any_split = any_split or has_split
+        for field_name in ("wave_cost", "cta_cost"):
+            present = sum(getattr(e, field_name) is not None for e in tiles)
+            if 0 < present < len(tiles):
+                raise ValueError(
+                    f"{label}: WaveSchedule cannot mix measured {field_name} entries with None"
+                )
+        if schedule.k_ref is not None and (not measured_costs or not any_split):
             raise ValueError(
-                f"{label}: WaveSchedule cannot mix measured wave_cost entries with None entries"
+                f"{label}: k_ref requires measured wave_cost and split_fixed/split_slope"
             )
         if measured_costs and abs(min(measured_costs) - 1.0) > _WAVE_COST_BASELINE_TOL:
             raise ValueError(
@@ -265,9 +316,12 @@ class WaveScheduleSpec:
     def deserialize(self, data: object, *, path: str) -> WaveSchedule[Any]:
         if not isinstance(data, Mapping):
             raise ValueError(f"{path}: expected JSON object for WaveSchedule, got {data!r}")
-        extra = set(data) - {"tiles"}
+        extra = set(data) - {"tiles", "k_ref"}
         if extra:
             raise ValueError(f"{path}: unknown WaveSchedule field(s) {sorted(extra)}")
+        raw_k = data.get("k_ref")
+        if raw_k is not None and type(raw_k) is not int:
+            raise ValueError(f"{path}.k_ref: expected int, got {raw_k!r}")
         raw_tiles = data.get("tiles")
         if not isinstance(raw_tiles, list):
             raise ValueError(f"{path}.tiles: expected JSON list, got {type(raw_tiles).__name__}")
@@ -276,23 +330,22 @@ class WaveScheduleSpec:
             elem_path = f"{path}.tiles[{idx}]"
             if not isinstance(elem, Mapping):
                 raise ValueError(f"{elem_path}: expected JSON object for WaveTile, got {elem!r}")
-            elem_extra = set(elem) - {"config", "wave_cost"}
+            elem_extra = set(elem) - _WAVE_TILE_JSON_FIELDS
             if elem_extra:
                 raise ValueError(f"{elem_path}: unknown WaveTile field(s) {sorted(elem_extra)}")
             if "config" not in elem:
                 raise ValueError(f"{elem_path}: missing required field 'config'")
             cfg = self.tile.deserialize(elem["config"], path=f"{elem_path}.config")
-            raw_cost = elem.get("wave_cost")
-            if raw_cost is not None and (
-                type(raw_cost) is bool or not isinstance(raw_cost, (int, float))
-            ):
-                raise ValueError(f"{elem_path}.wave_cost: expected float, got {raw_cost!r}")
-            parsed.append(
-                WaveTile(
-                    config=cast(Any, cfg), wave_cost=None if raw_cost is None else float(raw_cost)
-                )
-            )
-        return WaveSchedule(tiles=tuple(parsed))
+            floats: dict[str, float | None] = {}
+            for name in _WAVE_TILE_MEASURED_FIELDS:
+                raw_v = elem.get(name)
+                if raw_v is not None and (
+                    type(raw_v) is bool or not isinstance(raw_v, (int, float))
+                ):
+                    raise ValueError(f"{elem_path}.{name}: expected float, got {raw_v!r}")
+                floats[name] = None if raw_v is None else float(raw_v)
+            parsed.append(WaveTile(config=cast(Any, cfg), **floats))
+        return WaveSchedule(tiles=tuple(parsed), k_ref=raw_k)
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +439,11 @@ class TuningSchema[ArchT]:
                 continue
             if not isinstance(raw_stage, Mapping):
                 continue
+            if not measured and raw_stage.get("k_ref") is not None:
+                raise ValueError(
+                    f"{arch}.{stage_name}: unmeasured/manual WaveSchedule must omit k_ref "
+                    "(hand-guessed costs are forbidden; use analytical prior)"
+                )
             raw_tiles = raw_stage.get("tiles")
             if not isinstance(raw_tiles, list):
                 continue
@@ -398,11 +456,14 @@ class TuningSchema[ArchT]:
                         f"{arch}.{stage_name}.tiles[{idx}]: autotuned WaveSchedule tile must "
                         "record measured wave_cost"
                     )
-                if not measured and has_cost:
-                    raise ValueError(
-                        f"{arch}.{stage_name}.tiles[{idx}]: unmeasured/manual WaveSchedule must "
-                        "omit wave_cost (hand-guessed costs are forbidden; use analytical prior)"
-                    )
+                if not measured:
+                    guessed = [f for f in _WAVE_TILE_MEASURED_FIELDS if raw_tile.get(f) is not None]
+                    if guessed:
+                        raise ValueError(
+                            f"{arch}.{stage_name}.tiles[{idx}]: unmeasured/manual WaveSchedule "
+                            f"must omit {guessed} (hand-guessed costs are forbidden; use "
+                            "analytical prior)"
+                        )
 
     def deserialize_arch(
         self,

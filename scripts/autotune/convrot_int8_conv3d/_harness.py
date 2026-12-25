@@ -21,6 +21,7 @@ from piper_kernels.ops._conv3d.convrot.int8.contracts import (
     PreparationPlan,
 )
 
+from .._v2 import make_wave_calibrator
 from ..engine import (
     ColdWeightRing,
     StageHarness,
@@ -340,7 +341,39 @@ def build_convolution_wave_harness(
             ),
         )
 
-    return StageHarness(runners=lambda _shape: _run_sat, spills=spills)
+    def _cal_probe(
+        cfg: TileConfig, base_ctas: int, _split_k: int, _k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        height = max(2, num_mps)
+        width_tiles = max(1, (base_ctas + height - 1) // height)
+        fix = make_prepared_conv3d_fixture(
+            dev,
+            channels=_CONV_CALIB_CHANNELS,
+            outputs=cfg.block_n,
+            frames=1,
+            height=height,
+            width=width_tiles * cfg.block_m,
+            seed=seed_base + 700 + width_tiles + cfg.block_m + cfg.block_n,
+        )
+        views = ring.views(fix.operands.weight_qdata, max_slots=2048)
+        plan = resolve_plan(cfg, fix)
+        return (
+            lambda _f=fix, _v=views, _p=plan: run_cold_weight_ring(
+                _v,
+                lambda w: dispatch.conv3d_prepared(
+                    _f.input_qdata,
+                    replace(_f.operands, weight_qdata=w),
+                    execution_plan=_p,
+                ),
+            ),
+            len(views),
+        )
+
+    return StageHarness(
+        runners=lambda _shape: _run_sat,
+        spills=spills,
+        calibrate=make_wave_calibrator(num_mps=num_mps, make_probe=_cal_probe),
+    )
 
 
 __all__ = [

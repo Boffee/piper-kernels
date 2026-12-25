@@ -38,6 +38,7 @@ from ._io import (
     ShapeResult,
     StageReport,
     TournamentConfig,
+    WaveTileCalibration,
     compute_source_hash,
     format_dataclass_literal,
     make_provenance,
@@ -894,6 +895,33 @@ def _run_refine_pass[ShapeT, CfgT](
     return state, anchor_idx, pre_dt
 
 
+def _calibrate_winner[ShapeT, CfgT](
+    ctx: _TuneContext[ShapeT, CfgT],
+    shape: ShapeT,
+    winner: CfgT,
+) -> tuple[WaveTileCalibration | None, float]:
+    if ctx.harness.calibrate is None:
+        return None, 0.0
+
+    def _measure(fn: Callable[[], object]) -> float:
+        tok = _BENCHMARKING.set(True)
+        try:
+            if ctx.bench_fn is not None:
+                return ctx.bench_fn(fn, ctx.opts.fine_warmup_ms, ctx.opts.fine_rep_ms)
+            return _bench_ms(
+                fn,
+                warmup_ms=ctx.opts.fine_warmup_ms,
+                rep_ms=ctx.opts.fine_rep_ms,
+                use_cuda_graph=ctx.use_cuda_graph,
+                cold_l2=ctx.cold_l2,
+            )
+        finally:
+            _BENCHMARKING.reset(tok)
+
+    t_cal = time.perf_counter()
+    return ctx.harness.calibrate(shape, winner, _measure), time.perf_counter() - t_cal
+
+
 def _tune_one_shape[ShapeT, CfgT](
     ctx: _TuneContext[ShapeT, CfgT],
     shape: ShapeT,
@@ -977,6 +1005,9 @@ def _tune_one_shape[ShapeT, CfgT](
     if prod is not None and prod_ms is not None and prod_ms <= best_ms * (1.0 + opts.stability_pct):
         best_cfg, best_ms = prod, prod_ms
 
+    calibration, cal_s = _calibrate_winner(ctx, shape, best_cfg)
+    fine_s += cal_s
+
     prod_rejected: str | None = None
     if prod is not None and prod_ms is None:
         prod_reason = rank_state.reasons.get(prod) or state.reasons.get(prod)
@@ -1001,6 +1032,7 @@ def _tune_one_shape[ShapeT, CfgT](
         evaluated=evaluated,
         rejected=MappingProxyType(dict(state.rejected)) if state.rejected else _EMPTY_COUNTS,
         prod_rejected=prod_rejected,
+        calibration=calibration,
     )
     return result, pre_s, prep_s, coarse_s, fine_s
 
@@ -1134,6 +1166,17 @@ def format_report[ShapeT, CfgT](report: StageReport[ShapeT, CfgT]) -> str:
             else (f"REJECTED:{r.prod_rejected}" if r.prod_rejected is not None else "   n/a us")
         )
         sp = "" if r.winner_spills is None else f" spills={r.winner_spills}"
+        cal_parts: list[str] = []
+        if r.calibration is not None:
+            cal = r.calibration
+            cal_parts.append(f"w={cal.wave_ms * 1000:.1f}us")
+            if cal.cta_ms is not None:
+                cal_parts.append(f"cta={cal.cta_ms * 1000:.1f}us")
+            if cal.split_fixed_ms is not None and cal.split_slope_ms is not None:
+                cal_parts.append(
+                    f"sk={cal.split_fixed_ms * 1000:.1f}+{cal.split_slope_ms * 1000:.2f}s"
+                )
+        cal_str = (" [" + " ".join(cal_parts) + "]") if cal_parts else ""
         rej = (
             ""
             if not r.rejected
@@ -1141,7 +1184,8 @@ def format_report[ShapeT, CfgT](report: StageReport[ShapeT, CfgT]) -> str:
         )
         lines.append(
             f"  {r.shape}: {r.winner_ms * 1000:6.1f} us (prod={prod_str}) "
-            f"[{tag:12s}] eval={r.evaluated:2d}{sp}{rej} -> {format_dataclass_literal(r.winner)}"
+            f"[{tag:12s}] eval={r.evaluated:2d}{sp}{cal_str}{rej} "
+            f"-> {format_dataclass_literal(r.winner)}"
         )
         if r.prod_rejected is not None and r.prod_cfg is not None:
             lines.append(
@@ -1171,6 +1215,7 @@ __all__ = [
     "TournamentConfig",
     "UnsupportedCandidateError",
     "VendorPlugin",
+    "WaveTileCalibration",
     "all_launched_spills",
     "apply_stage_patch",
     "bench_cudagraph_cold_ms",

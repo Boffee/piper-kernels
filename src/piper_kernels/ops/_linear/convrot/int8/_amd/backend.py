@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
     gfx1201_int8_accumulator_seed,
-    resolve_compute_unit_count,
+    resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import select_tile
 from piper_kernels.weights._convrot.int8._packing import (
@@ -157,8 +157,8 @@ class AmdBackend:
             ).config
         else:
             del swiglu
-            eff_cus = resolve_compute_unit_count(target, num_sms or 0)
-            cfg = select_tile(arch.gemm, rows=rows, cols=out_features, num_multiprocessors=eff_cus)
+            num_mps = resolve_multiprocessor_count(target, num_sms or 0)
+            cfg = select_tile(arch.gemm, rows=rows, cols=out_features, num_multiprocessors=num_mps)
         return LinearExecutionPlan(
             fuse_rotation_quantization=fused_chunks is not None,
             fused_num_warps=fused_num_warps,

@@ -18,6 +18,7 @@ from piper_kernels.ops._linear.convrot.int8.contracts import (
     LinearExecutionPlan,
 )
 
+from .._v2 import make_wave_calibrator
 from ..engine import ColdWeightRing, StageHarness, all_launched_spills, run_cold_weight_ring
 
 _GEMM_CALIB_M_WAVES = 4
@@ -195,7 +196,39 @@ def build_wave_gemm_harness[ShapeT: (tuple[int, int], tuple[str, int, int])](
 
         return [_run]
 
-    return StageHarness(runners=runners, spills=spills)
+    def _cal_probe(
+        cfg: TileConfig, base_ctas: int, _split_k: int, _k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        # Scale waves along N with fixed rows=block_m so w=1 and w_lo..w_hi share the exact
+        # same 1x cold-DRAM weight-reuse regime (no L2/MALL weight reuse across M tiles).
+        fix = make_prepared_fixture(
+            dev,
+            rows=cfg.block_m,
+            out_features=base_ctas * cfg.block_n,
+            in_features=_GEMM_CALIB_K,
+            seed=spill_seed_base + 400 + base_ctas + cfg.block_m + cfg.block_n,
+        )
+        views = ring.views(fix.operands.weight_qdata, max_slots=2048)
+        be = make_backend_for_cfg(cfg)
+        plan = be.select_execution_plan(target, in_features=_GEMM_CALIB_K)
+
+        def _run() -> torch.Tensor:
+            def _step(w: torch.Tensor) -> torch.Tensor:
+                ops = replace(fix.operands, weight_qdata=w, second_weight=w)
+                be.launch_prepared_linear(
+                    ops, logical_dtype=fix.dtype, execution_plan=plan, target=target
+                )
+                return ops.output
+
+            return run_cold_weight_ring(views, _step)
+
+        return _run, len(views)
+
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        calibrate=make_wave_calibrator(num_mps=resolved_sms, make_probe=_cal_probe),
+    )
 
 
 _MULTI_GEMM_WORKLOADS: tuple[tuple[int, tuple[int, ...], int], ...] = (

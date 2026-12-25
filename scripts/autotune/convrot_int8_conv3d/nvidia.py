@@ -56,7 +56,7 @@ CONVOLUTION = register_wave_schedule_stage(
     backends=("cuda",),
     description=(
         "Tune NVIDIA SM8x/SM12x Conv3D WaveSchedule across zero-spill 2-D tiles with "
-        "exact-wave cold-L2 CUDA-Graph wave_cost calibration."
+        "2-term hardware occupancy calibration under cold-DRAM CUDA Graphs."
     ),
     tuning=nv_tuning,
     stage_field="convolution",

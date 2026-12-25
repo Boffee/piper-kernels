@@ -240,7 +240,7 @@ def test_rdna4_trellis_policy_contract() -> None:
         ("non-empty", replace(tbl, gemm=WaveSchedule(tiles=()))),
         (
             "duplicate WaveSchedule tile shape",
-            replace(tbl, gemm=WaveSchedule(tiles=(tbl.gemm.tiles[0],) * 2)),
+            replace(tbl, gemm=WaveSchedule(tiles=(tbl.gemm.tiles[0],) * 2, k_ref=tbl.gemm.k_ref)),
         ),
         ("wave_cost", replace(tbl, gemm=WaveSchedule(tiles=(WaveTile(base_tile, wave_cost=0.0),)))),
         (
@@ -524,7 +524,7 @@ _RDNA4_GLUON_SPLITK_HIGHCTA_CASES = (
     ("gfx1201-m48-narrow-splitk-bs256-bf16", "gfx1201", 48, 256, 4096, 256, _BF16, _BF16, True),
     ("gfx1201-m64-outproj-bs256-bf16", "gfx1201", 64, 2048, 4096, 256, _BF16, _BF16, False),
     ("gfx1201-m128-outproj-bs256-bf16", "gfx1201", 128, 2048, 4096, 256, _BF16, _BF16, False),
-    ("gfx1201-m256-narrow-bs256-bf16", "gfx1201", 256, 512, 4096, 256, _BF16, _BF16, False),
+    ("gfx1201-m256-narrow-bs256-bf16", "gfx1201", 256, 512, 4096, 256, _BF16, _BF16, True),
     ("gfx1201-m256-highcta-bf16", "gfx1201", 256, 8192, 4096, 256, _BF16, _BF16, False),
     ("gfx1201-m384-highcta-bf16", "gfx1201", 384, 4096, 4096, 256, _BF16, _BF16, False),
     ("gfx1201-m512-smalln-bf16", "gfx1201", 512, 2048, 4096, 256, _BF16, _BF16, False),
@@ -576,13 +576,20 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
         num_sms=32,
     )
     assert "gemm" in kernels
+    is_splitk = (
+        ("global_atomic_add_u32" in kernels["gemm"].asm["amdgcn"])
+        if expect_splitk is None
+        else expect_splitk
+    )
+    if arch == "gfx1200" and expect_splitk is None:
+        assert not is_splitk
     amdgcn = assert_amdgcn_clean(
         kernels["gemm"],
         max_sgpr_spills=0,
-        check_lds_only_fences=not expect_splitk,
+        check_lds_only_fences=not is_splitk,
         context=f"{arch} gemm",
     )
-    if expect_splitk and rocm_fences_only_lds():
+    if is_splitk and rocm_fences_only_lds():
         # LDS barriers stay LDS-only; only arrive_last_cta's GPU-scope acq_rel atomic emits 1.
         assert amdgcn.count("global_inv") == 1
     required = [

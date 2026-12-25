@@ -31,6 +31,7 @@ from piper_kernels._tuning_io import (
 from ._io import (
     ShapeResult,
     StageReport,
+    WaveTileCalibration,
     _validate_atomic_patch_value,
     compute_source_hash,
     prepare_tuning_patch,
@@ -69,6 +70,13 @@ class StageHarness[ShapeT, CfgT]:
     spills: Callable[[ShapeT, CfgT], int | None] | None = None
     check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None
     prod_cfg: Callable[[ShapeT], CfgT | ParityBaseline[CfgT]] | None = None
+    calibrate: (
+        Callable[
+            [ShapeT, CfgT, Callable[[Callable[[], object]], float]],
+            WaveTileCalibration | None,
+        ]
+        | None
+    ) = None
 
 
 @dataclass(frozen=True, slots=True)

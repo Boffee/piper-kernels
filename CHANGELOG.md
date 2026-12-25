@@ -7,6 +7,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning`, `piper_kernels.ops`, `piper_kernels.attention`: replaced the 1-term
+  `WaveSchedule` wave-cost heuristic and hardcoded target-wave / Split-K constants with a measured
+  2-term Little's-Law roofline (`wave_cost` + `cta_cost`) and 2-point NNLS Split-K reduction model
+  (`split_fixed` + `split_slope` + `k_ref`) evaluated in pure fixed-point integer arithmetic so
+  `torch.compile(fullgraph=True, dynamic=True)` stays single-frame (`frame_count == 1`). Wired
+  empirical self-stepping wave calibration (`make_wave_calibrator`) across all 5 `WaveSchedule`
+  stages (`trellis_linear.gemm`, `convrot_int8_linear.gemm`, `moe_router.tc`,
+  `convrot_int8_conv3d.convolution`, `piper_attention.minmax_score`) and re-autotuned `gfx1201` on
+  RX 9070 XT with zero spills (`1.028×` geomean across 54 benchmark shapes, including `1.066×` on
+  `trellis_gemm` up to `1.76×`, `1.069×` on `conv3d` up to `1.31×`, and `1.006×` on `moe_router`
+  up to `1.30×`).
 - `piper_kernels._tuning`, `piper_kernels.ops`: migrated Wave 4B (`ops/_hyper_connections`,
   NVIDIA + AMD in tandem) onto V2 closed-vocabulary tuning schemas (`TileConfig`, `BlockConfig`,
   `WaveSchedule[TileConfig]`, `TraitTable[TileConfig]`, and two allowlisted `DispatchThreshold`

@@ -23,7 +23,12 @@ from piper_kernels.ops._linear.convrot.trellis._nvidia import launch as nv_launc
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nv_tuning
 
 from .._precompile import is_capturing
-from .._v2 import register_threshold_stage, register_trait_stage, register_wave_schedule_stage
+from .._v2 import (
+    make_wave_calibrator,
+    register_threshold_stage,
+    register_trait_stage,
+    register_wave_schedule_stage,
+)
 from ..engine import (
     ColdWeightRing,
     StageHarness,
@@ -156,20 +161,66 @@ def _prepare_nv_gemm(
             make_cached_plan_runner(make_be, fix, inp, label="NVIDIA GEMM", expected_plan="gemm")
         ]
 
-    return StageHarness(runners=runners, spills=spills)
+    def _cal_probe(
+        cfg: WarpTileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        eff_k = _GEMM_CALIB_K if k is None else k
+        fix = make_prepared_fixture(
+            dev,
+            rows=cfg.block_m,
+            out_features=base_ctas * cfg.block_n,
+            in_features=eff_k,
+            block_size=_GEMM_CALIB_BLOCK_SIZE,
+            seed=600 + cfg.block_m + cfg.block_n + base_ctas + split_k + eff_k,
+        )
+        spec = nv_launch.NvidiaGemmLaunch(
+            block_m=cfg.block_m,
+            block_n=cfg.block_n,
+            block_k=min(cfg.block_k, _GEMM_CALIB_BLOCK_SIZE),
+            warps_m=cfg.warps_m,
+            warps_n=cfg.warps_n,
+            split_k=split_k,
+            maxnreg=cfg.maxnreg,
+        )
+
+        def _run() -> torch.Tensor:
+            nv_launch.launch_gemm(
+                fix.input_qdata,
+                fix.input_scale,
+                fix.bitstreams,
+                fix.block_scales,
+                fix.scale,
+                fix.row_offsets,
+                None,
+                fix.output,
+                spec=spec,
+            )
+            return fix.output
+
+        return _run, 1
+
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        calibrate=make_wave_calibrator(
+            num_mps=num_sms,
+            make_probe=_cal_probe,
+            k_ref=_GEMM_CALIB_K,
+            supports_split_k=lambda cfg: cfg.block_m <= nv_tuning.GEMM_SPLITK_MAX_BLOCK_M,
+        ),
+    )
 
 
 GEMM = register_wave_schedule_stage(
     stage_id="trellis_linear.gemm",
     backends=("cuda",),
     description=(
-        "Tune NVIDIA Trellis gemm WaveSchedule[WarpTileConfig] and wave_cost "
-        "under cold-L2 CUDA Graphs."
+        "Tune NVIDIA Trellis gemm WaveSchedule[WarpTileConfig] with 2-term hardware "
+        "occupancy and Split-K calibration under cold-L2 CUDA Graphs."
     ),
     tuning=nv_tuning,
     stage_field="gemm",
     tile_shapes=_NVIDIA_GEMM_TILE_SHAPES,
-    work_scale=lambda _tile: 1.0,
     prune_dominated=False,
     prepare=_prepare_nv_gemm,
     use_cuda_graph=True,

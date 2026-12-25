@@ -59,7 +59,7 @@ CONVOLUTION = register_wave_schedule_stage(
     backends=("hip",),
     description=(
         "Tune AMD RDNA4 Conv3D WaveSchedule across zero-spill WMMA tiles with "
-        "exact-wave cold-L2 wave_cost calibration."
+        "2-term hardware occupancy calibration."
     ),
     tuning=amd_tuning,
     stage_field="convolution",
