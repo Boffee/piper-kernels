@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights.trellis`, `piper_kernels.weights.ConvRotTrellisTensor.from_hp`: added
+  batched 3-D per-slot Hessian support (`[num_slots, in, in]`) alongside 2-D shared Hessians in
+  `TrellisHessian.from_hessian` and `ConvRotTrellisTensor.from_hp`, storing diagonal Cholesky
+  `block_factors` (`L = feedback @ block_diag(block_factors)`) so Hessian-calibrated encoding
+  automatically runs exact intra-block Schur-metric `block_scales` refitting and closed-form
+  H-optimal float32 `scale` refitting with zero format or decode changes.
 - `piper_kernels._tuning`, `piper_kernels.ops`: migrated `ops/_moe` (NVIDIA SM80–SM121 + AMD
   RDNA4 `gfx1200`/`gfx1201`) onto V2 closed-vocabulary tuning schemas (`TileConfig`,
   `WarpTileConfig`, `BlockConfig`, `TraitTable`, `WaveSchedule`, and allowlisted

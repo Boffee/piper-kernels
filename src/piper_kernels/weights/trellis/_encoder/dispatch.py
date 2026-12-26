@@ -1,8 +1,9 @@
 """Coarse-to-fine Trellis v4 encoder dispatch: rotated FP32 rows to V=2 L=18 trellis blocks.
 
-The encoder minimizes each block's squared weight error (data-free, no Hessian)
-against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
-(``m_b in [1, 63]``) in three stages:
+The encoder minimizes each block's squared weight error (data-free) or Hessian-weighted
+output error (Block-LDLQ with intra-block Schur-metric ``m_b`` refit and closed-form
+H-optimal ``row_scale``) against the format's exact fixed-point INT8 decode
+``q = (n * m_b + 128) >> 8`` (``m_b in [1, 63]``) in three stages:
 
 1. **Analytical scale selection** (fused Triton): a 17-point log-grid search of a
    Bennett-style 4-byte-sum distortion + tail-clipping proxy picks each block's target
@@ -15,8 +16,10 @@ against the format's exact fixed-point INT8 decode ``q = (n * m_b + 128) >> 8``
    block's winning ``m_b`` against actual V=2 trellis dynamics.
 3. **Final L=18 pass & ``m_b`` refit:** QTIP Algorithm 4's wrap overlap over
    ``2 · span`` V=2 steps around the boundary, one constrained 18-bit ``FP16x2``
-   Viterbi pass, and a fused exact integer refit over the 17 nearest ``m_b`` codes
-   (``radius=8``) for the winning walk.
+   Viterbi pass, and an exact integer refit over the 17 nearest ``m_b`` codes
+   (``radius=8``) minimizing unweighted L2 error (data-free) or the exact intra-block
+   Schur error ``||(w - q) L_bb||^2`` (Hessian-calibrated), followed by closed-form
+   H-optimal ``row_scale`` refitting when ``block_factors`` are supplied.
 """
 
 # Triton JIT kernel launches pass constexprs and num_warps outside Python signatures.
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 import triton
@@ -34,6 +38,7 @@ from piper_kernels._triton.runtime import device_context
 
 from .._layout import (
     BLOCK_SCALE_MASK,
+    BLOCK_SCALE_ROUND,
     BLOCK_SCALE_SHIFT,
     CODE_DIVISOR,
     CODE_RECIPROCAL,
@@ -42,6 +47,7 @@ from .._layout import (
     TrellisLayout,
 )
 from .._nvidia import FP16_SCALE, run_viterbi
+from .._reference import compute_code_numerators
 from .kernels import (
     trellis_encode_estimate_scales_kernel,
     trellis_encode_pack_states_kernel,
@@ -60,6 +66,18 @@ _MAX_LDLQ_CHUNK_ROWS = 16384
 _MAX_LDLQ_CHUNK_WEIGHTS = 1 << 27
 _MAX_RATE_STREAMS = 11
 _MAX_STD_Q = CODE_DIVISOR * (BLOCK_SCALE_MASK / float(1 << BLOCK_SCALE_SHIFT))
+
+_RateBucket = tuple[TrellisLayout, torch.Tensor | None]
+
+
+@dataclass(frozen=True, slots=True)
+class EncodeTargets:
+    """Preallocated destination buffers for one ``[S, R, K]`` chunk of Trellis encoding."""
+
+    dst_starts: torch.Tensor
+    bitstreams: torch.Tensor
+    block_scales: torch.Tensor
+    scale: torch.Tensor
 
 
 @functools.cache
@@ -121,8 +139,7 @@ def _estimate_initial_scales(
     multipliers = torch.tensor(_ROW_MULTIPLIERS, dtype=torch.float32, device=device)
     sc_all = (s_c0[:, None] * multipliers[None, :]).contiguous()
     sc_blk = sc_all.repeat_interleave(blocks_per_row, dim=0)
-    ratio = best_s[:, None] / sc_blk
-    cand_codes = _round_block_scale_positive(ratio * CODE_RECIPROCAL)
+    cand_codes = _round_block_scale_positive((best_s[:, None] / sc_blk) * CODE_RECIPROCAL)
     eff_s = (
         cand_codes.to(torch.float32) * (CODE_DIVISOR / float(1 << BLOCK_SCALE_SHIFT)) * sc_blk
     ).contiguous()
@@ -148,27 +165,24 @@ def _estimate_initial_scales(
     return row_scale, p2, block_codes
 
 
-def _search_and_refit_blocks(
+def _run_viterbi_stage(
     w_flat: torch.Tensor,
     p2_flat: torch.Tensor,
     block_codes: torch.Tensor,
     layout: TrellisLayout,
-    *,
-    w_orig: torch.Tensor | None = None,
-    delta_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Stages 2 and 3: coarse scale search, wrap-overlap L=18 V=2 Viterbi, and ``m_b`` refit."""
+    """Stages 2 and 3a: coarse ``m_b`` check and wrap-overlap constrained L=18 V=2 Viterbi."""
     num_steps = layout.num_steps
     num_blocks = w_flat.shape[0]
     step_bits = layout.step_bits
-    w_norm_h = (
+    w_rev_h = (
         ((w_flat / p2_flat[:, None]).clamp(-256.0, 256.0) * FP16_SCALE)
         .to(torch.float16)
         .view(num_blocks, num_steps, VECTOR_DIM)
+        .flip(1)
+        .contiguous()
     )
-    w_rev_h = w_norm_h.flip(1).contiguous()
 
-    # 2. Cost-only coarse block-scale refinement (L_coarse = 10 for k <= 9, 12 for k >= 10).
     coarse_bits = 10 if step_bits <= 9 else 12
     cand_codes = _compute_scale_window(block_codes, _SCALE_SEARCH_RADIUS)
     num_cands = cand_codes.shape[1]
@@ -181,8 +195,6 @@ def _search_and_refit_blocks(
     ).view(num_cands, num_blocks)
     block_codes = cand_codes.gather(1, costs_coarse.argmin(0)[:, None]).squeeze(1).contiguous()
 
-    # 3. L=18 wrap overlap (rate-adaptive span: 24 steps at k<=6 down to 12 at k=12),
-    #    constrained L=18 V=2 walk, and fused fixed-point refit.
     half = num_steps // 2
     span = min(half, max(12, min(_OVERLAP_WINDOW, 144 // step_bits)))
     ov_w_h = w_rev_h.roll(half, 1)[:, half - span : half + span, :].contiguous()
@@ -194,13 +206,23 @@ def _search_and_refit_blocks(
     v_states = run_viterbi(
         STATE_BITS, step_bits, w_rev_h, block_codes, overlap, cost_only=False, write_bp_from=0
     )
-    states = v_states.flip(1).contiguous()
+    return v_states.flip(1).to(torch.int32).contiguous(), block_codes
 
+
+def _refit_block_scale_l2(
+    w_flat: torch.Tensor,
+    states: torch.Tensor,
+    p2_flat: torch.Tensor,
+    block_codes: torch.Tensor,
+    *,
+    num_steps: int,
+    w_orig: torch.Tensor | None = None,
+    delta_out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused unweighted L2 ``m_b`` refit over ``±radius`` with optional Block-LDLQ delta."""
+    num_blocks = w_flat.shape[0]
     final_codes = torch.empty(num_blocks, dtype=torch.uint8, device=w_flat.device)
     write_delta = w_orig is not None and delta_out is not None
-    w_orig_arg = w_orig if w_orig is not None else w_flat
-    delta_arg = delta_out if delta_out is not None else w_flat
-    orig_stride = w_orig.stride(0) if w_orig is not None else layout.block_size
     with device_context(w_flat.device):
         trellis_encode_refit_scale_kernel[(num_blocks,)](
             w_flat,
@@ -208,16 +230,79 @@ def _search_and_refit_blocks(
             p2_flat,
             block_codes,
             final_codes,
-            w_orig_arg,
-            delta_arg,
+            w_orig if w_orig is not None else w_flat,
+            delta_out if delta_out is not None else w_flat,
             num_blocks,
-            orig_stride,
+            w_orig.stride(0) if w_orig is not None else num_steps * VECTOR_DIM,
             num_steps=num_steps,
             radius=_SCALE_REFIT_RADIUS,
             write_delta=write_delta,
             num_warps=4,
         )
-    return states, final_codes
+    return final_codes
+
+
+def _layout_c_q(layout: TrellisLayout) -> float:
+    """Bennett distortion scaling factor ``2^(-2 * bpw)`` for ``layout``."""
+    return 2.0 ** (-2.0 * layout.block_bits / layout.block_size)
+
+
+def _decode_quantized_block(numerators: torch.Tensor, mb: torch.Tensor) -> torch.Tensor:
+    """Exact Fix8+Rnd INT8 decode ``(n * m_b + 128) >> 8`` for int32 ``numerators``."""
+    return (
+        (numerators * mb.to(torch.int32).unsqueeze(-1) + BLOCK_SCALE_ROUND) >> BLOCK_SCALE_SHIFT
+    ).to(torch.int8)
+
+
+def _refit_block_scale_schur(
+    w_col: torch.Tensor,
+    states: torch.Tensor,
+    row_scale: torch.Tensor,
+    base_codes: torch.Tensor,
+    l_bb: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Refit ``m_b`` minimizing exact intra-block Schur error ``||(w_col - q) L_bb||^2``."""
+    numerators = compute_code_numerators(states).to(torch.int32)
+    cands = _compute_scale_window(base_codes, _SCALE_REFIT_RADIUS)
+    w_proj = torch.matmul(w_col / row_scale.unsqueeze(-1), l_bb)
+
+    best_err = torch.full(base_codes.shape, float("inf"), device=w_col.device, dtype=torch.float64)
+    best_mb = base_codes.clone()
+    for ci in range(cands.shape[-1]):
+        mb = cands[..., ci]
+        q_i8 = _decode_quantized_block(numerators, mb)
+        diff = w_proj - torch.matmul(q_i8.to(torch.float32), l_bb)
+        err = diff.to(torch.float64).square().sum(dim=-1)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        best_mb = torch.where(better, mb, best_mb)
+    return best_mb, _decode_quantized_block(numerators, best_mb)
+
+
+def _refit_row_scale_hessian(
+    w_orig: torch.Tensor,
+    q_i8: torch.Tensor,
+    base_scale: torch.Tensor,
+    feedback: torch.Tensor,
+    block_factors: torch.Tensor,
+) -> torch.Tensor:
+    """Closed-form H-optimal float32 row scale minimizing ``||(w_orig - scale * q_i8) L||^2``."""
+    y_w = torch.matmul(w_orig / base_scale.unsqueeze(-1), feedback)
+    y_q = torch.matmul(q_i8.to(torch.float32), feedback)
+    blocks, block_size = block_factors.shape[1], block_factors.shape[3]
+    num = torch.zeros(base_scale.shape, dtype=torch.float64, device=w_orig.device)
+    den = torch.zeros(base_scale.shape, dtype=torch.float64, device=w_orig.device)
+    for b in range(blocks):
+        s, e = b * block_size, (b + 1) * block_size
+        l_bb = block_factors[:, b]
+        u_b = torch.matmul(y_w[:, :, s:e], l_bb).to(torch.float64)
+        v_b = torch.matmul(y_q[:, :, s:e], l_bb).to(torch.float64)
+        num.add_((u_b * v_b).sum(dim=-1))
+        den.add_((v_b * v_b).sum(dim=-1))
+    ratio = num / den.clamp_min(1e-30)
+    opt = (base_scale.to(torch.float64) * ratio).to(torch.float32)
+    ok = torch.isfinite(opt) & (den > 1e-24) & (ratio > 1e-6) & (ratio < 4.0) & (opt > 0.0)
+    return torch.where(ok, opt, base_scale)
 
 
 def pack_states_into(
@@ -259,291 +344,331 @@ def max_encode_chunk_rows(cols: int, *, has_feedback: bool) -> int:
     return max(1, _MAX_CHUNK_WEIGHTS // cols)
 
 
-_RateBucket = tuple[TrellisLayout, int, int]
-
-
-def _run_buckets(
+def _run_streams(
     device: torch.device,
     buckets: list[_RateBucket],
     shared_tensors: tuple[torch.Tensor, ...],
-    encode_bucket: Callable[[TrellisLayout, int, int], None],
+    encode_bucket: Callable[[_RateBucket], None],
 ) -> None:
     """Run 1 bucket on the current stream or multiple rate buckets concurrently across streams."""
     if len(buckets) == 1:
-        layout, s_b, e_b = buckets[0]
-        encode_bucket(layout, s_b, e_b)
+        encode_bucket(buckets[0])
         return
     main_stream = torch.cuda.current_stream(device)
     streams = _worker_streams(device, len(buckets))
     ready_ev = main_stream.record_event()
     done_evs: list[torch.cuda.Event] = []
-    for idx_b, (layout, s_b, e_b) in enumerate(buckets):
-        stream = streams[idx_b]
-        stream.wait_event(ready_ev)
-        for shared in shared_tensors:
-            shared.record_stream(stream)
-        with torch.cuda.stream(stream):
-            encode_bucket(layout, s_b, e_b)
-            done_evs.append(stream.record_event())
-    for ev in done_evs:
-        main_stream.wait_event(ev)
+    try:
+        for stream, bucket in zip(streams, buckets, strict=True):
+            stream.wait_event(ready_ev)
+            for shared in shared_tensors:
+                shared.record_stream(stream)
+            if bucket[1] is not None:
+                bucket[1].record_stream(stream)
+            with torch.cuda.stream(stream):
+                try:
+                    encode_bucket(bucket)
+                finally:
+                    done_evs.append(stream.record_event())
+    finally:
+        for ev in done_evs:
+            main_stream.wait_event(ev)
 
 
-def _encode_ldlq_buckets(
-    w_perm: torch.Tensor,
-    row_scale_perm: torch.Tensor,
-    row_c_q_perm: torch.Tensor,
+def _viterbi_column(
+    w_col_flat: torch.Tensor,
+    row_scale_flat: torch.Tensor,
+    init_codes_flat: torch.Tensor,
+    dst_starts_flat: torch.Tensor,
+    bitstreams: torch.Tensor,
+    buckets: list[_RateBucket],
+    block_idx: int,
+    states_col: torch.Tensor | None,
+    mb0_col: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run Viterbi + bitstream pack for one block column across one or more rate buckets."""
+    if len(buckets) == 1:
+        layout, _ = buckets[0]
+        states, mb0 = _run_viterbi_stage(w_col_flat, row_scale_flat, init_codes_flat, layout)
+        pack_states_into(
+            states,
+            layout,
+            bitstreams,
+            dst_starts_flat,
+            block_byte_offset=block_idx * layout.bytes_per_block,
+        )
+        return states, mb0
+
+    assert states_col is not None
+    assert mb0_col is not None
+
+    def _run_bucket(bucket: _RateBucket) -> None:
+        layout, idx = bucket
+        assert idx is not None
+        states, mb0 = _run_viterbi_stage(
+            w_col_flat.index_select(0, idx),
+            row_scale_flat.index_select(0, idx),
+            init_codes_flat.index_select(0, idx),
+            layout,
+        )
+        states_col.index_copy_(0, idx, states)
+        mb0_col.index_copy_(0, idx, mb0)
+        pack_states_into(
+            states,
+            layout,
+            bitstreams,
+            dst_starts_flat.index_select(0, idx),
+            block_byte_offset=block_idx * layout.bytes_per_block,
+        )
+
+    _run_streams(
+        w_col_flat.device,
+        buckets,
+        (
+            w_col_flat,
+            row_scale_flat,
+            init_codes_flat,
+            dst_starts_flat,
+            bitstreams,
+            states_col,
+            mb0_col,
+        ),
+        _run_bucket,
+    )
+    return states_col, mb0_col
+
+
+def _encode_ldlq_chunk(
+    w_orig: torch.Tensor,
+    row_scale: torch.Tensor,
+    row_c_q_flat: torch.Tensor,
     *,
-    dst_starts_perm: torch.Tensor,
-    bscales_perm: torch.Tensor,
-    bitstreams_out: torch.Tensor,
-    feedback: torch.Tensor,
+    targets: EncodeTargets,
     buckets: list[_RateBucket],
     block_size: int,
+    feedback: torch.Tensor,
+    block_factors: torch.Tensor | None,
 ) -> None:
-    """Lockstep Block-LDLQ across rate buckets: one scale estimate & one GEMM per column."""
-    rows, cols = w_perm.shape
+    """Lockstep Block-LDLQ over ``[S, R, K]`` (``S=1`` for 2-D or shared Hessians)."""
+    num_slots, rows_per_slot, cols = w_orig.shape
+    total_rows = num_slots * rows_per_slot
     blocks_per_row = cols // block_size
-    device = w_perm.device
-    w_work = w_perm.clone()
-    delta_block = torch.empty((rows, block_size), dtype=torch.float32, device=device)
-    best_s = torch.empty(rows, dtype=torch.float32, device=device)
-    cap_amax = torch.empty(rows, dtype=torch.float32, device=device)
+    num_steps = block_size // VECTOR_DIM
+    device = w_orig.device
+
+    w_work = w_orig.clone()
+    w_orig_2d = w_orig.reshape(total_rows, cols)
+    row_scale_flat = row_scale.reshape(total_rows)
+    dst_starts_flat = targets.dst_starts.reshape(total_rows)
+    delta_block = torch.empty(
+        (num_slots, rows_per_slot, block_size), dtype=torch.float32, device=device
+    )
+    best_s = torch.empty(total_rows, dtype=torch.float32, device=device)
+    cap_amax = torch.empty(total_rows, dtype=torch.float32, device=device)
+    states_buf = (
+        torch.empty((total_rows, num_steps), dtype=torch.int32, device=device)
+        if len(buckets) > 1
+        else None
+    )
+    mb0_buf = (
+        torch.empty(total_rows, dtype=torch.uint8, device=device) if len(buckets) > 1 else None
+    )
+    q_i8_all = (
+        torch.empty(w_orig.shape, dtype=torch.int8, device=device)
+        if block_factors is not None
+        else None
+    )
 
     for block_idx in range(blocks_per_row - 1, -1, -1):
         start = block_idx * block_size
         end = start + block_size
-        w_col = w_work[:, start:end].contiguous()
+        w_col = w_work[:, :, start:end].contiguous()
+        w_col_flat = w_col.view(total_rows, block_size)
         with device_context(device):
-            trellis_encode_estimate_scales_kernel[(rows,)](
-                w_col,
+            trellis_encode_estimate_scales_kernel[(total_rows,)](
+                w_col_flat,
                 best_s,
                 cap_amax,
-                rows,
+                total_rows,
                 1,
-                row_c_q_perm,
+                row_c_q_flat,
                 block_size=block_size,
                 num_warps=4,
             )
-        init_codes = _round_block_scale_positive((best_s / row_scale_perm) * CODE_RECIPROCAL)
-        write_delta = block_idx > 0
-
-        def _encode_col(
-            layout: TrellisLayout,
-            s_b: int,
-            e_b: int,
-            *,
-            _w_col: torch.Tensor = w_col,
-            _init_codes: torch.Tensor = init_codes,
-            _block_idx: int = block_idx,
-            _start: int = start,
-            _end: int = end,
-            _write_delta: bool = write_delta,
-        ) -> None:
-            states, final_codes = _search_and_refit_blocks(
-                _w_col[s_b:e_b],
-                row_scale_perm[s_b:e_b],
-                _init_codes[s_b:e_b],
-                layout,
-                w_orig=w_perm[s_b:e_b, _start:_end] if _write_delta else None,
-                delta_out=delta_block[s_b:e_b] if _write_delta else None,
-            )
-            bscales_perm[s_b:e_b, _block_idx] = final_codes
-            pack_states_into(
-                states,
-                layout,
-                bitstreams_out,
-                dst_starts_perm[s_b:e_b],
-                block_byte_offset=_block_idx * layout.bytes_per_block,
-            )
-
-        _run_buckets(
-            device,
+        init_codes_flat = _round_block_scale_positive((best_s / row_scale_flat) * CODE_RECIPROCAL)
+        states_col, mb0_u8 = _viterbi_column(
+            w_col_flat,
+            row_scale_flat,
+            init_codes_flat,
+            dst_starts_flat,
+            targets.bitstreams,
             buckets,
-            (
-                w_col,
-                w_perm,
-                row_scale_perm,
-                init_codes,
-                delta_block,
-                dst_starts_perm,
-                bscales_perm,
-                bitstreams_out,
-            ),
-            _encode_col,
+            block_idx,
+            states_buf,
+            mb0_buf,
         )
+
+        write_delta = block_idx > 0
+        if block_factors is not None:
+            assert q_i8_all is not None
+            final_codes, best_q_i8 = _refit_block_scale_schur(
+                w_col,
+                states_col.view(num_slots, rows_per_slot, num_steps),
+                row_scale,
+                mb0_u8.view(num_slots, rows_per_slot),
+                block_factors[:, block_idx],
+            )
+            targets.block_scales[:, :, block_idx] = final_codes
+            q_i8_all[:, :, start:end] = best_q_i8
+            if write_delta:
+                delta_block.copy_(
+                    w_orig[:, :, start:end] - best_q_i8.to(torch.float32) * row_scale.unsqueeze(-1)
+                )
+        else:
+            final_codes_flat = _refit_block_scale_l2(
+                w_col_flat,
+                states_col,
+                row_scale_flat,
+                mb0_u8,
+                num_steps=num_steps,
+                w_orig=w_orig_2d[:, start:end] if write_delta else None,
+                delta_out=delta_block.view(total_rows, block_size) if write_delta else None,
+            )
+            targets.block_scales[:, :, block_idx] = final_codes_flat.view(num_slots, rows_per_slot)
+
         if write_delta:
-            w_work[:, :start].addmm_(delta_block, feedback[start:end, :start])
+            w_work[:, :, :start].baddbmm_(delta_block, feedback[:, start:end, :start])
+
+    del w_work, delta_block, best_s, cap_amax, states_buf, mb0_buf
+    if block_factors is not None:
+        assert q_i8_all is not None
+        final_scale = _refit_row_scale_hessian(w_orig, q_i8_all, row_scale, feedback, block_factors)
+        targets.scale.copy_(final_scale.unsqueeze(-1))
+    else:
+        targets.scale.copy_(row_scale.unsqueeze(-1))
 
 
-def _encode_buckets_chunk(
-    w_perm: torch.Tensor,
+def _encode_data_free(
+    w_2d: torch.Tensor,
+    p2: torch.Tensor,
+    block_codes: torch.Tensor,
+    row_scale: torch.Tensor,
     buckets: list[_RateBucket],
-    row_c_q_perm: torch.Tensor,
-    *,
-    dst_starts_perm: torch.Tensor,
-    bitstreams_out: torch.Tensor,
-    bscales_out: torch.Tensor,
-    scale_out: torch.Tensor,
-    feedback: torch.Tensor | None = None,
+    targets: EncodeTargets,
 ) -> None:
-    """Encode a rate-grouped FP32 chunk ``[R, K]`` (1 uniform bucket or multiple variable ones)."""
-    block_size = buckets[0][0].block_size
-    blocks_per_row = w_perm.shape[1] // block_size
-    device = w_perm.device
-    row_scale, p2, block_codes = _estimate_initial_scales(w_perm, block_size, row_c_q_perm)
-    scale_out.copy_(row_scale[:, None])
+    """Data-free encoding across one or more rate buckets."""
+    rows, cols = w_2d.shape
+    blocks_per_row = cols // buckets[0][0].block_size
+    p2_2d = p2.view(rows, blocks_per_row)
+    codes_2d = block_codes.view(rows, blocks_per_row)
+    bscales_2d = targets.block_scales.view(rows, blocks_per_row)
+    dst_starts_flat = targets.dst_starts.reshape(rows)
+    targets.scale.copy_(row_scale.view(targets.scale.shape))
 
-    with device_context(device):
-        if feedback is None:
-
-            def _encode_df(layout: TrellisLayout, s_b: int, e_b: int) -> None:
-                states, final_codes = _search_and_refit_blocks(
-                    w_perm[s_b:e_b].reshape(-1, block_size),
-                    p2[s_b * blocks_per_row : e_b * blocks_per_row],
-                    block_codes[s_b * blocks_per_row : e_b * blocks_per_row],
-                    layout,
-                )
-                bscales_out[s_b:e_b] = final_codes.view(-1, blocks_per_row)
-                pack_states_into(
-                    states,
-                    layout,
-                    bitstreams_out,
-                    dst_starts_perm[s_b:e_b],
-                    blocks_per_row=blocks_per_row,
-                )
-
-            _run_buckets(
-                device,
-                buckets,
-                (w_perm, p2, block_codes, dst_starts_perm, bscales_out, bitstreams_out),
-                _encode_df,
+    def _encode_df(bucket: _RateBucket) -> None:
+        layout, idx = bucket
+        if idx is None:
+            w_b, p2_b, codes_b, starts_b = (
+                w_2d.reshape(-1, layout.block_size),
+                p2,
+                block_codes,
+                dst_starts_flat,
             )
         else:
-            _encode_ldlq_buckets(
-                w_perm,
-                row_scale,
-                row_c_q_perm,
-                dst_starts_perm=dst_starts_perm,
-                bscales_perm=bscales_out,
-                bitstreams_out=bitstreams_out,
-                feedback=feedback,
-                buckets=buckets,
-                block_size=block_size,
-            )
+            w_b = w_2d.index_select(0, idx).reshape(-1, layout.block_size)
+            p2_b = p2_2d.index_select(0, idx).reshape(-1)
+            codes_b = codes_2d.index_select(0, idx).reshape(-1)
+            starts_b = dst_starts_flat.index_select(0, idx)
+        states, mb0 = _run_viterbi_stage(w_b, p2_b, codes_b, layout)
+        final_codes = _refit_block_scale_l2(
+            w_b, states, p2_b, mb0, num_steps=layout.num_steps
+        ).view(-1, blocks_per_row)
+        if idx is None:
+            bscales_2d.copy_(final_codes)
+        else:
+            bscales_2d.index_copy_(0, idx, final_codes)
+        pack_states_into(
+            states, layout, targets.bitstreams, starts_b, blocks_per_row=blocks_per_row
+        )
+
+    _run_streams(
+        w_2d.device,
+        buckets,
+        (w_2d, p2_2d, codes_2d, dst_starts_flat, bscales_2d, targets.bitstreams),
+        _encode_df,
+    )
 
 
-def encode_variable_matrix(
-    rotated: torch.Tensor,
-    widths_cpu: torch.Tensor,
-    unique_widths: list[int],
+def _build_buckets(
+    rate_spec: TrellisLayout | tuple[torch.Tensor, list[int]],
     *,
+    total_rows: int,
     block_size: int,
-    row_byte_starts_gpu: torch.Tensor,
-    bitstreams_out: torch.Tensor,
-    block_scales_out: torch.Tensor,
-    scale_out: torch.Tensor,
-    feedback: torch.Tensor | None = None,
-) -> None:
-    """Encode a finite rotated FP32 chunk ``[R, K]`` with variable per-row widths."""
-    rows, cols = rotated.shape
-    if rows == 0:
-        return
-    blocks_per_row = cols // block_size
-    device = rotated.device
+    device: torch.device,
+) -> tuple[list[_RateBucket], torch.Tensor]:
+    """Build rate buckets and per-row Bennett ``c_q`` for a uniform or mixed-rate chunk."""
+    if isinstance(rate_spec, TrellisLayout):
+        c_q = torch.full((total_rows,), _layout_c_q(rate_spec), dtype=torch.float32, device=device)
+        return [(rate_spec, None)], c_q
 
+    widths_cpu, unique_widths = rate_spec
+    flat_widths = widths_cpu.reshape(-1)
+    row_c_q_cpu = torch.empty(total_rows, dtype=torch.float32)
     buckets: list[_RateBucket] = []
-    perm_parts: list[torch.Tensor] = []
-    cq_parts: list[torch.Tensor] = []
-    cursor = 0
     for width in unique_widths:
-        idx = torch.nonzero(widths_cpu == width, as_tuple=False).reshape(-1)
-        count = int(idx.numel())
+        idx_cpu = torch.nonzero(flat_widths == width, as_tuple=False).reshape(-1)
+        count = int(idx_cpu.numel())
         if count == 0:
             continue
         layout = TrellisLayout.from_storage(block_size, width)
-        buckets.append((layout, cursor, cursor + count))
-        perm_parts.append(idx)
-        cq_parts.append(
-            torch.full(
-                (count,), 2.0 ** (-2.0 * layout.block_bits / block_size), dtype=torch.float32
-            )
-        )
-        cursor += count
-
-    perm_cpu = torch.cat(perm_parts)
-    row_c_q_perm = torch.cat(cq_parts).to(device=device)
-    if bool(torch.equal(perm_cpu, torch.arange(rows, dtype=perm_cpu.dtype))):
-        _encode_buckets_chunk(
-            rotated,
-            buckets,
-            row_c_q_perm,
-            dst_starts_perm=row_byte_starts_gpu,
-            bitstreams_out=bitstreams_out,
-            bscales_out=block_scales_out,
-            scale_out=scale_out,
-            feedback=feedback,
-        )
-        return
-
-    perm_gpu = perm_cpu.to(device=device)
-    bscales_perm = torch.empty((rows, blocks_per_row), dtype=torch.uint8, device=device)
-    scale_perm = torch.empty((rows, 1), dtype=torch.float32, device=device)
-    _encode_buckets_chunk(
-        rotated.index_select(0, perm_gpu),
-        buckets,
-        row_c_q_perm,
-        dst_starts_perm=row_byte_starts_gpu.index_select(0, perm_gpu),
-        bitstreams_out=bitstreams_out,
-        bscales_out=bscales_perm,
-        scale_out=scale_perm,
-        feedback=feedback,
-    )
-    block_scales_out.index_copy_(0, perm_gpu, bscales_perm)
-    scale_out.index_copy_(0, perm_gpu, scale_perm)
+        row_c_q_cpu.index_fill_(0, idx_cpu, _layout_c_q(layout))
+        buckets.append((layout, None if count == total_rows else idx_cpu.to(device=device)))
+    return buckets, row_c_q_cpu.to(device=device)
 
 
-def encode_matrix(
+def encode_chunk(
     rotated: torch.Tensor,
-    layout: TrellisLayout,
+    rate_spec: TrellisLayout | tuple[torch.Tensor, list[int]],
     *,
+    block_size: int,
+    targets: EncodeTargets,
     feedback: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Trellis v4 storage of a rotated FP32 matrix ``[R, K]`` on an SM80+ CUDA device.
-
-    Returns ``(bitstreams [R, K/T, bytes] uint8, block_scales [R, K/T] uint8,
-    scale [R, 1] float32)``. When ``feedback`` is supplied, encodes blocks from right to left
-    via Block-LDLQ error feedback. The values must be finite.
-    """
-    rows, cols = rotated.shape
-    blocks_per_row = cols // layout.block_size
-    device = rotated.device
-    bpb = layout.bytes_per_block
-    bitstreams = torch.empty((rows, blocks_per_row, bpb), dtype=torch.uint8, device=device)
-    block_scales = torch.empty((rows, blocks_per_row), dtype=torch.uint8, device=device)
-    scale = torch.empty((rows, 1), dtype=torch.float32, device=device)
-    row_starts = torch.arange(rows, dtype=torch.int64, device=device) * (blocks_per_row * bpb)
-    c_q = 2.0 ** (-2.0 * layout.block_bits / layout.block_size)
-    chunk_rows = max_encode_chunk_rows(cols, has_feedback=feedback is not None)
-    for start_row in range(0, rows, chunk_rows):
-        end_row = min(rows, start_row + chunk_rows)
-        chunk_n = end_row - start_row
-        _encode_buckets_chunk(
-            rotated[start_row:end_row].contiguous(),
-            [(layout, 0, chunk_n)],
-            torch.full((chunk_n,), c_q, dtype=torch.float32, device=device),
-            dst_starts_perm=row_starts[start_row:end_row],
-            bitstreams_out=bitstreams.view(-1),
-            bscales_out=block_scales[start_row:end_row],
-            scale_out=scale[start_row:end_row],
-            feedback=feedback,
-        )
-    return bitstreams, block_scales, scale
+    block_factors: torch.Tensor | None = None,
+) -> None:
+    """Encode a finite rotated 3-D FP32 chunk ``[S, R, K]`` (``S=1`` for 2-D or shared H)."""
+    num_slots, rows_per_slot, cols = rotated.shape
+    total_rows = num_slots * rows_per_slot
+    if total_rows == 0:
+        return
+    rotated_c = rotated.contiguous()
+    device = rotated_c.device
+    buckets, row_c_q = _build_buckets(
+        rate_spec, total_rows=total_rows, block_size=block_size, device=device
+    )
+    row_scale_flat, p2, block_codes = _estimate_initial_scales(
+        rotated_c.view(total_rows, cols), block_size, row_c_q
+    )
+    with device_context(device):
+        if feedback is None:
+            _encode_data_free(
+                rotated_c.view(total_rows, cols), p2, block_codes, row_scale_flat, buckets, targets
+            )
+        else:
+            _encode_ldlq_chunk(
+                rotated_c,
+                row_scale_flat.view(num_slots, rows_per_slot),
+                row_c_q,
+                targets=targets,
+                buckets=buckets,
+                block_size=block_size,
+                feedback=feedback,
+                block_factors=block_factors,
+            )
 
 
 __all__ = [
-    "encode_matrix",
-    "encode_variable_matrix",
+    "EncodeTargets",
+    "encode_chunk",
     "max_encode_chunk_rows",
     "pack_states_into",
 ]

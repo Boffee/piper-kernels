@@ -20,7 +20,8 @@ from piper_kernels.weights.trellis import (
     supported_code_bits,
 )
 from piper_kernels.weights.trellis._encoder.dispatch import (
-    encode_matrix,
+    EncodeTargets,
+    encode_chunk,
     pack_states_into,
 )
 from piper_kernels.weights.trellis._reference import compute_states
@@ -74,10 +75,15 @@ def _decode_f32(enc: _W, gs: int | None = None) -> _T:
     return _decode_int8(enc, gs).dequantize(torch.float32)
 
 
-def _assert_enc_eq(a: _W, b: _W, *, row_off: bool = False, slot_off: bool = False) -> None:
+def _assert_enc_eq(
+    a: _W, b: _W, *, row_off: bool = False, slot_off: bool = False, close: bool = False
+) -> None:
     assert torch.equal(a.bitstreams, b.bitstreams)
     assert torch.equal(a.block_scales, b.block_scales)
-    assert torch.equal(a.scale, b.scale)
+    if close:
+        assert_close(a.scale, b.scale, rtol=1e-6, atol=1e-9)
+    else:
+        assert torch.equal(a.scale, b.scale)
     if row_off:
         if b.row_offsets is None:
             assert a.row_offsets is None
@@ -180,14 +186,47 @@ def test_pack_states_inverts_the_decoder_windows(layout: TrellisLayout) -> None:
 def test_encoder_meets_sqnr_across_vectors(vector: EncoderVector) -> None:
     rows = build_rows(vector.rows, vector.cols, vector.seed).cuda()
     lay = TrellisLayout(resolve_block_size(vector.cols), vector.block_bits)
-    bits, bscales, scale = encode_matrix(rows, lay)
+    blocks = vector.cols // lay.block_size
+    row_bytes = blocks * lay.bytes_per_block
+    bits = torch.empty((vector.rows * row_bytes,), dtype=torch.uint8, device=rows.device)
+    bscales = torch.empty((1, vector.rows, blocks), dtype=torch.uint8, device=rows.device)
+    scale = torch.empty((1, vector.rows, 1), dtype=torch.float32, device=rows.device)
+    starts = (torch.arange(vector.rows, dtype=torch.int64, device=rows.device) * row_bytes).view(
+        1, -1
+    )
+    encode_chunk(
+        rows.unsqueeze(0),
+        lay,
+        block_size=lay.block_size,
+        targets=EncodeTargets(starts, bits, bscales, scale),
+    )
     offs = (
         torch.arange(rows.shape[0] + 1, dtype=torch.int32, device=rows.device) * lay.bytes_per_block
     )
     dec = decode_trellis_to_int8(
-        bits.reshape(-1), bscales, scale, offs, block_size=lay.block_size, group_size=16
+        bits, bscales.squeeze(0), scale.squeeze(0), offs, block_size=lay.block_size, group_size=16
     )
     assert _sqnr_db(rows, dec.qdata.float() * dec.scale) > vector.min_sqnr_db
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_encode_chunk_handles_noncontiguous_rotated_view() -> None:
+    """Single-block sliced views whose reshape(-1, block_size) stays strided match contiguous."""
+    rot_slice = _randn_w((1, 8, 512), 199)[:, :, :256]
+    assert not rot_slice.reshape(-1, 256).is_contiguous()
+    lay = TrellisLayout.from_code_bits(256, 4.0)
+    starts = (torch.arange(8, dtype=torch.int64, device="cuda") * lay.bytes_per_block).view(1, 8)
+    out = (
+        torch.empty((8 * lay.bytes_per_block,), dtype=torch.uint8, device="cuda"),
+        torch.empty((1, 8, 1), dtype=torch.uint8, device="cuda"),
+        torch.empty((1, 8, 1), dtype=torch.float32, device="cuda"),
+    )
+    ref = tuple(torch.empty_like(t) for t in out)
+    encode_chunk(rot_slice, lay, block_size=256, targets=EncodeTargets(starts, *out))
+    encode_chunk(rot_slice.contiguous(), lay, block_size=256, targets=EncodeTargets(starts, *ref))
+    for got, exp in zip(out, ref, strict=True):
+        assert torch.equal(got, exp)
 
 
 @pytest.mark.parametrize(
@@ -404,6 +443,49 @@ def test_trellis_hessian_and_from_hp_hessian_validation() -> None:
     _bad_hp("meta", hessian=mh)
 
 
+def test_trellis_hessian_3d_and_block_factors_validation() -> None:
+    """Validate 3-D per-slot Hessian shapes and TrellisHessian.block_factors constraints."""
+    vh, fh = torch.eye(256), TrellisHessian.from_hessian
+    with pytest.raises(ValueError, match="square 2-D"):
+        fh(torch.ones(0, 256, 256), group_size=256)
+    with pytest.raises(ValueError, match="square 2-D"):
+        TrellisHessian(torch.zeros(0, 256, 256), group_size=256, block_size=256)
+    with pytest.raises(TypeError, match=r"block_factors.*torch\.Tensor"):
+        TrellisHessian(vh, group_size=256, block_size=256, block_factors="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="block_factors cannot reside on a meta"):
+        TrellisHessian(
+            vh,
+            group_size=256,
+            block_size=256,
+            block_factors=torch.empty((1, 256, 256), device="meta"),
+        )
+    with pytest.raises(ValueError, match="block_factors must be a contiguous float32"):
+        TrellisHessian(
+            vh, group_size=256, block_size=256, block_factors=torch.eye(256).unsqueeze(0).double()
+        )
+    with pytest.raises(ValueError, match="block_factors must be a contiguous float32"):
+        TrellisHessian(
+            vh,
+            group_size=256,
+            block_size=256,
+            block_factors=torch.eye(256).unsqueeze(0).transpose(1, 2),
+        )
+    with pytest.raises(ValueError, match="block_factors shape"):
+        TrellisHessian(vh, group_size=256, block_size=256, block_factors=torch.zeros(2, 256, 256))
+
+    h3 = torch.eye(256).unsqueeze(0).repeat(2, 1, 1)
+    f3 = fh(h3, group_size=256, block_size=256)
+    w2, w3 = torch.zeros(4, 256), torch.zeros(3, 4, 256)
+    with pytest.raises(ValueError, match="3-D per-slot trellis Hessian requires a 3-D weight"):
+        ConvRotTrellisTensor.from_hp(w2, group_size=256, code_bits=4.5, hessian=h3)
+    with pytest.raises(ValueError, match="3-D per-slot TrellisHessian requires a 3-D weight"):
+        ConvRotTrellisTensor.from_hp(w2, group_size=256, code_bits=4.5, hessian=f3)
+    with pytest.raises(ValueError, match="trellis Hessian slot count 2 does not match"):
+        ConvRotTrellisTensor.from_hp(w3, group_size=256, code_bits=4.5, hessian=h3)
+    with pytest.raises(ValueError, match="TrellisHessian slot count 2 does not match"):
+        ConvRotTrellisTensor.from_hp(w3, group_size=256, code_bits=4.5, hessian=f3)
+
+
 @pytest.mark.parametrize(("group_size", "cols"), [(16, 512), (64, 448), (256, 512)])
 def test_trellis_hessian_structure_and_factorization_identity(group_size: int, cols: int) -> None:
     gen = torch.Generator().manual_seed(group_size + cols)
@@ -412,29 +494,40 @@ def test_trellis_hessian_structure_and_factorization_identity(group_size: int, c
     factor = TrellisHessian.from_hessian(hessian.float(), group_size=group_size, damping=0.01)
 
     exp_bs = resolve_block_size(cols)
+    blocks = cols // exp_bs
     assert (factor.group_size, factor.block_size, factor.feedback.dtype, factor.feedback.shape) == (
         group_size,
         exp_bs,
         torch.float32,
         (cols, cols),
     )
+    assert factor.block_factors is not None
+    assert (factor.block_factors.dtype, factor.block_factors.shape) == (
+        torch.float32,
+        (blocks, exp_bs, exp_bs),
+    )
+    assert factor.block_factors.is_contiguous()
     assert factor.damping == pytest.approx(0.01)
     assert factor.feedback.is_contiguous()
     assert factor.to("cpu") is factor
 
-    eye_block, blocks = torch.eye(exp_bs, dtype=torch.float32), cols // exp_bs
-    h_rot = rotate_groups(rotate_groups(hessian, group_size).t(), group_size)
+    eye_block = torch.eye(exp_bs, dtype=torch.float32)
+    h_norm = hessian / float(hessian.abs().max().item())
+    h_rot = rotate_groups(rotate_groups(h_norm, group_size).t(), group_size)
     h_rot = 0.5 * (h_rot + h_rot.t())
     h_rot.diagonal().add_(factor.damping * float(h_rot.diagonal().mean().item()))
     l_chol = torch.linalg.cholesky(h_rot).float()
     for b in range(blocks):
         s, e = b * exp_bs, (b + 1) * exp_bs
         assert_close(factor.feedback[s:e, s:e], eye_block, atol=1e-6, rtol=1e-6)
+        assert_close(factor.block_factors[b], l_chol[s:e, s:e], atol=1e-5, rtol=1e-5)
         if e < cols:
             assert float(factor.feedback[s:e, e:].abs().max()) == 0.0
             assert_close(
                 factor.feedback[e:, s:e] @ l_chol[s:e, s:e], l_chol[e:, s:e], atol=1e-4, rtol=1e-4
             )
+    full_l = factor.feedback @ torch.block_diag(*factor.block_factors)
+    assert_close(full_l @ full_l.t(), h_rot.float(), atol=1e-4, rtol=1e-4)
 
     w_orig = torch.randn(12, cols, generator=gen, dtype=torch.float32)
     w_work, w_targets, w_hat = w_orig.clone(), torch.empty_like(w_orig), torch.empty_like(w_orig)
@@ -473,6 +566,8 @@ def test_trellis_hessian_scale_invariance_psd_and_zero_fallback() -> None:
     zeros = fh(torch.zeros(256, 256), group_size=256, damping=0.01)
     assert zeros.damping == pytest.approx(0.01)
     assert_close(zeros.feedback, torch.eye(256))
+    assert zeros.block_factors is not None
+    assert_close(zeros.block_factors, torch.eye(256).unsqueeze(0))
 
     huge = torch.eye(256, dtype=torch.float64) * 1e308
     huge_ref = huge.clone()
@@ -637,15 +732,404 @@ def test_from_hp_3d_variable_rows_and_shared_hessian() -> None:
     assert torch.isfinite(out).all()
 
 
+def test_trellis_hessian_3d_per_slot_factorization_matches_2d() -> None:
+    """3-D per-slot factorization matches per-slot 2-D factorization including retries and zeros."""
+    cols, gs = 512, 64
+    h0, _ = _correlated_hessian(cols, seed=501)
+    x1 = torch.randn(64, cols, generator=torch.Generator().manual_seed(502))
+    psd1 = (x1.T @ x1) / x1.shape[0]
+    h1 = psd1 - 2e-5 * float(psd1.diagonal().mean().item()) * torch.eye(cols)
+    h2 = torch.zeros(cols, cols)
+    h3 = torch.stack((h0 * 10.0, h1, h2), dim=0)
+
+    f3 = TrellisHessian.from_hessian(h3, group_size=gs, damping=1e-5)
+    assert f3.block_factors is not None
+    assert f3.feedback.shape == (3, cols, cols)
+    assert f3.block_factors.shape == (3, cols // 256, 256, 256)
+    assert f3.damping > 1e-5
+    for idx, h_slot in enumerate((h0, h1, h2)):
+        f_slot = TrellisHessian.from_hessian(h_slot, group_size=gs, damping=1e-5)
+        assert f_slot.block_factors is not None
+        assert_close(f3.feedback[idx], f_slot.feedback, atol=1e-5, rtol=1e-5)
+        assert_close(f3.block_factors[idx], f_slot.block_factors, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_from_hp_schur_refit_improves_over_feedback_only() -> None:
+    """Intra-block Schur m_b refit and H-optimal row scale improve output SQNR over fb-only."""
+    from_hp = ConvRotTrellisTensor.from_hp
+    gen = torch.Generator().manual_seed(601)
+    scales = torch.exp(torch.randn(1024, generator=gen) * 1.1)
+    basis = torch.randn(32, 1024, generator=gen)
+    z_tr = torch.randn(4096, 32, generator=gen) @ basis + 0.2 * torch.randn(
+        4096, 1024, generator=gen
+    )
+    z_val = torch.randn(2048, 32, generator=gen) @ basis + 0.2 * torch.randn(
+        2048, 1024, generator=gen
+    )
+    x_tr, x_val = (z_tr * scales).cuda(), (z_val * scales).cuda()
+    h_tr = (x_tr.T @ x_tr) / x_tr.shape[0]
+    w_cpu = torch.randn(256, 1024, generator=torch.Generator().manual_seed(602)) * 0.02
+    w_cpu[:, scales.argsort()[:16]] *= 8.0
+    weight = w_cpu.to(dtype=torch.bfloat16, device="cuda")
+    ref_out = F.linear(x_val, weight.float())
+
+    f_full = TrellisHessian.from_hessian(h_tr, group_size=256, damping=0.1)
+    f_fb_only = TrellisHessian(f_full.feedback, group_size=256, block_size=256, damping=0.1)
+    q_fb = from_hp(weight, group_size=256, code_bits=3.0, hessian=f_fb_only)
+    q_full = from_hp(weight, group_size=256, code_bits=3.0, hessian=f_full)
+    sq_fb = _sqnr_db(ref_out, F.linear(x_val, _decode_f32(q_fb)))
+    sq_full = _sqnr_db(ref_out, F.linear(x_val, _decode_f32(q_full)))
+    assert sq_full - sq_fb > 0.30
+
+    # Independently verify both exact closed-form H-optimal scale and Schur m_b H-error reduction.
+    h_f64 = h_tr.double()
+    h_n = 0.5 * (h_f64 / h_f64.abs().amax() + (h_f64 / h_f64.abs().amax()).T)
+    h_rot = rotate_groups(rotate_groups(h_n, 256).T, 256)
+    h_rot = 0.5 * (h_rot + h_rot.T)
+    h_rot.diagonal().add_(f_full.damping * h_rot.diagonal().mean())
+    w_rot = rotate_groups(weight.float(), 256).double()
+    q_full_i8 = _decode_int8(q_full).qdata.double()
+    q_fb_i8 = _decode_int8(q_fb).qdata.double()
+    opt_scale = (
+        (((w_rot @ h_rot) * q_full_i8).sum(dim=-1) / ((q_full_i8 @ h_rot) * q_full_i8).sum(dim=-1))
+        .float()
+        .unsqueeze(-1)
+    )
+    assert_close(q_full.scale, opt_scale, rtol=1e-5, atol=1e-9)
+    d_fb = w_rot - q_fb_i8 * q_fb.scale.double()
+    d_schur_base = w_rot - q_full_i8 * q_fb.scale.double()
+    assert float(((d_schur_base @ h_rot) * d_schur_base).sum()) < float(
+        ((d_fb @ h_rot) * d_fb).sum()
+    )
+
+
+def _make_per_slot_hessians(num_slots: int, in_f: int, seed_base: int) -> tuple[_T, list[_T]]:
+    hs_cpu: list[_T] = []
+    xs_val: list[_T] = []
+    for s in range(num_slots):
+        gs = torch.Generator().manual_seed(seed_base + s)
+        sc = torch.exp(torch.randn(in_f, generator=gs) * 1.1)
+        zt = torch.randn(1024, in_f, generator=gs)
+        zt[:, 256:] = 0.7 * zt[:, :256] + 0.71 * zt[:, 256:]
+        xt = zt * sc
+        hs_cpu.append((xt.T @ xt) / 1024)
+        zv = torch.randn(512, in_f, generator=torch.Generator().manual_seed(seed_base + 40 + s))
+        zv[:, 256:] = 0.7 * zv[:, :256] + 0.71 * zv[:, 256:]
+        xs_val.append((zv * sc).cuda())
+    return torch.stack(hs_cpu, dim=0), xs_val
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_from_hp_3d_per_slot_hessian_uniform_and_quality() -> None:
+    """3-D per-slot Hessians match per-slot 2-D encoding and beat shared-H output SQNR."""
+    num_slots, out_f, in_f, from_hp = 4, 24, 512, ConvRotTrellisTensor.from_hp
+    weight = _randn_w((num_slots, out_f, in_f), 701, gen_dtype=torch.bfloat16)
+    h3_cpu, xs_val = _make_per_slot_hessians(num_slots, in_f, 710)
+    h3_gpu = h3_cpu.cuda()
+    f3_gpu = TrellisHessian.from_hessian(h3_cpu, group_size=64, block_size=128, device="cuda")
+
+    u_pre = from_hp(weight, group_size=64, code_bits=3.0, block_size=128, hessian=f3_gpu)
+    u_cpu = from_hp(weight, group_size=64, code_bits=3.0, block_size=128, hessian=h3_cpu)
+    u_gpu = from_hp(weight, group_size=64, code_bits=3.0, block_size=128, hessian=h3_gpu)
+    _assert_enc_eq(u_pre, u_cpu, row_off=True)
+    _assert_enc_eq(u_pre, u_gpu, row_off=True)
+    assert u_pre.row_offsets is None
+    assert u_pre.slot_offsets is None
+    for s in range(num_slots):
+        per = from_hp(weight[s], group_size=64, code_bits=3.0, block_size=128, hessian=h3_gpu[s])
+        assert torch.equal(u_pre.bitstreams[s], per.bitstreams)
+        assert torch.equal(u_pre.block_scales[s], per.block_scales)
+        assert_close(u_pre.scale[s], per.scale, rtol=1e-6, atol=1e-9)
+
+    u_shared = from_hp(
+        weight, group_size=64, code_bits=3.0, block_size=128, hessian=h3_gpu.mean(dim=0)
+    )
+    dq_per, dq_sh = u_pre.dequantize(torch.float32), u_shared.dequantize(torch.float32)
+    sq_per = (
+        sum(
+            _sqnr_db(F.linear(xs_val[s], weight[s].float()), F.linear(xs_val[s], dq_per[s]))
+            for s in range(num_slots)
+        )
+        / num_slots
+    )
+    sq_sh = (
+        sum(
+            _sqnr_db(F.linear(xs_val[s], weight[s].float()), F.linear(xs_val[s], dq_sh[s]))
+            for s in range(num_slots)
+        )
+        / num_slots
+    )
+    assert sq_per - sq_sh > 0.3
+
+    ut = from_hp(
+        weight,
+        group_size=64,
+        code_bits=torch.full((num_slots, out_f), 3.0),
+        block_size=128,
+        hessian=f3_gpu,
+    )
+    assert ut.row_offsets is not None
+    assert ut.slot_offsets is not None
+    assert torch.equal(ut.bitstreams, u_pre.bitstreams.reshape(-1))
+    assert torch.equal(ut.block_scales, u_pre.block_scales)
+    assert torch.equal(ut.scale, u_pre.scale)
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_from_hp_3d_per_slot_hessian_variable_edge_cases_and_moe() -> None:
+    """3-D per-slot Hessians cover variable rows, feedback-only, empty, autograd, and moe_ffn."""
+    num_slots, out_f, in_f, from_hp = 4, 24, 512, ConvRotTrellisTensor.from_hp
+    weight = _randn_w((num_slots, out_f, in_f), 701, gen_dtype=torch.bfloat16)
+    h3_cpu, _ = _make_per_slot_hessians(num_slots, in_f, 710)
+    h3_gpu = h3_cpu.cuda()
+    f3_gpu = TrellisHessian.from_hessian(h3_cpu, group_size=64, block_size=128, device="cuda")
+
+    rates = torch.stack(
+        [
+            torch.tensor([2.0 if r % 2 == 0 else 3.5 for r in range(out_f)]),
+            torch.tensor([4.5 if r < 12 else 6.0 for r in range(out_f)]),
+            torch.tensor([2.5, 3.0, 4.0, 5.5] * (out_f // 4)),
+            torch.tensor([3.0 if r % 3 == 0 else 4.0 for r in range(out_f)]),
+        ]
+    )
+    v_pre = from_hp(weight, group_size=64, code_bits=rates, block_size=128, hessian=f3_gpu)
+    v_raw = from_hp(weight, group_size=64, code_bits=rates.cuda(), block_size=128, hessian=h3_cpu)
+    _assert_enc_eq(v_pre, v_raw, row_off=True, slot_off=True)
+    cursor = 0
+    for s in range(num_slots):
+        per = from_hp(
+            weight[s], group_size=64, code_bits=rates[s], block_size=128, hessian=h3_gpu[s]
+        )
+        nbytes = per.bitstreams.numel()
+        assert v_pre.slot_offsets is not None
+        assert v_pre.row_offsets is not None
+        assert per.row_offsets is not None
+        assert int(v_pre.slot_offsets[s].item()) == cursor
+        _assert_row_eq(v_pre, per, cursor, cursor + nbytes, s, None, close=True)
+        assert torch.equal(v_pre.row_offsets[s], per.row_offsets)
+        cursor += nbytes
+
+    f3_fb = TrellisHessian(f3_gpu.feedback, group_size=64, block_size=128, damping=f3_gpu.damping)
+    u_fb = from_hp(weight, group_size=64, code_bits=3.0, block_size=128, hessian=f3_fb)
+    assert u_fb.bitstreams.shape == (num_slots, out_f, (in_f // 128) * 48)
+
+    # Dead-expert all-zero slot mixed with active slots + non-contiguous weight/Hessian views.
+    h3_dead = h3_cpu.clone()
+    h3_dead[1].zero_()
+    u_dead = from_hp(
+        weight.flip(0), group_size=64, code_bits=3.0, block_size=128, hessian=h3_dead.flip(0)
+    )
+    u_dead_ref = from_hp(
+        weight.flip(0).contiguous(),
+        group_size=64,
+        code_bits=3.0,
+        block_size=128,
+        hessian=h3_dead.flip(0).contiguous(),
+    )
+    assert bool(torch.isfinite(u_dead.scale).all())
+    assert bool(torch.isfinite(u_dead.dequantize(torch.float32)).all())
+    _assert_enc_eq(u_dead, u_dead_ref, row_off=True, close=True)
+
+    empty3 = from_hp(
+        torch.empty((num_slots, 0, in_f), device="cuda", dtype=torch.bfloat16),
+        group_size=64,
+        code_bits=3.0,
+        block_size=128,
+        hessian=f3_gpu,
+    )
+    assert empty3.bitstreams.shape == (num_slots, 0, (in_f // 128) * 48)
+    empty3_var = from_hp(
+        torch.empty((num_slots, 0, in_f), device="cuda", dtype=torch.bfloat16),
+        group_size=64,
+        code_bits=torch.empty((num_slots, 0), dtype=torch.float32),
+        block_size=128,
+        hessian=f3_gpu,
+    )
+    assert (empty3_var.bitstreams.shape, empty3_var.scale.shape) == ((0,), (num_slots, 0, 1))
+    assert empty3_var.row_offsets is not None
+    assert empty3_var.slot_offsets is not None
+    assert (empty3_var.row_offsets.shape, empty3_var.slot_offsets.shape) == ((num_slots, 1), (4,))
+
+    assert f3_gpu.block_factors is not None
+    f3_grad = TrellisHessian(
+        f3_gpu.feedback.clone().requires_grad_(True),
+        group_size=64,
+        block_size=128,
+        damping=f3_gpu.damping,
+        block_factors=f3_gpu.block_factors.clone().requires_grad_(True),
+    )
+    u_pre = from_hp(weight, group_size=64, code_bits=3.0, block_size=128, hessian=f3_gpu)
+    u_grad = from_hp(
+        weight.clone().requires_grad_(True),
+        group_size=64,
+        code_bits=3.0,
+        block_size=128,
+        hessian=f3_grad,
+    )
+    assert not u_grad.scale.requires_grad
+    _assert_enc_eq(u_grad, u_pre, row_off=True)
+
+    t_up = from_hp(
+        _randn_w((2, 128, 256), 705, gen_dtype=torch.bfloat16),
+        group_size=64,
+        code_bits=4.0,
+        hessian=torch.stack(
+            (_correlated_hessian(256, seed=706)[0], _correlated_hessian(256, seed=707)[0])
+        ).cuda(),
+    )
+    t_dn = from_hp(
+        _randn_w((2, 256, 64), 708, gen_dtype=torch.bfloat16),
+        group_size=64,
+        code_bits=4.0,
+        hessian=torch.stack(
+            (_correlated_hessian(64, seed=709)[0], _correlated_hessian(64, seed=710)[0])
+        ).cuda(),
+    )
+    x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1], [1, 0], [0, 1], [1, 0]], device="cuda", dtype=torch.int64)
+    out = moe_ffn(x, t_up, t_dn, ids, torch.full((4, 2), 0.5, device="cuda", dtype=torch.bfloat16))
+    assert out.shape == x.shape
+    assert bool(torch.isfinite(out).all())
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_trellis_hessian_3d_device_transfer_and_degenerate_block_factors() -> None:
+    """Validate 3-D block_factors device checks, .to() round-trip, and 0/inf Schur fallbacks."""
+    from_hp = ConvRotTrellisTensor.from_hp
+    weight = _randn_w((2, 16, 512), 751, gen_dtype=torch.bfloat16)
+    h3_cpu, _ = _make_per_slot_hessians(2, 512, 752)
+    f3_gpu = TrellisHessian.from_hessian(h3_cpu, group_size=64, block_size=128, device="cuda")
+    assert f3_gpu.block_factors is not None
+
+    with pytest.raises(ValueError, match=r"block_factors device .* does not match feedback device"):
+        TrellisHessian(
+            f3_gpu.feedback,
+            group_size=64,
+            block_size=128,
+            damping=f3_gpu.damping,
+            block_factors=f3_gpu.block_factors.cpu(),
+        )
+    f3_cpu = f3_gpu.to("cpu")
+    assert f3_cpu.block_factors is not None
+    assert (f3_cpu.feedback.device.type, f3_cpu.block_factors.device.type) == ("cpu", "cpu")
+    f3_roundtrip = f3_cpu.to("cuda")
+    assert f3_roundtrip.to("cuda") is f3_roundtrip
+    assert f3_roundtrip.block_factors is not None
+    assert torch.equal(f3_roundtrip.feedback, f3_gpu.feedback)
+    assert torch.equal(f3_roundtrip.block_factors, f3_gpu.block_factors)
+
+    # Zero or non-finite block_factors fall back cleanly and deterministically (no uninit q_i8).
+    for fill_val in (0.0, float("inf")):
+        f3_edge_bf = TrellisHessian(
+            f3_gpu.feedback,
+            group_size=64,
+            block_size=128,
+            damping=f3_gpu.damping,
+            block_factors=torch.full_like(f3_gpu.block_factors, fill_val),
+        )
+        u_a = from_hp(weight, group_size=64, code_bits=3.0, block_size=128, hessian=f3_edge_bf)
+        u_b = from_hp(weight, group_size=64, code_bits=3.0, block_size=128, hessian=f3_edge_bf)
+        assert bool(torch.isfinite(u_a.scale).all())
+        assert bool(torch.isfinite(u_a.dequantize(torch.float32)).all())
+        _assert_enc_eq(u_a, u_b, row_off=True)
+
+
+@pytest.mark.gpu
+@_nvidia
+@pytest.mark.usefixtures("large_device_memory")
+def test_from_hp_3d_per_slot_hessian_multichunk_factor_and_rows() -> None:
+    """Multi-chunk 3-D factorization (>128 MiB FP64) and multi-slot/multi-row 3-D encoding."""
+    from_hp = ConvRotTrellisTensor.from_hp
+
+    # 5 slots x 2048x2048 FP64 = 160 MiB > 128 MiB -> 2 factorization chunks ([0:4], [4:5]).
+    cols = 2048
+    eye = torch.eye(cols, dtype=torch.float32)
+    gen = torch.Generator().manual_seed(801)
+    h_chunks = []
+    for s in range(5):
+        u = torch.randn(64, cols, generator=gen)
+        psd = (u.T @ u) / 64.0
+        if s == 4:
+            # Force damping retry specifically inside the second factorization chunk.
+            h_chunks.append(psd - 2e-5 * float(psd.diagonal().mean().item()) * eye)
+        else:
+            h_chunks.append(psd + 0.1 * eye)
+    h5 = torch.stack(h_chunks, dim=0)
+    f5 = TrellisHessian.from_hessian(h5, group_size=256, damping=1e-5, device="cuda")
+    assert f5.block_factors is not None
+    assert f5.damping > 1e-5
+    for idx in (0, 4):
+        f_ref = TrellisHessian.from_hessian(h5[idx], group_size=256, damping=1e-5, device="cuda")
+        assert f_ref.block_factors is not None
+        assert_close(f5.feedback[idx], f_ref.feedback, atol=1e-5, rtol=1e-5)
+        assert_close(f5.block_factors[idx], f_ref.block_factors, atol=1e-5, rtol=1e-5)
+
+    # Raw 3-D Hessian in from_hp hits max_factor_chunk_slots(2048) == 4 -> 2 slot chunks.
+    w5 = _randn_w((5, 8, cols), 805, gen_dtype=torch.bfloat16)
+    enc5_raw = from_hp(w5, group_size=256, code_bits=3.0, hessian=h5, hessian_damping=1e-5)
+    enc5_pre = from_hp(w5, group_size=256, code_bits=3.0, hessian=f5)
+    _assert_enc_eq(enc5_raw, enc5_pre, row_off=True, close=True)
+    del h5, f5, w5, enc5_raw, enc5_pre
+
+    # 2 slots x 16400 rows x 32 cols (block_size=16, 2 blocks) -> chunk_rows=16384 ->
+    # 2 slot chunks x 2 row chunks each with low Viterbi workspace (~280 MB).
+    mc_slots, mc_rows, mc_in = 2, 16400, 32
+    w_mc = _randn_w((mc_slots, mc_rows, mc_in), 802, gen_dtype=torch.bfloat16)
+    h_mc = torch.stack(
+        (_correlated_hessian(mc_in, seed=803)[0], _correlated_hessian(mc_in, seed=804)[0]), dim=0
+    )
+    f_mc = TrellisHessian.from_hessian(h_mc, group_size=16, block_size=16, device="cuda")
+
+    u_mc = from_hp(w_mc, group_size=16, code_bits=4.0, block_size=16, hessian=f_mc)
+    for s in range(mc_slots):
+        tail_ref = from_hp(
+            w_mc[s, 16384:], group_size=16, code_bits=4.0, block_size=16, hessian=h_mc[s]
+        )
+        assert torch.equal(u_mc.bitstreams[s, 16384:], tail_ref.bitstreams)
+        assert torch.equal(u_mc.block_scales[s, 16384:], tail_ref.block_scales)
+        assert_close(u_mc.scale[s, 16384:], tail_ref.scale, rtol=1e-6, atol=1e-9)
+
+    # Variable rates spanning the 16384 row-chunk boundary (single-rate chunk 0, mixed chunk 1).
+    rates_mc = torch.full((mc_slots, mc_rows), 4.0, dtype=torch.float32)
+    rates_mc[:, 16384::2] = 6.0
+    v_mc = from_hp(w_mc, group_size=16, code_bits=rates_mc, block_size=16, hessian=f_mc)
+    assert v_mc.row_offsets is not None
+    assert v_mc.slot_offsets is not None
+    blocks = mc_in // 16
+    for s in range(mc_slots):
+        tail_ref = from_hp(
+            w_mc[s, 16384:],
+            group_size=16,
+            code_bits=rates_mc[s, 16384:],
+            block_size=16,
+            hessian=h_mc[s],
+        )
+        base = int(v_mc.slot_offsets[s].item())
+        b0 = base + int(v_mc.row_offsets[s, 16384].item()) * blocks
+        b1 = base + int(v_mc.row_offsets[s, mc_rows].item()) * blocks
+        _assert_row_eq(v_mc, tail_ref, b0, b1, (s, slice(16384, mc_rows)), None, close=True)
+
+
 @pytest.mark.gpu
 @_nvidia
 def test_from_hp_ldlq_edge_cases() -> None:
     from_hp = ConvRotTrellisTensor.from_hp
-    w_single = _randn_w((8, 256), 201, gen_dtype=torch.bfloat16)
-    h_single, _ = _correlated_hessian(256, seed=202, device="cuda")
-    _assert_enc_eq(
-        from_hp(w_single, group_size=256, code_bits=3.5),
-        from_hp(w_single, group_size=256, code_bits=3.5, hessian=h_single),
+    # Single-block (cols == block_size) benefits from intra-block Schur refit + H-optimal scale.
+    w_single = _randn_w((64, 256), 201, gen_dtype=torch.bfloat16)
+    g_s = torch.Generator().manual_seed(202)
+    sc = torch.exp(torch.randn(256, generator=g_s) * 1.0)
+    x_single = (torch.randn(1024, 256, generator=g_s) * sc).cuda()
+    h_single = (x_single.T @ x_single) / x_single.shape[0]
+    ref_single = F.linear(x_single, w_single.float())
+    q_single_df = from_hp(w_single, group_size=256, code_bits=3.0)
+    q_single_h = from_hp(w_single, group_size=256, code_bits=3.0, hessian=h_single)
+    assert _sqnr_db(ref_single, F.linear(x_single, _decode_f32(q_single_h))) > _sqnr_db(
+        ref_single, F.linear(x_single, _decode_f32(q_single_df))
     )
 
     f512 = TrellisHessian.from_hessian(_correlated_hessian(512, seed=203)[0].cuda(), group_size=64)
@@ -676,11 +1160,13 @@ def test_from_hp_ldlq_edge_cases() -> None:
 def test_from_hp_ldlq_autograd_and_multichunk() -> None:
     from_hp = ConvRotTrellisTensor.from_hp
     f768 = TrellisHessian.from_hessian(_correlated_hessian(768, seed=207)[0].cuda(), group_size=256)
+    assert f768.block_factors is not None
     f768_g = TrellisHessian(
         f768.feedback.clone().requires_grad_(True),
         group_size=256,
         block_size=256,
         damping=f768.damping,
+        block_factors=f768.block_factors.clone().requires_grad_(True),
     )
     w_g = _randn_w((8, 768), 208, out_dtype=torch.bfloat16).requires_grad_(True)
     s_grad = from_hp(w_g, group_size=256, code_bits=3.5, hessian=f768_g)
@@ -769,7 +1255,7 @@ def test_from_hp_variable_all_rates_and_multichunk_parity() -> None:
         for pos, row_i in enumerate(idx.tolist()):
             start = int(var_df.row_offsets[row_i].item()) * blocks
             _assert_row_eq(var_df, ref_df, start, start + row_bytes, row_i, pos)
-            _assert_row_eq(var_h, ref_h, start, start + row_bytes, row_i, pos)
+            _assert_row_eq(var_h, ref_h, start, start + row_bytes, row_i, pos, close=True)
 
     mc_slots, mc_out, mc_in = 3, 1368, 4096
     mc_blocks = mc_in // 256
