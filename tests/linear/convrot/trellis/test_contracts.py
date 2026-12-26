@@ -622,11 +622,32 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
     assert med_256.split_k > 1
     assert (wide_256.block_m, wide_256.block_n, wide_256.split_k) == (256, 64, 1)
     assert _gm(sm120, 170, 256, 4096, 4096, 256) != _gm(sm120, 32, 256, 4096, 4096, 256)
-    # Narrow/under-subscribed GEMM unlocks Split-K at >= 256 KiB and stays unsplit below it.
-    tiny_sk = _gm(sm120, 170, 48, 256, 2048, 256, 256 * 1024)
-    tiny_sk_below = _gm(sm120, 170, 48, 256, 2048, 256, 256 * 1024 - 4)
+
+
+def test_sm120_gemm_two_term_k_scaling() -> None:
+    """Calibrated sm120 uses 2-term K-scaling; uncalibrated sm89 keeps the 256 KiB legacy guard."""
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm89 = AcceleratorTarget("cuda", "sm89")
+    shallow = plan_nvidia_gemm(sm120, 170, 16, out_features=4096, in_features=512, block_size=256)
+    deep = plan_nvidia_gemm(sm120, 170, 48, out_features=256, in_features=2048, block_size=256)
+    tiny_sk = plan_nvidia_gemm(
+        sm89, 170, 48, out_features=256, in_features=2048, block_size=256, stream_bytes=256 * 1024
+    )
+    tiny_sk_below = plan_nvidia_gemm(
+        sm89,
+        170,
+        48,
+        out_features=256,
+        in_features=2048,
+        block_size=256,
+        stream_bytes=256 * 1024 - 4,
+    )
+    assert shallow is not None
+    assert deep is not None
     assert tiny_sk is not None
     assert tiny_sk_below is not None
+    assert shallow.split_k == 1
+    assert deep.split_k > 1
     assert tiny_sk.split_k > 1
     assert tiny_sk_below.split_k == 1
 
@@ -698,9 +719,9 @@ def test_rdna4_gluon_w8a8_policy_is_bounded() -> None:
         64,
         1,
     )
-    # Medium/large M with moderate N retains large unsplit tiles (splitk_predicate keeps sk=1).
-    for med_m in (256, 512):
-        med = _gm(gfx1201, 32, med_m, 2048, 4096, 256)
+    # Saturated medium/large M retains large unsplit tiles (>=2 waves on 32 WGPs keeps sk=1).
+    for med_m, med_n in ((256, 4096), (512, 2048)):
+        med = _gm(gfx1201, 32, med_m, med_n, 4096, 256)
         assert med is not None
         assert med.block_m >= 128
         assert med.split_k == 1
@@ -848,7 +869,14 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
         ),
         (
             "sm120",
-            replace(sm120_arch, gemm=WaveSchedule(tiles=(sm120_arch.gemm.tiles[0],) * 2)),
+            replace(
+                sm120_arch,
+                gemm=WaveSchedule(
+                    tiles=(sm120_arch.gemm.tiles[0],) * 2,
+                    k_ref=sm120_arch.gemm.k_ref,
+                    split_fixed=sm120_arch.gemm.split_fixed,
+                ),
+            ),
             "duplicate WaveSchedule tile shape",
         ),
         ("sm120", replace(sm120_arch, gemm=WaveSchedule(tiles=())), "non-empty"),

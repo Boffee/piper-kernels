@@ -150,6 +150,7 @@ TC_DOWN_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(
         rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True, dtype=torch.float16
     ),
+    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
     HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=256, has_inject=False),
 )
 
@@ -464,13 +465,29 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
         )
 
     @cache
-    def _make_be(cfg: TileConfig) -> HyperConnectionsBackend:
+    def _make_be(cfg: TileConfig, *, force_max_splitk: bool = False) -> HyperConnectionsBackend:
         cur_limit = getattr(prod, max_rows_field).limit
+        sched = (
+            WaveSchedule(
+                tiles=(
+                    WaveTile(
+                        config=cfg,
+                        wave_cost=1.0,
+                        cta_cost=1000.0,
+                        split_slope=0.0,
+                    ),
+                ),
+                k_ref=CALIB_FLAT_DIM,
+                split_fixed=0.0,
+            )
+            if force_max_splitk
+            else WaveSchedule(tiles=(WaveTile(config=cfg),))
+        )
         return make_backend(
             replace(
                 prod,
                 **{
-                    stage_field: WaveSchedule(tiles=(WaveTile(config=cfg),)),
+                    stage_field: sched,
                     max_rows_field: DispatchThreshold(limit=max(cur_limit, min_fused_rows)),
                 },
             )
@@ -484,12 +501,13 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
         )
 
     def spills(_shape: WaveTileShape, cfg: TileConfig) -> int:
-        be = _make_be(cfg)
-        return _probe_kernel_spills(
-            target,
-            [partial(run_spill_fixture, fix, be) for fix in _spill_fixtures()],
-            kernels=(spill_kernel,),
+        backends = (
+            (_make_be(cfg),) if is_up else (_make_be(cfg), _make_be(cfg, force_max_splitk=True))
         )
+        probes = [
+            partial(run_spill_fixture, fix, be) for be in backends for fix in _spill_fixtures()
+        ]
+        return _probe_kernel_spills(target, probes, kernels=(spill_kernel,))
 
     ring = (
         ColdWeightRing(dev, dtype=torch.int8 if is_int8 else torch.bfloat16)
@@ -529,6 +547,8 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
         cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
     ) -> tuple[Callable[[], object], int]:
         if is_up:
+            # Scale waves along N (hidden_dim) with fixed cm=block_m so w=1..32 share the exact
+            # 1x cold-DRAM up_weight regime (zero fake M-tile L2 reuse distorting 32x32 vs 16x64).
             up_bh = max(1, cfg.block_n // CALIB_NUM_STREAMS)
             tensors = make_calib(
                 dev,
@@ -541,7 +561,9 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
             eff_sk, run_reduce = 1, False
         else:
             eff_k = CALIB_FLAT_DIM if k is None else k
-            calib_m, calib_rank = down_calib_dims_for_ctas(base_ctas, cfg.block_m, cfg.block_n)
+            calib_m, calib_rank = down_calib_dims_for_ctas(
+                base_ctas, cfg.block_m, cfg.block_n, eff_mps=eff_mps
+            )
             tensors = make_calib(
                 dev,
                 calib_m,

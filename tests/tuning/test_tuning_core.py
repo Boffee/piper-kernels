@@ -474,18 +474,17 @@ def test_schedule_planners_compile_single_frame_under_dynamic_inductor() -> None
                 TileConfig(16, 16, 128, 4, 2),
                 wave_cost=1.0,
                 cta_cost=2.9,
-                split_fixed=0.25,
                 split_slope=0.08,
             ),
             WaveTile(
                 TileConfig(32, 32, 128, 4, 2),
                 wave_cost=1.8,
                 cta_cost=3.6,
-                split_fixed=0.35,
                 split_slope=0.14,
             ),
         ),
         k_ref=4096,
+        split_fixed=0.3,
     )
 
     def _fn(x: torch.Tensor) -> torch.Tensor:
@@ -540,24 +539,24 @@ def test_two_term_wave_schedule_schema_roundtrip_and_validation() -> None:
                 TileConfig(32, 32, 64, 4, 2),
                 wave_cost=1.0,
                 cta_cost=2.65,
-                split_fixed=0.25,
                 split_slope=0.1,
             ),
             WaveTile(
                 TileConfig(64, 64, 64, 8, 2),
                 wave_cost=2.3,
                 cta_cost=3.5,
-                split_fixed=0.35,
                 split_slope=0.15,
             ),
             WaveTile(TileConfig(128, 128, 64, 8, 3), wave_cost=5.0, cta_cost=5.0),
         ),
         k_ref=4096,
+        split_fixed=0.3,
     )
     raw_sched = serialize_tuning_value(sched)
     assert isinstance(raw_sched, dict)
     assert raw_sched["k_ref"] == 4096
-    assert "split_fixed" not in raw_sched["tiles"][2]
+    assert raw_sched["split_fixed"] == 0.3
+    assert "split_slope" not in raw_sched["tiles"][2]
     roundtripped = schema.stages["gemm"].deserialize(raw_sched, path="test.gemm")
     assert roundtripped == sched
     schema.stages["gemm"].validate(roundtripped, arch="sm120", label="test.gemm")
@@ -567,18 +566,31 @@ def test_two_term_wave_schedule_schema_roundtrip_and_validation() -> None:
     for bad_sched, match in (
         (WaveSchedule(tiles=(WaveTile(t32, wave_cost=1.0, cta_cost=0.995),)), "cta_cost"),
         (
-            WaveSchedule(tiles=(WaveTile(t32, wave_cost=1.0, split_fixed=0.2),), k_ref=4096),
-            "split_fixed and split_slope",
+            WaveSchedule(tiles=(WaveTile(t32, wave_cost=1.0, split_slope=0.1),), k_ref=4096),
+            "k_ref and split_fixed",
         ),
         (
-            WaveSchedule(tiles=(WaveTile(t32, wave_cost=1.0, split_fixed=0.2, split_slope=0.1),)),
-            "require k_ref",
+            WaveSchedule(tiles=(WaveTile(t32, wave_cost=1.0, split_slope=0.1),), split_fixed=0.2),
+            "k_ref and split_fixed",
+        ),
+        (
+            WaveSchedule(tiles=(WaveTile(t32, wave_cost=1.0, split_slope=0.1),)),
+            "requires k_ref",
         ),
         (WaveSchedule(tiles=(WaveTile(t32, wave_cost=float("nan")),)), "must be finite"),
         (
             WaveSchedule(
-                tiles=(WaveTile(t32, wave_cost=1.0, split_fixed=-0.1, split_slope=0.1),),
+                tiles=(WaveTile(t32, wave_cost=1.0, split_slope=0.1),),
                 k_ref=4096,
+                split_fixed=-0.1,
+            ),
+            "must be finite and non-negative",
+        ),
+        (
+            WaveSchedule(
+                tiles=(WaveTile(t32, wave_cost=1.0, split_slope=-0.1),),
+                k_ref=4096,
+                split_fixed=0.1,
             ),
             "must be finite and non-negative",
         ),
@@ -590,9 +602,8 @@ def test_two_term_wave_schedule_schema_roundtrip_and_validation() -> None:
         with pytest.raises(ValueError, match=match):
             schema.stages["gemm"].validate(bad_sched)
 
-    bad_manual = {
-        "provenance": {"source": "manual"},
-        "gemm": {
+    for bad_manual_stage in (
+        {
             "tiles": [
                 {
                     "config": {
@@ -606,9 +617,25 @@ def test_two_term_wave_schedule_schema_roundtrip_and_validation() -> None:
                 }
             ]
         },
-    }
-    with pytest.raises(ValueError, match="hand-guessed costs are forbidden"):
-        schema.validate_raw_provenance(bad_manual, arch="sm80")
+        {
+            "tiles": [
+                {
+                    "config": {
+                        "block_m": 32,
+                        "block_n": 32,
+                        "block_k": 64,
+                        "num_warps": 4,
+                        "num_stages": 2,
+                    }
+                }
+            ],
+            "split_fixed": 0.2,
+        },
+    ):
+        with pytest.raises(ValueError, match="hand-guessed costs are forbidden"):
+            schema.validate_raw_provenance(
+                {"provenance": {"source": "manual"}, "gemm": bad_manual_stage}, arch="sm80"
+            )
 
 
 def test_two_term_select_tile_and_select_splitk_tile_physics() -> None:
@@ -636,8 +663,9 @@ def test_two_term_select_tile_and_select_splitk_tile_physics() -> None:
 
     # Little's-Law roofline stops splitting once sm_waves clears cta_cost / wave_cost.
     roof_sched = WaveSchedule(
-        tiles=(WaveTile(t_mid, wave_cost=1.0, cta_cost=3.5, split_fixed=0.05, split_slope=0.005),),
+        tiles=(WaveTile(t_mid, wave_cost=1.0, cta_cost=3.5, split_slope=0.005),),
         k_ref=4096,
+        split_fixed=0.05,
     )
     _, sk_fill = select_splitk_tile(
         roof_sched, rows=64, cols=1024, k=4096, num_multiprocessors=32, max_splits=16, pow2=True
@@ -646,11 +674,12 @@ def test_two_term_select_tile_and_select_splitk_tile_physics() -> None:
 
     sk_sched = WaveSchedule(
         tiles=(
-            WaveTile(t_small, wave_cost=1.0, cta_cost=2.65, split_fixed=0.30, split_slope=0.12),
-            WaveTile(t_mid, wave_cost=2.37, cta_cost=3.62, split_fixed=0.35, split_slope=0.14),
+            WaveTile(t_small, wave_cost=1.0, cta_cost=2.65, split_slope=0.12),
+            WaveTile(t_mid, wave_cost=2.37, cta_cost=3.62, split_slope=0.14),
             WaveTile(t_big, wave_cost=5.4, cta_cost=5.4),
         ),
         k_ref=4096,
+        split_fixed=0.32,
     )
     _, sk_shallow = select_splitk_tile(
         sk_sched, rows=32, cols=512, k=512, num_multiprocessors=32, max_splits=8, pow2=True

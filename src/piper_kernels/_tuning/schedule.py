@@ -176,6 +176,7 @@ def _calibrated_splitk_cost_rat[TileT: (TileConfig, WarpTileConfig)](
     split_k: int,
     num_mps: int,
     cost_scaled: int,
+    split_fixed_scaled: int,
 ) -> tuple[int, int]:
     """Return exact integer rational ``(num, den)`` for 2-term roofline + Split-K reduction."""
     sm_waves = (base_ctas * split_k + num_mps - 1) // num_mps
@@ -183,10 +184,10 @@ def _calibrated_splitk_cost_rat[TileT: (TileConfig, WarpTileConfig)](
     body = _wave_body_scaled(sm_waves, cost_scaled, tile._scaled_cta_cost)
     if split_k == 1:
         return body * k_num, ref_k_tiles
-    sf = 0 if tile._scaled_split_fixed is None else tile._scaled_split_fixed
     ss = 0 if tile._scaled_split_slope is None else tile._scaled_split_slope
     return (
-        body * k_num * num_mps + (sf * num_mps + ss * split_k * base_ctas) * ref_k_tiles,
+        body * k_num * num_mps
+        + (split_fixed_scaled * num_mps + ss * split_k * base_ctas) * ref_k_tiles,
         ref_k_tiles * num_mps,
     )
 
@@ -200,13 +201,15 @@ def _best_calibrated_split_k[TileT: (TileConfig, WarpTileConfig)](
     limit: int,
     num_mps: int,
     cost_scaled: int,
+    split_fixed_scaled: int | None,
     pow2: bool,
 ) -> tuple[int, int, int]:
     cands = (
         [1]
-        if (limit <= 1 or tile._scaled_split_fixed is None or tile._scaled_split_slope is None)
+        if (limit <= 1 or split_fixed_scaled is None or tile._scaled_split_slope is None)
         else _split_k_candidates(limit, pow2=pow2)
     )
+    sf_scaled = 0 if split_fixed_scaled is None else split_fixed_scaled
     best_s = 1
     best_num: int | None = None
     best_den = 1
@@ -219,6 +222,7 @@ def _best_calibrated_split_k[TileT: (TileConfig, WarpTileConfig)](
             split_k=s,
             num_mps=num_mps,
             cost_scaled=cost_scaled,
+            split_fixed_scaled=sf_scaled,
         )
         if best_num is None or num * best_den < best_num * den:
             best_s, best_num, best_den = s, num, den
@@ -289,9 +293,9 @@ def select_splitk_tile[TileT: (TileConfig, WarpTileConfig)](
     Uses exact integer rational arithmetic so ``torch.compile(dynamic=True)`` avoids
     ``SymFloat`` graph restarts. When ``schedule.k_ref`` is present, evaluates the measured
     2-term Little's-Law roofline (scaled by ``K / k_ref``) plus
-    ``split_fixed + split_slope * s * (base_ctas / num_mps)`` reduction, ignoring
-    ``target_warps_per_mp``; tiles omitting ``split_fixed``/``split_slope`` remain eligible at
-    ``split_k = 1``. Otherwise falls back to the legacy 1-term model.
+    ``schedule.split_fixed + tile.split_slope * s * (base_ctas / num_mps)`` reduction, ignoring
+    ``target_warps_per_mp``; tiles omitting ``split_slope`` remain eligible at ``split_k = 1``.
+    Otherwise falls back to the legacy 1-term model.
     """
     if target_warps_per_mp < 0 or (isinstance(max_splits, int) and max_splits <= 0):
         raise ValueError(
@@ -337,6 +341,7 @@ def select_splitk_tile[TileT: (TileConfig, WarpTileConfig)](
                 limit=tile_limit,
                 num_mps=num_mps,
                 cost_scaled=cost_scaled,
+                split_fixed_scaled=schedule._scaled_split_fixed,
                 pow2=pow2,
             )
         else:

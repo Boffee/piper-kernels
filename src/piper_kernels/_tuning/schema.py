@@ -30,10 +30,11 @@ _WAVE_COST_BASELINE_TOL = 1e-2
 _WAVE_TILE_MEASURED_FIELDS: tuple[str, ...] = (
     "wave_cost",
     "cta_cost",
-    "split_fixed",
     "split_slope",
 )
 _WAVE_TILE_JSON_FIELDS: frozenset[str] = frozenset({"config", *_WAVE_TILE_MEASURED_FIELDS})
+_WAVE_SCHEDULE_MEASURED_FIELDS: tuple[str, ...] = ("k_ref", "split_fixed")
+_WAVE_SCHEDULE_JSON_FIELDS: frozenset[str] = frozenset({"tiles", *_WAVE_SCHEDULE_MEASURED_FIELDS})
 
 
 def _check_opt_float(value: object, *, label: str, positive: bool) -> float | None:
@@ -262,13 +263,10 @@ class WaveScheduleSpec:
                 raise ValueError(
                     f"{tile_label}: cta_cost ({cta_cost!r}) must be >= wave_cost ({wave_cost!r})"
                 )
-        if (entry.split_fixed is None) != (entry.split_slope is None):
-            raise ValueError(f"{tile_label}: split_fixed and split_slope must both be set or None")
-        sf = _check_opt_float(entry.split_fixed, label=f"{tile_label}: split_fixed", positive=False)
         ss = _check_opt_float(entry.split_slope, label=f"{tile_label}: split_slope", positive=False)
-        has_split = sf is not None and ss is not None
+        has_split = ss is not None
         if has_split and (not has_k_ref or wave_cost is None):
-            raise ValueError(f"{tile_label}: split_fixed/split_slope require k_ref and wave_cost")
+            raise ValueError(f"{tile_label}: split_slope requires k_ref and wave_cost")
         return (cfg.variant, cfg.block_m, cfg.block_n), wave_cost, has_split
 
     def validate(self, schedule: object, *, arch: str | None = None, label: str = "tuning") -> None:
@@ -279,8 +277,11 @@ class WaveScheduleSpec:
             raise ValueError(f"{label}: WaveSchedule must be non-empty")
         if len(tiles) > self.max_tiles:
             raise ValueError(f"{label}: WaveSchedule has {len(tiles)} tiles (max {self.max_tiles})")
+        if (schedule.k_ref is None) != (schedule.split_fixed is None):
+            raise ValueError(f"{label}: k_ref and split_fixed must both be set or None")
         if schedule.k_ref is not None and (type(schedule.k_ref) is not int or schedule.k_ref <= 0):
             raise ValueError(f"{label}: k_ref must be a positive int, got {schedule.k_ref!r}")
+        _check_opt_float(schedule.split_fixed, label=f"{label}: split_fixed", positive=False)
         seen: set[tuple[str | None, int, int]] = set()
         measured_costs: list[float] = []
         any_split = False
@@ -304,9 +305,7 @@ class WaveScheduleSpec:
                     f"{label}: WaveSchedule cannot mix measured {field_name} entries with None"
                 )
         if schedule.k_ref is not None and (not measured_costs or not any_split):
-            raise ValueError(
-                f"{label}: k_ref requires measured wave_cost and split_fixed/split_slope"
-            )
+            raise ValueError(f"{label}: k_ref requires measured wave_cost and split_slope")
         if measured_costs and abs(min(measured_costs) - 1.0) > _WAVE_COST_BASELINE_TOL:
             raise ValueError(
                 f"{label}: minimum measured wave_cost must be normalized to 1.0, "
@@ -316,12 +315,15 @@ class WaveScheduleSpec:
     def deserialize(self, data: object, *, path: str) -> WaveSchedule[Any]:
         if not isinstance(data, Mapping):
             raise ValueError(f"{path}: expected JSON object for WaveSchedule, got {data!r}")
-        extra = set(data) - {"tiles", "k_ref"}
+        extra = set(data) - _WAVE_SCHEDULE_JSON_FIELDS
         if extra:
             raise ValueError(f"{path}: unknown WaveSchedule field(s) {sorted(extra)}")
         raw_k = data.get("k_ref")
         if raw_k is not None and type(raw_k) is not int:
             raise ValueError(f"{path}.k_ref: expected int, got {raw_k!r}")
+        raw_sf = data.get("split_fixed")
+        if raw_sf is not None and (type(raw_sf) is bool or not isinstance(raw_sf, (int, float))):
+            raise ValueError(f"{path}.split_fixed: expected float, got {raw_sf!r}")
         raw_tiles = data.get("tiles")
         if not isinstance(raw_tiles, list):
             raise ValueError(f"{path}.tiles: expected JSON list, got {type(raw_tiles).__name__}")
@@ -345,7 +347,11 @@ class WaveScheduleSpec:
                     raise ValueError(f"{elem_path}.{name}: expected float, got {raw_v!r}")
                 floats[name] = None if raw_v is None else float(raw_v)
             parsed.append(WaveTile(config=cast(Any, cfg), **floats))
-        return WaveSchedule(tiles=tuple(parsed), k_ref=raw_k)
+        return WaveSchedule(
+            tiles=tuple(parsed),
+            k_ref=raw_k,
+            split_fixed=None if raw_sf is None else float(raw_sf),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,6 +390,47 @@ def _stage_is_autotuned(raw_entry: Mapping[str, Any], stage_name: str) -> bool:
     if isinstance(stage_prov, Mapping):
         return stage_prov.get("source") == "autotuned"
     return prov.get("source") == "autotuned"
+
+
+def _validate_raw_wave_stage_provenance(
+    raw_stage: object,
+    *,
+    label: str,
+    measured: bool,
+) -> None:
+    if raw_stage is None:
+        if measured:
+            raise ValueError(
+                f"{label}: provenance claims 'autotuned' on an inherited "
+                "WaveSchedule stage that is not defined on this arch"
+            )
+        return
+    if not isinstance(raw_stage, Mapping):
+        return
+    if not measured:
+        guessed_sched = [f for f in _WAVE_SCHEDULE_MEASURED_FIELDS if raw_stage.get(f) is not None]
+        if guessed_sched:
+            raise ValueError(
+                f"{label}: unmeasured/manual WaveSchedule must omit {guessed_sched} "
+                "(hand-guessed costs are forbidden; use analytical prior)"
+            )
+    raw_tiles = raw_stage.get("tiles")
+    if not isinstance(raw_tiles, list):
+        return
+    for idx, raw_tile in enumerate(raw_tiles):
+        if not isinstance(raw_tile, Mapping):
+            continue
+        if measured and raw_tile.get("wave_cost") is None:
+            raise ValueError(
+                f"{label}.tiles[{idx}]: autotuned WaveSchedule tile must record measured wave_cost"
+            )
+        if not measured:
+            guessed = [f for f in _WAVE_TILE_MEASURED_FIELDS if raw_tile.get(f) is not None]
+            if guessed:
+                raise ValueError(
+                    f"{label}.tiles[{idx}]: unmeasured/manual WaveSchedule must omit {guessed} "
+                    "(hand-guessed costs are forbidden; use analytical prior)"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,44 +473,12 @@ class TuningSchema[ArchT]:
     def validate_raw_provenance(self, raw_entry: Mapping[str, Any], *, arch: str) -> None:
         """Enforce measured vs. analytical ``wave_cost`` discipline on raw JSON entries."""
         for stage_name, spec in self.stages.items():
-            if not isinstance(spec, WaveScheduleSpec):
-                continue
-            measured = _stage_is_autotuned(raw_entry, stage_name)
-            raw_stage = raw_entry.get(stage_name)
-            if raw_stage is None:
-                if measured:
-                    raise ValueError(
-                        f"{arch}.{stage_name}: provenance claims 'autotuned' on an inherited "
-                        "WaveSchedule stage that is not defined on this arch"
-                    )
-                continue
-            if not isinstance(raw_stage, Mapping):
-                continue
-            if not measured and raw_stage.get("k_ref") is not None:
-                raise ValueError(
-                    f"{arch}.{stage_name}: unmeasured/manual WaveSchedule must omit k_ref "
-                    "(hand-guessed costs are forbidden; use analytical prior)"
+            if isinstance(spec, WaveScheduleSpec):
+                _validate_raw_wave_stage_provenance(
+                    raw_entry.get(stage_name),
+                    label=f"{arch}.{stage_name}",
+                    measured=_stage_is_autotuned(raw_entry, stage_name),
                 )
-            raw_tiles = raw_stage.get("tiles")
-            if not isinstance(raw_tiles, list):
-                continue
-            for idx, raw_tile in enumerate(raw_tiles):
-                if not isinstance(raw_tile, Mapping):
-                    continue
-                has_cost = "wave_cost" in raw_tile and raw_tile["wave_cost"] is not None
-                if measured and not has_cost:
-                    raise ValueError(
-                        f"{arch}.{stage_name}.tiles[{idx}]: autotuned WaveSchedule tile must "
-                        "record measured wave_cost"
-                    )
-                if not measured:
-                    guessed = [f for f in _WAVE_TILE_MEASURED_FIELDS if raw_tile.get(f) is not None]
-                    if guessed:
-                        raise ValueError(
-                            f"{arch}.{stage_name}.tiles[{idx}]: unmeasured/manual WaveSchedule "
-                            f"must omit {guessed} (hand-guessed costs are forbidden; use "
-                            "analytical prior)"
-                        )
 
     def deserialize_arch(
         self,
