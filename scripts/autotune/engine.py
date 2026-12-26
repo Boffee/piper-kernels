@@ -32,7 +32,6 @@ from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.runtime import GraphWorkspace
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
 
 from ._io import (
     ShapeResult,
@@ -44,8 +43,6 @@ from ._io import (
     make_provenance,
     report_to_dict,
     write_json_run,
-    write_tuning_patch,
-    write_tuning_stage,
 )
 from ._precompile import (
     CompileJob,
@@ -57,45 +54,28 @@ from ._precompile import (
     is_capturing,
 )
 from ._registry import (
-    PDL_SUPPORT_GUARD,
     CandidateRunner,
     ParityBaseline,
     PatchBuilder,
-    RulesBuilder,
     StageDefinition,
     StageHarness,
-    VendorPlugin,
     apply_stage_patch,
-    bound_sort_key,
     build_stage_patch,
-    cap_tier_keys,
-    collapse_interior_ties,
-    collapse_runs,
     compress_crossover_threshold,
-    compress_interval_rules,
-    compress_rules,
     describe_stage_space,
     discover_plugins,
-    enforce_monotonic_key,
     leaf_coverage_summary,
     make_candidate_validator,
     match_stage_selectors,
-    normalize_tile_cta_costs,
-    pdl_toggle_space,
-    prune_identical_tiers,
-    prune_subsumed_rules,
     register_stage,
     resolve_prod_tuning,
     resolve_tuning_arch,
     select_stages,
-    smooth_monotonic_tier,
     stage_coverage_summary,
     stage_provenance_status,
     validate_stage_patch,
-    validate_stage_rules,
     validate_stage_space,
     write_stage_patch,
-    write_stage_rules,
 )
 from ._space import (
     CandidateFamily,
@@ -1057,7 +1037,7 @@ def tune_stage[ShapeT, CfgT](
     tuning_mod: Any = defn.tuning
     arch_tuning: Any = tuning_mod.resolve_arch_tuning(target) if tuning_mod is not None else None
     report_name = f"{defn.stage_id} ({target.backend}:{target.architecture})"
-    validator = make_candidate_validator(defn, target)
+    validator = make_candidate_validator(defn)
 
     shape_plans: list[tuple[ShapeT, CfgT | None, CfgT | None, list[CfgT]]] = []
     for shape in defn.resolve_shapes(target):
@@ -1201,7 +1181,6 @@ def format_report[ShapeT, CfgT](report: StageReport[ShapeT, CfgT]) -> str:
 
 
 __all__ = [
-    "PDL_SUPPORT_GUARD",
     "CandidateFamily",
     "CandidateRunner",
     "ColdWeightRing",
@@ -1211,7 +1190,6 @@ __all__ = [
     "PatchBuilder",
     "PrecompilePool",
     "Refine",
-    "RulesBuilder",
     "ShapeResult",
     "SpaceEntry",
     "StageDefinition",
@@ -1219,29 +1197,21 @@ __all__ = [
     "StageReport",
     "TournamentConfig",
     "UnsupportedCandidateError",
-    "VendorPlugin",
     "WaveTileCalibration",
     "all_launched_spills",
     "apply_stage_patch",
     "bench_cudagraph_cold_ms",
-    "bound_sort_key",
     "build_shaped_workload_harness",
     "build_stage_patch",
     "build_workload_stage_harness",
-    "cap_tier_keys",
-    "collapse_interior_ties",
-    "collapse_runs",
     "compiled_spills",
     "compress_crossover_threshold",
-    "compress_interval_rules",
-    "compress_rules",
     "compute_source_hash",
     "default_allclose",
     "default_compile_workers",
     "default_int8_parity",
     "describe_stage_space",
     "discover_plugins",
-    "enforce_monotonic_key",
     "ephemeral_triton_cache",
     "expand_coarse_space",
     "expand_refine_space",
@@ -1249,13 +1219,8 @@ __all__ = [
     "format_report",
     "is_benchmarking",
     "leaf_coverage_summary",
-    "load_arch_tunings",
     "make_provenance",
     "match_stage_selectors",
-    "normalize_tile_cta_costs",
-    "pdl_toggle_space",
-    "prune_identical_tiers",
-    "prune_subsumed_rules",
     "register_stage",
     "replace",
     "report_to_dict",
@@ -1264,18 +1229,13 @@ __all__ = [
     "run_cold_weight_ring",
     "run_stage",
     "select_stages",
-    "smooth_monotonic_tier",
     "stage_coverage_summary",
     "stage_provenance_status",
     "triton_spills",
     "tune_stage",
     "unaligned_spills",
     "validate_stage_patch",
-    "validate_stage_rules",
     "validate_stage_space",
     "write_json_run",
     "write_stage_patch",
-    "write_stage_rules",
-    "write_tuning_patch",
-    "write_tuning_stage",
 ]

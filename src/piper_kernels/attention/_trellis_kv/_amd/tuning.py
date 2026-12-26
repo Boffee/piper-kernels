@@ -1,36 +1,26 @@
-"""AMD gfx1200/gfx1201 Trellis KV tuning schema, wave math, invariants, and JSON table loader.
-
-Per-GPU tuning data lives in sibling ``tuning.json`` (loaded once at import time into frozen
-typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
-"""
+"""AMD gfx1200/gfx1201 Trellis KV V2 closed-vocabulary tuning schema and hardware helpers."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
-
-from .._tuning import (
-    ReduceConfig,
-    ReduceRule,
-    Rule,
-    SparseUnionRule,
-    SparseUnionTuning,
-    TailConfig,
-    clamp_sparse_union,
-    is_power_of_2,
-    match_rule,
-    match_sparse_union,
-    match_split_k_rule,
-    validate_head_dim_rules,
-    validate_reduce_rules,
-    validate_sparse_union_tuning,
-    validate_tail_rules,
-    wave_align_split_k,
+from piper_kernels._triton.targets import (
+    SUPPORTED_AMD_ARCHITECTURES,
+    AcceleratorTarget,
+    resolve_last_level_cache_bytes,
+)
+from piper_kernels._tuning import (
+    BlockConfig,
+    BlockSpec,
+    DispatchThreshold,
+    ThresholdSpec,
+    TileConfig,
+    TileSpec,
+    TuningSchema,
+    WaveSchedule,
+    WaveScheduleSpec,
 )
 
 # Maximum union capacities dispatched to 4096-slot (32 KB) and 8192-slot (64 KB) LDS hash tables.
@@ -41,216 +31,134 @@ AMD_SPARSE_UNION_HASH_MAX_UCAP_64K = 5120
 AMD_SPARSE_UNION_HASH_MAX_DUPS = 32
 AMD_SPARSE_UNION_HASH_WARPS = 16
 AMD_LAST_CTA_MIN_WARPS = 4
-_AMD_CUS_PER_WGP = 2
-_AMD_PREFILL_CU_TILES = 2
-_AMD_PREFILL_FULL_TILES = 4
+AMD_DECODE_MAX_SPLITS = 512
+AMD_PREFILL_MAX_SPLITS = 64
 
-
-# ---------------------------------------------------------------------------
-# AMD-specific concrete kernel config dataclasses
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class AmdDecodeM0Config:
-    """AMD gfx1200/gfx1201 MODE 0 (Split-N/Split-D low-M decode) frozen-KV kernel config."""
-
-    bm: int
-    warps: int
-    tile: int
-    ctas_per_wgp: int
-    max_splits: int = 512
-
-
-@dataclass(frozen=True, slots=True)
-class AmdPrefillM1Config:
-    """AMD gfx1200/gfx1201 MODE 1 (cooperative multi-warp prefill/MTP) kernel config."""
-
-    bm: int
-    warps: int
-    tile: int
-    ctas_per_wgp: int
-    max_splits: int = 64
-
-
-type AmdFrozenConfig = AmdDecodeM0Config | AmdPrefillM1Config
-
-
-# ---------------------------------------------------------------------------
-# Per-stage tuning tables
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class AmdEncoderTuning:
-    """AMD gfx1200/gfx1201 Viterbi encoder RHT warps, L2 budget, and WGP thread cap."""
-
-    rht_num_warps: int
-    l2_budget_mb: int
-    wgp_max_threads: int = 1024
-
-
-@dataclass(frozen=True, slots=True)
-class AmdFrozenTuning:
-    """Frozen attention workspace cap and per-head_dim rule table."""
-
-    split_k_workspace_bytes: int
-    rules: tuple[Rule[AmdFrozenConfig], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class AmdTailTuning:
-    """Live-tail fused-cap thresholds, WGP residency, and separate-tail rule table."""
-
-    fused_max_seq_q: int
-    fused_max_cap_m1: int
-    fused_max_cap: int
-    ctas_per_wgp: int
-    rules: tuple[Rule[TailConfig], ...]
-    max_splits: int = 16
-
-
-@dataclass(frozen=True, slots=True)
-class AmdReduceTuning:
-    """Split-KV reduction unrotate rule table."""
-
-    rules: tuple[ReduceRule, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class AmdQuantTuning:
-    """ConvRot quantization last-CTA vs parallel cutoff."""
-
-    last_cta_max_tokens: int
+_MIN_ENCODER_L2_BUDGET_BYTES = 16 * 1024 * 1024
+_MAX_ENCODER_L2_BUDGET_BYTES = 32 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
 class AmdArchTuning:
-    """Complete, self-contained tuning profile for one AMD GPU architecture."""
+    """Complete, self-contained V2 tuning profile for one AMD RDNA4 architecture."""
 
-    encoder: AmdEncoderTuning
-    sparse_union: SparseUnionTuning
-    frozen: AmdFrozenTuning
-    tail: AmdTailTuning
-    reduce: AmdReduceTuning
-    quant: AmdQuantTuning
-
-
-# ---------------------------------------------------------------------------
-# Declarative JSON table loading and target routing
-# ---------------------------------------------------------------------------
-
-TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset({"quant"})
-TAG_TYPES: Mapping[str, type] = MappingProxyType(
-    {
-        "decode_m0": AmdDecodeM0Config,
-        "prefill_m1": AmdPrefillM1Config,
-    }
-)
-ARCH_TUNINGS: Mapping[str, AmdArchTuning] = load_arch_tunings(
-    TUNING_DATA_PATH, AmdArchTuning, tag_types=TAG_TYPES
-)
+    encoder: BlockConfig
+    sparse_union: BlockConfig
+    frozen_d128: WaveSchedule[TileConfig]
+    frozen_d256: WaveSchedule[TileConfig]
+    tail_d128: WaveSchedule[TileConfig]
+    tail_d256: WaveSchedule[TileConfig]
+    reduce: BlockConfig
+    fused_tail_max_cap: DispatchThreshold
+    last_cta_quant_max_tokens: DispatchThreshold
 
 
-def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
-    """Resolve the self-contained tuning table for a supported AMD target, or ``None``."""
-    return target.resolve_tuning(ARCH_TUNINGS)
+def _check_frozen_tile(head_dim: int, cfg: TileConfig, _arch: str | None) -> None:
+    if cfg.variant == "decode_m0":
+        if cfg.block_m != 16 or cfg.block_k != 32 or cfg.num_warps != head_dim // 128:
+            raise ValueError(f"Invalid AMD decode_m0 tile for d={head_dim}: {cfg}")
+        return
+    if cfg.block_m not in (64, 128, 256) or cfg.block_k != 64 or cfg.num_warps != cfg.block_m // 16:
+        raise ValueError(f"Invalid AMD prefill_m1 tile for d={head_dim}: {cfg}")
 
 
-# ---------------------------------------------------------------------------
-# AMD WGP-aligned Split-K wave math
-# ---------------------------------------------------------------------------
+def _check_tail_tile(head_dim: int, cfg: TileConfig, _arch: str | None) -> None:
+    max_area = 2048 if head_dim == 128 else 1024
+    if cfg.block_m * cfg.block_k > max_area:
+        raise ValueError(f"AMD tail tile exceeds LDS/VGPR area {max_area} for d={head_dim}: {cfg}")
 
 
-def select_split_k(
-    frozen: AmdFrozenConfig,
-    *,
-    workspace_bytes: int,
-    base_ctas: int,
-    total_tiles: int,
-    num_wgps: int,
-    bytes_per_split: int,
-) -> int:
-    """Compute residency-aware Split-KV count bounded by tile work and ``workspace_bytes``."""
-    target_ctas = max(1, num_wgps * frozen.ctas_per_wgp)
-    desired_splits: int | None = None
-    if isinstance(frozen, AmdPrefillM1Config) and base_ctas > 0:
-        cu_ctas = max(1, num_wgps * _AMD_CUS_PER_WGP)
-        splits_for_cu = min(
-            max(1, total_tiles // _AMD_PREFILL_CU_TILES),
-            max(1, cu_ctas // base_ctas),
+def _check_reduce_cfg(cfg: BlockConfig, _arch: str | None) -> None:
+    if cfg.block_size != 4 * cfg.num_warps:
+        raise ValueError(f"AMD reduce requires block_size == 4 * num_warps, got {cfg}")
+
+
+def _frozen_spec(head_dim: int) -> WaveScheduleSpec:
+    return WaveScheduleSpec(
+        tile=TileSpec(
+            block_m_values=(16, 64, 128, 256),
+            block_n_values=(head_dim,),
+            block_k_values=(32, 64),
+            num_warps_values=(1, 4, 8, 16) if head_dim == 128 else (2, 4, 8, 16),
+            num_stages_values=(1,),
+            variant_values=("decode_m0", "prefill_m1"),
+            extra_check=lambda cfg, arch, d=head_dim: _check_frozen_tile(d, cfg, arch),
         )
-        splits_for_full = min(
-            max(1, total_tiles // _AMD_PREFILL_FULL_TILES),
-            max(1, target_ctas // base_ctas),
-        )
-        desired_splits = max(splits_for_cu, splits_for_full)
-    return wave_align_split_k(
-        total_tiles=total_tiles,
-        base_ctas=base_ctas,
-        target_ctas=target_ctas,
-        max_cfg_splits=frozen.max_splits,
-        workspace_bytes=workspace_bytes,
-        bytes_per_split=bytes_per_split,
-        desired_splits=desired_splits,
     )
 
 
-# ---------------------------------------------------------------------------
-# Physical, ABI, and completeness invariant validation
-# ---------------------------------------------------------------------------
+def _tail_spec(head_dim: int) -> WaveScheduleSpec:
+    return WaveScheduleSpec(
+        tile=TileSpec(
+            block_m_values=(16, 32, 64),
+            block_n_values=(head_dim,),
+            block_k_values=(16, 32, 64) if head_dim == 128 else (16, 32),
+            num_warps_values=(2, 4, 8),
+            num_stages_values=(1,),
+            extra_check=lambda cfg, arch, d=head_dim: _check_tail_tile(d, cfg, arch),
+        )
+    )
 
 
-def _validate_amd_frozen(tuning: AmdFrozenTuning) -> None:
-    if tuning.split_k_workspace_bytes < 1:
-        raise ValueError("frozen.split_k_workspace_bytes must be >= 1")
-    for d, d_rules in validate_head_dim_rules(tuning.rules, stage="frozen").items():
-        for r in d_rules:
-            cfg = r.cfg
-            if cfg.ctas_per_wgp < 1 or cfg.max_splits < 1:
-                raise ValueError(f"Invalid residency/splits in AMD frozen rule {r}")
-            if isinstance(cfg, AmdDecodeM0Config):
-                if cfg.bm != 16 or cfg.tile != 32 or cfg.warps != d // 128:
-                    raise ValueError(f"Invalid AMD AmdDecodeM0Config for d={d}: {cfg}")
-            elif cfg.bm not in (64, 128, 256) or cfg.tile != 64 or cfg.warps != cfg.bm // 16:
-                raise ValueError(f"Invalid AMD AmdPrefillM1Config for d={d}: {cfg}")
+SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
+    arch_type=AmdArchTuning,
+    supported_archs=SUPPORTED_AMD_ARCHITECTURES,
+    stages={
+        "encoder": BlockSpec(
+            block_size_values=(512, 768, 1024),
+            num_warps_values=(2, 4, 8),
+        ),
+        "sparse_union": BlockSpec(
+            block_size_values=(4096, 8192),
+            num_warps_values=(4, 8),
+        ),
+        "frozen_d128": _frozen_spec(128),
+        "frozen_d256": _frozen_spec(256),
+        "tail_d128": _tail_spec(128),
+        "tail_d256": _tail_spec(256),
+        "reduce": BlockSpec(
+            block_size_values=(16, 32, 64),
+            num_warps_values=(4, 8, 16),
+            extra_check=_check_reduce_cfg,
+        ),
+        "fused_tail_max_cap": ThresholdSpec(
+            min_limit=0,
+            max_limit=256,
+            candidate_limits=(16, 32, 64, 128, 192, 256),
+        ),
+        "last_cta_quant_max_tokens": ThresholdSpec(
+            min_limit=0,
+            max_limit=64,
+            candidate_limits=(4, 8, 16, 32, 64),
+        ),
+    },
+)
+
+TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
+VENDOR_STAGES: frozenset[str] = frozenset({"last_cta_quant_max_tokens"})
+ARCH_TUNINGS: Mapping[str, AmdArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
-def _validate_amd_tail_and_reduce(tail: AmdTailTuning, reduce: AmdReduceTuning) -> None:
-    if tail.fused_max_seq_q < 0 or tail.fused_max_cap < 0 or tail.fused_max_cap_m1 < 0:
-        raise ValueError("tail fused caps must be >= 0")
-    if tail.ctas_per_wgp < 1 or tail.max_splits < 1:
-        raise ValueError("tail.ctas_per_wgp and tail.max_splits must be >= 1")
-    validate_tail_rules(tail.rules, vendor="AMD")
-    validate_reduce_rules(reduce.rules, vendor="AMD", max_warps=16)
+def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
+    """Resolve the self-contained V2 tuning table for a supported AMD target, or ``None``."""
+    return target.resolve_tuning(ARCH_TUNINGS)
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and completeness invariants for an AMD Trellis KV table."""
-    del arch
-    enc = tuning.encoder
-    if (
-        not is_power_of_2(enc.rht_num_warps)
-        or enc.l2_budget_mb < 1
-        or enc.wgp_max_threads < 256
-        or enc.wgp_max_threads % 32 != 0
-    ):
-        raise ValueError(f"Invalid AMD AmdEncoderTuning: {enc}")
-    _validate_amd_frozen(tuning.frozen)
-    _validate_amd_tail_and_reduce(tuning.tail, tuning.reduce)
-    validate_sparse_union_tuning(
-        tuning.sparse_union,
-        allowed_bms=(64, 128, 256),
-        max_hash_ucap=AMD_SPARSE_UNION_HASH_MAX_UCAP_64K,
-        vendor="AMD",
-    )
-    if tuning.quant.last_cta_max_tokens < 0:
-        raise ValueError("quant.last_cta_max_tokens must be >= 0")
+    SCHEMA.validate(tuning, arch=arch)
+
+
+def target_encoder_l2_budget_bytes(target: AcceleratorTarget, llc_bytes: int = 0) -> int:
+    """Derive AMD Viterbi backpointer scratch budget from Infinity Cache capacity."""
+    eff_llc = resolve_last_level_cache_bytes(target, llc_bytes)
+    return min(_MAX_ENCODER_L2_BUDGET_BYTES, max(_MIN_ENCODER_L2_BUDGET_BYTES, eff_llc // 2))
 
 
 __all__ = [
+    "AMD_DECODE_MAX_SPLITS",
     "AMD_LAST_CTA_MIN_WARPS",
+    "AMD_PREFILL_MAX_SPLITS",
     "AMD_SPARSE_UNION_HASH_CAP_32K",
     "AMD_SPARSE_UNION_HASH_CAP_64K",
     "AMD_SPARSE_UNION_HASH_MAX_DUPS",
@@ -258,29 +166,11 @@ __all__ = [
     "AMD_SPARSE_UNION_HASH_MAX_UCAP_64K",
     "AMD_SPARSE_UNION_HASH_WARPS",
     "ARCH_TUNINGS",
-    "TAG_TYPES",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "AmdArchTuning",
-    "AmdDecodeM0Config",
-    "AmdEncoderTuning",
-    "AmdFrozenConfig",
-    "AmdFrozenTuning",
-    "AmdPrefillM1Config",
-    "AmdQuantTuning",
-    "AmdReduceTuning",
-    "AmdTailTuning",
-    "ReduceConfig",
-    "ReduceRule",
-    "Rule",
-    "SparseUnionRule",
-    "SparseUnionTuning",
-    "TailConfig",
-    "clamp_sparse_union",
-    "match_rule",
-    "match_sparse_union",
-    "match_split_k_rule",
     "resolve_arch_tuning",
-    "select_split_k",
+    "target_encoder_l2_budget_bytes",
     "validate_tuning",
 ]

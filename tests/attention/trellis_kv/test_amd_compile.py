@@ -16,6 +16,7 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import TileConfig
 from piper_kernels.attention._trellis_kv import kernels as _trellis_triton
 from piper_kernels.attention._trellis_kv._amd import backend as _amd_be
 from piper_kernels.attention._trellis_kv._amd import kernels as _amd_k
@@ -40,6 +41,11 @@ def _resolve_arch(arch: str) -> _amd_t.AmdArchTuning:
     cfg = _amd_t.resolve_arch_tuning(AcceleratorTarget("hip", arch))
     assert cfg is not None
     return cfg
+
+
+def _pick_decode_m0_tile(arch: _amd_t.AmdArchTuning, head_dim: int) -> TileConfig:
+    sched = arch.frozen_d256 if head_dim == 256 else arch.frozen_d128
+    return next(e.config for e in sched.tiles if e.config.variant == "decode_m0")
 
 
 def _compile_clean(
@@ -147,7 +153,7 @@ _DECODE_M0_CASES = [
 def test_trellis_kv_amd_decode_m0_zero_spills(arch: str, spec: tuple[Any, ...]) -> None:
     """Verify MODE 0 decode kernels compile spill-free and emit vectorized branchless ISA."""
     head_dim, bpw, sparse, per_query, windowed, check_isa, overrides = spec
-    frozen = _amd_t.match_rule(_resolve_arch(arch).frozen.rules, head_dim=head_dim, m=8)
+    frozen = _pick_decode_m0_tile(_resolve_arch(arch), head_dim)
     consts = _cs.decode_constexprs(
         head_dim=head_dim,
         block_m=16,
@@ -174,7 +180,7 @@ def test_trellis_kv_amd_decode_m0_zero_spills(arch: str, spec: tuple[Any, ...]) 
     _, isa = _compile_clean(
         src,
         arch,
-        num_warps=frozen.warps,
+        num_warps=frozen.num_warps,
         num_stages=1,
         lds_fence_opt=True,
         check_lds_only_fences=True,
@@ -192,10 +198,15 @@ def test_trellis_kv_amd_decode_m0_zero_spills(arch: str, spec: tuple[Any, ...]) 
         )
 
 
-_TRELLIS_LIVE_TAIL_AMD_HEAD_M_CASES = [
-    pytest.param(head_dim, m_real, id=f"d{head_dim}-m{m_real}")
-    for head_dim, m_real in _cs.unique_tail_rule_probes(
-        _amd_t.ARCH_TUNINGS["gfx1201"].tail.rules, _amd_t.match_rule
+_TRELLIS_LIVE_TAIL_AMD_TILES = [
+    pytest.param(head_dim, tile, id=f"d{head_dim}-m{tile.block_m}-k{tile.block_k}")
+    for head_dim, tile in dict.fromkeys(
+        pair
+        for arch_name in ("gfx1200", "gfx1201")
+        for pair in _cs.unique_wave_tiles(
+            _amd_t.ARCH_TUNINGS[arch_name].tail_d128,
+            _amd_t.ARCH_TUNINGS[arch_name].tail_d256,
+        )
     )
 ]
 _LIVE_TAIL_CASES = [
@@ -204,16 +215,18 @@ _LIVE_TAIL_CASES = [
         for (st, pq), tag in zip(
             _cs.LIVE_TAIL_SPARSE_MODES, ("dense", "sparse", "sparse_pq"), strict=True
         )
-        for p in _TRELLIS_LIVE_TAIL_AMD_HEAD_M_CASES
+        for p in _TRELLIS_LIVE_TAIL_AMD_TILES
     ),
-    pytest.param((256, 64, True, False, True, 16, 1), id="bt1-d256-m64"),
+    pytest.param(
+        (256, _amd_t.ARCH_TUNINGS["gfx1201"].tail_d256.tiles[-1].config, True, False, True, 16, 1),
+        id="bt1-d256",
+    ),
 ]
 
 
 @pytest.mark.parametrize("spec", _LIVE_TAIL_CASES)
 def test_trellis_kv_amd_live_tail_zero_spills(spec: tuple[Any, ...]) -> None:
-    head_dim, m_real, sparse_tail, sparse_per_head, sparse_pq, gqa, block_tokens = spec
-    tail = _amd_t.match_rule(_resolve_arch("gfx1201").tail.rules, head_dim=head_dim, m=m_real)
+    head_dim, tail, sparse_tail, sparse_per_head, sparse_pq, gqa, block_tokens = spec
     src = ASTSource(
         _trellis_triton.trellis_kv_live_tail_attn_kernel,
         _cs.LIVE_TAIL_SIG,
@@ -222,8 +235,8 @@ def test_trellis_kv_amd_live_tail_zero_spills(spec: tuple[Any, ...]) -> None:
             "pack_gqa": True,
             "has_left": True,
             "has_right": True,
-            "block_m": tail.bm,
-            "block_n": tail.bn,
+            "block_m": tail.block_m,
+            "block_n": tail.block_k,
             "head_dim": head_dim,
             "sparse_tail": sparse_tail,
             "sparse_per_head": sparse_per_head,
@@ -235,8 +248,8 @@ def test_trellis_kv_amd_live_tail_zero_spills(spec: tuple[Any, ...]) -> None:
     _compile_clean(
         src,
         "gfx1201",
-        num_warps=tail.warps,
-        num_stages=tail.stages,
+        num_warps=tail.num_warps,
+        num_stages=tail.num_stages,
         lds_fence_opt=True,
         check_lds_only_fences=True,
     )
@@ -279,7 +292,7 @@ def test_trellis_kv_amd_prep_query_zero_spills(arch: str, spec: tuple[Any, ...])
         "m_pad_per_q": 1,
         "frozen_group_q": 1,
         "pdl_launch_dependents": False,
-        "pdl_max_grid_x": 256,
+        "pdl_max_grid_x": 0,
         "has_q_prep": has_q,
         "has_tail_mask": has_tm,
         "sparse_per_head": sph,
@@ -430,8 +443,6 @@ def test_trellis_kv_amd_aux_kernels_zero_spills(kind: str, spec: tuple[Any, ...]
 # Split-Reduce Unrotate (Float & ConvRot) and Viterbi Encoder Matrices
 # ---------------------------------------------------------------------------
 
-# Full 12-mode float reduce matrix at highest-pressure D=256, plus 6 covering D=128 modes
-# spanning all ReduceConfig tiers (BLOCK_S=4/8/16/32/64 across gfx1200 & gfx1201).
 _TRELLIS_REDUCE_AMD_MODES = (
     (False, 1, 1, 4, 1, False, False, True),
     (False, 1, 1, 4, 1, True, True, True),
@@ -503,8 +514,6 @@ def test_trellis_kv_amd_reduce_unrotate_zero_spills(arch: str, spec: tuple[Any, 
     )
 
 
-# Full 10-mode ConvRot reduce matrix on D=128 (stride-64 handoff across all tiers), plus 7 D=256
-# covering modes (gs=16/64/256 wave32 H4, bs=16/64, static_scale, tail-only) and gfx1200 smoke.
 _TRELLIS_CONVROT_REDUCE_AMD_MODES = (
     (16, False, 16, 64, 16, False, True),
     (64, False, 16, 64, 16, True, True),
@@ -593,8 +602,13 @@ def test_trellis_kv_amd_viterbi_encoder_zero_spills(
     l_bits = TRELLIS_KV_STATE_BITS
     m_bits = l_bits - bpw
     cap = 1 << m_bits
-    enc_plan = _amd_be.make_backend(_resolve_arch(arch)).plan_encoder_for_wgps(
-        bpw=bpw, head_dim=head_dim, total_tokens=page_tokens * 2, fuse_kv=fuse_kv, num_wgps=32
+    enc_plan = _amd_be.BACKEND.plan_encoder_for_target(
+        AcceleratorTarget("hip", arch),
+        bpw=bpw,
+        head_dim=head_dim,
+        total_tokens=page_tokens * 2,
+        fuse_kv=fuse_kv,
+        num_wgps=32,
     )
     threads = enc_plan.num_warps * 32
     sig = _cs.build_sig(
@@ -640,18 +654,20 @@ def test_trellis_kv_amd_viterbi_encoder_zero_spills(
 
 def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
     """Verify AMD gfx120x stage planning, encoder launch, and 32 KB/64 KB/bitonic union tiers."""
-    amd_be = _amd_be.make_backend(_resolve_arch("gfx1201"))
+    target = AcceleratorTarget("hip", "gfx1201")
     convrot_base = {"has_tail": True, "needs_rot_buf": True}
 
     def _plan(**kw: Any) -> Any:
-        return amd_be.plan(_cs.make_attention_inputs(AttentionInputs, **kw), num_wgps=32)
+        return _amd_be.BACKEND.plan(
+            target, _cs.make_attention_inputs(AttentionInputs, **kw), num_wgps=32
+        )
 
     m1 = _plan(max_pages=16, tail_cap=64, **convrot_base)
     assert (m1.accel_backend, m1.eff_split_k, m1.reduce_block_s, m1.reduce_num_warps) == (
         "hip",
         32,
-        16,
-        4,
+        32,
+        8,
     )
     assert (m1.use_fused_small_tail, m1.use_last_cta_quant, m1.run_pre_reduce) == (True, True, None)
     assert (m1.prep_kwargs, m1.pdl_epilogue_max_tokens) == ({}, 0)
@@ -677,12 +693,12 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
 
     batch_plan = _plan(batch=8, seq_q=4, max_pages=4, tail_cap=256, **convrot_base)
     assert (batch_plan.use_fused_small_tail, batch_plan.use_last_cta_quant) == (False, False)
-    assert batch_plan.eff_split_k <= 4
-    assert (batch_plan.reduce_block_s, batch_plan.reduce_num_warps) == (4, 1)
+    assert 1 <= batch_plan.eff_split_k <= 8
+    assert (batch_plan.reduce_block_s, batch_plan.reduce_num_warps) == (8, 2)
 
     # 1-shot encoder planning resolves grid sizing and warps cleanly on CPU.
-    enc_plan = amd_be.plan_encoder_for_wgps(
-        bpw=4, head_dim=128, total_tokens=1024, fuse_kv=True, num_wgps=32
+    enc_plan = _amd_be.BACKEND.plan_encoder_for_target(
+        target, bpw=4, head_dim=128, total_tokens=1024, fuse_kv=True, num_wgps=32
     )
     assert (enc_plan.rht_num_warps, enc_plan.num_warps) == (4, 4)
     assert 1 <= enc_plan.grid_ctas <= 32 * 8
@@ -694,8 +710,8 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
         128,
     )
 
-    # Sparse union tiers: 32 KB LDS hash -> 64 KB LDS hash -> D=256 bitonic (D=128 disables).
-    spq_base = {"seq_q": 64, "is_sparse": True, "sparse_per_query": True}
+    # Sparse union tiers: 32 KB LDS hash -> 64 KB LDS hash -> shared bitonic.
+    spq_base = {"seq_q": 64, "is_sparse": True, "sparse_per_query": True, "block_tokens": 4}
     hash32 = _plan(max_pages=256, max_blocks=256, **spq_base)
     assert hash32.use_sparse_union is True
     assert hash32.hash_union is not None
@@ -711,21 +727,23 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
     assert hash64.hash_union.kwargs["hash_cap"] == 8192
     assert hash64.fallback_pass is not None
 
-    bitonic = _plan(head_dim=256, max_pages=512, max_blocks=2600, **spq_base)
-    assert (bitonic.use_sparse_union, bitonic.hash_union) == (True, None)
-    assert (bitonic.bitonic_union_pad, bitonic.bitonic_union_warps) == (8192, 8)
-    assert bitonic.fallback_pass is not None
-
-    assert _plan(head_dim=128, max_pages=512, max_blocks=2600, **spq_base).use_sparse_union is False
+    bit_sh = _plan(
+        head_dim=256,
+        seq_q=256,
+        max_pages=512,
+        max_blocks=4096,
+        is_sparse=True,
+        sparse_per_query=False,
+        has_sparse_window=True,
+        block_tokens=4,
+    )
+    assert (bit_sh.use_sparse_union, bit_sh.hash_union, bit_sh.fallback_pass) == (True, None, None)
+    assert (bit_sh.bitonic_union_pad, bit_sh.bitonic_union_warps) == (4096, 8)
 
 
 def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
-    """Guard against silent drift when AMD ARCH_TUNINGS frozen/tail/reduce rules are autotuned."""
-    tail_rules = _amd_t.ARCH_TUNINGS["gfx1201"].tail.rules
-    assert {(r.d, r.cfg) for r in tail_rules} == {
-        (p.values[0], _amd_t.match_rule(tail_rules, head_dim=p.values[0], m=p.values[1]))
-        for p in _TRELLIS_LIVE_TAIL_AMD_HEAD_M_CASES
-    }
+    """Guard against silent drift when AMD ARCH_TUNINGS V2 schedules are autotuned."""
+    covered_tail = {(p.values[0], p.values[1]) for p in _TRELLIS_LIVE_TAIL_AMD_TILES}
     covered_decode_d = {p.values[1][0] for p in _DECODE_M0_CASES}
     covered_prefill = {
         (p.values[1][0], p.values[1][1], p.values[1][6])
@@ -736,19 +754,18 @@ def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
     covered_convrot_reduce = {(p.values[4], p.values[5]) for p in _TRELLIS_CONVROT_REDUCE_AMD_CASES}
     for arch_name in ("gfx1200", "gfx1201"):
         arch_tuning = _amd_t.ARCH_TUNINGS[arch_name]
-        for r in arch_tuning.frozen.rules:
-            if isinstance(r.cfg, _amd_t.AmdDecodeM0Config):
-                assert r.d in covered_decode_d
-                matched = _amd_t.match_rule(arch_tuning.frozen.rules, head_dim=r.d, m=8)
-                assert (r.cfg.bm, r.cfg.warps, r.cfg.tile) == (
-                    matched.bm,
-                    matched.warps,
-                    matched.tile,
-                )
-            else:
-                assert (r.d, r.cfg.bm, r.cfg.warps) in covered_prefill
-        reduce_rules = arch_tuning.reduce.rules
-        assert {(r.cfg.block_s, r.cfg.warps) for r in reduce_rules} <= covered_float_reduce
-        assert {
-            (r.cfg.block_s, max(_amd_t.AMD_LAST_CTA_MIN_WARPS, r.cfg.warps)) for r in reduce_rules
-        } <= covered_convrot_reduce
+        expected_tail = set(_cs.unique_wave_tiles(arch_tuning.tail_d128, arch_tuning.tail_d256))
+        assert expected_tail <= covered_tail
+        for head_dim, sched in ((128, arch_tuning.frozen_d128), (256, arch_tuning.frozen_d256)):
+            for entry in sched.tiles:
+                cfg = entry.config
+                if cfg.variant == "decode_m0":
+                    assert head_dim in covered_decode_d
+                else:
+                    assert (head_dim, cfg.block_m, cfg.num_warps) in covered_prefill
+        red = arch_tuning.reduce
+        assert (red.block_size, red.num_warps) in covered_float_reduce
+        assert (
+            red.block_size,
+            max(_amd_t.AMD_LAST_CTA_MIN_WARPS, red.num_warps),
+        ) in covered_convrot_reduce

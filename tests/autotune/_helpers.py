@@ -17,7 +17,7 @@ def all_stage_candidates(
     shape: Any,
 ) -> list[Any]:
     """Return deduplicated coarse + refine candidates for ``(defn, target, shape)``."""
-    validator = engine.make_candidate_validator(defn, target)
+    validator = engine.make_candidate_validator(defn)
     coarse, _ = engine.expand_coarse_space(defn.space, target, shape, validator=validator)
     refined = engine.expand_refine_space(defn.space, target, shape, coarse, validator=validator)
     return list(dict.fromkeys([*coarse, *refined]))
@@ -73,7 +73,7 @@ def assert_stage_roundtrip[ShapeT, CfgT](
 ) -> tuple[Any, Any]:
     """Assert ``defn`` builds, validates, and round-trips a patch matching ``winner_for_shape``."""
     assert defn.tuning is not None
-    assert defn.target_field is not None
+    assert defn.patch_field is not None
     assert defn.prod_cfg is not None
     arch_name = engine.resolve_tuning_arch(defn.tuning, target)
     base = defn.tuning.ARCH_TUNINGS[arch_name]
@@ -96,12 +96,11 @@ def assert_stage_roundtrip[ShapeT, CfgT](
     report = engine.StageReport(defn.stage_id, results, 0.0, 0.0, 0.0)
     patch = engine.build_stage_patch(defn, report)
     engine.validate_stage_patch(defn, target, patch)
-    rebuilt = engine.apply_stage_patch(base, defn.target_field, patch)
+    rebuilt = engine.apply_stage_patch(base, defn.patch_field, patch)
     for res in results:
         matched = defn.prod_cfg(rebuilt, res.shape)
         assert matched == res.winner, (arch_name, res.shape, matched, res.winner)
-    payload = patch["rules"] if defn.rules_field is not None and isinstance(patch, dict) else patch
-    return rebuilt, payload
+    return rebuilt, patch
 
 
 def make_fake_triton_spills(

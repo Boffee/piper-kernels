@@ -7,6 +7,25 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning`, `piper_kernels.attention`, `scripts/autotune`: completed the V2
+  closed-vocabulary tuning migration by moving the final legacy feature (`attention/_trellis_kv`,
+  NVIDIA SM80–SM121 + AMD RDNA4 `gfx1200`/`gfx1201`) onto `TuningSchema` (`WaveSchedule`
+  `frozen_d128`/`frozen_d256`/`tail_d128`/`tail_d256`, `TraitTable`/`BlockConfig` `encoder`,
+  `BlockConfig` `sparse_union`/`reduce`, and 2 allowlisted `DispatchThreshold`s:
+  `fused_tail_max_cap` and AMD `last_cta_quant_max_tokens`), retiring `attention/_trellis_kv/_tuning.py`,
+  `piper_kernels._tuning_io`, `_LEGACY_TUNING_FEATURES`, and all V1 rule-compression / `VendorPlugin`
+  autotune scaffolding (−2,343 net LOC; 100% of 4-role features enforced by the two-sided V2 CI wall
+  with exact `_ALLOWED_DISPATCH_THRESHOLDS` and `ArchTuning`-only class ratchets). Added depth-1
+  `torch.compile(dynamic=True)`-safe quotient-bucket Split-K stepping in `piper_kernels._tuning.schedule`
+  (scaling cleanly to `max_splits=512`), derived NVIDIA PDL chains from `target.supports_pdl` +
+  SM-wave math, enforced TMA-only `prefill_m1_ws` on `sm120`/`sm121`, aligned `reduce` schema bounds
+  with `resolve_reduce_config`, fixed NVIDIA persistent encoder SMEM occupancy (`* pairs` + 1 KB/CTA
+  driver reservation) and cold-start double compilation (`do_not_specialize=["grid_slots",
+  "num_grps_per_side", "total_tokens"]`), wired full-regime zero-spill probes + `default_int8_parity`
+  for AMD `last_cta_quant_max_tokens`, and re-autotuned RTX 5090 (`sm120`) with
+  `--require-zero-spill` (all 72/72 V2 stages `FRESH`; `1.028×` overall cold-DRAM CUDA-Graph geomean
+  across 321 Trellis KV shapes vs. `main`: `encoder` `0.999×`, `epilogue` `1.025×`, `frozen`
+  `1.002×`, `sparse_pq` `1.089×` up to `2.78×`, `sparse_sh` `0.993×`, `tail` `0.986×`).
 - `piper_kernels.weights.trellis`, `piper_kernels.weights.ConvRotTrellisTensor.from_hp`: added
   batched 3-D per-slot Hessian support (`[num_slots, in, in]`) alongside 2-D shared Hessians in
   `TrellisHessian.from_hessian` and `ConvRotTrellisTensor.from_hp`, storing diagonal Cholesky

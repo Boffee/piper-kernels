@@ -12,19 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from ._helpers import SRC_ROOT
+from ._helpers import SRC_ROOT, assert_exact_allowlist
 from .test_archetypes import four_role_vendor_tuning_modules
 
 # Vendor tuning modules intentionally supporting a strict subset of canonical GPUs.
 _EXPECTED_SUBSET_ARCHS: dict[str, frozenset[str]] = {}
-
-# Shrinking allowlist of pre-existing 4-role features still on legacy _tuning_io custom schemas.
-# Every new or migrated V2 feature MUST pass both Side A (data) and Side B (code) walls.
-_LEGACY_TUNING_FEATURES: frozenset[str] = frozenset(
-    {
-        "attention/_trellis_kv",
-    }
-)
 
 # Explicit CI allowlist of permitted DispatchThreshold stages with 1-line asymptotic rationale.
 _ALLOWED_DISPATCH_THRESHOLDS: dict[tuple[str, str], str] = {
@@ -32,6 +24,14 @@ _ALLOWED_DISPATCH_THRESHOLDS: dict[tuple[str, str], str] = {
         "attention/_qkv_prepare",
         "pdl_max_tokens",
     ): "Blackwell PDL producer-tail overlap threshold (0 disables PDL on non-PDL GPUs)",
+    (
+        "attention/_trellis_kv",
+        "fused_tail_max_cap",
+    ): "Fused 1-D SIMT live-tail inside Split-KV reduce vs separate 2-D FlashAttention crossover",
+    (
+        "attention/_trellis_kv",
+        "last_cta_quant_max_tokens",
+    ): "Serial last-CTA ConvRot INT8 head quant inside reduce vs parallel quant crossover (AMD)",
     (
         "ops/_hyper_connections",
         "tc_max_rows",
@@ -265,6 +265,7 @@ def _side_a_stage_violations(
     arch_name: str,
     table: object,
     v2: typing.Any,
+    seen_thresholds: set[tuple[str, str]],
 ) -> list[str]:
     closed_types: tuple[type[object], ...] = v2.CLOSED_TUNING_TYPES
     dispatch_thr_cls = v2.DispatchThreshold
@@ -281,6 +282,7 @@ def _side_a_stage_violations(
                 f"{mod_name}[{arch_name}]: stage {f.name!r} uses non-L0 type {type(val).__name__!r}"
             )
         elif isinstance(val, dispatch_thr_cls):
+            seen_thresholds.add((feature_rel, f.name))
             if (feature_rel, f.name) not in _ALLOWED_DISPATCH_THRESHOLDS:
                 issues.append(
                     f"{mod_name}[{arch_name}]: stage {f.name!r} uses DispatchThreshold "
@@ -301,7 +303,12 @@ def _side_a_stage_violations(
     return issues
 
 
-def _side_a_tuning_violations(feature_rel: str, mod: object, mod_name: str) -> list[str]:
+def _side_a_tuning_violations(
+    feature_rel: str,
+    mod: object,
+    mod_name: str,
+    seen_thresholds: set[tuple[str, str]],
+) -> list[str]:
     """Enforce Side A (data/schema) closed-vocabulary rules on a V2 vendor ``tuning.py``."""
     v2 = importlib.import_module("piper_kernels._tuning")
     issues: list[str] = []
@@ -335,7 +342,9 @@ def _side_a_tuning_violations(feature_rel: str, mod: object, mod_name: str) -> l
                     issues.append(f"{mod_name}[{arch_name}]: {exc}")
 
     for arch_name, table in getattr(mod, "ARCH_TUNINGS", {}).items():
-        issues.extend(_side_a_stage_violations(feature_rel, mod_name, arch_name, table, v2))
+        issues.extend(
+            _side_a_stage_violations(feature_rel, mod_name, arch_name, table, v2, seen_thresholds)
+        )
     return issues
 
 
@@ -595,14 +604,6 @@ def _check_mod_pdl_capabilities(
     sample = next(iter(mod.ARCH_TUNINGS.values()))
     field_names = {f.name for f in dataclasses.fields(type(sample))}
     checked = 0
-    for pdl_bool in ("use_pdl", "pdl_epilogue"):
-        if pdl_bool in field_names:
-            checked += 1
-            for arch in supported_nv:
-                if not target_cls("cuda", arch).supports_pdl:
-                    patched = dataclasses.replace(mod.ARCH_TUNINGS[arch], **{pdl_bool: True})
-                    with pytest.raises(ValueError, match=pdl_bool):
-                        mod.validate_tuning(patched, arch=arch)
     if "pdl_max_tokens" in field_names and isinstance(sample.pdl_max_tokens, v2.DispatchThreshold):
         checked += 1
         for arch in supported_nv:
@@ -660,34 +661,30 @@ def test_tuning_pdl_capability_and_no_hardcoded_arch_sets() -> None:
     )
 
 
-def test_v2_two_sided_tuning_wall_and_shrinking_legacy_allowlist() -> None:
-    """Enforce Side A (data) and Side B (code) closed-tuning walls on all V2 features."""
+def test_v2_two_sided_tuning_wall() -> None:
+    """Enforce Side A (data) and Side B (code) closed-tuning walls on 100% of 4-role features."""
     feature_map = four_role_vendor_tuning_modules()
-    known_features = {rel.as_posix() for rel in feature_map}
-    unknown = _LEGACY_TUNING_FEATURES - known_features
-    assert not unknown, f"Stale entries in _LEGACY_TUNING_FEATURES: {sorted(unknown)}"
-
-    unexpected_violations: dict[str, list[str]] = {}
-    stale_legacy: list[str] = []
+    violations: dict[str, list[str]] = {}
+    seen_thresholds: set[tuple[str, str]] = set()
     for feature_rel, vendor_mods in sorted(feature_map.items()):
         rel_key = feature_rel.as_posix()
         issues: list[str] = []
         for mod_name in sorted(vendor_mods.values()):
             mod = importlib.import_module(mod_name)
-            issues.extend(_side_a_tuning_violations(rel_key, mod, mod_name))
+            issues.extend(_side_a_tuning_violations(rel_key, mod, mod_name, seen_thresholds))
         issues.extend(_side_b_feature_violations(feature_rel))
-        if rel_key in _LEGACY_TUNING_FEATURES:
-            if not issues:
-                stale_legacy.append(rel_key)
-        elif issues:
-            unexpected_violations[rel_key] = issues
+        if issues:
+            violations[rel_key] = issues
 
-    assert not stale_legacy, (
-        f"Remove migrated V2 features from _LEGACY_TUNING_FEATURES: {stale_legacy}"
+    assert not violations, (
+        "Features violated the two-sided V2 closed-tuning CI wall:\n"
+        + "\n".join(f"  {feat}: {errs}" for feat, errs in violations.items())
     )
-    assert not unexpected_violations, (
-        "V2 features violated the two-sided closed-tuning CI wall:\n"
-        + "\n".join(f"  {feat}: {errs}" for feat, errs in unexpected_violations.items())
+    assert_exact_allowlist(
+        seen_thresholds,
+        frozenset(_ALLOWED_DISPATCH_THRESHOLDS),
+        label="DispatchThreshold",
+        guidance="keep _ALLOWED_DISPATCH_THRESHOLDS exact (remove stale entries when deleted)",
     )
 
 

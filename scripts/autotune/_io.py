@@ -22,7 +22,7 @@ from piper_kernels._tuning import (
 )
 
 _EMPTY_COUNTS: Mapping[str, int] = MappingProxyType({})
-_COMPACT_RULE_LIMIT = 160
+_COMPACT_NODE_LIMIT = 160
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,38 +85,25 @@ class StageReport[ShapeT, CfgT]:
         return self.precompile_s + self.prep_s + self.coarse_s + self.fine_s
 
 
-def to_json_data(
-    value: object,
-    *,
-    tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
-) -> object:
+def to_json_data(value: object) -> object:
     """Serialize a typed tuning dataclass/tuple into compact JSON-compatible data."""
     if isinstance(value, CLOSED_TUNING_TYPES):
         return serialize_tuning_value(value)
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, (tuple, list)):
-        return [to_json_data(elem, tag_types=tag_types) for elem in value]
+        return [to_json_data(elem) for elem in value]
     if isinstance(value, Mapping):
-        return {str(k): to_json_data(v, tag_types=tag_types) for k, v in value.items()}
+        return {str(k): to_json_data(v) for k, v in value.items()}
     if is_dataclass(value) and not isinstance(value, type):
-        cls_to_tag = {cls: tag for tag, cls in tag_types.items()}
         out: dict[str, object] = {}
-        if type(value) in cls_to_tag:
-            out["kind"] = cls_to_tag[type(value)]
-        cfg_val: object = MISSING
         for f in fields(value):
             if not f.repr:
                 continue
             val = getattr(value, f.name)
             if f.default is not MISSING and val == f.default:
                 continue
-            if f.name == "cfg":
-                cfg_val = to_json_data(val, tag_types=tag_types)
-            else:
-                out[f.name] = to_json_data(val, tag_types=tag_types)
-        if cfg_val is not MISSING:
-            out["cfg"] = cfg_val
+            out[f.name] = to_json_data(val)
         return out
     raise TypeError(f"Unsupported value for tuning JSON serialization: {value!r}")
 
@@ -128,7 +115,7 @@ def _can_inline_dict(value: Mapping[str, Any], *, indent: int, compact: str) -> 
         return False
     if indent == 2 and len(value) > 1:
         return False
-    return len(compact) <= _COMPACT_RULE_LIMIT and not any(
+    return len(compact) <= _COMPACT_NODE_LIMIT and not any(
         isinstance(v, list) for v in value.values()
     )
 
@@ -137,7 +124,7 @@ def _format_json_node(value: object, *, indent: int) -> str:
     compact = json.dumps(value, ensure_ascii=True)
     if isinstance(value, list):
         if not value or (
-            len(compact) <= _COMPACT_RULE_LIMIT
+            len(compact) <= _COMPACT_NODE_LIMIT
             and not any(isinstance(v, (dict, list)) for v in value)
         ):
             return compact
@@ -157,18 +144,8 @@ def _format_json_node(value: object, *, indent: int) -> str:
 
 
 def format_tuning_json(data: Mapping[str, Any]) -> str:
-    """Format a tuning JSON mapping cleanly (compact one-line rules, 2-space outer indent)."""
+    """Format a tuning JSON mapping cleanly (compact one-line entries, 2-space outer indent)."""
     return _format_json_node(dict(data), indent=0) + "\n"
-
-
-def _validate_atomic_patch_value(value: object, *, label: str) -> None:
-    """Require patch leaf values to be atomic JSON scalars or sequences (no dict-merged objects)."""
-    if value is None or isinstance(value, (bool, int, float, str, tuple, list)):
-        return
-    raise TypeError(
-        f"Patch value at {label} must be a JSON scalar or sequence, not {type(value).__name__}; "
-        "use a field mapping for sub-dataclass updates so inherits overrides stay explicit"
-    )
 
 
 def _patch_arch_entry(
@@ -177,27 +154,16 @@ def _patch_arch_entry(
     arch: str,
     stage_key: str,
     patch: object,
-    tag_types: Mapping[str, type[Any]],
     provenance: Mapping[str, Any] | None,
     provenance_key: str | None,
     location: Path,
 ) -> None:
-    if isinstance(patch, CLOSED_TUNING_TYPES):
-        entry[stage_key] = serialize_tuning_value(patch)
-    elif isinstance(patch, Mapping):
-        stage_obj = entry.setdefault(stage_key, {})
-        if not isinstance(stage_obj, dict):
-            raise ValueError(f"Expected object at {arch}.{stage_key} in {location}")
-        for key, val in patch.items():
-            _validate_atomic_patch_value(val, label=f"{arch}.{stage_key}.{key}")
-            stage_obj[str(key)] = to_json_data(val, tag_types=tag_types)
-    else:
-        _validate_atomic_patch_value(patch, label=f"{arch}.{stage_key}")
-        if isinstance(entry.get(stage_key), dict):
-            raise TypeError(
-                f"{arch}.{stage_key} in {location} is an object; pass a field mapping patch"
-            )
-        entry[stage_key] = to_json_data(patch, tag_types=tag_types)
+    if not isinstance(patch, CLOSED_TUNING_TYPES):
+        raise TypeError(
+            f"Patch value at {arch}.{stage_key} must be a closed L0 tuning type, "
+            f"got {type(patch).__name__}"
+        )
+    entry[stage_key] = serialize_tuning_value(patch)
     if provenance is not None:
         prov_obj = entry.setdefault("provenance", {})
         if not isinstance(prov_obj, dict):
@@ -211,7 +177,6 @@ def prepare_tuning_patch(
     stage_key: str,
     patch: object,
     *,
-    tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
     provenance: Mapping[str, Any] | None = None,
     provenance_key: str | None = None,
 ) -> tuple[Path, bool, str, dict[str, dict[str, Any]]]:
@@ -226,7 +191,6 @@ def prepare_tuning_patch(
             arch=arch,
             stage_key=stage_key,
             patch=patch,
-            tag_types=tag_types,
             provenance=provenance,
             provenance_key=provenance_key,
             location=target_file,
@@ -244,59 +208,12 @@ def prepare_tuning_patch(
         arch=arch,
         stage_key=stage_key,
         patch=patch,
-        tag_types=tag_types,
         provenance=provenance,
         provenance_key=provenance_key,
         location=source,
     )
     updated = format_tuning_json(root)
     return source, updated != original, updated, json.loads(updated)
-
-
-def write_tuning_patch(
-    source: Path,
-    arch: str,
-    stage_key: str,
-    patch: object,
-    *,
-    tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
-    provenance: Mapping[str, Any] | None = None,
-    provenance_key: str | None = None,
-) -> bool:
-    """Patch ``stage_key`` (sub-field mapping, scalar, or dataclass) and provenance in JSON."""
-    target_file, changed, updated, _ = prepare_tuning_patch(
-        source,
-        arch,
-        stage_key,
-        patch,
-        tag_types=tag_types,
-        provenance=provenance,
-        provenance_key=provenance_key,
-    )
-    if not changed:
-        return False
-    target_file.write_text(updated, encoding="utf-8")
-    return True
-
-
-def write_tuning_stage(
-    source: Path,
-    arch: str,
-    stage_key: str,
-    rules: Sequence[object],
-    *,
-    tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
-    provenance: Mapping[str, Any] | None = None,
-) -> bool:
-    """Update ``stage_key.rules`` and provenance in ``tuning.json`` or ``tuning/<arch>.json``."""
-    return write_tuning_patch(
-        source,
-        arch,
-        stage_key,
-        {"rules": list(rules)},
-        tag_types=tag_types,
-        provenance=provenance,
-    )
 
 
 def format_dataclass_literal(value: object) -> str:
@@ -412,9 +329,7 @@ def report_to_dict(
     report: StageReport[Any, Any],
     *,
     stage_id: str,
-    rules: Sequence[object] | None = None,
     patch: object = MISSING,
-    tag_types: Mapping[str, type[Any]] = MappingProxyType({}),
 ) -> dict[str, Any]:
     """Serialize one stage report into a JSON-friendly provenance dictionary."""
     out: dict[str, Any] = {
@@ -436,20 +351,15 @@ def report_to_dict(
                 "prod": None if r.prod_cfg is None else format_dataclass_literal(r.prod_cfg),
                 "prod_us": None if r.prod_ms is None else round(r.prod_ms * 1000, 3),
                 **({} if r.prod_rejected is None else {"prod_rejected": r.prod_rejected}),
-                **(
-                    {}
-                    if r.calibration is None
-                    else {"calibration": to_json_data(r.calibration, tag_types=tag_types)}
-                ),
+                **({} if r.calibration is None else {"calibration": to_json_data(r.calibration)}),
                 "evaluated": r.evaluated,
                 "rejected": dict(r.rejected),
             }
             for r in report.results
         ],
-        "rules": None if rules is None else [to_json_data(r, tag_types=tag_types) for r in rules],
     }
     if patch is not MISSING:
-        out["patch"] = to_json_data(patch, tag_types=tag_types)
+        out["patch"] = to_json_data(patch)
     return out
 
 
@@ -491,6 +401,4 @@ __all__ = [
     "report_to_dict",
     "to_json_data",
     "write_json_run",
-    "write_tuning_patch",
-    "write_tuning_stage",
 ]

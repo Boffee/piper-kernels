@@ -1,4 +1,4 @@
-"""CPU unit tests for Trellis KV Model C autotune stages, round-trips, and spill probes."""
+"""CPU unit tests for Trellis KV V2 autotune stages, round-trips, and spill probes."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import BlockConfig, TileConfig
 from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 from piper_kernels.weights._convrot.int8.dispatch import convrot_head_needs_rot_buf
 from scripts.autotune import engine
@@ -23,130 +24,10 @@ from ._helpers import (
     make_fake_triton_spills,
 )
 
-
-def test_writable_trellis_kv_sparse_union_and_encoder_roundtrip() -> None:
-    """Verify writable trellis_kv sparse_union/encoder builders and direct arch resolution."""
-    assert (
-        engine.resolve_tuning_arch(nv_stages.nv_tuning, AcceleratorTarget("cuda", "sm121"))
-        == "sm121"
-    )
-    with pytest.raises(KeyError, match="Unsupported tuning target"):
-        engine.resolve_tuning_arch(nv_stages.nv_tuning, AcceleratorTarget("cuda", "sm90"))
-
-    # Regression: mid-tier bm winner followed by None must not extrapolate past next tier, and
-    # diverging bt=1 vs bt=4 at blks=2048 must round-trip via block_tokens bounds without shadowing.
-    nv_t = nv_stages.nv_tuning
-
-    def _pick_sparse_union_edge(
-        _base: object, shape: tuple[bool, int, int, int, int, int]
-    ) -> int | None:
-        pq, d, gqa, sq, blks, bt = shape
-        if not pq:
-            return 64 if (d == 128 and gqa == 4 and sq == 256 and blks == 512 and bt == 1) else 128
-        if sq == 8:
-            return 64 if (bt == 4 and blks == 512 and gqa == 8) else None
-        if sq == 16 and bt == 1 and blks == 512:
-            return None
-        if blks == 2048 and bt == 1 and gqa == 16 and d == 256:
-            return 128
-        return 64 if (blks == 256 or (gqa == 4 and blks == 512)) else None
-
-    rebuilt_su, _ = assert_stage_roundtrip(
-        nv_stages.SPARSE_UNION,
-        AcceleratorTarget("cuda", "sm120"),
-        winner_for_shape=_pick_sparse_union_edge,
-    )
-    # Diverging bt=1 vs bt=4 at blks=2048 and seq_q=8/16 tiers round-trip cleanly without shadowing.
-    assert nv_stages.SPARSE_UNION.prod_cfg is not None
-    assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 8, 8, 512, 4)) == 64
-    assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 8, 8, 512, 1)) is None
-    assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 16, 16, 512, 1)) is None
-    assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 16, 256, 2048, 1)) == 128
-    assert nv_stages.SPARSE_UNION.prod_cfg(rebuilt_su, (True, 256, 16, 256, 2048, 4)) is None
-
-    # Regression: bpw=3 medium_1pair (benchmarked at 30 pps) must round-trip when distinct from
-    # throughput (max_pps must cover 30 rather than clamping at 24).
-    bpw3_med = nv_t.NvidiaEncoderConfig(thr=64, st=4, ctas=8, grps=1, pairs=1, dbuf=False)
-    bpw3_tp = nv_t.NvidiaEncoderConfig(thr=64, st=4, ctas=6, grps=1, pairs=4, dbuf=False)
-
-    def _pick_encoder_bpw3(
-        base: nv_t.NvidiaArchTuning, shape: tuple[str, int, int]
-    ) -> nv_t.NvidiaEncoderConfig:
-        tier, bpw, _d = shape
-        if bpw == 3 and tier == "medium_1pair":
-            return bpw3_med
-        if bpw == 3 and tier == "throughput":
-            return bpw3_tp
-        return nv_stages.ENCODER.prod_cfg(base, shape)  # type: ignore[misc]
-
-    rebuilt_enc, _ = assert_stage_roundtrip(
-        nv_stages.ENCODER,
-        AcceleratorTarget("cuda", "sm120"),
-        winner_for_shape=_pick_encoder_bpw3,
-    )
-    assert nv_stages.ENCODER.prod_cfg is not None
-    assert nv_stages.ENCODER.prod_cfg(rebuilt_enc, ("medium_1pair", 3, 128)) == bpw3_med
-    assert nv_stages.ENCODER.prod_cfg(rebuilt_enc, ("throughput", 3, 128)) == bpw3_tp
-
-
-def test_trellis_kv_vendor_stage_spill_probes_and_guards(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify AMD quant and NVIDIA PDL epilogue spill probes handle disabled/enabled candidates."""
-    cpu = torch.device("cpu")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    sm120 = AcceleratorTarget("cuda", "sm120")
-
-    dummy_pool = SimpleNamespace(
-        key_bitstreams=torch.empty((0,), dtype=torch.uint32),
-        key_scale=torch.empty((0,), dtype=torch.float32),
-        value_bitstreams=torch.empty((0,), dtype=torch.uint32),
-        value_scale=torch.empty((0,), dtype=torch.float32),
-    )
-
-    # 1. AMD quant spill probe skips last_cta_max_tokens=0 and probes both group sizes for > 0.
-    amd_probe_groups: list[int] = []
-
-    def _fake_amd_run_attn(_q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        amd_probe_groups.append(int(kwargs["convrot_group_size"]))
-        return torch.empty((1,), dtype=torch.int8)
-
-    monkeypatch.setattr(amd_stages, "make_pool", lambda *_args, **_kwargs: dummy_pool)
-    monkeypatch.setattr(amd_stages, "run_attn", _fake_amd_run_attn)
-    monkeypatch.setattr(
-        engine,
-        "triton_spills",
-        make_fake_triton_spills(expected_include_amd_sgpr=True),
-    )
-
-    quant_harness = amd_stages.QUANT.prepare(cpu, gfx1201)
-    assert quant_harness.spills is not None
-    assert quant_harness.spills("quant", amd_stages.amd_tuning.AmdQuantTuning(0)) == 0
-    assert amd_probe_groups == []
-    assert quant_harness.spills("quant", amd_stages.amd_tuning.AmdQuantTuning(4)) == 0
-    assert amd_probe_groups == [128, 256]
-
-    # 2. NVIDIA pdl_epilogue spill probe skips False and probes both group sizes for True.
-    nv_probe_groups: list[int] = []
-
-    def _fake_nv_run_attn(_q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        nv_probe_groups.append(int(kwargs["convrot_group_size"]))
-        return torch.empty((1,), dtype=torch.int8)
-
-    monkeypatch.setattr(nv_stages, "make_pool", lambda *_args, **_kwargs: dummy_pool)
-    monkeypatch.setattr(nv_stages, "run_attn", _fake_nv_run_attn)
-    monkeypatch.setattr(
-        engine,
-        "triton_spills",
-        make_fake_triton_spills(expected_include_amd_sgpr=False),
-    )
-
-    pdl_harness = nv_stages.PDL_EPILOGUE.prepare(cpu, sm120)
-    assert pdl_harness.spills is not None
-    assert pdl_harness.spills("pdl_epilogue", False) == 0
-    assert nv_probe_groups == []
-    assert pdl_harness.spills("pdl_epilogue", True) == 0
-    assert nv_probe_groups == [128, 256]
+_SM120 = AcceleratorTarget("cuda", "sm120")
+_SM121 = AcceleratorTarget("cuda", "sm121")
+_GFX1200 = AcceleratorTarget("hip", "gfx1200")
+_GFX1201 = AcceleratorTarget("hip", "gfx1201")
 
 
 def _make_fake_trellis_pool(
@@ -155,7 +36,7 @@ def _make_fake_trellis_pool(
     num_pages: int,
     *,
     bpw: int = 4,
-    kv_heads: int = nv_stages.KV_HEADS,
+    kv_heads: int = trellis_harness.KV_HEADS,
 ) -> SimpleNamespace:
     wpb = (bpw * d) // 32
     bs = torch.zeros((1,), dtype=torch.uint32).expand(num_pages, kv_heads, 64, wpb)
@@ -165,24 +46,28 @@ def _make_fake_trellis_pool(
         key_scale=sc,
         value_bitstreams=bs,
         value_scale=sc,
+        key_bpw=bpw,
+        value_bpw=bpw,
+        bpw=bpw,
+        buffers=lambda: (bs, sc, bs, sc),
     )
 
 
 def _plan_trellis_from_run_attn(
     q: torch.Tensor,
     *,
+    target: AcceleratorTarget,
     backend: Any,
     pool: Any,
     pages: tuple[torch.Tensor | None, torch.Tensor | None],
+    tail: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     convrot_group_size: int = 0,
     num_units: int,
     is_amd: bool,
 ) -> Any:
-    pt, np_ = pages
-    assert pt is None
+    _pt, np_ = pages
     assert np_ is not None
     batch, seq_q, q_heads, head_dim = (int(x) for x in q.shape)
-    assert tuple(np_.shape) == (batch,)
     num_pool_pages, kv_heads, page_tokens, _ = (int(x) for x in pool.key_bitstreams.shape)
     needs_rot_buf = convrot_head_needs_rot_buf(
         q_heads=q_heads,
@@ -190,6 +75,7 @@ def _plan_trellis_from_run_attn(
         group_size=convrot_group_size,
         has_input_scale=False,
     )
+    tail_cap = int(tail[0].shape[1]) if tail is not None else 0
     inp = AttentionInputs(
         batch=batch,
         seq_q=seq_q,
@@ -199,105 +85,95 @@ def _plan_trellis_from_run_attn(
         page_tokens=page_tokens,
         max_pages=num_pool_pages,
         max_blocks=0,
-        tail_cap=0,
+        tail_cap=tail_cap,
         has_frozen=True,
-        has_tail=False,
+        has_tail=tail_cap > 0,
         is_sparse=False,
         sparse_per_query=False,
         has_sparse_window=False,
         frozen_left=-1,
         needs_rot_buf=needs_rot_buf,
     )
-    return backend.plan(inp, num_wgps=num_units) if is_amd else backend.plan(inp, num_sms=num_units)
+    return (
+        backend.plan(target, inp, num_wgps=num_units)
+        if is_amd
+        else backend.plan(target, inp, num_sms=num_units)
+    )
 
 
-def test_trellis_kv_nvidia_pdl_stages_distinguish_all_candidates(
+def test_writable_trellis_kv_all_v2_stages_roundtrip_and_resolve_arch() -> None:
+    """Verify every AMD and NVIDIA V2 trellis_kv stage round-trips cleanly on CPU."""
+    assert engine.resolve_tuning_arch(nv_stages.nv_tuning, _SM121) == "sm121"
+    with pytest.raises(KeyError, match="Unsupported tuning target"):
+        engine.resolve_tuning_arch(nv_stages.nv_tuning, AcceleratorTarget("cuda", "sm90"))
+
+    for stage in (
+        nv_stages.ENCODER,
+        nv_stages.SPARSE_UNION,
+        nv_stages.FROZEN_D128,
+        nv_stages.FROZEN_D256,
+        nv_stages.TAIL_D128,
+        nv_stages.TAIL_D256,
+        nv_stages.REDUCE,
+        nv_stages.FUSED_TAIL_MAX_CAP,
+    ):
+        assert_stage_roundtrip(stage, _SM120)
+
+    for stage in (
+        amd_stages.ENCODER,
+        amd_stages.SPARSE_UNION,
+        amd_stages.FROZEN_D128,
+        amd_stages.FROZEN_D256,
+        amd_stages.TAIL_D128,
+        amd_stages.TAIL_D256,
+        amd_stages.REDUCE,
+        amd_stages.FUSED_TAIL_MAX_CAP,
+        amd_stages.LAST_CTA_QUANT_MAX_TOKENS,
+    ):
+        assert_stage_roundtrip(stage, _GFX1201)
+
+
+def test_trellis_kv_threshold_stages_spill_probes_and_candidate_distinction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify NVIDIA Trellis KV PDL autotune stages distinguish every active candidate."""
+    """Verify AMD last_cta_quant and shared fused_tail thresholds distinguish & spill-check."""
     cpu = torch.device("cpu")
-    sm120 = AcceleratorTarget("cuda", "sm120")
-    nv_plans: list[tuple[int, Any]] = []
 
-    def _capture_nv_run_attn(q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        plan = _plan_trellis_from_run_attn(
-            q,
-            backend=kwargs["backend"],
-            pool=kwargs["pool"],
-            pages=kwargs["pages"],
-            convrot_group_size=int(kwargs.get("convrot_group_size", 0)),
-            num_units=170,
-            is_amd=False,
-        )
-        nv_plans.append((int(q.shape[0]), plan))
-        return torch.empty((1,), dtype=torch.bfloat16)
+    # 1. AMD last_cta_quant_max_tokens probes D=128/256 on reduce kernel only with int8 parity.
+    amd_probe_dims: list[int] = []
 
-    monkeypatch.setattr(nv_stages, "make_pool", _make_fake_trellis_pool)
-    monkeypatch.setattr(nv_stages, "run_attn", _capture_nv_run_attn)
+    def _fake_amd_run_attn(q: torch.Tensor, **_kwargs: Any) -> torch.Tensor:
+        amd_probe_dims.append(int(q.shape[-1]))
+        return torch.empty((1,), dtype=torch.int8)
 
-    # 1. pdl_max_prep_grid_x: every runner stays in decode PDL and straddles every cap.
-    prep_cands, _ = engine.expand_coarse_space(
-        nv_stages.PDL_MAX_PREP_GRID_X.space, sm120, "pdl_max_prep_grid_x"
-    )
-    assert len(prep_cands) == 4
-    prep_runners = nv_stages.PDL_MAX_PREP_GRID_X.prepare(cpu, sm120).runners("pdl_max_prep_grid_x")
-    assert not callable(prep_runners)
-    prep_sigs: dict[int, tuple[bool, ...]] = {}
-    for cap in prep_cands:
-        nv_plans.clear()
-        for runner in prep_runners:
-            runner(cap)
-        fires: list[bool] = []
-        for batch, plan in nv_plans:
-            assert plan.prep_kwargs.get("pdl_launch_dependents") is True
-            prep_grid_x = batch * plan.h_eff_frozen * plan.m_pad
-            fires.append(prep_grid_x <= int(plan.prep_kwargs["pdl_max_grid_x"]))
-        prep_sigs[cap] = tuple(fires)
-    assert prep_sigs == {
-        64: (True, False, False, False, False),
-        128: (True, True, False, False, False),
-        256: (True, True, True, False, False),
-        512: (True, True, True, True, False),
-    }
-
-    # 2. pdl_max_epilogue_tokens: distinct reduce->quant PDL firing vector per cap.
-    assert_stage_distinguishes_all_candidates(
-        nv_stages.PDL_MAX_EPILOGUE_TOKENS,
-        sm120,
-        nv_plans,
-        shapes=("pdl_max_epilogue_tokens",),
-        device=cpu,
-        expected_count=4,
-        transform=lambda rows: tuple(
-            plan.pdl_epilogue_max_tokens > 0 and (plan.total_tokens <= plan.pdl_epilogue_max_tokens)
-            for _, plan in rows
+    monkeypatch.setattr(amd_stages, "make_pool", _make_fake_trellis_pool)
+    monkeypatch.setattr(amd_stages, "run_attn", _fake_amd_run_attn)
+    monkeypatch.setattr(
+        engine,
+        "triton_spills",
+        make_fake_triton_spills(
+            expected_kernel=(
+                trellis_harness.trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,
+            ),
+            expected_include_amd_sgpr=True,
         ),
     )
+    quant_harness = amd_stages.LAST_CTA_QUANT_MAX_TOKENS.prepare(cpu, _GFX1201)
+    assert quant_harness.check is engine.default_int8_parity
+    assert quant_harness.spills is not None
+    assert quant_harness.spills(4, False) == 0
+    assert amd_probe_dims == []
+    assert quant_harness.spills(4, True) == 0
+    assert amd_probe_dims == [128, 256]
 
-    # 3. pdl_epilogue: False vs True differ in epilogue PDL token cap.
-    assert_stage_distinguishes_all_candidates(
-        nv_stages.PDL_EPILOGUE,
-        sm120,
-        nv_plans,
-        shapes=("pdl_epilogue",),
-        device=cpu,
-        expected_count=2,
-        transform=lambda rows: tuple(plan.pdl_epilogue_max_tokens > 0 for _, plan in rows),
-    )
-
-
-def test_trellis_kv_amd_vendor_stages_distinguish_all_candidates(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify AMD Trellis KV quant and encoder autotune stages distinguish all candidates."""
-    cpu = torch.device("cpu")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    # 2. AMD last_cta_quant_max_tokens runners distinguish False vs True on every threshold shape.
     amd_plans: list[Any] = []
 
     def _capture_amd_run_attn(q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         amd_plans.append(
             _plan_trellis_from_run_attn(
                 q,
+                target=_GFX1201,
                 backend=kwargs["backend"],
                 pool=kwargs["pool"],
                 pages=kwargs["pages"],
@@ -308,21 +184,53 @@ def test_trellis_kv_amd_vendor_stages_distinguish_all_candidates(
         )
         return torch.empty((1,), dtype=torch.int8)
 
-    monkeypatch.setattr(amd_stages, "make_pool", _make_fake_trellis_pool)
     monkeypatch.setattr(amd_stages, "run_attn", _capture_amd_run_attn)
-
     assert_stage_distinguishes_all_candidates(
-        amd_stages.QUANT,
-        gfx1201,
+        amd_stages.LAST_CTA_QUANT_MAX_TOKENS,
+        _GFX1201,
         amd_plans,
-        shapes=("quant",),
         device=cpu,
-        expected_count=6,
+        expected_count=2,
         transform=lambda rows: tuple(bool(plan.use_last_cta_quant) for plan in rows),
     )
 
-    for arch_name, num_wgps in (("gfx1200", 28), ("gfx1201", 32)):
-        target = AcceleratorTarget("hip", arch_name)
+    # 3. NVIDIA fused_tail_max_cap runners distinguish False vs True cleanly.
+    nv_plans: list[Any] = []
+
+    def _capture_nv_run_attn(q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        nv_plans.append(
+            _plan_trellis_from_run_attn(
+                q,
+                target=_SM120,
+                backend=kwargs["backend"],
+                pool=kwargs["pool"],
+                pages=kwargs["pages"],
+                tail=kwargs.get("tail"),
+                num_units=170,
+                is_amd=False,
+            )
+        )
+        return torch.empty((1,), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(trellis_harness, "make_pool", _make_fake_trellis_pool)
+    monkeypatch.setattr(trellis_harness, "run_attn", _capture_nv_run_attn)
+    assert_stage_distinguishes_all_candidates(
+        nv_stages.FUSED_TAIL_MAX_CAP,
+        _SM120,
+        nv_plans,
+        shapes=(16, 64),
+        device=cpu,
+        expected_count=2,
+        transform=lambda rows: tuple(bool(plan.use_fused_small_tail) for plan in rows),
+    )
+
+
+def test_trellis_kv_amd_encoder_stage_distinguishes_all_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AMD encoder BlockConfig search space distinguishes every (block_size, num_warps)."""
+    cpu = torch.device("cpu")
+    for target, num_wgps in ((_GFX1200, 28), (_GFX1201, 32)):
         enc_plans: list[tuple[int, int]] = []
 
         def _capture_amd_freeze(
@@ -331,11 +239,13 @@ def test_trellis_kv_amd_vendor_stages_distinguish_all_candidates(
             key_bpw: int,
             value_bpw: int,
             backend: Any,
+            _tgt: AcceleratorTarget = target,
             _wgps: int = num_wgps,
             _out: list[tuple[int, int]] = enc_plans,
             **_kwargs: Any,
         ) -> None:
-            enc_plan = backend.plan_encoder_for_wgps(
+            enc_plan = backend.plan_encoder_for_target(
+                _tgt,
                 bpw=key_bpw,
                 head_dim=int(key.shape[-1]),
                 total_tokens=int(key.shape[0] * key.shape[1] * key.shape[2]),
@@ -351,28 +261,15 @@ def test_trellis_kv_amd_vendor_stages_distinguish_all_candidates(
             enc_plans,
             shapes=("encoder",),
             device=cpu,
-            expected_count=21,
+            expected_count=9,
         )
 
 
-def test_trellis_kv_frozen_stage_roundtrip_and_probes(
+def test_trellis_kv_frozen_wave_stages_runners_and_spill_probes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify AMD/NVIDIA frozen stage round-trips, page splits, and SGPR spill-probe routing."""
+    """Verify AMD/NVIDIA frozen WaveSchedule page splits, SGPR spill flags, and calibration."""
     cpu = torch.device("cpu")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    sm120 = AcceleratorTarget("cuda", "sm120")
-
-    assert_stage_roundtrip(amd_stages.FROZEN, gfx1201)
-    assert_stage_roundtrip(nv_stages.FROZEN, sm120)
-
-    def _make_tagged_pool(
-        _dev: torch.device, d: int, num_pages: int, *, bpw: int = 4, kv_heads: int = 4
-    ) -> SimpleNamespace:
-        pool = _make_fake_trellis_pool(_dev, d, num_pages, bpw=bpw, kv_heads=kv_heads)
-        pool.bpw = bpw
-        return pool
-
     runner_calls: list[tuple[int, int]] = []
     probe_calls: list[tuple[int, bool, int]] = []
     spill_flags: list[tuple[bool, list[tuple[int, bool, int]]]] = []
@@ -397,61 +294,69 @@ def test_trellis_kv_frozen_stage_roundtrip_and_probes(
         spill_flags.append((include_amd_sgpr, list(probe_calls)))
         return 0
 
-    monkeypatch.setattr(trellis_harness, "make_pool", _make_tagged_pool)
+    i64_calls: list[int] = []
+
+    def _fake_unaligned_spills(_target: Any, run_fn: Any, *, variants: Any = (), **_kw: Any) -> int:
+        run_fn()
+        i64_calls.append(len(variants))
+        return 0
+
+    monkeypatch.setattr(trellis_harness, "make_pool", _make_fake_trellis_pool)
     monkeypatch.setattr(trellis_harness, "run_attn", _fake_run_attn)
     monkeypatch.setattr(engine, "triton_spills", _fake_triton_spills)
+    monkeypatch.setattr(trellis_harness, "unaligned_spills", _fake_unaligned_spills)
 
-    amd_harness = amd_stages.FROZEN.prepare(cpu, gfx1201)
-    dec_cfg = amd_stages.amd_tuning.AmdDecodeM0Config(bm=16, warps=1, tile=32, ctas_per_wgp=24)
-    pre_cfg = amd_stages.amd_tuning.AmdPrefillM1Config(bm=64, warps=4, tile=64, ctas_per_wgp=4)
+    amd_harness = amd_stages.FROZEN_D128.prepare(cpu, _GFX1201)
+    assert amd_harness.calibrate is not None
+    dec_cfg = TileConfig(16, 128, 32, num_warps=1, num_stages=1, variant="decode_m0")
+    pre_cfg = TileConfig(64, 128, 64, num_warps=4, num_stages=1, variant="prefill_m1")
 
-    for fn in amd_harness.runners((128, 16)):
+    for fn in amd_harness.runners(("decode_m0", 16, 128)):
         fn(dec_cfg)
     assert runner_calls == [(n, bpw) for n in (32, 128, 512, 2048) for bpw in (4, 6)]
 
     runner_calls.clear()
-    for fn in amd_harness.runners((128, 64)):
+    for fn in amd_harness.runners(("prefill_m1", 64, 128)):
         fn(pre_cfg)
     assert runner_calls == [(n, bpw) for n in (32, 128, 512) for bpw in (4, 6)]
 
     assert amd_harness.spills is not None
-    assert amd_harness.spills((128, 16), dec_cfg) == 0
-    assert amd_harness.spills((128, 64), pre_cfg) == 0
+    assert amd_harness.spills(("decode_m0", 16, 128), dec_cfg) == 0
+    assert amd_harness.spills(("prefill_m1", 64, 128), pre_cfg) == 0
 
-    nv_harness = nv_stages.FROZEN.prepare(cpu, sm120)
-    nv_dec = nv_stages.nv_tuning.NvidiaDecodeM0Config(
-        bm=16, warps=2, tile=64, ctas=6, maxnreg=168, pdl=True
-    )
+    nv_harness = nv_stages.FROZEN_D128.prepare(cpu, _SM120)
+    assert nv_harness.calibrate is not None
+    nv_dec = TileConfig(16, 128, 64, num_warps=2, num_stages=1, maxnreg=168, variant="decode_m0")
+    nv_ws = TileConfig(64, 128, 64, num_warps=4, num_stages=1, maxnreg=128, variant="prefill_m1_ws")
     assert nv_harness.spills is not None
-    assert nv_harness.spills((128, 16), nv_dec) == 0
+    assert nv_harness.spills(("decode_m0", 16, 128), nv_dec) == 0
+    assert nv_harness.spills(("prefill_m1_ws", 64, 128), nv_ws) == 0
+    assert i64_calls == [2, 2]
     assert spill_flags == [
         (True, [(6, False, 1), (6, True, 1)]),
+        (False, [(6, False, 1), (6, True, 1)]),
         (False, [(6, False, 1), (6, True, 1)]),
         (False, [(6, False, 1), (6, True, 1)]),
     ]
 
 
-def test_trellis_kv_reduce_stage_roundtrip_and_runners(
+def test_trellis_kv_reduce_stage_candidates_and_runners(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify AMD/NVIDIA reduce stage round-trips, candidate guards, and vendor runner grids."""
+    """Verify AMD/NVIDIA V2 reduce BlockConfig guards, distinct candidates, and spill probes."""
     cpu = torch.device("cpu")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    sm120 = AcceleratorTarget("cuda", "sm120")
 
-    assert_stage_roundtrip(amd_stages.REDUCE, gfx1201)
-    assert_stage_roundtrip(nv_stages.REDUCE, sm120)
+    amd_cands = all_stage_candidates(amd_stages.REDUCE, _GFX1201, "reduce")
+    assert all(c.block_size == 4 * c.num_warps for c in amd_cands)
+    assert len(amd_cands) == 3
+    wide_cfg = BlockConfig(block_size=64, num_warps=16)
+    assert wide_cfg in amd_cands
 
-    cands_4 = all_stage_candidates(amd_stages.REDUCE, gfx1201, 4)
-    cands_32 = all_stage_candidates(amd_stages.REDUCE, gfx1201, 32)
-    cands_64 = all_stage_candidates(amd_stages.REDUCE, gfx1201, 64)
-    assert all(c.block_s <= 4 for c in cands_4)
-    assert all(c.block_s <= 4 * c.warps and c.block_s < 64 for c in cands_32)
-    assert all(c.block_s <= 4 * c.warps for c in cands_64)
-    wide_cfg = amd_stages.amd_tuning.ReduceConfig(block_s=64, warps=16)
-    assert wide_cfg in cands_64
+    nv_cands = all_stage_candidates(nv_stages.REDUCE, _SM120, "reduce")
+    assert all(c.num_warps <= c.block_size // 4 for c in nv_cands)
+    assert len(nv_cands) == 5
 
-    reduce_launches: list[tuple[int, int, int, int, int]] = []
+    reduce_launches: list[tuple[int, int, int, int, int, int, int]] = []
 
     class _FakeReduceKernel:
         def __getitem__(self, grid: tuple[int, ...]) -> Any:
@@ -463,6 +368,8 @@ def test_trellis_kv_reduce_stage_roundtrip_and_runners(
                         int(args[10]),
                         int(kwargs["head_dim"]),
                         int(kwargs["gqa"]),
+                        int(kwargs["block_s"]),
+                        int(kwargs["num_warps"]),
                     )
                 )
 
@@ -473,41 +380,181 @@ def test_trellis_kv_reduce_stage_roundtrip_and_runners(
         "trellis_kv_split_reduce_unrotate_kernel",
         _FakeReduceKernel(),
     )
-    amd_reduce = amd_stages.REDUCE.prepare(cpu, gfx1201)
-    small_cfg = amd_stages.amd_tuning.ReduceConfig(block_s=16, warps=4)
-    for fn in amd_reduce.runners(32):
-        fn(small_cfg)
-    assert reduce_launches == [(4 * 8 * sq, 4, sq, d, 8) for sq in (1, 8, 16) for d in (128, 256)]
+    assert_stage_distinguishes_all_candidates(
+        nv_stages.REDUCE, _SM120, reduce_launches, shapes=("reduce",), device=cpu, expected_count=5
+    )
+    assert_stage_distinguishes_all_candidates(
+        amd_stages.REDUCE,
+        _GFX1201,
+        reduce_launches,
+        shapes=("reduce",),
+        device=cpu,
+        expected_count=3,
+    )
 
     reduce_launches.clear()
-    for fn in amd_reduce.runners(64):
-        fn(wide_cfg)
+    nv_reduce = nv_stages.REDUCE.prepare(cpu, _SM120)
+    nv_cfg = BlockConfig(block_size=32, num_warps=4)
+    for fn in nv_reduce.runners("reduce"):
+        fn(nv_cfg)
     assert reduce_launches == [
-        (kvh * 16 * sq, kvh, sq, d, 16)
-        for kvh, sq in ((1, 1), (2, 1), (2, 2), (2, 4))
+        (4 * 8 * sq, 4, sq, d, 8, min(32, sk), min(4, max(1, min(32, sk) // 4)))
+        for sk in (16, 32)
+        for sq in (1, 16)
         for d in (128, 256)
     ]
 
-    reduce_launches.clear()
-    for fn in amd_reduce.runners(128):
-        fn(wide_cfg)
-    assert reduce_launches == [
-        (kvh * 16 * sq, kvh, sq, d, 16) for kvh, sq in ((1, 1), (2, 1), (2, 2)) for d in (128, 256)
-    ]
-
-    nv_reduce = nv_stages.REDUCE.prepare(cpu, sm120)
-    reduce_launches.clear()
-    for fn in nv_reduce.runners(32):
-        fn(small_cfg)
-    assert reduce_launches == [(4 * 8 * sq, 4, sq, d, 8) for sq in (1, 16) for d in (128, 256)]
-
+    amd_reduce = amd_stages.REDUCE.prepare(cpu, _GFX1201)
     assert amd_reduce.spills is not None
     assert nv_reduce.spills is not None
     monkeypatch.setattr(
         engine, "triton_spills", make_fake_triton_spills(expected_include_amd_sgpr=True)
     )
-    assert amd_reduce.spills(64, wide_cfg) == 0
+    assert amd_reduce.spills("reduce", wide_cfg) == 0
     monkeypatch.setattr(
         engine, "triton_spills", make_fake_triton_spills(expected_include_amd_sgpr=False)
     )
-    assert nv_reduce.spills(32, small_cfg) == 0
+    assert nv_reduce.spills("reduce", nv_cfg) == 0
+
+
+def test_trellis_kv_calibration_sparse_union_tail_and_nvidia_encoder_harnesses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise Stage-1 calibration, sparse_union/tail/encoder spill probes, and distinction."""
+    cpu = torch.device("cpu")
+
+    # 1. Frozen + tail WaveSchedule calibrators run Stage-1 + _PinnedAttentionBackend on CPU.
+    cal_launches: list[str] = []
+
+    class _FakeKernel:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        def __getitem__(self, _grid: tuple[int, ...]) -> Any:
+            def _launch(*_args: Any, **_kwargs: Any) -> None:
+                cal_launches.append(self._tag)
+
+            return _launch
+
+    real_make_be = nv_stages.nv_backend.make_backend
+
+    def _cpu_nv_backend(arch: Any = None) -> Any:
+        base = real_make_be(arch)
+
+        class _CpuNvidiaBackend:
+            def plan_attention(self, _dev: torch.device, inputs: AttentionInputs) -> Any:
+                plan = base.plan(_SM120, inputs, num_sms=170)
+                if plan.frozen_pass is not None:
+                    plan = engine.replace(
+                        plan,
+                        frozen_pass=engine.replace(
+                            plan.frozen_pass, kernel=_FakeKernel("frozen_stage1")
+                        ),
+                    )
+                return plan
+
+        return _CpuNvidiaBackend()
+
+    monkeypatch.setattr(trellis_harness, "device_multiprocessor_count", lambda _d: 170)
+    monkeypatch.setattr(trellis_harness, "make_pool", _make_fake_trellis_pool)
+    monkeypatch.setattr(
+        trellis_harness,
+        "run_attn",
+        lambda _q, **_kw: (
+            cal_launches.append("run_attn") or torch.empty((1,), dtype=torch.bfloat16)
+        ),
+    )
+    monkeypatch.setattr(
+        trellis_harness.trellis_kernels,
+        "trellis_kv_live_tail_attn_kernel",
+        _FakeKernel("tail_stage1"),
+    )
+
+    def _fake_measure(fn: Any) -> float:
+        fn()
+        return 0.5
+
+    nv_frozen = trellis_harness.prepare_frozen_wave_stage(
+        cpu,
+        _SM120,
+        head_dim=128,
+        tuning=nv_stages.nv_tuning,
+        make_backend=_cpu_nv_backend,
+        stage_field="frozen_d128",
+    )
+    assert nv_frozen.calibrate is not None
+    m0_cfg = TileConfig(16, 128, 64, num_warps=2, num_stages=1, maxnreg=168, variant="decode_m0")
+    cal_f = nv_frozen.calibrate(("decode_m0", 16, 128), m0_cfg, _fake_measure)
+    assert cal_f.k_ref == trellis_harness.FROZEN_CALIB_K
+    assert "frozen_stage1" in cal_launches
+    assert "run_attn" in cal_launches
+
+    cal_launches.clear()
+    nv_tail = nv_stages.TAIL_D128.prepare(cpu, _SM120)
+    assert nv_tail.calibrate is not None
+    t_cfg = TileConfig(16, 128, 32, num_warps=4, num_stages=2)
+    cal_t = nv_tail.calibrate((16, 128), t_cfg, _fake_measure)
+    assert cal_t.k_ref == trellis_harness.TAIL_CALIB_K
+    assert "tail_stage1" in cal_launches
+    assert "run_attn" in cal_launches
+
+    # 2. Tail & sparse_union spill probes scope to own kernels and include per-query 2600 workload.
+    spill_counts: list[int] = []
+
+    def _count_spills(
+        _kernels: Any, probes: Any, *, include_amd_sgpr: bool = False, **_kw: Any
+    ) -> int:
+        items = (probes,) if callable(probes) else tuple(probes)
+        for p in items:
+            p()
+        spill_counts.append(len(items))
+        return 0
+
+    monkeypatch.setattr(engine, "triton_spills", _count_spills)
+    monkeypatch.setattr(trellis_harness, "unaligned_spills", lambda *_a, **_kw: 0)
+    assert nv_tail.spills is not None
+    assert nv_tail.spills((16, 128), t_cfg) == 0
+    su_harness = nv_stages.SPARSE_UNION.prepare(cpu, _SM120)
+    assert su_harness.spills is not None
+    assert su_harness.spills("sparse_union", BlockConfig(4096, 16)) == 0
+    assert su_harness.spills("sparse_union", BlockConfig(8192, 16)) == 0
+    assert spill_counts[-2:] == [2, 4]
+
+
+def test_trellis_kv_nvidia_encoder_distinction_and_tier2_spill_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify NVIDIA encoder distinguishes configs and spill-probes both Tier 2 and Tier 3."""
+    cpu = torch.device("cpu")
+    enc_seen: list[tuple[int, int, int, bool]] = []
+
+    def _capture_nv_freeze(
+        key: torch.Tensor,
+        *_args: Any,
+        key_bpw: int,
+        value_bpw: int,
+        backend: Any,
+        **_kwargs: Any,
+    ) -> None:
+        ep = backend.plan_encoder_for_target(
+            _SM120,
+            bpw=key_bpw,
+            head_dim=int(key.shape[-1]),
+            total_tokens=int(key.shape[0] * key.shape[1] * key.shape[2]),
+            fuse_kv=(key_bpw == value_bpw),
+            num_sms=170,
+        )
+        launch = ep.launch
+        enc_seen.append((launch.thr, launch.num_warps, launch.pairs, launch.dbuf))
+
+    monkeypatch.setattr(trellis_harness, "freeze_trellis_kv_pages_dispatch", _capture_nv_freeze)
+    monkeypatch.setattr(engine, "triton_spills", make_fake_triton_spills())
+    monkeypatch.setattr(nv_stages, "unaligned_spills", lambda *_a, **_kw: 0)
+    assert_stage_distinguishes_all_candidates(
+        nv_stages.ENCODER, _SM120, enc_seen, shapes=((4,),), device=cpu, expected_count=6
+    )
+    enc_seen.clear()
+    enc_h = nv_stages.ENCODER.prepare(cpu, _SM120)
+    assert enc_h.spills is not None
+    assert enc_h.spills((4,), BlockConfig(32, 4, 1)) == 0
+    assert {pairs for _, _, pairs, _ in enc_seen} == {1, 4}

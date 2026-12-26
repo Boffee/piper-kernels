@@ -25,7 +25,22 @@ TRELLIS_KV_INV_CODE_SCALE = 256.0 / (TRELLIS_KV_CODE_DIVISOR * TRELLIS_KV_MB_FIX
 TRELLIS_KV_CSCALE = 0.5
 
 EMPTY_KWARGS: Mapping[str, object] = MappingProxyType({})
-SHARED_STAGES: frozenset[str] = frozenset({"encoder", "sparse_union", "frozen", "tail", "reduce"})
+SHARED_STAGES: frozenset[str] = frozenset(
+    {
+        "encoder",
+        "sparse_union",
+        "frozen_d128",
+        "frozen_d256",
+        "tail_d128",
+        "tail_d256",
+        "reduce",
+        "fused_tail_max_cap",
+    }
+)
+SPLIT_K_WORKSPACE_BYTES = 64 * 1024 * 1024
+FUSED_TAIL_MAX_SEQ_Q = 8
+SPARSE_UNION_HASH_MAX_RATIO = 5
+SPARSE_UNION_SHARED_MIN_ROWS = 17
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,7 +197,11 @@ class TrellisKVBackend(Protocol):
 
 __all__ = [
     "EMPTY_KWARGS",
+    "FUSED_TAIL_MAX_SEQ_Q",
     "SHARED_STAGES",
+    "SPARSE_UNION_HASH_MAX_RATIO",
+    "SPARSE_UNION_SHARED_MIN_ROWS",
+    "SPLIT_K_WORKSPACE_BYTES",
     "TRELLIS_KV_CIRCULAR_OVERLAP_SPANS",
     "TRELLIS_KV_CODE_DIVISOR",
     "TRELLIS_KV_CODE_HASH_MULTIPLIER",

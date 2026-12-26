@@ -484,7 +484,7 @@ def _store_side_value(
         gl.store(k_ptr + off, k_val, mask=active)
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["grid_slots", "num_grps_per_side", "total_tokens"])
 def trellis_kv_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
     w_pairs_ptr,  # [(2,) num_grp8, D, 4] u32 (PAIRS_PER_GRP==1) or [(2,) num_grp8, D, 2] u64 (==4)
     q0_h2_ptr,  # [2048] uint32

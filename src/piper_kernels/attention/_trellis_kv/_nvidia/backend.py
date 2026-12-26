@@ -1,4 +1,4 @@
-"""NVIDIA CUDA host backend bridging ``tuning/`` to pure Gluon ``kernels/``."""
+"""NVIDIA CUDA host backend bridging V2 ``tuning.py`` to pure Gluon ``kernels/``."""
 
 from __future__ import annotations
 
@@ -8,9 +8,19 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from piper_kernels._triton.runtime import device_multiprocessor_count
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    device_last_level_cache_bytes,
+    resolve_multiprocessor_count,
+)
+from piper_kernels._tuning import TileConfig
 
-from .._planning import build_attention_plan, cdiv, prepare_attention_stages
+from .._planning import (
+    build_attention_plan,
+    cdiv,
+    prepare_attention_stages,
+    resolve_reduce_config,
+)
 from ..contracts import (
     EMPTY_KWARGS,
     TRELLIS_KV_STATE_BITS,
@@ -33,25 +43,39 @@ from .launch import (
     launch_viterbi_encode,
 )
 from .tuning import (
+    NVIDIA_DECODE_MAX_SPLITS,
+    NVIDIA_ENCODER_RHT_WARPS,
+    NVIDIA_PREFILL_MAX_SPLITS,
     NVIDIA_SPARSE_UNION_HASH_CAP_32K,
     NVIDIA_SPARSE_UNION_HASH_CAP_64K,
     NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
     NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K,
+    NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
     NVIDIA_SPARSE_UNION_HASH_WARPS,
     NvidiaArchTuning,
-    NvidiaDecodeM0Config,
-    NvidiaEncoderTuning,
-    NvidiaFrozenConfig,
-    NvidiaPrefillM1Config,
-    NvidiaPrefillM1WSConfig,
-    match_encoder_rule,
-    match_split_k_rule,
     resolve_arch_tuning,
-    select_split_k,
+    smem_bytes_for_persistent_encoder,
+    smem_tier_encoder_geometry,
+    target_encoder_l2_budget_bytes,
+    target_smem_bytes,
+    target_supports_pdl,
 )
 
 if TYPE_CHECKING:
     import torch
+
+# NVIDIA two-stage Split-KV reduction geometry (hardware-invariant across SM80-SM121).
+_STAGE1_MIN_SPLIT_K = 64
+_STAGE1_CHUNK_S = 32
+_STAGE1_WARPS = 4
+_STAGE1_MAX_ROWS_DIV = 2
+# Uncalibrated fallback occupancy targets (ignored when calibrated 2-term k_ref is present).
+_FROZEN_FALLBACK_WARPS_PER_SM = 8
+_TAIL_FALLBACK_WARPS_PER_SM = 8
+# Blackwell PDL epilogue wave ceiling: enable PDL while reduce grid stays <= 4 SM waves.
+_PDL_EPILOGUE_WAVE_MULT = 4
+# Persistent Viterbi 4-pair floor: use 1-pair only when 4-pair leaves SMs idle (<1 CTA/SM).
+_ENCODER_4PAIR_MIN_WAVES = 1
 
 _HASH_UNION_32K = HashUnionPlan(
     kernel=trellis_kv_sparse_union_hash_nvidia_kernel,
@@ -76,23 +100,22 @@ _HASH_UNION_64K = HashUnionPlan(
 
 
 def _frozen_pass(
-    cfg: NvidiaFrozenConfig,
+    cfg: TileConfig,
     *,
     pdl_kwargs: Mapping[str, object] = EMPTY_KWARGS,
 ) -> FrozenPassPlan:
-    match cfg:
-        case NvidiaDecodeM0Config():
-            kernel = trellis_kv_decode_m0_nvidia_kernel
-        case NvidiaPrefillM1WSConfig():
-            kernel = trellis_kv_prefill_m1_ws_nvidia_kernel
-        case NvidiaPrefillM1Config():
-            kernel = trellis_kv_prefill_m1_nvidia_kernel
-    kwargs: dict[str, object] = {"n_warps": cfg.warps, "num_warps": cfg.warps}
+    if cfg.variant == "decode_m0":
+        kernel = trellis_kv_decode_m0_nvidia_kernel
+    elif cfg.variant == "prefill_m1_ws":
+        kernel = trellis_kv_prefill_m1_ws_nvidia_kernel
+    else:
+        kernel = trellis_kv_prefill_m1_nvidia_kernel
+    kwargs: dict[str, object] = {"n_warps": cfg.num_warps, "num_warps": cfg.num_warps}
     if cfg.maxnreg is not None:
         kwargs["maxnreg"] = cfg.maxnreg
     if pdl_kwargs:
         kwargs.update(pdl_kwargs)
-    return FrozenPassPlan(kernel=kernel, block_m=cfg.bm, kwargs=kwargs)
+    return FrozenPassPlan(kernel=kernel, block_m=cfg.block_m, kwargs=kwargs)
 
 
 def _build_pdl_kwargs(
@@ -100,8 +123,7 @@ def _build_pdl_kwargs(
     use_decode_pdl: bool,
     launch_separate_tail: bool,
     needs_stage1: bool,
-    pdl_epilogue: bool,
-    max_prep_grid_x: int,
+    pdl_supported: bool,
 ) -> tuple[
     Mapping[str, object],
     Mapping[str, object],
@@ -111,12 +133,12 @@ def _build_pdl_kwargs(
     """Build Programmatic Dependent Launch edge kwargs (empty mappings when disabled)."""
     decode_pdl_to_tail = use_decode_pdl and launch_separate_tail
     decode_pdl_to_reduce = use_decode_pdl and (not launch_separate_tail) and (not needs_stage1)
-    reduce_pdl_wait = (needs_stage1 and pdl_epilogue) or decode_pdl_to_reduce
+    reduce_pdl_wait = (needs_stage1 and pdl_supported) or decode_pdl_to_reduce
 
     prep_kw: Mapping[str, object] = (
         {
             "pdl_launch_dependents": True,
-            "pdl_max_grid_x": max_prep_grid_x,
+            "pdl_max_grid_x": 0,
             # Keep 0-SMEM warp32 prep in the >=16 KB SMEM carveout tier (32 CTAs/SM * 512 B)
             # so SM12x PDL chains into decode/live_tail avoid a ~3.2 us L1/SMEM carveout flush.
             "min_shared_mem": 512,
@@ -146,35 +168,33 @@ class NvidiaBackend:
     def __init__(self, arch: NvidiaArchTuning | None = None) -> None:
         self._arch = arch
 
-    def _arch_for(self, device: torch.device) -> NvidiaArchTuning:
-        if self._arch is not None:
-            return self._arch
-        target = AcceleratorTarget.from_device(device)
-        arch = resolve_arch_tuning(target)
-        if arch is None:
+    def _resolve_arch(self, target: AcceleratorTarget) -> NvidiaArchTuning:
+        resolved = resolve_arch_tuning(target)
+        if resolved is None:
             raise ValueError(f"Unsupported NVIDIA Trellis KV target: {target}")
-        return arch
+        return resolved if self._arch is None else self._arch
 
-    def _pinned_arch(self, method: str) -> NvidiaArchTuning:
-        if self._arch is None:
-            raise ValueError(
-                f"NvidiaBackend.{method}() requires a pinned arch; use the device-resolved method"
-            )
-        return self._arch
-
-    def plan_encoder_for_sms(
+    def plan_encoder_for_target(
         self,
+        target: AcceleratorTarget,
         *,
         bpw: int,
         head_dim: int,
         total_tokens: int,
         fuse_kv: bool,
-        num_sms: int,
+        num_sms: int = 0,
+        llc_bytes: int = 0,
     ) -> EncoderPlan:
-        """Resolve an NVIDIA Viterbi encoder plan for a pinned ``arch`` (CPU-testable)."""
+        """Resolve an NVIDIA Viterbi encoder plan for ``target`` (CPU-testable)."""
+        arch = self._resolve_arch(target)
+        sms = resolve_multiprocessor_count(target, num_sms)
+        smem_cap = target_smem_bytes(target)
+        l2_budget_bytes = target_encoder_l2_budget_bytes(target, llc_bytes)
         return self._plan_encoder(
-            self._pinned_arch("plan_encoder_for_sms").encoder,
-            num_sms,
+            arch,
+            sms,
+            smem_cap=smem_cap,
+            l2_budget_bytes=l2_budget_bytes,
             bpw=bpw,
             head_dim=head_dim,
             total_tokens=total_tokens,
@@ -191,121 +211,153 @@ class NvidiaBackend:
         fuse_kv: bool,
     ) -> EncoderPlan:
         """Resolve NVIDIA Viterbi encoder config and launcher in one shot."""
-        return self._plan_encoder(
-            self._arch_for(device).encoder,
-            max(1, device_multiprocessor_count(device)),
+        target = AcceleratorTarget.from_device(device)
+        return self.plan_encoder_for_target(
+            target,
             bpw=bpw,
             head_dim=head_dim,
             total_tokens=total_tokens,
             fuse_kv=fuse_kv,
+            num_sms=device_multiprocessor_count(device),
+            llc_bytes=device_last_level_cache_bytes(device),
         )
 
     @staticmethod
     def _plan_encoder(
-        enc: NvidiaEncoderTuning,
+        arch: NvidiaArchTuning,
         num_sms: int,
         *,
+        smem_cap: int,
+        l2_budget_bytes: int,
         bpw: int,
         head_dim: int,
         total_tokens: int,
         fuse_kv: bool,
     ) -> EncoderPlan:
         sms = max(1, num_sms)
-        total_pairs = total_tokens if fuse_kv else (total_tokens // 2)
-        cfg = match_encoder_rule(
-            enc,
-            bpw=bpw,
-            head_dim=head_dim,
-            total_pairs=total_pairs,
-            num_sms=sms,
-        )
         cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
         bp_mode = 0 if bpw == 2 else (1 if bpw <= 4 else 2)
-        if cfg.pairs == 1:
+        total_pairs = total_tokens if fuse_kv else (total_tokens // 2)
+
+        # Tier 1: small batch fits in 1 resident SMEM-BP wave (zero global backpointer traffic).
+        smem_thr, smem_st, smem_dbuf, ctas_smem = smem_tier_encoder_geometry(
+            bpw, head_dim, smem_cap=smem_cap
+        )
+        if 0 < total_pairs <= ctas_smem * sms:
+            thr, st, grps, pairs, smem_bp, dbuf = smem_thr, smem_st, 1, 1, True, smem_dbuf
             num_grps_per_side = total_tokens // 2
             bp_step_u32 = (
                 (cap // 8) if bp_mode == 0 else ((cap // 4) if bp_mode == 1 else (cap // 2))
             )
+            grid_ctas = max(1, total_pairs)
         else:
-            num_grps_per_side = cdiv(total_tokens, 8)
-            bp_step_u32 = (cap // 2) if bp_mode == 0 else (cap if bp_mode == 1 else cap * 2)
-        total_grps = (2 * num_grps_per_side) if fuse_kv else num_grps_per_side
-        needed_ctas = cdiv(total_grps, cfg.grps)
-        if cfg.smem_bp:
-            grid_ctas = needed_ctas
-        else:
+            # Tier 2 (1-pair) vs Tier 3 (4-pair) using the per-bpw tuned throughput geometry.
+            cfg = arch.encoder.select(bits_per_weight=bpw)
+            thr = cfg.block_size
+            st = cap // thr
+            grps = (cfg.num_warps * 32) // thr
+            dbuf = cfg.num_stages >= 2
+            smem_bp = False
+
+            grps_4pair_side = cdiv(total_tokens, 8)
+            total_grps_4pair = (2 * grps_4pair_side) if fuse_kv else grps_4pair_side
+            needed_ctas_4pair = cdiv(total_grps_4pair, grps)
+            if total_pairs > 0 and needed_ctas_4pair < _ENCODER_4PAIR_MIN_WAVES * sms:
+                pairs = 1
+                num_grps_per_side = total_tokens // 2
+                bp_step_u32 = (
+                    (cap // 8) if bp_mode == 0 else ((cap // 4) if bp_mode == 1 else (cap // 2))
+                )
+            else:
+                pairs = 4
+                num_grps_per_side = grps_4pair_side
+                bp_step_u32 = (cap // 2) if bp_mode == 0 else (cap if bp_mode == 1 else cap * 2)
+
+            total_grps = (2 * num_grps_per_side) if fuse_kv else num_grps_per_side
+            needed_ctas = max(1, cdiv(total_grps, grps))
+            smem_bytes = smem_bytes_for_persistent_encoder(bpw, grps, dbuf, pairs=pairs)
+            # target_smem_bytes is per-block opt-in (SM_SMEM - 1 KB); driver reserves 1 KB/CTA.
+            smem_ctas = max(1, (smem_cap + 1024) // (smem_bytes + 1024))
             bp_bytes_per_grp = head_dim * bp_step_u32 * 4
-            max_ctas_per_sm_by_mem = (enc.l2_budget_mb * 1024 * 1024) // max(
-                1, sms * bp_bytes_per_grp * cfg.grps
-            )
-            ctas_per_sm = max(1, min(cfg.ctas, max_ctas_per_sm_by_mem))
+            l2_ctas = max(1, l2_budget_bytes // max(1, sms * bp_bytes_per_grp * grps))
+            ctas_per_sm = max(1, min(smem_ctas, l2_ctas))
             grid_ctas = min(needed_ctas, sms * ctas_per_sm)
-        grid_slots = grid_ctas * cfg.grps
-        num_warps = (cfg.grps * cfg.thr) // 32
+
+        grid_slots = grid_ctas * grps
+        num_warps = (grps * thr) // 32
         spec = NvidiaEncoderLaunch(
             bpw=bpw,
             cap=cap,
-            grps=cfg.grps,
-            thr=cfg.thr,
-            st=cfg.st,
-            pairs=cfg.pairs,
-            smem_bp=cfg.smem_bp,
-            dbuf=cfg.dbuf,
+            grps=grps,
+            thr=thr,
+            st=st,
+            pairs=pairs,
+            smem_bp=smem_bp,
+            dbuf=dbuf,
             bp_step_u32=bp_step_u32,
             num_grps_per_side=num_grps_per_side,
             grid_ctas=grid_ctas,
             grid_slots=grid_slots,
             num_warps=num_warps,
+            num_sms=sms,
         )
         return EncoderPlan(
-            rht_num_warps=enc.rht_num_warps,
+            rht_num_warps=NVIDIA_ENCODER_RHT_WARPS,
             grid_ctas=grid_ctas,
             num_warps=num_warps,
             run_fused=partial(launch_viterbi_encode, spec=spec),
             launch=spec,
         )
 
-    def plan(self, inputs: AttentionInputs, *, num_sms: int) -> AttentionPlan:
-        """Resolve a complete 1-shot attention plan for a pinned ``arch`` (CPU-testable)."""
-        return self._plan_for_arch(self._pinned_arch("plan"), num_sms, inputs)
+    def plan(
+        self,
+        target: AcceleratorTarget,
+        inputs: AttentionInputs,
+        *,
+        num_sms: int = 0,
+    ) -> AttentionPlan:
+        """Resolve a complete 1-shot NVIDIA attention plan for ``target`` (CPU-testable)."""
+        arch = self._resolve_arch(target)
+        sms = resolve_multiprocessor_count(target, num_sms)
+        return self._plan_for_arch(
+            arch,
+            sms,
+            inputs,
+            pdl_supported=target_supports_pdl(target),
+        )
 
     def plan_attention(self, device: torch.device, inputs: AttentionInputs) -> AttentionPlan:
         """Resolve a complete 1-shot NVIDIA attention execution plan for ``device``."""
-        return self._plan_for_arch(
-            self._arch_for(device), max(1, device_multiprocessor_count(device)), inputs
-        )
+        target = AcceleratorTarget.from_device(device)
+        return self.plan(target, inputs, num_sms=device_multiprocessor_count(device))
 
     @staticmethod
     def _plan_for_arch(
         arch: NvidiaArchTuning,
         num_sms: int,
         inp: AttentionInputs,
+        *,
+        pdl_supported: bool,
     ) -> AttentionPlan:
         sms = max(1, num_sms)
+        frozen_schedule = arch.frozen_d256 if inp.head_dim == 256 else arch.frozen_d128
+        tail_schedule = arch.tail_d256 if inp.head_dim == 256 else arch.tail_d128
         prep = prepare_attention_stages(
             inp,
+            frozen_schedule=frozen_schedule,
+            tail_schedule=tail_schedule,
             sparse_union=arch.sparse_union,
-            frozen_rules=arch.frozen.rules,
-            tail_rules=arch.tail.rules,
+            fused_tail_max_cap=arch.fused_tail_max_cap,
+            hash_max_ucap=NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
             hash_max_dups=NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
-            fused_tail_max_seq_q=arch.tail.fused_max_seq_q,
-            fused_tail_max_cap=arch.tail.fused_max_cap,
-            tail_target_ctas=max(1, sms * arch.tail.ctas_per_sm),
-            tail_max_splits=arch.tail.max_splits,
+            num_mps=sms,
+            decode_max_splits=NVIDIA_DECODE_MAX_SPLITS,
+            prefill_max_splits=NVIDIA_PREFILL_MAX_SPLITS,
+            frozen_target_warps_per_mp=_FROZEN_FALLBACK_WARPS_PER_SM,
+            tail_target_warps_per_mp=_TAIL_FALLBACK_WARPS_PER_SM,
         )
         fg = prep.frozen
-        eff_split_k = (
-            select_split_k(
-                prep.frozen_cfg,
-                workspace_bytes=arch.frozen.split_k_workspace_bytes,
-                base_ctas=fg.base_ctas,
-                total_tiles=fg.total_tiles,
-                num_sms=sms,
-                bytes_per_split=fg.bytes_per_split,
-            )
-            if prep.frozen_cfg is not None
-            else 1
-        )
+        eff_split_k = prep.eff_split_k
         hash_union = (
             (
                 _HASH_UNION_32K
@@ -316,25 +368,22 @@ class NvidiaBackend:
             else None
         )
 
-        supports_decode_pdl = (
-            isinstance(prep.frozen_cfg, NvidiaDecodeM0Config) and prep.frozen_cfg.pdl
-        )
         use_decode_pdl = (
             inp.has_frozen
-            and supports_decode_pdl
+            and pdl_supported
+            and prep.frozen_cfg is not None
+            and prep.frozen_cfg.variant == "decode_m0"
             and (not fg.use_sparse_union)
             and (not fg.needs_fallback)
         )
         needs_stage1 = (
             inp.has_frozen
-            and (eff_split_k > arch.reduce.stage1_min_split_k)
-            and (prep.base.total_rows <= sms // arch.reduce.stage1_max_rows_div)
+            and (eff_split_k > _STAGE1_MIN_SPLIT_K)
+            and (prep.base.total_rows <= sms // _STAGE1_MAX_ROWS_DIV)
         )
-        reduce_split_k = (
-            cdiv(eff_split_k, arch.reduce.stage1_chunk_s) if needs_stage1 else eff_split_k
-        )
-        reduce_cfg = match_split_k_rule(
-            arch.reduce.rules,
+        reduce_split_k = cdiv(eff_split_k, _STAGE1_CHUNK_S) if needs_stage1 else eff_split_k
+        reduce_block_s, reduce_num_warps = resolve_reduce_config(
+            arch.reduce,
             has_frozen=inp.has_frozen,
             split_k=reduce_split_k,
         )
@@ -343,8 +392,10 @@ class NvidiaBackend:
             use_decode_pdl=use_decode_pdl,
             launch_separate_tail=inp.has_tail and (not prep.use_fused_small_tail),
             needs_stage1=needs_stage1,
-            pdl_epilogue=arch.pdl_epilogue,
-            max_prep_grid_x=arch.pdl_max_prep_grid_x,
+            pdl_supported=pdl_supported,
+        )
+        pdl_epilogue_max_tokens = (
+            max(1, (_PDL_EPILOGUE_WAVE_MULT * sms) // max(1, inp.q_heads)) if pdl_supported else 0
         )
         run_pre_reduce = (
             partial(
@@ -363,9 +414,9 @@ class NvidiaBackend:
                     frozen_per_query=prep.base.use_per_query_frozen,
                     m_pad_per_q=fg.m_out_per_q,
                     frozen_group_q=fg.frozen_group_q,
-                    stage1_chunk_s=arch.reduce.stage1_chunk_s,
-                    stage1_warps=arch.reduce.stage1_warps,
-                    pdl_launch_dependents=arch.pdl_epilogue,
+                    stage1_chunk_s=_STAGE1_CHUNK_S,
+                    stage1_warps=_STAGE1_WARPS,
+                    pdl_launch_dependents=pdl_supported,
                 ),
             )
             if needs_stage1
@@ -374,7 +425,6 @@ class NvidiaBackend:
         return build_attention_plan(
             prep,
             accel_backend="cuda",
-            eff_split_k=eff_split_k,
             frozen_pass=(
                 _frozen_pass(prep.frozen_cfg, pdl_kwargs=frozen_pdl_kw)
                 if prep.frozen_cfg is not None
@@ -384,9 +434,9 @@ class NvidiaBackend:
                 _frozen_pass(prep.fallback_cfg) if prep.fallback_cfg is not None else None
             ),
             hash_union=hash_union,
-            reduce_block_s=reduce_cfg.block_s,
-            reduce_num_warps=reduce_cfg.warps,
-            pdl_epilogue_max_tokens=arch.pdl_max_epilogue_tokens if arch.pdl_epilogue else 0,
+            reduce_block_s=reduce_block_s,
+            reduce_num_warps=reduce_num_warps,
+            pdl_epilogue_max_tokens=pdl_epilogue_max_tokens,
             prep_kwargs=prep_kw,
             tail_kwargs=tail_kw,
             reduce_kwargs=reduce_kw,

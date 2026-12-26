@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable
 from typing import Any
 
 
@@ -141,27 +141,18 @@ UNION_SIG: dict[str, str] = build_sig(
 UNION_ATTRS = div16_attrs(range(6))
 
 
-def unique_tail_rule_probes(
-    rules: Sequence[Any],
-    match_rule: Callable[..., Any],
-) -> list[tuple[int, int]]:
-    """Return one ``(head_dim, m_real)`` probe per distinct ``(head_dim, TailConfig)`` rule."""
-    probes: list[tuple[int, int]] = []
-    for head_dim in (128, 256):
-        prev_max_m = 0
+def unique_wave_tiles(
+    schedule_d128: Any,
+    schedule_d256: Any,
+) -> list[tuple[int, Any]]:
+    """Return unique ``(head_dim, TileConfig)`` probes across D=128 and D=256 WaveSchedules."""
+    probes: list[tuple[int, Any]] = []
+    for head_dim, sched in ((128, schedule_d128), (256, schedule_d256)):
         seen: set[Any] = set()
-        for rule in rules:
-            if rule.d != head_dim:
-                continue
-            if rule.max_m is None:
-                m_real = max(256, prev_max_m + 1)
-            else:
-                m_real = 8 if prev_max_m < 8 <= rule.max_m else rule.max_m
-                prev_max_m = max(prev_max_m, rule.max_m)
-            assert match_rule(rules, head_dim=head_dim, m=m_real) == rule.cfg
-            if rule.cfg not in seen:
-                seen.add(rule.cfg)
-                probes.append((head_dim, m_real))
+        for entry in sched.tiles:
+            if entry.config not in seen:
+                seen.add(entry.config)
+                probes.append((head_dim, entry.config))
     return probes
 
 

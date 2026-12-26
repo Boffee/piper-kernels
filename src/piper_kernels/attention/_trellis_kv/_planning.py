@@ -1,14 +1,27 @@
-"""Shared Triton-free pure integer geometry and stage preparation for 1-shot Trellis KV planning."""
+"""Shared Triton-free pure integer geometry and V2 wave planning for Trellis KV attention."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal
 
-from ._tuning import Rule, SparseUnionTuning, TailConfig, match_rule, match_sparse_union
+from piper_kernels._tuning import (
+    BlockConfig,
+    DispatchThreshold,
+    TileConfig,
+    WaveSchedule,
+    WaveTile,
+    plan_split_k,
+    select_splitk_tile,
+)
+
 from .contracts import (
     EMPTY_KWARGS,
+    FUSED_TAIL_MAX_SEQ_Q,
+    SPARSE_UNION_HASH_MAX_RATIO,
+    SPARSE_UNION_SHARED_MIN_ROWS,
+    SPLIT_K_WORKSPACE_BYTES,
     AttentionInputs,
     AttentionPlan,
     FrozenPassPlan,
@@ -18,12 +31,25 @@ from .contracts import (
 if TYPE_CHECKING:
     import torch
 
-
-class _FrozenTileConfig(Protocol):
-    @property
-    def bm(self) -> int: ...
-    @property
-    def tile(self) -> int: ...
+# Fixed-point scale matching WaveSchedule._scaled_costs (1_000_000 = 1.0 wave).
+_COST_SCALE = 1_000_000
+_DECODE_M0_BM = 16
+_MIN_MODE1_BM = 64
+_UNION_MAX_GROUP_Q_HASH = 32
+_UNION_MAX_GROUP_Q_BITONIC = 16
+_BITONIC_MIN_BLOCK_TOKENS = 2
+# Physical KV-token-equivalent cost (referenced to D=128, 8192-token wave = 1.0) of the
+# separate sparse-union builder kernel (NOT split-K'd) + optional fallback_m0 launch:
+# hash union inserts (group_q * max_blocks) entries via SMEM CAS; bitonic sort is ~3x heavier.
+_BUILDER_REF_TOKENS = 8192
+_HASH_UNION_ENTRY_DIV = 12
+_BITONIC_UNION_ENTRY_DIV = 4
+_UNION_LAUNCH_FIXED_TOKENS = 256
+_FALLBACK_LAUNCH_FIXED_TOKENS = 128
+# Matches piper_kernels._tuning.schedule._SPLIT_K_OVERHEAD_SCALED (0.002 * WAVE_COST_SCALE).
+_UNCALIB_SPLIT_OVERHEAD_SCALED = 2_000
+_TAIL_MAX_SPLITS = 16
+_MIN_REDUCE_BLOCK_S = 4
 
 
 def cdiv(a: int, b: int) -> int:
@@ -33,6 +59,20 @@ def cdiv(a: int, b: int) -> int:
 
 def _next_power_of_2(n: int) -> int:
     return 1 << (n - 1).bit_length() if n > 1 else 1
+
+
+def resolve_reduce_config(
+    cfg: BlockConfig,
+    *,
+    has_frozen: bool,
+    split_k: int,
+    min_warps: int = 1,
+) -> tuple[int, int]:
+    """Derive ``(block_s, num_warps)`` monotonically from a single ceiling ``BlockConfig``."""
+    eff_sk = split_k if has_frozen else 1
+    block_s = min(cfg.block_size, _next_power_of_2(max(_MIN_REDUCE_BLOCK_S, eff_sk)))
+    warps = max(min_warps, min(cfg.num_warps, max(1, block_s // _MIN_REDUCE_BLOCK_S)))
+    return block_s, warps
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +95,7 @@ class BaseGeometry:
 
 @dataclass(frozen=True, slots=True)
 class FrozenGeometry:
-    """Frozen-stage padding, sparse-union capacity, bitonic warps, and Split-KV tile geometry."""
+    """Frozen-stage padding, sparse-union capacity, bitonic warps, and Split-KV geometry."""
 
     use_sparse_union: bool
     frozen_group_q: int
@@ -70,20 +110,18 @@ class FrozenGeometry:
     m_pad_per_q: int
     m_out_per_q: int
     m_blocks: int
-    total_tiles: int
-    base_ctas: int
-    bytes_per_split: int
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedStages[FrozenT: _FrozenTileConfig]:
-    """Shared geometry and rule matches prepared before vendor Split-K, reduce, and PDL choices."""
+class PreparedStages:
+    """Shared geometry and V2 schedule selections prepared before vendor launch assembly."""
 
     base: BaseGeometry
     frozen: FrozenGeometry
-    frozen_cfg: FrozenT | None
-    fallback_cfg: FrozenT | None
-    tail_cfg: TailConfig
+    frozen_cfg: TileConfig | None
+    fallback_cfg: TileConfig | None
+    eff_split_k: int
+    tail_cfg: TileConfig
     use_fused_small_tail: bool
     m_pad_tail: int
     m_blocks_tail: int
@@ -94,7 +132,7 @@ def compute_base_geometry(inp: AttentionInputs) -> BaseGeometry:
     """Compute vendor-neutral pre-tuning geometry from ``AttentionInputs``."""
     gqa = inp.q_heads // inp.kv_heads
     # PACK_GQA packs (q, gqa) into one M-tile when seq_q < 64 so low-M kernels fill tensor cores.
-    pack_gqa_tail = inp.seq_q < 64
+    pack_gqa_tail = inp.seq_q < _MIN_MODE1_BM
     h_eff_tail = inp.kv_heads if pack_gqa_tail else inp.q_heads
     m_real_tail = (gqa * inp.seq_q) if pack_gqa_tail else inp.seq_q
     blks_per_page = inp.page_tokens // inp.block_tokens
@@ -142,70 +180,395 @@ def _empty_frozen_geometry(inp: AttentionInputs) -> FrozenGeometry:
         m_pad_per_q=1,
         m_out_per_q=1,
         m_blocks=0,
-        total_tiles=0,
-        base_ctas=0,
-        bytes_per_split=0,
     )
 
 
-def _match_fallback_m0[FrozenT: _FrozenTileConfig](
-    rules: tuple[Rule[FrozenT], ...],
-    *,
-    head_dim: int,
-    gqa: int,
-) -> FrozenT | None:
-    """Return a MODE 0 (``bm == 16``) fallback config for ``head_dim``, or ``None``."""
-    if gqa > 16:
+def _find_fallback_m0(schedule: WaveSchedule[TileConfig], *, gqa: int) -> TileConfig | None:
+    """Return the lowest-cost MODE 0 (``block_m == 16``) fallback tile, or ``None``."""
+    if gqa > _DECODE_M0_BM:
         return None
-    matched = match_rule(rules, head_dim=head_dim, m=gqa)
-    if matched.bm == 16:
-        return matched
-    eff_head_dim = 256 if head_dim == 256 else 128
-    for rule in rules:
-        if rule.d == eff_head_dim and rule.cfg.bm == 16:
-            return rule.cfg
-    return None
-
-
-def _reconcile_union_with_frozen(
-    union: tuple[int, int, int, bool] | None,
-    *,
-    frozen_bm: int,
-    gqa: int,
-    per_query: bool,
-) -> tuple[int, int, int, bool] | None:
-    """Ensure sparse-union grouping fits inside ``frozen_bm`` and uses MODE 1 (``bm >= 64``)."""
-    if union is None or frozen_bm < 64:
+    m0_tiles = [e for e in schedule.tiles if e.config.block_m == _DECODE_M0_BM]
+    if not m0_tiles:
         return None
-    group_q, _union_bm, max_ratio, use_hash = union
-    if group_q * gqa <= frozen_bm:
-        return union
-    shrunk_gq = min(group_q, frozen_bm // gqa)
-    shrunk_ratio = min(shrunk_gq, max_ratio)
-    if shrunk_gq < 2 or (per_query and shrunk_ratio < 2):
-        return None
-    return (shrunk_gq, frozen_bm, shrunk_ratio, use_hash)
+    return min(
+        m0_tiles,
+        key=lambda e: (1.0 if e.wave_cost is None else e.wave_cost, e.config.block_k),
+    ).config
 
 
-def _estimate_frozen_tiles(
+def _raw_union_est_blocks(max_blocks: int, group_q: int) -> int:
+    """Estimate active per-query union block count before ``u_cap`` clamping.
+
+    Consecutive sliding-window / top-K queries overlap heavily (~1/64 growth per extra query
+    in the group, i.e. ~1.12x at ``group_q=8`` and ~1.48x at ``group_q=32``).
+    """
+    return max(max_blocks, max_blocks + (max_blocks * max(0, group_q - 1)) // 64)
+
+
+def _estimate_frozen_k_tokens(
     inp: AttentionInputs,
     *,
     use_sparse_union: bool,
+    frozen_group_q: int,
     u_cap: int,
-    frozen_tile: int,
 ) -> int:
+    """Estimate active frozen KV tokens for Split-KV and sparse-union tile planning."""
     if inp.is_sparse:
-        tile_blks = frozen_tile // inp.block_tokens
-        est_blks = (
-            min(u_cap, max(inp.max_blocks, inp.max_blocks + (inp.max_blocks // 2)))
-            if (use_sparse_union and inp.sparse_per_query)
-            else inp.max_blocks
-        )
-        return max(1, cdiv(est_blks, tile_blks))
+        if use_sparse_union and inp.sparse_per_query:
+            est_blks = min(u_cap, _raw_union_est_blocks(inp.max_blocks, frozen_group_q))
+        else:
+            est_blks = inp.max_blocks
+        return max(1, est_blks) * inp.block_tokens
     hint_pages = inp.max_pages
     if inp.frozen_left >= 0:
         hint_pages = min(hint_pages, cdiv(inp.seq_q + inp.frozen_left, inp.page_tokens))
-    return max(1, cdiv(max(1, hint_pages) * inp.page_tokens, frozen_tile))
+    return max(1, hint_pages) * inp.page_tokens
+
+
+def _resolve_union_caps(
+    inp: AttentionInputs,
+    union: tuple[int, int, int, bool],
+    *,
+    hash_max_dups: int,
+) -> tuple[int, bool, bool]:
+    """Return ``(u_cap, use_hash_union, needs_fallback)`` for one sparse-union candidate."""
+    group_q, _ubm, max_ratio, wants_hash = union
+    u_cap = min(group_q * inp.max_blocks, max_ratio * inp.max_blocks)
+    use_hash = bool(wants_hash and hash_max_dups > 0)
+    needs_fb = inp.sparse_per_query and (
+        (u_cap < (group_q * inp.max_blocks)) or (use_hash and inp.max_blocks > hash_max_dups)
+    )
+    return u_cap, use_hash, needs_fb
+
+
+def _m_out_for_tile(
+    inp: AttentionInputs,
+    base: BaseGeometry,
+    *,
+    bm: int,
+    union: tuple[int, int, int, bool] | None,
+    hash_max_dups: int,
+) -> int:
+    """Compute exact output rows per ``(B, H_eff)`` for workspace Split-K bounding."""
+    if union is not None:
+        group_q = union[0]
+        _, _, needs_fb = _resolve_union_caps(inp, union, hash_max_dups=hash_max_dups)
+        return cdiv(inp.seq_q, group_q) * bm + (_DECODE_M0_BM if needs_fb else 0)
+    use_compact = bm == _DECODE_M0_BM
+    if base.use_per_query_frozen:
+        m_pad_per_q = cdiv(base.gqa, bm) * bm
+        return inp.seq_q * (base.gqa if use_compact else m_pad_per_q)
+    m_real = base.m_real_tail
+    return m_real if use_compact else cdiv(m_real, bm) * bm
+
+
+def _select_from_schedule(
+    schedule: WaveSchedule[TileConfig],
+    *,
+    rows: int,
+    cols: int,
+    k_tokens: int,
+    grid_batch: int,
+    num_mps: int,
+    max_splits: int | Callable[[TileConfig], int],
+    target_warps_per_mp: int,
+    uncalibrated_prefill_min_k_per_split: int = 1,
+    predicate: Callable[[TileConfig], bool] | None = None,
+) -> tuple[TileConfig, int]:
+    """Select ``(tile, split_k)`` using 2-term calibrated costs or analytical roofline fallback."""
+    if schedule.k_ref is not None:
+        return select_splitk_tile(
+            schedule,
+            rows=rows,
+            cols=cols,
+            k=k_tokens,
+            batch=grid_batch,
+            num_multiprocessors=num_mps,
+            max_splits=max_splits,
+            predicate=predicate,
+        )
+    chosen, _ = select_splitk_tile(
+        schedule,
+        rows=rows,
+        cols=cols,
+        k=k_tokens,
+        batch=grid_batch,
+        num_multiprocessors=num_mps,
+        target_warps_per_mp=0,
+        max_splits=max_splits,
+        predicate=predicate,
+    )
+    tile_limit = max_splits if isinstance(max_splits, int) else max_splits(chosen)
+    target_waves = max(1, target_warps_per_mp // max(1, chosen.num_warps))
+    min_k = (
+        uncalibrated_prefill_min_k_per_split
+        if chosen.variant == "prefill_m1" and uncalibrated_prefill_min_k_per_split > 1
+        else 1
+    )
+    eff_sk = plan_split_k(
+        chosen,
+        rows=rows,
+        cols=cols,
+        k=k_tokens,
+        batch=grid_batch,
+        num_multiprocessors=num_mps,
+        target_waves=target_waves,
+        min_k_per_split=min_k,
+        max_splits=tile_limit,
+    )
+    return chosen, eff_sk
+
+
+def _entry_cost_rational(
+    schedule: WaveSchedule[TileConfig],
+    entry: WaveTile[TileConfig],
+    cost_scaled: int,
+    *,
+    base_ctas: int,
+    k_tokens: int,
+    split_k: int,
+    num_mps: int,
+    target_warps_per_mp: int,
+) -> tuple[int, int]:
+    """Return exact integer rational ``(num, den)`` cost of running ``(entry, split_k)``."""
+    cfg = entry.config
+    total_k_tiles = max(1, cdiv(k_tokens, cfg.block_k))
+    k_num = cdiv(total_k_tiles, split_k)
+    sm_waves = cdiv(base_ctas * split_k, num_mps)
+    cta_scaled = entry._scaled_cta_cost
+    if schedule.k_ref is not None:
+        work = sm_waves * cost_scaled
+        body = work if cta_scaled is None else max(cta_scaled, work)
+        ref_k_tiles = max(1, cdiv(schedule.k_ref, cfg.block_k))
+        if split_k == 1:
+            return body * k_num, ref_k_tiles
+        sf_scaled = 0 if schedule._scaled_split_fixed is None else schedule._scaled_split_fixed
+        ss_scaled = 0 if entry._scaled_split_slope is None else entry._scaled_split_slope
+        return (
+            body * k_num * num_mps
+            + (sf_scaled * num_mps + ss_scaled * split_k * base_ctas) * ref_k_tiles,
+            ref_k_tiles * num_mps,
+        )
+    # Uncalibrated fallback mirrors plan_split_k's Little's-Law model (eff_waves + split overhead).
+    target_waves = max(1, target_warps_per_mp // max(1, cfg.num_warps))
+    extra_waves = max(0, sm_waves - target_waves)
+    split_overhead = 0 if split_k == 1 else (_UNCALIB_SPLIT_OVERHEAD_SCALED * extra_waves + 1)
+    ref_k_tiles = max(1, cdiv(_BUILDER_REF_TOKENS, cfg.block_k))
+    if cta_scaled is None:
+        eff_waves = max(target_waves, sm_waves)
+        return eff_waves * (k_num * cost_scaled + split_overhead * total_k_tiles), ref_k_tiles
+    body = max(cta_scaled, sm_waves * cost_scaled)
+    return body * k_num + sm_waves * split_overhead * total_k_tiles, ref_k_tiles
+
+
+def _candidate_union_spec(
+    *,
+    bm: int,
+    gqa: int,
+    seq_q: int,
+    max_blocks: int,
+    per_query: bool,
+    block_tokens: int,
+    hash_max_ucap: int,
+    bitonic_max_pad: int,
+) -> tuple[int, int, int, bool] | None:
+    """Return ``(group_q, block_m, max_ratio, use_hash)`` if hardware capacity permits ``bm``."""
+    spec: tuple[int, int, int, bool] | None = None
+    if bm < _MIN_MODE1_BM or gqa < 1 or seq_q < 1 or max_blocks < 1:
+        return None
+    if not per_query:
+        if seq_q * gqa >= SPARSE_UNION_SHARED_MIN_ROWS and max_blocks <= bitonic_max_pad:
+            group_q = min(_UNION_MAX_GROUP_Q_HASH, bm // gqa, seq_q)
+            if group_q >= 2:
+                spec = (group_q, bm, 1, False)
+    elif max_blocks * 2 <= hash_max_ucap:
+        group_q = min(_UNION_MAX_GROUP_Q_HASH, bm // gqa, seq_q)
+        ratio = min(group_q, SPARSE_UNION_HASH_MAX_RATIO, hash_max_ucap // max_blocks)
+        if group_q >= 2 and ratio >= 2:
+            spec = (group_q, bm, ratio, True)
+    elif (
+        block_tokens >= _BITONIC_MIN_BLOCK_TOKENS
+        and max_blocks * 2 <= bitonic_max_pad
+        and bm == _MIN_MODE1_BM
+    ):
+        group_q = min(_UNION_MAX_GROUP_Q_BITONIC, bm // gqa, seq_q, bitonic_max_pad // max_blocks)
+        ratio = min(group_q, 2)
+        if group_q >= 2 and ratio >= 2:
+            spec = (group_q, bm, ratio, False)
+    return spec
+
+
+def _add_union_builder_cost(
+    attn_cost: tuple[int, int],
+    *,
+    u_batch: int,
+    num_mps: int,
+    entries: int,
+    use_hash: bool,
+    needs_fb: bool,
+    k_ref: int | None,
+    head_dim: int,
+) -> tuple[int, int]:
+    """Add separate non-split-K sparse-union builder (+ optional fallback) launch cost."""
+    # Builder runs on u_batch CTAs (never split-K'd) over 32-bit block IDs (independent of D,
+    # so its wave fraction scales inversely with head_dim).
+    builder_waves = cdiv(u_batch, num_mps)
+    entry_tok = entries // (_HASH_UNION_ENTRY_DIV if use_hash else _BITONIC_UNION_ENTRY_DIV)
+    launch_tok = _UNION_LAUNCH_FIXED_TOKENS + (_FALLBACK_LAUNCH_FIXED_TOKENS if needs_fb else 0)
+    b_num = builder_waves * (launch_tok + entry_tok) * _COST_SCALE
+    b_den = (k_ref or _BUILDER_REF_TOKENS) * max(1, head_dim // 128)
+    return attn_cost[0] * b_den + b_num * attn_cost[1], attn_cost[1] * b_den
+
+
+def _select_frozen_with_optional_union(  # noqa: PLR0913
+    inp: AttentionInputs,
+    base: BaseGeometry,
+    *,
+    frozen_schedule: WaveSchedule[TileConfig],
+    sparse_union: BlockConfig,
+    hash_max_ucap: int,
+    hash_max_dups: int,
+    num_mps: int,
+    decode_max_splits: int,
+    prefill_max_splits: int,
+    target_warps_per_mp: int,
+    uncalibrated_prefill_min_k_per_split: int,
+) -> tuple[tuple[int, int, int, bool] | None, TileConfig, int, TileConfig | None]:
+    """Jointly pick sparse-union grouping (or non-union), frozen tile, split_k, and fallback."""
+    entry_by_cfg = {
+        e.config: (e, cost)
+        for e, cost in zip(frozen_schedule.tiles, frozen_schedule._scaled_costs, strict=True)
+    }
+
+    def _max_splits_for(union: tuple[int, int, int, bool] | None) -> Callable[[TileConfig], int]:
+        def _fn(cfg: TileConfig) -> int:
+            m_out = _m_out_for_tile(
+                inp, base, bm=cfg.block_m, union=union, hash_max_dups=hash_max_dups
+            )
+            bps = inp.batch * base.h_eff_frozen * m_out * inp.head_dim * 4
+            mem_cap = max(1, SPLIT_K_WORKSPACE_BYTES // max(1, bps))
+            cfg_cap = decode_max_splits if cfg.variant == "decode_m0" else prefill_max_splits
+            return min(cfg_cap, mem_cap)
+
+        return _fn
+
+    # 1. Non-union baseline (always legal). When rows fit inside a single compact decode_m0 tile,
+    # stay on decode_m0 (zero 4x-64x M-padding, compact m_out, and full PDL chain support).
+    nu_rows = base.gqa if base.use_per_query_frozen else base.m_real_tail
+    nu_batch = inp.batch * base.h_eff_frozen * (inp.seq_q if base.use_per_query_frozen else 1)
+    nu_k = _estimate_frozen_k_tokens(
+        inp, use_sparse_union=False, frozen_group_q=1, u_cap=inp.max_blocks
+    )
+    has_m0 = any(e.config.variant == "decode_m0" for e in frozen_schedule.tiles)
+    nu_pred = (
+        (lambda c: c.variant == "decode_m0") if (has_m0 and nu_rows <= _DECODE_M0_BM) else None
+    )
+    best_cfg, best_sk = _select_from_schedule(
+        frozen_schedule,
+        rows=nu_rows,
+        cols=inp.head_dim,
+        k_tokens=nu_k,
+        grid_batch=nu_batch,
+        num_mps=num_mps,
+        max_splits=_max_splits_for(None),
+        target_warps_per_mp=target_warps_per_mp,
+        uncalibrated_prefill_min_k_per_split=uncalibrated_prefill_min_k_per_split,
+        predicate=nu_pred,
+    )
+    if not base.wants_union:
+        return None, best_cfg, best_sk, None
+
+    nu_entry, nu_cost_scaled = entry_by_cfg[best_cfg]
+    best_cost = _entry_cost_rational(
+        frozen_schedule,
+        nu_entry,
+        nu_cost_scaled,
+        base_ctas=nu_batch * cdiv(nu_rows, best_cfg.block_m),
+        k_tokens=nu_k,
+        split_k=best_sk,
+        num_mps=num_mps,
+        target_warps_per_mp=target_warps_per_mp,
+    )
+    best_union: tuple[int, int, int, bool] | None = None
+    best_fb: TileConfig | None = None
+    fallback_m0 = _find_fallback_m0(frozen_schedule, gqa=base.gqa)
+
+    # 2. Compete every legal MODE 1 tile (block_m >= 64) in frozen_schedule via the same cost model.
+    candidate_bms = sorted(
+        {e.config.block_m for e in frozen_schedule.tiles if e.config.block_m >= _MIN_MODE1_BM}
+    )
+    for bm in candidate_bms:
+        cand_union = _candidate_union_spec(
+            bm=bm,
+            gqa=base.gqa,
+            seq_q=inp.seq_q,
+            max_blocks=inp.max_blocks,
+            per_query=inp.sparse_per_query,
+            block_tokens=inp.block_tokens,
+            hash_max_ucap=hash_max_ucap,
+            bitonic_max_pad=sparse_union.block_size,
+        )
+        if cand_union is None:
+            continue
+        group_q = cand_union[0]
+        # Avoid padding an oversized MODE 1 tile when a smaller legal tile fits the same group.
+        if any(smaller < bm and group_q * base.gqa <= smaller for smaller in candidate_bms):
+            continue
+        u_cap, use_hash, needs_fb = _resolve_union_caps(
+            inp, cand_union, hash_max_dups=hash_max_dups
+        )
+        if needs_fb and fallback_m0 is None:
+            continue
+
+        u_batch = inp.batch * base.h_eff_frozen * cdiv(inp.seq_q, group_q)
+        u_k = _estimate_frozen_k_tokens(
+            inp, use_sparse_union=True, frozen_group_q=group_q, u_cap=u_cap
+        )
+        u_cfg, u_sk = _select_from_schedule(
+            frozen_schedule,
+            rows=bm,
+            cols=inp.head_dim,
+            k_tokens=u_k,
+            grid_batch=u_batch,
+            num_mps=num_mps,
+            max_splits=_max_splits_for(cand_union),
+            target_warps_per_mp=target_warps_per_mp,
+            uncalibrated_prefill_min_k_per_split=uncalibrated_prefill_min_k_per_split,
+            predicate=lambda c, target_bm=bm: c.block_m == target_bm,
+        )
+        overflow_tok = (
+            max(0, _raw_union_est_blocks(inp.max_blocks, group_q) - u_cap) * inp.block_tokens * 2
+            if inp.sparse_per_query
+            else 0
+        )
+        u_entry, u_cost_scaled = entry_by_cfg[u_cfg]
+        u_cost = _add_union_builder_cost(
+            _entry_cost_rational(
+                frozen_schedule,
+                u_entry,
+                u_cost_scaled,
+                base_ctas=u_batch,
+                k_tokens=u_k + overflow_tok,
+                split_k=u_sk,
+                num_mps=num_mps,
+                target_warps_per_mp=target_warps_per_mp,
+            ),
+            u_batch=u_batch,
+            num_mps=num_mps,
+            entries=(group_q * inp.max_blocks) if inp.sparse_per_query else inp.max_blocks,
+            use_hash=use_hash or (not inp.sparse_per_query),
+            needs_fb=needs_fb,
+            k_ref=frozen_schedule.k_ref,
+            head_dim=inp.head_dim,
+        )
+        if u_cost[0] * best_cost[1] < best_cost[0] * u_cost[1]:
+            best_cost = u_cost
+            best_union = cand_union
+            best_cfg = u_cfg
+            best_sk = u_sk
+            best_fb = fallback_m0 if needs_fb else None
+
+    return best_union, best_cfg, best_sk, best_fb
 
 
 def compute_frozen_geometry(
@@ -213,15 +576,13 @@ def compute_frozen_geometry(
     base: BaseGeometry,
     *,
     union: tuple[int, int, int, bool] | None,
-    m_real_frozen: int,
     frozen_bm: int,
-    frozen_tile: int,
     hash_max_dups: int,
     sparse_union_max_warps: int,
 ) -> FrozenGeometry:
     """Compute frozen-stage M-padding, sparse-union capacity, fallback, and tile counts."""
     use_sparse_union = union is not None
-    use_compact_m_out = (frozen_bm == 16) and (not use_sparse_union)
+    use_compact_m_out = (frozen_bm == _DECODE_M0_BM) and (not use_sparse_union)
 
     frozen_group_q = 1
     n_union_groups = 1
@@ -232,18 +593,15 @@ def compute_frozen_geometry(
     bitonic_union_warps = 4
 
     if union is not None:
-        frozen_group_q, _union_bm, max_union_ratio, union_wants_hash = union
-        if frozen_bm < 64 or frozen_group_q * base.gqa > frozen_bm:
+        frozen_group_q = union[0]
+        if frozen_bm < _MIN_MODE1_BM or frozen_group_q * base.gqa > frozen_bm:
             raise ValueError(
                 f"Sparse-union group ({frozen_group_q} * gqa={base.gqa}) "
                 f"exceeds frozen MODE 1 tile block_m={frozen_bm}"
             )
         n_union_groups = cdiv(inp.seq_q, frozen_group_q)
-        u_cap = min(frozen_group_q * inp.max_blocks, max_union_ratio * inp.max_blocks)
-        use_hash_union = bool(union_wants_hash and hash_max_dups > 0)
-        needs_fallback = inp.sparse_per_query and (
-            (u_cap < (frozen_group_q * inp.max_blocks))
-            or (use_hash_union and inp.max_blocks > hash_max_dups)
+        u_cap, use_hash_union, needs_fallback = _resolve_union_caps(
+            inp, union, hash_max_dups=hash_max_dups
         )
         if not use_hash_union:
             raw_items = (
@@ -255,7 +613,7 @@ def compute_frozen_geometry(
         m_out_per_q = m_pad_per_q
         m_blocks = n_union_groups
         # Trailing 16 guard rows keep MODE 0 fallback's 16-row Q loads strictly in-bounds.
-        m_pad = n_union_groups * frozen_bm + (16 if needs_fallback else 0)
+        m_pad = n_union_groups * frozen_bm + (_DECODE_M0_BM if needs_fallback else 0)
         m_out = m_pad
     elif base.use_per_query_frozen:
         m_blocks_per_q = cdiv(base.gqa, frozen_bm)
@@ -267,19 +625,10 @@ def compute_frozen_geometry(
     else:
         m_pad_per_q = 1
         m_out_per_q = 1
-        m_pad = cdiv(m_real_frozen, frozen_bm) * frozen_bm
-        m_out = m_real_frozen if use_compact_m_out else m_pad
+        m_pad = cdiv(base.m_real_tail, frozen_bm) * frozen_bm
+        m_out = base.m_real_tail if use_compact_m_out else m_pad
         m_blocks = m_pad // frozen_bm
 
-    total_tiles = _estimate_frozen_tiles(
-        inp,
-        use_sparse_union=use_sparse_union,
-        u_cap=u_cap,
-        frozen_tile=frozen_tile,
-    )
-
-    base_ctas = inp.batch * base.h_eff_frozen * m_blocks
-    bytes_per_split = inp.batch * base.h_eff_frozen * m_out * inp.head_dim * 4
     return FrozenGeometry(
         use_sparse_union=use_sparse_union,
         frozen_group_q=frozen_group_q,
@@ -294,133 +643,85 @@ def compute_frozen_geometry(
         m_pad_per_q=m_pad_per_q,
         m_out_per_q=m_out_per_q,
         m_blocks=m_blocks,
-        total_tiles=total_tiles,
-        base_ctas=base_ctas,
-        bytes_per_split=bytes_per_split,
     )
 
 
-def compute_tail_geometry(
-    inp: AttentionInputs,
-    base: BaseGeometry,
-    *,
-    use_fused_small_tail: bool,
-    tail_bm: int,
-    tail_bn: int,
-    tail_target_ctas: int,
-    tail_max_splits: int,
-) -> tuple[int, int, int]:
-    """Return ``(m_pad_tail, m_blocks_tail, tail_split_k)`` for separate live-tail execution."""
-    if not inp.has_tail or use_fused_small_tail:
-        return 1, 0, 1
-    m_pad_tail = cdiv(base.m_real_tail, tail_bm) * tail_bm
-    m_blocks_tail = m_pad_tail // tail_bm
-    tail_tiles = cdiv(inp.tail_cap, tail_bn)
-    base_ctas_t = inp.batch * base.h_eff_tail * m_blocks_tail
-    tail_split_k = min(
-        max(1, tail_tiles),
-        tail_max_splits,
-        max(1, cdiv(tail_target_ctas, max(1, base_ctas_t))),
-    )
-    return m_pad_tail, m_blocks_tail, tail_split_k
-
-
-def prepare_attention_stages[FrozenT: _FrozenTileConfig](
+def prepare_attention_stages(  # noqa: PLR0913 - unified 1-shot stage planner
     inp: AttentionInputs,
     *,
-    sparse_union: SparseUnionTuning,
-    frozen_rules: tuple[Rule[FrozenT], ...],
-    tail_rules: tuple[Rule[TailConfig], ...],
+    frozen_schedule: WaveSchedule[TileConfig],
+    tail_schedule: WaveSchedule[TileConfig],
+    sparse_union: BlockConfig,
+    fused_tail_max_cap: DispatchThreshold,
+    hash_max_ucap: int,
     hash_max_dups: int,
-    fused_tail_max_seq_q: int,
-    fused_tail_max_cap: int,
-    tail_target_ctas: int,
-    tail_max_splits: int,
-) -> PreparedStages[FrozenT]:
-    """Resolve shared sparse-union, frozen, fallback, and live-tail geometry and rules."""
+    num_mps: int,
+    decode_max_splits: int,
+    prefill_max_splits: int,
+    frozen_target_warps_per_mp: int,
+    tail_target_warps_per_mp: int,
+    uncalibrated_prefill_min_k_per_split: int = 1,
+) -> PreparedStages:
+    """Resolve shared sparse-union, frozen, fallback, and live-tail plans from V2 schedules."""
     base = compute_base_geometry(inp)
-    union = (
-        match_sparse_union(
-            sparse_union,
-            head_dim=inp.head_dim,
-            gqa=base.gqa,
-            seq_q=inp.seq_q,
-            max_blocks=inp.max_blocks,
-            per_query=inp.sparse_per_query,
-            block_tokens=inp.block_tokens,
-        )
-        if base.wants_union
-        else None
-    )
-    non_union_m_real = base.gqa if base.use_per_query_frozen else base.m_real_tail
-    m_real_frozen = union[1] if union is not None else non_union_m_real
+    eff_mps = max(1, num_mps)
 
-    frozen_cfg: FrozenT | None = None
-    fallback_cfg: FrozenT | None = None
+    frozen_cfg: TileConfig | None = None
+    fallback_cfg: TileConfig | None = None
+    eff_split_k = 1
     if inp.has_frozen:
-        frozen_cfg = match_rule(frozen_rules, head_dim=inp.head_dim, m=m_real_frozen)
-        if union is not None:
-            reconciled = _reconcile_union_with_frozen(
-                union,
-                frozen_bm=frozen_cfg.bm,
-                gqa=base.gqa,
-                per_query=inp.sparse_per_query,
-            )
-            if reconciled is None:
-                union = None
-                m_real_frozen = non_union_m_real
-                frozen_cfg = match_rule(frozen_rules, head_dim=inp.head_dim, m=m_real_frozen)
-            else:
-                union = reconciled
+        union, frozen_cfg, eff_split_k, fallback_cfg = _select_frozen_with_optional_union(
+            inp,
+            base,
+            frozen_schedule=frozen_schedule,
+            sparse_union=sparse_union,
+            hash_max_ucap=hash_max_ucap,
+            hash_max_dups=hash_max_dups,
+            num_mps=eff_mps,
+            decode_max_splits=decode_max_splits,
+            prefill_max_splits=prefill_max_splits,
+            target_warps_per_mp=frozen_target_warps_per_mp,
+            uncalibrated_prefill_min_k_per_split=uncalibrated_prefill_min_k_per_split,
+        )
         fg = compute_frozen_geometry(
             inp,
             base,
             union=union,
-            m_real_frozen=m_real_frozen,
-            frozen_bm=frozen_cfg.bm,
-            frozen_tile=frozen_cfg.tile,
+            frozen_bm=frozen_cfg.block_m,
             hash_max_dups=hash_max_dups,
-            sparse_union_max_warps=sparse_union.max_warps,
+            sparse_union_max_warps=sparse_union.num_warps,
         )
-        if fg.needs_fallback:
-            fallback_cfg = _match_fallback_m0(frozen_rules, head_dim=inp.head_dim, gqa=base.gqa)
-            if fallback_cfg is None:
-                # Sparse-union overflow fallback requires MODE 0 (bm=16) and gqa <= 16.
-                m_real_frozen = non_union_m_real
-                frozen_cfg = match_rule(frozen_rules, head_dim=inp.head_dim, m=m_real_frozen)
-                fg = compute_frozen_geometry(
-                    inp,
-                    base,
-                    union=None,
-                    m_real_frozen=m_real_frozen,
-                    frozen_bm=frozen_cfg.bm,
-                    frozen_tile=frozen_cfg.tile,
-                    hash_max_dups=hash_max_dups,
-                    sparse_union_max_warps=sparse_union.max_warps,
-                )
     else:
         fg = _empty_frozen_geometry(inp)
 
     use_fused_small_tail = (
         inp.has_tail
-        and (inp.seq_q <= fused_tail_max_seq_q)
-        and (inp.tail_cap <= fused_tail_max_cap)
+        and (inp.seq_q <= FUSED_TAIL_MAX_SEQ_Q)
+        and (inp.tail_cap <= fused_tail_max_cap.limit)
     )
-    tail_cfg = match_rule(tail_rules, head_dim=inp.head_dim, m=base.m_real_tail)
-    m_pad_tail, m_blocks_tail, tail_split_k = compute_tail_geometry(
-        inp,
-        base,
-        use_fused_small_tail=use_fused_small_tail,
-        tail_bm=tail_cfg.bm,
-        tail_bn=tail_cfg.bn,
-        tail_target_ctas=tail_target_ctas,
-        tail_max_splits=tail_max_splits,
-    )
+    if inp.has_tail and not use_fused_small_tail:
+        tail_cfg, tail_split_k = _select_from_schedule(
+            tail_schedule,
+            rows=base.m_real_tail,
+            cols=inp.head_dim,
+            k_tokens=inp.tail_cap,
+            grid_batch=inp.batch * base.h_eff_tail,
+            num_mps=eff_mps,
+            max_splits=_TAIL_MAX_SPLITS,
+            target_warps_per_mp=tail_target_warps_per_mp,
+        )
+        m_pad_tail = cdiv(base.m_real_tail, tail_cfg.block_m) * tail_cfg.block_m
+        m_blocks_tail = m_pad_tail // tail_cfg.block_m
+    else:
+        tail_cfg = tail_schedule.tiles[0].config
+        m_pad_tail, m_blocks_tail, tail_split_k = 1, 0, 1
+
     return PreparedStages(
         base=base,
         frozen=fg,
         frozen_cfg=frozen_cfg,
         fallback_cfg=fallback_cfg,
+        eff_split_k=eff_split_k,
         tail_cfg=tail_cfg,
         use_fused_small_tail=use_fused_small_tail,
         m_pad_tail=m_pad_tail,
@@ -429,11 +730,10 @@ def prepare_attention_stages[FrozenT: _FrozenTileConfig](
     )
 
 
-def build_attention_plan[FrozenT: _FrozenTileConfig](  # noqa: PLR0913 - final plan assembly
-    prep: PreparedStages[FrozenT],
+def build_attention_plan(  # noqa: PLR0913 - final plan assembly
+    prep: PreparedStages,
     *,
     accel_backend: Literal["cuda", "hip"],
-    eff_split_k: int,
     frozen_pass: FrozenPassPlan | None,
     fallback_pass: FrozenPassPlan | None,
     hash_union: HashUnionPlan | None,
@@ -473,17 +773,17 @@ def build_attention_plan[FrozenT: _FrozenTileConfig](  # noqa: PLR0913 - final p
         m_pad_per_q=fg.m_pad_per_q,
         m_out_per_q=fg.m_out_per_q,
         m_blocks=fg.m_blocks,
-        eff_split_k=eff_split_k,
+        eff_split_k=prep.eff_split_k,
         frozen_pass=frozen_pass,
         fallback_pass=fallback_pass,
         hash_union=hash_union,
         bitonic_union_pad=fg.bitonic_union_pad,
         bitonic_union_warps=fg.bitonic_union_warps,
         use_fused_small_tail=prep.use_fused_small_tail,
-        tail_block_m=tail.bm,
-        tail_block_n=tail.bn,
-        tail_num_warps=tail.warps,
-        tail_num_stages=tail.stages,
+        tail_block_m=tail.block_m,
+        tail_block_n=tail.block_k,
+        tail_num_warps=tail.num_warps,
+        tail_num_stages=tail.num_stages,
         m_pad_tail=prep.m_pad_tail,
         m_blocks_tail=prep.m_blocks_tail,
         tail_split_k=prep.tail_split_k,
@@ -506,6 +806,6 @@ __all__ = [
     "cdiv",
     "compute_base_geometry",
     "compute_frozen_geometry",
-    "compute_tail_geometry",
     "prepare_attention_stages",
+    "resolve_reduce_config",
 ]

@@ -773,3 +773,71 @@ def test_two_term_select_tile_and_select_splitk_tile_physics() -> None:
     assert select_splitk_tile(
         sk_sched, rows=512, cols=4096, k=4096, num_multiprocessors=32, max_splits=8, pow2=True
     ) == (t_big, 1)
+
+
+def test_large_split_k_quotient_jump_matches_bruteforce_and_scales_to_512() -> None:
+    """Verify large-limit Split-K matches brute-force 1..512, scales to 128K, and compiles."""
+    cfg = TileConfig(16, 128, 32, 2, 1)
+    tile = WaveTile(cfg, wave_cost=1.0, cta_cost=6.0, split_slope=0.04)
+    sched_2t = WaveSchedule(tiles=(tile,), k_ref=8192, split_fixed=0.25)
+
+    def _bf_2t(base_ctas: int, total_k: int, num_mps: int, limit: int) -> int:
+        ref_t = 8192 // 32
+
+        def _cost(s: int) -> float:
+            w = (base_ctas * s + num_mps - 1) // num_mps
+            k_num = (total_k + s - 1) // s
+            body = max(6.0, float(w))
+            if s == 1:
+                return body * k_num / ref_t
+            return body * k_num / ref_t + 0.25 + 0.04 * s * (base_ctas / num_mps)
+
+        return min(range(1, min(limit, total_k) + 1), key=lambda s: (_cost(s), s))
+
+    for k, batch, num_mps, limit in (
+        (2048, 2, 32, 64),
+        (4096, 2, 32, 128),
+        (16384, 4, 170, 512),
+        (131072, 2, 32, 512),
+        (32000, 3, 170, 256),
+    ):
+        _, got_2t = select_splitk_tile(
+            sched_2t,
+            rows=16,
+            cols=128,
+            k=k,
+            batch=batch,
+            num_multiprocessors=num_mps,
+            max_splits=limit,
+        )
+        assert got_2t == _bf_2t(batch, (k + 31) // 32, num_mps, limit)
+
+    # Uncalibrated 128K Split-KV fills resident wave slots cleanly (e.g. 373 on 32-WGP RDNA4).
+    assert (
+        plan_split_k(
+            TileConfig(16, 128, 32, 1, 1),
+            rows=16,
+            cols=128,
+            k=131_072,
+            batch=2,
+            num_multiprocessors=32,
+            target_waves=24,
+            max_splits=512,
+        )
+        == 373
+    )
+
+    # Single-frame torch.compile(dynamic=True) with large max_splits=512.
+    def _compile_large_sk(x: torch.Tensor) -> torch.Tensor:
+        k = int(x.shape[1])
+        _, sk = select_splitk_tile(
+            sched_2t, rows=16, cols=128, k=k, batch=4, num_multiprocessors=170, max_splits=512
+        )
+        return x + sk
+
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(_compile_large_sk, backend=counter, fullgraph=True, dynamic=True)
+    out = compiled(torch.zeros((2, 8192)))
+    assert out.shape == (2, 8192)
+    assert counter.frame_count == 1
