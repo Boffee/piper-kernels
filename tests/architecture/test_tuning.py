@@ -23,7 +23,6 @@ _EXPECTED_SUBSET_ARCHS: dict[str, frozenset[str]] = {}
 _LEGACY_TUNING_FEATURES: frozenset[str] = frozenset(
     {
         "attention/_trellis_kv",
-        "ops/_moe",
     }
 )
 
@@ -53,6 +52,18 @@ _ALLOWED_DISPATCH_THRESHOLDS: dict[tuple[str, str], str] = {
         "ops/_linear/convrot/trellis",
         "gemm_max_rows",
     ): "Fused Trellis decode-GEMM vs chunked scratch-decode + ConvRotInt8 GEMM row crossover",
+    (
+        "ops/_moe",
+        "int8_gemv_max_avg_m",
+    ): "Zero-SMEM SIMT dp4a/dot4 ConvRot INT8 MoE GEMV vs TC/WMMA grouped GEMM density crossover",
+    (
+        "ops/_moe",
+        "trellis_gemv_max_avg_m",
+    ): "SIMT dp4a/dot4 Trellis MoE decode GEMV vs MMA/WMMA Trellis grouped GEMM density crossover",
+    (
+        "ops/_moe",
+        "trellis_gemm_max_avg_m",
+    ): "Fused Trellis MoE decode-GEMM vs chunked scratch-decode + INT8 grouped GEMM crossover",
     (
         "ops/_moe_router",
         "tc_max_rows",
@@ -92,6 +103,7 @@ _LAUNCH_KNOB_NAMES: frozenset[str] = frozenset(
 )
 _RUNTIME_DIM_NAMES: frozenset[str] = frozenset(
     {
+        "avg_m",
         "batch",
         "cols",
         "input_rows",
@@ -574,6 +586,41 @@ def test_stage_vocabulary_detector_catches_overlap() -> None:
     )
 
 
+def _check_mod_pdl_capabilities(
+    mod: typing.Any,
+    supported_nv: tuple[str, ...],
+    target_cls: typing.Any,
+    v2: typing.Any,
+) -> int:
+    sample = next(iter(mod.ARCH_TUNINGS.values()))
+    field_names = {f.name for f in dataclasses.fields(type(sample))}
+    checked = 0
+    for pdl_bool in ("use_pdl", "pdl_epilogue"):
+        if pdl_bool in field_names:
+            checked += 1
+            for arch in supported_nv:
+                if not target_cls("cuda", arch).supports_pdl:
+                    patched = dataclasses.replace(mod.ARCH_TUNINGS[arch], **{pdl_bool: True})
+                    with pytest.raises(ValueError, match=pdl_bool):
+                        mod.validate_tuning(patched, arch=arch)
+    if "pdl_max_tokens" in field_names and isinstance(sample.pdl_max_tokens, v2.DispatchThreshold):
+        checked += 1
+        for arch in supported_nv:
+            if not target_cls("cuda", arch).supports_pdl:
+                patched = dataclasses.replace(
+                    mod.ARCH_TUNINGS[arch],
+                    pdl_max_tokens=v2.DispatchThreshold(limit=16),
+                )
+                with pytest.raises(ValueError, match="pdl"):
+                    mod.validate_tuning(patched, arch=arch)
+    if callable(pdl_fn := getattr(mod, "target_supports_pdl", None)):
+        checked += 1
+        for arch in supported_nv:
+            tgt = target_cls("cuda", arch)
+            assert pdl_fn(tgt) is tgt.supports_pdl
+    return checked
+
+
 def test_tuning_pdl_capability_and_no_hardcoded_arch_sets() -> None:
     """Verify PDL checks use AcceleratorTarget capabilities with no hardcoded arch sets."""
     targets_mod = importlib.import_module("piper_kernels._triton.targets")
@@ -587,27 +634,7 @@ def test_tuning_pdl_capability_and_no_hardcoded_arch_sets() -> None:
     for vendors in four_role_vendor_tuning_modules().values():
         for mod_name in sorted(vendors.values()):
             mod = importlib.import_module(mod_name)
-            sample = next(iter(mod.ARCH_TUNINGS.values()))
-            field_names = {f.name for f in dataclasses.fields(type(sample))}
-            if "use_pdl" in field_names:
-                pdl_checked += 1
-                for arch in supported_nv:
-                    if not target_cls("cuda", arch).supports_pdl:
-                        patched = dataclasses.replace(mod.ARCH_TUNINGS[arch], use_pdl=True)
-                        with pytest.raises(ValueError, match="use_pdl"):
-                            mod.validate_tuning(patched, arch=arch)
-            if "pdl_max_tokens" in field_names and isinstance(
-                sample.pdl_max_tokens, v2.DispatchThreshold
-            ):
-                pdl_checked += 1
-                for arch in supported_nv:
-                    if not target_cls("cuda", arch).supports_pdl:
-                        patched = dataclasses.replace(
-                            mod.ARCH_TUNINGS[arch],
-                            pdl_max_tokens=v2.DispatchThreshold(limit=16),
-                        )
-                        with pytest.raises(ValueError, match="pdl"):
-                            mod.validate_tuning(patched, arch=arch)
+            pdl_checked += _check_mod_pdl_capabilities(mod, supported_nv, target_cls, v2)
 
             mod_file = getattr(mod, "__file__", None)
             assert isinstance(mod_file, str)
@@ -626,7 +653,7 @@ def test_tuning_pdl_capability_and_no_hardcoded_arch_sets() -> None:
                     ):
                         hardcoded_sets.append(f"{mod_name}:{node.lineno}: {elts!r}")
 
-    assert pdl_checked >= 2
+    assert pdl_checked >= 5
     assert not hardcoded_sets, (
         "Use AcceleratorTarget capability predicates / SUPPORTED_*_ARCHITECTURES instead of "
         f"hardcoded architecture sets: {hardcoded_sets}"

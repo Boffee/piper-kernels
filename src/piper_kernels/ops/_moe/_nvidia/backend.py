@@ -1,29 +1,21 @@
-"""NVIDIA SM80+ 1-shot planner backend bridging ``tuning.json`` to ``launch.py``."""
+"""NVIDIA SM80+ 1-shot planner backend bridging V2 ``tuning.json`` to ``launch.py``."""
 
 from __future__ import annotations
 
 from functools import partial
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import WarpTileConfig
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from .._planning import (
-    resolve_epilogue_plan,
-    resolve_int8_gemv_routing,
-    resolve_int8_gemv_rows_per_warp,
+    build_trellis_gluon_prefill_plan,
+    plan_trellis_gemm_tiles,
+    resolve_int8_moe_plan,
     resolve_int8_prefill_plan,
 )
 from ..contracts import (
     BATCH_BLOCK_M,
-    BATCH_MAX_ROWS,
-    BUCKET_MAX_PAIRS,
-    TRELLIS_GEMV_BATCH_BLOCK_M,
-    TRELLIS_GEMV_SPARSE_BLOCK_M,
-    TRELLIS_GLUON_W8A8_MAX_AVG_M,
-    TRELLIS_SCRATCH_BYTES,
-    EpiloguePlan,
-    Int8GemvPlan,
-    Int8GemvTilePlan,
     Int8MoEPlan,
     Int8MoEPlanInputs,
     Int8PrefillInputs,
@@ -33,12 +25,10 @@ from ..contracts import (
     TrellisDecodePlan,
     TrellisGluonPrefillInputs,
     TrellisGluonPrefillPlan,
-    TrellisGluonProjPlan,
     TrellisMoEPlan,
     TrellisMoEPlanInputs,
     cdiv,
-    effective_active_slots,
-    is_trellis_gluon_proj_eligible,
+    clamp_batched_gemv_block_m,
     resolve_quantized_moe_regime,
 )
 from .kernels import FUSED_DOWN_ROWS_PER_WARP, FUSED_DOWN_WARPS_K, FUSED_UP_SWIGLU_WARPS
@@ -56,20 +46,10 @@ from .launch import (
     launch_trellis_proj,
     launch_trellis_up_swiglu,
 )
-from .tuning import (
-    NvidiaArchTuning,
-    NvidiaTrellisGluonTileConfig,
-    match_trellis_gemv_config,
-    resolve_arch_tuning,
-)
+from .tuning import NvidiaArchTuning, resolve_arch_tuning, target_supports_pdl
 
 _W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
-_W8A8_GEMV_BLOCK_K = 128
-_GLUON_BLOCK_K_BY_BS: dict[int, int] = {64: 64, 128: 128, 256: 128}
-_GLUON_MAXNREG_BLOCK_SIZE = 256
-_DEFAULT_EPILOGUE = EpiloguePlan(4, 4)
-# Offline/meta SM-count fallback when no live CUDA device SM count is supplied.
-_DEFAULT_NUM_SMS = 128
+_DEFAULT_WEIGHTED_REDUCE_WARPS = 4
 
 type _NvDecodeSpecs = tuple[
     bool,
@@ -94,83 +74,16 @@ def _resolve_fused_down_plan(
     return True, 0, fused_maxnreg
 
 
-def _select_int8_gemv_tile(  # noqa: PLR0913
-    arch: NvidiaArchTuning,
-    *,
-    regime: str,
-    rows: int,
-    chunk_rows: int,
-    top_k: int,
-    expected_slots: int,
-    logical_dtype_supported: bool,
-    out_features: int,
-    in_features: int,
-    eff_batched: bool,
-    is_down: bool,
-    use_fused_down: bool,
-) -> Int8GemvTilePlan | None:
-    if (
-        not logical_dtype_supported
-        or min(out_features, in_features, rows, chunk_rows, top_k) <= 0
-        or in_features % 4 != 0
-    ):
-        return None
-    gv = arch.int8_gemv
-    if regime == "m1":
-        rpw = resolve_int8_gemv_rows_per_warp(
-            is_down=is_down,
-            use_fused_down=use_fused_down,
-            out_features=out_features,
-            warps_n=gv.m1_warps_n,
-            fused_down_rows_per_warp=gv.fused_down_rows_per_warp,
-        )
-        return Int8GemvTilePlan(1, gv.m1_warps_n, rpw)
-    if regime == "prefill" and chunk_rows != rows:
-        return None
-    num_pairs = chunk_rows * top_k
-    if (
-        num_pairs > BUCKET_MAX_PAIRS
-        or cdiv(num_pairs, max(1, expected_slots)) > gv.batched_max_avg_m
-    ):
-        return None
-    warps_n = gv.batched_warps_n if eff_batched else gv.m1_warps_n
-    rpw = resolve_int8_gemv_rows_per_warp(
-        is_down=is_down,
-        use_fused_down=use_fused_down,
-        out_features=out_features,
-        warps_n=warps_n,
-        fused_down_rows_per_warp=gv.fused_down_rows_per_warp,
-    )
-    return Int8GemvTilePlan(gv.batched_block_m if eff_batched else 1, warps_n, rpw)
-
-
-def _use_trellis_batched_decode(
-    *, rows: int, top_k: int, expected_slots: int, up_block_size: int, down_block_size: int
-) -> bool:
-    num_pairs = rows * top_k
-    if (
-        rows <= 1
-        or num_pairs > BUCKET_MAX_PAIRS
-        or up_block_size not in _W8A8_GEMV_BLOCK_SIZES
-        or down_block_size not in _W8A8_GEMV_BLOCK_SIZES
-    ):
-        return False
-    slots = max(1, expected_slots)
-    if rows <= BATCH_MAX_ROWS and num_pairs > slots * TRELLIS_GLUON_W8A8_MAX_AVG_M:
-        return True
-    return num_pairs <= (2 * slots if rows <= 32 else slots)
-
-
 def _select_trellis_gemv_launch(
     arch: NvidiaArchTuning,
     *,
     batched: bool,
-    num_pairs: int,
     logical_dtype_supported: bool,
     out_features: int,
     in_features: int,
     block_size: int,
-    rows: int,
+    chunk_rows: int,
+    use_pdl: bool,
     is_down: bool = False,
 ) -> NvidiaTrellisGemvLaunch | None:
     if (
@@ -185,38 +98,23 @@ def _select_trellis_gemv_launch(
     if out_features * max_w >= 2**31 or out_features * (in_features // block_size) * max_w >= 2**33:
         return None
 
-    cfg = match_trellis_gemv_config(
-        arch.trellis_gemv, batched=batched, is_down=is_down, block_size=block_size
-    )
-    fused_up_reg: int | None = None
-    has_full, tail_mode, fused_dn_reg = True, 0, None
-    if not batched:
-        bm = 1
-        if is_down:
-            has_full, tail_mode, fused_dn_reg = _resolve_fused_down_plan(
-                top_k=num_pairs, block_size=block_size, fused_maxnreg=cfg.fused_maxnreg
-            )
-        else:
-            fused_up_reg = cfg.fused_maxnreg
-    else:
-        bm = (
-            TRELLIS_GEMV_SPARSE_BLOCK_M
-            if rows <= TRELLIS_GEMV_SPARSE_BLOCK_M
-            else TRELLIS_GEMV_BATCH_BLOCK_M
+    cfg = (
+        arch.trellis_gemv_batched.select(
+            block_size=block_size, epilogue="raw_int32" if is_down else "scaled"
         )
+        if batched
+        else arch.trellis_gemv.select(block_size=block_size)
+    )
+    bm = clamp_batched_gemv_block_m(cfg.block_m, chunk_rows) if batched else 1
     return NvidiaTrellisGemvLaunch(
         block_m=bm,
-        block_k=_W8A8_GEMV_BLOCK_K,
-        num_warps=cfg.num_warps,
-        rows_per_warp=cfg.rows_per_warp,
+        block_k=cfg.block_k,
+        num_warps=cfg.warps_n,
+        rows_per_warp=cfg.block_n // cfg.warps_n,
         maxnreg=cfg.maxnreg,
-        fused_up_maxnreg=fused_up_reg,
-        fused_down_maxnreg=fused_dn_reg,
-        fused_down_has_full=has_full,
-        fused_down_tail_mode=tail_mode,
         is_down=is_down,
         batched=batched,
-        use_pdl=arch.use_pdl,
+        use_pdl=use_pdl,
     )
 
 
@@ -228,33 +126,24 @@ def _resolve_trellis_decode_specs(
     chunk_rows: int,
     expected_slots: int,
 ) -> _NvDecodeSpecs | None:
-    if arch is None or not (inp.up_aligned and inp.down_aligned):
+    if arch is None or regime == "prefill" or not (inp.up_aligned and inp.down_aligned):
         return None
-    use_w8a8 = regime == "m1" or (
-        chunk_rows == inp.rows
-        and _use_trellis_batched_decode(
-            rows=inp.rows,
-            top_k=inp.top_k,
-            expected_slots=expected_slots,
-            up_block_size=inp.up_block_size,
-            down_block_size=inp.down_block_size,
-        )
-    )
-    if not use_w8a8:
-        return None
-    batched = regime != "m1"
+    batched = regime == "batched"
     num_pairs = chunk_rows * inp.top_k
+    if batched and cdiv(num_pairs, max(1, expected_slots)) > arch.trellis_gemv_max_avg_m.limit:
+        return None
+    use_pdl = target_supports_pdl(inp.target)
 
     def _sel(out_f: int, in_f: int, bs: int, is_down: bool) -> NvidiaTrellisGemvLaunch | None:
         return _select_trellis_gemv_launch(
             arch,
             batched=batched,
-            num_pairs=num_pairs,
             logical_dtype_supported=inp.logical_dtype_supported,
             out_features=out_f,
             in_features=in_f,
             block_size=bs,
-            rows=chunk_rows,
+            chunk_rows=chunk_rows,
+            use_pdl=use_pdl,
             is_down=is_down,
         )
 
@@ -263,94 +152,59 @@ def _resolve_trellis_decode_specs(
     if up_spec is None or dn_spec is None:
         return None
     use_fused_up = (
-        regime == "m1"
+        not batched
         and inp.activation_fn == "swiglu"
         and inp.gate_up_out == 2 * inp.intermediate_size
     )
     fused_up = (
-        NvidiaTrellisUpSwigluLaunch(up_spec.fused_up_maxnreg, arch.use_pdl)
+        NvidiaTrellisUpSwigluLaunch(arch.trellis_up_swiglu.maxnreg, use_pdl)
         if use_fused_up
         else None
     )
-    fused_dn = (
-        NvidiaTrellisDownFusedLaunch(
-            dn_spec.fused_down_maxnreg,
-            dn_spec.fused_down_has_full,
-            dn_spec.fused_down_tail_mode,
-            arch.use_pdl,
+    if not batched and inp.top_k >= 2:
+        dn_maxnreg = (
+            None
+            if inp.down_block_size == 64
+            else arch.trellis_down_fused.select(block_size=inp.down_block_size).maxnreg
         )
-        if regime == "m1" and inp.top_k >= 2
-        else None
-    )
+        has_full, tail_mode, fused_dn_reg = _resolve_fused_down_plan(
+            top_k=num_pairs, block_size=inp.down_block_size, fused_maxnreg=dn_maxnreg
+        )
+        fused_dn: NvidiaTrellisDownFusedLaunch | None = NvidiaTrellisDownFusedLaunch(
+            fused_dn_reg, has_full, tail_mode, use_pdl
+        )
+    else:
+        fused_dn = None
     return batched, up_spec, dn_spec, fused_up, fused_dn
 
 
-def _expected_skewed_m_tiles(num_pairs: int, active_slots: int, block_m: int) -> int:
-    """Mean active M-tiles across skewed experts: exact quotient plus half-tile overshoot."""
-    return max(active_slots, cdiv(num_pairs, block_m) + active_slots // 2)
+def _build_gluon_launch(
+    tile: WarpTileConfig | None, block_size: int
+) -> NvidiaTrellisGluonLaunch | None:
+    if tile is None:
+        return None
+    return NvidiaTrellisGluonLaunch(
+        tile.block_m,
+        tile.block_n,
+        min(tile.block_k, block_size),
+        tile.warps_m,
+        tile.warps_n,
+        block_size,
+        tile.maxnreg,
+    )
 
 
 def _plan_trellis_gluon_specs(
     arch: NvidiaArchTuning, inp: TrellisGluonPrefillInputs
 ) -> tuple[int, NvidiaTrellisGluonLaunch | None, NvidiaTrellisGluonLaunch | None]:
-    """Select paired up/down Gluon tiles sharing ``bucket_block_m`` by wave occupancy."""
-    num_pairs = inp.chunk_rows * inp.top_k
-    eff_slots = max(1, effective_active_slots(inp.num_slots, inp.active_slots_hint))
-    up_ok = is_trellis_gluon_proj_eligible(inp, is_down=False)
-    dn_ok = is_trellis_gluon_proj_eligible(inp, is_down=True)
-    gl = arch.trellis_gluon
-    if (
-        cdiv(num_pairs, eff_slots) > TRELLIS_GLUON_W8A8_MAX_AVG_M
-        or not (up_ok or dn_ok)
-        or not gl.tiles
-    ):
-        return inp.fallback_block_m, None, None
-
-    sms = inp.num_sms if inp.num_sms > 0 else _DEFAULT_NUM_SMS
-    active_slots = max(1, min(num_pairs, eff_slots))
-
-    def _best(bm: int, out_f: int) -> tuple[float, NvidiaTrellisGluonTileConfig] | None:
-        m_tiles = _expected_skewed_m_tiles(num_pairs, active_slots, bm)
-        return min(
-            (
-                (cdiv(m_tiles * cdiv(out_f, t.block_n), sms) * t.cta_cost, t)
-                for t in gl.tiles
-                if t.block_m == bm
-            ),
-            key=lambda pair: pair[0],
-            default=None,
-        )
-
-    def _launch(
-        tile: NvidiaTrellisGluonTileConfig | None, bs: int
-    ) -> NvidiaTrellisGluonLaunch | None:
-        if tile is None:
-            return None
-        return NvidiaTrellisGluonLaunch(
-            tile.block_m,
-            tile.block_n,
-            _GLUON_BLOCK_K_BY_BS[bs],
-            tile.warps_m,
-            tile.warps_n,
-            bs,
-            gl.bs256_maxnreg if bs == _GLUON_MAXNREG_BLOCK_SIZE else None,
-        )
-
-    if up_ok and dn_ok:
-        pairs = [
-            (u[0] + d[0], bm, u[1], d[1])
-            for bm in dict.fromkeys(t.block_m for t in gl.tiles)
-            if (u := _best(bm, inp.gate_up_out)) is not None
-            and (d := _best(bm, inp.hidden_size)) is not None
-        ]
-        if not pairs:
-            return inp.fallback_block_m, None, None
-        _, bm, up_t, dn_t = min(pairs, key=lambda p: p[0])
-    else:
-        bm = inp.fallback_block_m
-        up_t = None if (not up_ok or (u := _best(bm, inp.gate_up_out)) is None) else u[1]
-        dn_t = None if (not dn_ok or (d := _best(bm, inp.hidden_size)) is None) else d[1]
-    return bm, _launch(up_t, inp.up_block_size), _launch(dn_t, inp.down_block_size)
+    bm, up_t, dn_t = plan_trellis_gemm_tiles(
+        arch.trellis_gemm, inp, max_avg_m=arch.trellis_gemm_max_avg_m.limit
+    )
+    return (
+        bm,
+        _build_gluon_launch(up_t, inp.up_block_size),
+        _build_gluon_launch(dn_t, inp.down_block_size),
+    )
 
 
 class NvidiaMoEBackend:
@@ -367,22 +221,15 @@ class NvidiaMoEBackend:
         return self._arch if self._arch is not None else resolve_arch_tuning(target)
 
     def use_pdl(self, target: AcceleratorTarget) -> bool:
-        arch = self._resolve_arch(target)
-        return False if arch is None else arch.use_pdl
+        return False if self._resolve_arch(target) is None else target_supports_pdl(target)
 
     def lds_only_fences(self, target: AcceleratorTarget) -> bool:
         del target
         return False
 
-    def epilogue_config(self, target: AcceleratorTarget) -> EpiloguePlan:
+    def weighted_reduce_warps(self, target: AcceleratorTarget) -> int:
         arch = self._resolve_arch(target)
-        return resolve_epilogue_plan(
-            None if arch is None else arch.epilogue, default=_DEFAULT_EPILOGUE
-        )
-
-    def trellis_scratch_bytes(self, target: AcceleratorTarget) -> int:
-        arch = self._resolve_arch(target)
-        return TRELLIS_SCRATCH_BYTES if arch is None else arch.trellis_scratch_bytes
+        return _DEFAULT_WEIGHTED_REDUCE_WARPS if arch is None else arch.weighted_reduce.num_warps
 
     def int8_accumulator_seed(
         self, target: AcceleratorTarget, reduction_width: int, output_tiles: int
@@ -395,48 +242,16 @@ class NvidiaMoEBackend:
 
     def plan_int8_prefill(self, inp: Int8PrefillInputs) -> Int8PrefillPlan:
         arch = self._resolve_arch(inp.target)
-        return resolve_int8_prefill_plan(inp, None if arch is None else arch.int8_prefill)
+        return resolve_int8_prefill_plan(inp, None if arch is None else arch.int8_gemm)
 
     def plan_int8_moe(self, inp: Int8MoEPlanInputs) -> Int8MoEPlan:
-        regime, chunk_rows, prefill_rows, expected_slots = resolve_quantized_moe_regime(inp)
         arch = self._resolve_arch(inp.target)
-        if arch is not None and inp.weights_aligned:
-            gv = arch.int8_gemv
-            eff_chunk = min(inp.rows, chunk_rows)
-            eff_batched, use_fused_down = resolve_int8_gemv_routing(
-                is_batched_regime=regime != "m1",
-                eff_chunk=eff_chunk,
-                top_k=inp.top_k,
-                expected_slots=expected_slots,
-                unbatched_max_rows=gv.unbatched_max_rows,
-                fused_down_max_pair_ratio_denom=gv.fused_down_max_pair_ratio_denom,
-            )
-
-            def _tile(out_f: int, in_f: int, is_down: bool) -> Int8GemvTilePlan | None:
-                return _select_int8_gemv_tile(
-                    arch,
-                    regime=regime,
-                    rows=inp.rows,
-                    chunk_rows=eff_chunk,
-                    top_k=inp.top_k,
-                    expected_slots=expected_slots,
-                    logical_dtype_supported=inp.logical_dtype_supported,
-                    out_features=out_f,
-                    in_features=in_f,
-                    eff_batched=eff_batched,
-                    is_down=is_down,
-                    use_fused_down=use_fused_down and is_down,
-                )
-
-            up, dn = (
-                _tile(inp.gate_up_out, inp.hidden_size, False),
-                _tile(inp.hidden_size, inp.intermediate_size, True),
-            )
-            if up is not None and dn is not None:
-                return Int8MoEPlan(
-                    "gemv", chunk_rows, Int8GemvPlan(eff_batched, up, dn, use_fused_down)
-                )
-        return Int8MoEPlan("prefill", prefill_rows)
+        return resolve_int8_moe_plan(
+            inp,
+            int8_gemv=None if arch is None else arch.int8_gemv,
+            int8_down_fused=None if arch is None else arch.int8_down_fused,
+            max_avg_m=0 if arch is None else arch.int8_gemv_max_avg_m.limit,
+        )
 
     def _decode_specs(self, inp: TrellisMoEPlanInputs) -> tuple[int, int, _NvDecodeSpecs | None]:
         regime, chunk_rows, prefill_rows, expected_slots = resolve_quantized_moe_regime(inp)
@@ -490,18 +305,12 @@ class NvidiaMoEBackend:
         if arch is None:
             return None
         bucket_bm, up_spec, dn_spec = _plan_trellis_gluon_specs(arch, inp)
-        return TrellisGluonPrefillPlan(
-            bucket_block_m=bucket_bm,
-            up_plan=None
-            if up_spec is None
-            else TrellisGluonProjPlan(
-                up_spec.block_m, up_spec.block_n, partial(launch_trellis_gluon, spec=up_spec)
-            ),
-            down_plan=None
-            if dn_spec is None
-            else TrellisGluonProjPlan(
-                dn_spec.block_m, dn_spec.block_n, partial(launch_trellis_gluon, spec=dn_spec)
-            ),
+        return build_trellis_gluon_prefill_plan(
+            bucket_bm,
+            up_spec,
+            dn_spec,
+            shape_of=lambda s: (s.block_m, s.block_n),
+            launch_fn=launch_trellis_gluon,
         )
 
     def plan_trellis_decode_compile(self, inp: MoECompileInputs) -> tuple[MoECompileCandidate, ...]:

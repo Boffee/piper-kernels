@@ -9,8 +9,6 @@ import pytest
 import torch
 from _trellis_fixtures import make_trellis_3d, uniform_to_variable
 
-from piper_kernels._triton.targets import AcceleratorTarget
-
 from ._helpers import (
     REQUIRE_RDNA4_GPU,
     ActivationKind,
@@ -247,9 +245,6 @@ def test_gpu_rdna4_sparse_decode_unbatched_and_fused_down() -> None:
         assert torch.equal(actual, expected_i8)
 
     # 2. ConvRot INT8 sparse decode: M=2 (k=2) and M=4 (k=1) use fused_down & preserve -0.0.
-    unbatched_max_rows = (
-        4 if AcceleratorTarget.from_device(torch.device("cuda")).architecture == "gfx1201" else 2
-    )
     for rows, top_k in ((2, 2), (4, 1)):
         x, ids, wts = (
             rand_x(rows, hidden),
@@ -264,7 +259,7 @@ def test_gpu_rdna4_sparse_decode_unbatched_and_fused_down() -> None:
         actual, launches = run_moe_and_record(
             x, w_i8, ids, wts, expert_to_slot=slot_map, out=out_buf, accumulate=True
         )
-        assert (_BUCKET in launches) is (rows > unbatched_max_rows)
+        assert _BUCKET not in launches
         assert any(_I8_GEMV in n for n in launches)
         assert any(_I8_DOWN_FUSED in n for n in launches)
         assert _REDUCE not in launches

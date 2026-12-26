@@ -1376,7 +1376,7 @@ def test_gpu_nvidia_int8_dp4a_gemv_regimes_splitk_and_compile() -> None:
     for rows, (xb, idsb, wtsb) in batches.items():
         out_b, launches_b = _check_moe(xb, w_reg, idsb, wtsb, capture_launches=True)
         eager_outs[rows] = out_b
-        if rows == 1:
+        if rows <= 4:
             assert _GEMV_KERNEL in launches_b
             assert _DOWN_FUSED_KERNEL in launches_b
         elif rows <= 32:

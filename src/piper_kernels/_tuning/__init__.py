@@ -29,6 +29,7 @@ from .schedule import (
     analytical_wave_cost,
     clamp_pow2_block_size,
     plan_split_k,
+    select_paired_tiles,
     select_splitk_tile,
     select_tile,
 )
@@ -77,6 +78,7 @@ __all__ = [
     "plan_split_k",
     "read_raw_tuning_tables",
     "resolve_raw_tuning",
+    "select_paired_tiles",
     "select_splitk_tile",
     "select_tile",
     "serialize_tuning_value",

@@ -52,10 +52,6 @@ class NvidiaTrellisGemvLaunch:
     num_warps: int
     rows_per_warp: int
     maxnreg: int | None = None
-    fused_up_maxnreg: int | None = None
-    fused_down_maxnreg: int | None = None
-    fused_down_has_full: bool = True
-    fused_down_tail_mode: int = 0
     is_down: bool = False
     batched: bool = False
     use_pdl: bool = False

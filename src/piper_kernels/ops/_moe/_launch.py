@@ -29,9 +29,11 @@ from piper_kernels._triton.targets import AcceleratorTarget
 
 from .contracts import (
     ACTIVATE_BLOCK_SIZE,
+    ACTIVATE_NUM_WARPS,
     BATCH_BLOCK_M,
     INT8_ACTIVATE_SPLIT_REDUCE_BLOCK,
     PREFILL_BUCKET_BLOCK_P,
+    PREFILL_BUCKET_NUM_WARPS,
     PREFILL_BUCKET_SCAN_BLOCK_S,
     PREFILL_GROUP_M,
     WEIGHTED_REDUCE_BLOCK_N,
@@ -46,7 +48,6 @@ from .contracts import (
     resolve_int8_vec_u32,
     select_bucket_num_warps,
     select_int8_activate_schedule,
-    select_weighted_reduce_num_warps,
     select_weighted_reduce_vec_k,
     use_int8_activate_split,
 )
@@ -209,16 +210,11 @@ def resolve_int8_activate_plan(
     num_pairs: int,
     group_size: int,
     use_compact_map: bool,
-    prefill_narrow_warps: int,
     allow_pdl: bool,
     lds_only_fences: bool,
 ) -> Int8ActivatePlan:
     """Return shared runtime/offline launch options for ``moe_int8_activate_quant_kernel``."""
-    single_tile, block_k, num_warps = select_int8_activate_schedule(
-        intermediate_size,
-        use_compact_map=use_compact_map,
-        prefill_narrow_warps=prefill_narrow_warps,
-    )
+    single_tile, block_k, num_warps = select_int8_activate_schedule(intermediate_size)
     split_i = use_int8_activate_split(num_pairs, intermediate_size)
     use_warp32, num_warps, grid_x = (
         warp32_launch_config(target, num_pairs, block_k, group_size, default_num_warps=num_warps)
@@ -255,14 +251,11 @@ def weighted_reduce_opts(
     is_int8: bool,
     has_slot_map: bool,
     accumulate: bool,
-    prefill_warps: int,
+    num_warps: int,
     use_compact_map: bool,
     use_pdl: bool,
 ) -> tuple[dict[str, object], dict[str, object], int]:
     """Build shared constexprs and launch options for ``moe_m1_weighted_reduce_kernel``."""
-    nw = select_weighted_reduce_num_warps(
-        use_compact_map=use_compact_map, prefill_warps=prefill_warps
-    )
     const: dict[str, object] = {
         "block_n": WEIGHTED_REDUCE_BLOCK_N,
         "is_int8": is_int8,
@@ -273,8 +266,8 @@ def weighted_reduce_opts(
         "is_splitk": split_k > 1,
         "use_pdl": use_pdl,
     }
-    opts: dict[str, object] = {"num_warps": nw, **({"launch_pdl": True} if use_pdl else {})}
-    return const, opts, nw
+    opts: dict[str, object] = {"num_warps": num_warps, **({"launch_pdl": True} if use_pdl else {})}
+    return const, opts, num_warps
 
 
 def int8_activate_quant_constexprs(
@@ -417,17 +410,17 @@ def launch_moe_prefill_bucket(
         moe_prefill_bucket_count_kernel[grid](
             topk_ids_flat, expert_to_slot, slot_counts, pair_slots, pair_pos, num_experts,
             num_slots, num_pairs, block_p=PREFILL_BUCKET_BLOCK_P, has_slot_map=has_slot_map,
-            num_warps=4,
+            num_warps=PREFILL_BUCKET_NUM_WARPS,
         )  # fmt: skip
         moe_prefill_bucket_scan_kernel[(1,)](
             slot_counts, slot_offsets, slot_tile_base, tile_slots, compact_to_pair, num_slots,
             max_tiles, num_pairs, block_s=PREFILL_BUCKET_SCAN_BLOCK_S, block_m=block_m,
-            num_warps=4,
+            num_warps=PREFILL_BUCKET_NUM_WARPS,
         )  # fmt: skip
         moe_prefill_bucket_scatter_kernel[grid](
             pair_slots, pair_pos, slot_counts, slot_offsets, slot_tile_base, compact_to_pair,
             pair_to_compact, tile_slots, tile_m_start, tile_m_len, num_pairs,
-            block_p=PREFILL_BUCKET_BLOCK_P, block_m=block_m, num_warps=4,
+            block_p=PREFILL_BUCKET_BLOCK_P, block_m=block_m, num_warps=PREFILL_BUCKET_NUM_WARPS,
         )  # fmt: skip
     return PrefillBucketOperands(
         tile_slots, tile_m_start, tile_m_len, compact_to_pair, pair_to_compact, max_tiles,
@@ -476,7 +469,7 @@ def launch_activate(
     grid = moe_2d_tile_grid(
         triton.cdiv(intermediate_size, block_size),
         num_pairs,
-        num_warps=4,
+        num_warps=ACTIVATE_NUM_WARPS,
         is_amd_hip=target.is_amd_hip,
     )
     const = activate_constexprs(activation, target.backend, block_size)
@@ -484,7 +477,7 @@ def launch_activate(
         moe_activate_kernel[grid](
             mid, act, compact_to_pair, intermediate_size, num_pairs, activation._gate_bound_value,
             activation._up_bound_value, activation._gate_alpha_value, activation._up_bias_value,
-            activation._input_softcap_value, **const, num_warps=4,
+            activation._input_softcap_value, **const, num_warps=ACTIVATE_NUM_WARPS,
         )  # fmt: skip
 
 
@@ -507,13 +500,20 @@ def launch_weighted_reduce(  # noqa: PLR0913 - launches weighted expert output r
     has_slot_map: bool,
     accumulate: bool,
     is_amd_hip: bool,
-    prefill_warps: int = 4,
+    num_warps: int = 4,
     use_compact_map: bool = False,
     use_pdl: bool = False,
 ) -> None:
     """Launch deterministic router-weighted MoE ``down_proj`` reduction kernel."""
     const, opts, nw = weighted_reduce_opts(
-        top_k, split_k, is_int8, has_slot_map, accumulate, prefill_warps, use_compact_map, use_pdl
+        top_k,
+        split_k,
+        is_int8,
+        has_slot_map,
+        accumulate,
+        num_warps,
+        use_compact_map,
+        use_pdl,
     )
     n_tiles = triton.cdiv(hidden_size, WEIGHTED_REDUCE_BLOCK_N)
     grid = (

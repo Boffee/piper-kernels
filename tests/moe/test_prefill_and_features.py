@@ -655,9 +655,9 @@ def test_gpu_prefill_exceeds_65535_rows_and_pairs() -> None:
         )
         del w, x, actual
 
-    # 35,000 x 2 = 70,000 pairs across 140 slots (avg_m=500 <= 512) exercises single-chunk Trellis.
+    # 35,000 x 2 = 70,000 pairs across 280 slots (avg_m=250) exercises single-chunk Trellis GEMM.
     if MOE_GPU_AVAILABLE:
-        rows_tr, num_slots_tr = 35_000, 140
+        rows_tr, num_slots_tr = 35_000, 280
         sample_tr = [0, 1, 16_384, 32_767, 32_768, 34_998, 34_999]
         w_tr = make_trellis_weights(num_slots_tr, 64, 64, up_bs=64, seed=9930)
         w_tr_i8 = decode_trellis_moe_weights_to_int8(w_tr)
@@ -692,12 +692,12 @@ def test_gpu_moe_fused_splitk_graph_workspace_replay() -> None:
     w_tr_m1 = make_trellis_weights(2, 36864, 64, up_bs=64, act="gelu_tanh", seed=12503)
     w_tr_batched = make_trellis_weights(4, 36864, 64, up_bs=64, seed=12504)
 
-    # active_slots_hint=2 keeps avg_m=2 so both NVIDIA (<=2) and AMD (<=4) use batched Split-K.
+    # active_slots_hint=4 keeps avg_m=1 so both NVIDIA and AMD exercise batched Split-K GEMV.
     for label, weights, rows, hidden, hint in (
         ("int8_m1", w_i8, 1, 16384, 1),
         ("int8_batched", w_i8, 4, 16384, 1),
         ("trellis_m1", w_tr_m1, 1, 36864, 1),
-        ("trellis_batched", w_tr_batched, 4, 36864, 2),
+        ("trellis_batched", w_tr_batched, 4, 36864, 4),
     ):
         x_a, x_b = rand_x(rows, hidden, scale=0.05), rand_x(rows, hidden, scale=0.05)
         ids = torch.zeros((rows, 1), device=device, dtype=torch.int64)

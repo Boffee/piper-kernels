@@ -453,6 +453,7 @@ def build_shaped_workload_harness[ShapeT, SpecT: Hashable, FixtureT, CfgT, Backe
     check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None,
     spill_kernels: Sequence[object] | None = None,
     include_amd_sgpr: bool | None = None,
+    make_spill_be: Callable[[ShapeT, CfgT], BackendT] | None = None,
 ) -> StageHarness[ShapeT, CfgT]:
     """Build a multi-shape harness over ``workloads(shape)`` with ``all_launched_spills`` probes."""
     next_spill_seed = seed_base + 500
@@ -473,7 +474,7 @@ def build_shaped_workload_harness[ShapeT, SpecT: Hashable, FixtureT, CfgT, Backe
         specs = spill_workloads(shape, cfg) if callable(spill_workloads) else spill_workloads
         if not specs:
             return 0
-        be = make_be(shape, cfg)
+        be = (make_be if make_spill_be is None else make_spill_be)(shape, cfg)
         return all_launched_spills(
             target,
             [partial(run_fixture, spill_fixture(spec), be) for spec in specs],
@@ -574,6 +575,7 @@ def bench_cudagraph_cold_ms(
     buf, out_scalar = _readonly_l2_flush_buffer(dev)
     with GraphWorkspace(dev):
         stream = torch.cuda.Stream(device=dev)
+        stream.wait_stream(torch.cuda.current_stream(dev))
         with torch.cuda.stream(stream):
             fn()
             graph = torch.cuda.CUDAGraph()
@@ -617,6 +619,9 @@ def _bench_ms(
         try:
             if cold_l2:
                 return bench_cudagraph_cold_ms(fn, warmup_ms=warmup_ms, rep_ms=rep_ms)
+            # Ensure fixture-prep kernels queued on the caller's stream complete before
+            # triton.testing.do_bench_cudagraph launches fn() on a fresh unawaited side stream.
+            torch.cuda.synchronize()
             with GraphWorkspace(torch.device("cuda")):
                 measured = triton.testing.do_bench_cudagraph(fn, rep=rep_ms, return_mode="median")
         except RuntimeError as exc:

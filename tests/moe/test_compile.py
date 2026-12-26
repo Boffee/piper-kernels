@@ -28,6 +28,7 @@ from triton.backends.compiler import GPUTarget
 
 from piper_kernels._triton.compiler import default_triton_compile
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import WarpTileConfig, WaveSchedule, WaveTile
 from piper_kernels.ops import Activation
 from piper_kernels.ops._moe import contracts as moe_contracts
 from piper_kernels.ops._moe._amd import backend as amd_backend
@@ -746,7 +747,7 @@ def test_offline_compile_validation_routing_and_small_block_scratch() -> None:
 
     if sys.platform == "linux":
         amd_kw: dict[str, Any] = {
-            "rows": 16,
+            "rows": 260,
             "top_k": 4,
             "hidden_size": 4096,
             "intermediate_size": 512,
@@ -755,7 +756,7 @@ def test_offline_compile_validation_routing_and_small_block_scratch() -> None:
         }
         assert (
             compile_moe_kernels(_GFX1201, num_slots=2, **amd_kw)["int8_grouped_up"].hash
-            != compile_moe_kernels(_GFX1201, num_slots=64, **amd_kw)["int8_grouped_up"].hash
+            != compile_moe_kernels(_GFX1201, num_slots=128, **amd_kw)["int8_grouped_up"].hash
         )
 
     for target, rows, top_k in ((_SM80, 1, 2), (_SM120, 256, 6)):
@@ -768,7 +769,7 @@ def test_offline_compile_validation_routing_and_small_block_scratch() -> None:
     ("target", "rows", "split_k", "accumulate"),
     _nv_amd_params(
         [(4, 1, False), (8, 2, True)],
-        [(4, 1, False), (8, 2, True), (16, 2, True)],
+        [(4, 1, False), (8, 2, True), (32, 2, True)],
         id_fn=lambda t, c: f"{_target_id(t)}-m{c[0]}-sk{c[1]}",
     ),
 )
@@ -784,20 +785,20 @@ def test_offline_int8_small_batch_compile_zero_spills(
     }
     if target.backend == "cuda":
         compiled = _compile_nvidia_and_assert_clean(target, mma=True, **kw)
-        expected = {"int8_gemv_up", "int8_gemv_down", "int8_activate_quant"} | (
-            set() if target.arch >= 120 and rows <= 4 else {"bucket"}
+        down_key = "int8_gemv_down_fused" if (rows <= 4 and split_k == 1) else "int8_gemv_down"
+        expected = {"int8_gemv_up", down_key, "int8_activate_quant"} | (
+            set() if rows <= 4 else {"bucket"}
         )
         _assert_keys(compiled, expected)
         assert ".v4.b32" in compiled["int8_gemv_up"].asm["ptx"]
-        assert ".v4.b32" in compiled["int8_gemv_down"].asm["ptx"]
+        assert ".v4.b32" in compiled[down_key].asm["ptx"]
         return
 
     arch = str(target.arch)
     compiled = compile_moe_kernels(target, **kw)
-    if rows <= (8 if arch == "gfx1201" else 4):
-        expected = {"int8_gemv_up", "int8_gemv_down"} | (
-            {"bucket"} if rows > (4 if arch == "gfx1201" else 2) else set()
-        )
+    if rows <= 16:
+        down_key = "int8_gemv_down_fused" if (rows <= 4 and split_k == 1) else "int8_gemv_down"
+        expected = {"int8_gemv_up", down_key} | ({"bucket"} if rows > 4 else set())
         _assert_keys(compiled, expected)
     else:
         _assert_keys(
@@ -811,10 +812,10 @@ def test_offline_int8_small_batch_compile_zero_spills(
             },
         )
     _assert_amd_int8_compiled(compiled, arch, split_k=split_k, check_grouped_lds_fences=True)
-    if arch == "gfx1201" and rows == 16 and split_k == 2:
+    if arch == "gfx1201" and rows == 32 and split_k == 2:
         narrow = compile_moe_kernels(
             target,
-            rows=16,
+            rows=32,
             top_k=6,
             hidden_size=5120,
             intermediate_size=1024,
@@ -830,8 +831,8 @@ def test_offline_int8_small_batch_compile_zero_spills(
     [
         pytest.param(2, 8, 256, False, True, id="sparse-m2-qwen4"),
         pytest.param(4, 8, 256, False, True, id="sparse-m4-qwen4"),
-        pytest.param(8, 8, 256, True, True, id="sparse-m8-qwen4"),
-        pytest.param(2, 2, 8, False, False, id="mixtral-m2-unbatched-no-fused-down"),
+        pytest.param(8, 8, 256, True, False, id="sparse-m8-qwen4"),
+        pytest.param(2, 2, 8, False, True, id="mixtral-m2-unbatched-fused-down"),
         pytest.param(2, 8, 8, True, False, id="dense-m2-batched"),
     ],
 )
@@ -988,16 +989,14 @@ def test_offline_rdna4_trellis_gluon_sublevel_and_warp_invariants() -> None:
     gfx1201_arch = amd_tuning.ARCH_TUNINGS["gfx1201"]
     accel = AcceleratorTarget.from_compiler_target(_GFX1201)
 
-    def _compile_cfg(
-        cfg: amd_tuning.AmdTrellisGluonConfig, bs: int
+    def _compile_raw_spec(
+        spec: amd_backend.AmdTrellisGluonLaunch,
     ) -> triton.compiler.CompiledKernel:
+        return amd_backend.compile_trellis_gluon(_GFX1201, _BF16, default_triton_compile, spec=spec)
+
+    def _compile_cfg(cfg: WarpTileConfig, bs: int) -> triton.compiler.CompiledKernel:
         be = amd_backend.make_backend(
-            replace(
-                gfx1201_arch,
-                trellis_gluon=amd_tuning.AmdTrellisGluonTuning(
-                    rules=(amd_tuning.AmdTrellisGluonRule(cfg=cfg),)
-                ),
-            )
+            replace(gfx1201_arch, trellis_gemm=WaveSchedule(tiles=(WaveTile(cfg),)))
         )
         inp = moe_contracts.MoECompileInputs(
             target=accel,
@@ -1020,28 +1019,28 @@ def test_offline_rdna4_trellis_gluon_sublevel_and_warp_invariants() -> None:
         return cands[0].compile(_GFX1201, _BF16, default_triton_compile)
 
     # Direct redundant N-warp, under-tiled M, or under-wide N (block_n < 4*num_warps) must fail.
-    for bad_cfg, bs in (
-        (amd_tuning.AmdTrellisGluonConfig(16, 32, 1, 4, block_k=64, num_stages=1), 64),
-        (amd_tuning.AmdTrellisGluonConfig(16, 64, 1, 8, block_k=128, num_stages=1), 256),
-        (amd_tuning.AmdTrellisGluonConfig(16, 64, 2, 4, block_k=128, num_stages=1), 256),
-        (amd_tuning.AmdTrellisGluonConfig(256, 16, 16, 16, block_k=64, num_stages=1), 64),
-        (amd_tuning.AmdTrellisGluonConfig(128, 32, 8, 16, block_k=64, num_stages=1), 64),
+    for bad_spec in (
+        amd_backend.AmdTrellisGluonLaunch(16, 32, 1, 4, block_k=64, num_stages=1, block_size=64),
+        amd_backend.AmdTrellisGluonLaunch(16, 64, 1, 8, block_k=128, num_stages=1, block_size=256),
+        amd_backend.AmdTrellisGluonLaunch(16, 64, 2, 4, block_k=128, num_stages=1, block_size=256),
+        amd_backend.AmdTrellisGluonLaunch(256, 16, 16, 16, block_k=64, num_stages=1, block_size=64),
+        amd_backend.AmdTrellisGluonLaunch(128, 32, 8, 16, block_k=64, num_stages=1, block_size=64),
     ):
         with pytest.raises(triton.compiler.errors.CompilationError):
-            _compile_cfg(bad_cfg, bs)
+            _compile_raw_spec(bad_spec)
 
     # Fallback m16 + previously broken sub-level shapes + 16-warp bn=128 (sub_wm=2) + 4-level
     # 256x64/256x128 must pass all static_asserts, fit 64 KiB LDS, and emit zero-spill AMDGCN.
     for good_cfg, bs in (
-        (amd_tuning.AmdTrellisGluonConfig(16, 64, 1, 4, block_k=128, num_stages=2), 256),
-        (amd_tuning.AmdTrellisGluonConfig(16, 64, 1, 4, block_k=64, num_stages=2), 64),
-        (amd_tuning.AmdTrellisGluonConfig(32, 64, 2, 8, block_k=128, num_stages=2), 256),
-        (amd_tuning.AmdTrellisGluonConfig(32, 32, 2, 4, block_k=64, num_stages=1), 64),
-        (amd_tuning.AmdTrellisGluonConfig(64, 32, 4, 8, block_k=128, num_stages=2), 256),
-        (amd_tuning.AmdTrellisGluonConfig(128, 32, 4, 8, block_k=64, num_stages=2), 64),
-        (amd_tuning.AmdTrellisGluonConfig(128, 128, 4, 16, block_k=128, num_stages=1), 256),
-        (amd_tuning.AmdTrellisGluonConfig(256, 64, 4, 8, block_k=128, num_stages=1), 256),
-        (amd_tuning.AmdTrellisGluonConfig(256, 128, 4, 16, block_k=64, num_stages=1), 64),
+        (WarpTileConfig(16, 64, 128, 1, 4, num_stages=2), 256),
+        (WarpTileConfig(16, 64, 128, 1, 4, num_stages=2), 64),
+        (WarpTileConfig(32, 64, 128, 2, 4, num_stages=2), 256),
+        (WarpTileConfig(32, 32, 128, 2, 2, num_stages=1), 64),
+        (WarpTileConfig(64, 32, 128, 4, 2, num_stages=2), 256),
+        (WarpTileConfig(128, 32, 128, 4, 2, num_stages=2), 64),
+        (WarpTileConfig(128, 128, 128, 4, 4, num_stages=1), 256),
+        (WarpTileConfig(256, 64, 128, 4, 2, num_stages=1), 256),
+        (WarpTileConfig(256, 128, 128, 4, 4, num_stages=1), 64),
     ):
         ck = _compile_cfg(good_cfg, bs)
         assert 0 < ck.metadata.shared <= 64 * 1024
@@ -1052,7 +1051,7 @@ def test_offline_rdna4_trellis_gluon_sublevel_and_warp_invariants() -> None:
 def test_offline_rdna4_trellis_moe_fast_paths_dense_batched_and_exclusions() -> None:
     for bs, hidden, inter in _TRELLIS_COMPILE_LAYOUT_SPECS:
         compiled_db = _trellis(
-            _GFX1201, 16, 8, slots=16, shape=(hidden, inter), bs=bs, accumulate=True
+            _GFX1201, 16, 8, slots=64, shape=(hidden, inter), bs=bs, accumulate=True
         )
         _assert_keys(
             compiled_db,
@@ -1072,7 +1071,7 @@ def test_offline_rdna4_trellis_moe_fast_paths_dense_batched_and_exclusions() -> 
         (4, 2, 16, 16, _FP16),
         (1, 2, 64, 64, _FP32),
         (4, 2, 32, 16, _BF16),
-        (8, 8, 256, 64, _BF16),
+        (4, 4, 256, 64, _BF16),
     ):
         compiled = _trellis(_GFX1201, rows, top_k, slots=8, bs=bs, dtype=dtype, group_size=gs)
         down_key = "trellis_int8_gemv_down_fused" if rows == 1 else "trellis_int8_gemv_down"
@@ -1109,7 +1108,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_decode_fast_paths(
         cuda_target(arch),
         rows,
         top_k,
-        slots=16,
+        slots=max(16, rows * top_k),
         shape=(dim, dim),
         bs=bs,
         dtype=dtype,
@@ -1611,22 +1610,26 @@ def test_nvidia_m1_fused_down_tail_coop_schedule_and_offline_zero_spills(
 
 @pytest.mark.parametrize("arch", [80, 89, 120])
 def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills(arch: int) -> None:
+    gt = cuda_target(arch)
+    accel = AcceleratorTarget.from_compiler_target(gt)
+    arch_cfg = nv_backend.resolve_arch_tuning(accel)
+    assert arch_cfg is not None
+    max_m = arch_cfg.trellis_gemv_max_avg_m.limit
     if arch == 120:
-        sm120_t = AcceleratorTarget.from_compiler_target(_SM120)
         for rows, top_k, slots, bs, exp_batched in (
             (1, 8, 256, 256, False),
-            (16, 2, 16, 256, True),
             (16, 8, 4, 256, False),
-            (16, 64, 1, 256, True),
+            (16, 64, 1, 256, False),
             (16, 8, 4, 32, False),
             (2, 513, 1024, 256, False),
             (200, 8, 2048, 256, False),
-            *((r, 8, 256, bs, r <= 32) for bs in (64, 128, 256) for r in (24, 32, 33)),
+            *((32 * max_m, 8, 256, bs, True) for bs in (64, 128, 256)),
+            *((32 * max_m + 1, 8, 256, bs, False) for bs in (64, 128, 256)),
             (33, 4, 256, 256, True),
         ):
             plan = _plan_trellis_moe(
                 nv_backend.BACKEND,
-                sm120_t,
+                accel,
                 rows=rows,
                 top_k=top_k,
                 num_slots=slots,
@@ -1640,11 +1643,10 @@ def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills(arch: int
             )
             assert is_batched is exp_batched
 
-    gt = cuda_target(arch)
     for rows, num_slots in {
-        120: ((24, 256), (16, 64), (32, 128)),
+        120: ((24, 256), (16 * max_m, 128), (32, 256)),
         80: ((24, 256),),
-        89: ((16, 64),),
+        89: ((16 * max_m, 128),),
     }[arch]:
         compiled = _trellis(
             gt, rows, 8, slots=num_slots, shape=(512, 512), fns={_K_NV_GEMV, _K_BUCKET}
@@ -1654,7 +1656,11 @@ def test_nvidia_trellis_midbatch_avgm_dispatch_and_offline_zero_spills(arch: int
             {"trellis_w8a8_gemv_up", "trellis_w8a8_gemv_down", "bucket"},
             _TRELLIS_GLUON_KEYS,
         )
-    for rows, hint in {120: ((48, 0), (16, 16)), 80: ((48, 0),), 89: ()}[arch]:
+    for rows, hint in {
+        120: ((16 * (max_m + 1), 0), (16, 16)),
+        80: ((16 * (max_m + 1), 0),),
+        89: (),
+    }[arch]:
         compiled_pf = _trellis(
             gt, rows, 8, slots=128, shape=(512, 512), fns={_K_NV_GEMM}, active_slots_hint=hint
         )
@@ -1680,7 +1686,7 @@ _NV_INT8_DECODE_CASES = (
             _SM120,
             _NV_INT8_DECODE_CASES,
             ((512, 512, 64, ".v4.b32"), (256, 256, 64, ".v2.b32"), (144, 112, 16, None)),
-            ((8, 2, 1), (32, 2, 4), (128, 8, 128), (256, 8, 64), (512, 8, 64)),
+            ((8, 2, 1), (32, 2, 4), (128, 8, 128), (256, 8, 64), (1024, 8, 64)),
             id="sm120",
         ),
         pytest.param(
@@ -1713,10 +1719,8 @@ def test_offline_nvidia_int8_dp4a_gemv_matrix_and_exclusions(
             split_k=split_k,
             accumulate=acc,
         )
-        is_unbatched = rows == 1 or (target.arch >= 120 and rows <= 4 and rows * top_k <= num_slots)
-        expect_fused = split_k == 1 and (
-            rows == 1 or (is_unbatched and rows * top_k * 4 <= num_slots)
-        )
+        is_unbatched = rows == 1 or (rows * (rows - 1) * top_k * top_k < 8 * num_slots)
+        expect_fused = split_k == 1 and is_unbatched
         down_key = "int8_gemv_down_fused" if expect_fused else "int8_gemv_down"
         other_down = "int8_gemv_down" if expect_fused else "int8_gemv_down_fused"
         _assert_keys(
@@ -1756,7 +1760,7 @@ def test_offline_nvidia_int8_dp4a_gemv_matrix_and_exclusions(
         )
         assert not any(k.startswith("int8_gemv") for k in excluded)
         _assert_keys(excluded, {"int8_grouped_up", "int8_grouped_down"})
-        if rows in (8, 256, 512):
+        if rows in (8, 256, 1024):
             tier_hashes.append(excluded["int8_grouped_up"].hash)
     if target.arch == 120:
         assert len(set(tier_hashes)) == 3
@@ -1914,9 +1918,10 @@ def test_offline_rdna4_trellis_policy_and_wave_cliff_dodger() -> None:
                 activation_fn=act_fn,
             )
             assert (dp.use_fused_up_swiglu, up_s.kind) == (exp_fused, exp_up)
+        mid_top_k = 4 if target.architecture == "gfx1200" else 10
         for inter, top_k, align8, exp_kind, exp_bn in (
             (256, 2, True, "m1_up_lds", 4),
-            (256, 10, True, "m1_up_lds", 8),
+            (256, mid_top_k, True, "m1_up_lds", 8),
             (512, 10, True, "m1_up_lds", 16),
             (512, 10, False, "1w", 1),
         ):
@@ -1948,6 +1953,9 @@ def test_offline_rdna4_trellis_policy_and_wave_cliff_dodger() -> None:
                     exp_up,
                     exp_dn,
                 )
+                for spec in (up_s, dn_s):
+                    if spec.kind == "batched_general":
+                        assert (spec.num_warps, spec.block_n) == (4, 4)
 
     # 3. 1-D (up_swiglu/m1_up_lds) and 2-D (batched) wave-cliff dodgers avoid [2033..2048] mod 2048.
     for inter_size, num_pairs in ((512, 6), (512, 8), (512, 9), (512, 10), (256, 8), (2048, 1)):

@@ -11,7 +11,7 @@ from piper_kernels._input_activations import (
     Activation,
     validate_activation_op_args,
 )
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_last_level_cache_bytes
 from piper_kernels.ops._linear._splitk import select_split_k
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
@@ -25,12 +25,16 @@ type MoEWeightKind = Literal["unquantized", "convrot_int8", "convrot_trellis"]
 
 SHARED_STAGES: frozenset[str] = frozenset(
     {
-        "int8_prefill",
         "int8_gemv",
+        "int8_down_fused",
+        "int8_gemm",
+        "int8_gemv_max_avg_m",
         "trellis_gemv",
-        "trellis_gluon",
-        "epilogue",
-        "trellis_scratch_bytes",
+        "trellis_gemv_batched",
+        "trellis_gemm",
+        "trellis_gemv_max_avg_m",
+        "trellis_gemm_max_avg_m",
+        "weighted_reduce",
     }
 )
 
@@ -40,23 +44,23 @@ _HIP_MAX_WORKITEMS_X = 0xFFFF_FFFF
 # Conservative wave64 bound covers both wave32 (RDNA) and wave64 (CDNA) HIP targets.
 _HIP_MAX_WARP_SIZE = 64
 
-TRELLIS_GEMV_BATCH_BLOCK_M = 4
-TRELLIS_GEMV_SPARSE_BLOCK_M = 2
 TRELLIS_SCRATCH_BYTES = 32 * 1024 * 1024
+TRELLIS_LARGE_SCRATCH_BYTES = 64 * 1024 * 1024
+TRELLIS_LARGE_LLC_MIN_BYTES = 96 * 1024 * 1024
 TRELLIS_GLUON_BLOCK_SIZES: tuple[int, ...] = (64, 128, 256)
-TRELLIS_GLUON_W8A8_MAX_AVG_M = 512
 
 BATCH_BLOCK_M = 16
-BATCH_MAX_ROWS = 16
 BUCKET_MAX_PAIRS = 1024
 
 PREFILL_WORKSPACE_BYTES = 512 * 1024 * 1024
 PREFILL_BUCKET_BLOCK_P = 256
 PREFILL_BUCKET_SCAN_BLOCK_S = 1024
+PREFILL_BUCKET_NUM_WARPS = 4
 PREFILL_GROUP_M = 8
 
 WEIGHTED_REDUCE_BLOCK_N = 128
 ACTIVATE_BLOCK_SIZE = 256
+ACTIVATE_NUM_WARPS = 4
 INT8_ACTIVATE_SPLIT_REDUCE_BLOCK = 256
 
 _OP_MID_DEFAULTS: tuple[object, ...] = (None, None)
@@ -156,13 +160,39 @@ def select_prefill_chunk_rows(rows: int, top_k: int, bytes_per_pair: int) -> int
     return cdiv(rows, cdiv(rows, max_rows))
 
 
+def expected_skewed_m_tiles(num_pairs: int, active_slots: int, block_m: int) -> int:
+    """Estimate active compacted M-tiles across skewed MoE experts."""
+    return max(active_slots, cdiv(num_pairs, block_m) + active_slots // 2)
+
+
+def clamp_batched_gemv_block_m(max_block_m: int, rows: int) -> int:
+    """Clamp batched decode GEMV ``block_m`` to power-of-two capacity ``<= max_block_m``."""
+    return min(max_block_m, 1 << (max(2, rows) - 1).bit_length())
+
+
+def resolve_trellis_scratch_bytes(
+    target: AcceleratorTarget | None = None,
+    *,
+    last_level_cache_bytes: int = 0,
+) -> int:
+    """Return INT8 scratch decode workspace budget sized to target LLC capacity."""
+    llc = (
+        resolve_last_level_cache_bytes(target, last_level_cache_bytes)
+        if target is not None
+        else max(0, last_level_cache_bytes)
+    )
+    if llc >= TRELLIS_LARGE_LLC_MIN_BYTES:
+        return TRELLIS_LARGE_SCRATCH_BYTES
+    return TRELLIS_SCRATCH_BYTES
+
+
 def select_moe_execution_regime(
     rows: int, top_k: int, bytes_per_pair: int
 ) -> tuple[Literal["m1", "batched", "prefill"], int]:
-    """Choose between ``m1``, ``batched``, and chunked ``prefill`` execution."""
+    """Choose between ``m1``, single-CTA bucketable ``batched``, and chunked ``prefill``."""
     if rows == 1:
         return "m1", 1
-    if rows <= BATCH_MAX_ROWS and rows * top_k <= BUCKET_MAX_PAIRS:
+    if rows * top_k <= BUCKET_MAX_PAIRS:
         return "batched", rows
     if top_k > max_prefill_pairs(bytes_per_pair):
         return "m1", 1
@@ -183,14 +213,14 @@ def select_prefill_block_m(
     return sparse_m if avg_m <= sparse_m else dense_m
 
 
-def select_trellis_split_k(
+def select_decode_split_k(
     num_sms: int,
     active_tiles: int,
     out_features: int,
     blocks_per_row: int,
     weight_bytes: int,
 ) -> int:
-    """Select Split-K count for ConvRot Trellis MoE projections."""
+    """Select Split-K count for ConvRot INT8 and Trellis MoE decode projections."""
     return select_split_k(
         num_sms,
         output_tiles=active_tiles * out_features,
@@ -210,31 +240,16 @@ def select_weighted_reduce_vec_k(top_k: int) -> int:
     return (1 << (max(2, top_k) - 1).bit_length()) if 0 < top_k <= 16 else 0
 
 
-def select_weighted_reduce_num_warps(*, use_compact_map: bool, prefill_warps: int = 4) -> int:
-    """Return warp count for ``moe_m1_weighted_reduce_kernel``."""
-    return prefill_warps if use_compact_map else 4
-
-
 def select_bucket_num_warps(block_p: int) -> int:
     """Return warp count for ``moe_bucket_tokens_kernel`` (1 warp avoids CTA sync for small P)."""
     return 1 if block_p <= 128 else 4
 
 
-def select_int8_activate_schedule(
-    intermediate_size: int,
-    *,
-    use_compact_map: bool = False,
-    prefill_narrow_warps: int = 4,
-) -> tuple[bool, int, int]:
-    """Return ``(single_tile, block_k, num_warps)`` for ``moe_int8_activate_quant_kernel``."""
+def select_int8_activate_schedule(intermediate_size: int) -> tuple[bool, int, int]:
+    """Return ``(single_tile, block_k, default_num_warps)`` for INT8 activate+quant."""
     if intermediate_size <= 4096:
         block_k = 1 << (max(256, intermediate_size) - 1).bit_length()
-        num_warps = (
-            8
-            if block_k >= 4096
-            else (prefill_narrow_warps if use_compact_map and block_k <= 1024 else 4)
-        )
-        return True, block_k, num_warps
+        return True, block_k, 8 if block_k >= 4096 else 4
     return False, 1024, 4
 
 
@@ -271,14 +286,6 @@ class Int8PrefillPlan:
     num_stages: int
     lds_only_fences: bool = False
     use_iterative_ilp: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class EpiloguePlan:
-    """Resolved MoE prefill epilogue warp counts."""
-
-    weighted_reduce_prefill_warps: int
-    activate_prefill_narrow_warps: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,7 +626,11 @@ class Int8PrefillInputs:
     chunk_rows: int
     top_k: int
     num_slots: int
-    active_slots_hint: int = 0
+    active_slots_hint: int
+    hidden_size: int
+    intermediate_size: int
+    gate_up_out: int
+    num_sms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -659,6 +670,7 @@ class TrellisMoEPlanInputs:
     up_aligned: bool = True
     down_aligned: bool = True
     up_qdata_align8: bool = True
+    num_sms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -707,7 +719,14 @@ class MoECompileInputs:
 
     def to_int8_prefill_inputs(self, chunk_rows: int) -> Int8PrefillInputs:
         return Int8PrefillInputs(
-            self.target, chunk_rows, self.top_k, self.num_slots, self.active_slots_hint
+            self.target,
+            chunk_rows,
+            self.top_k,
+            self.num_slots,
+            self.active_slots_hint,
+            self.hidden_size,
+            self.intermediate_size,
+            self.gate_up_out,
         )
 
     def to_trellis_plan_inputs(self) -> TrellisMoEPlanInputs:
@@ -847,14 +866,6 @@ class MoECompileCandidate:
     compile: OfflineCompileFn
 
 
-class _GluonLaunchSpec(Protocol):
-    @property
-    def block_m(self) -> int: ...
-
-    @property
-    def block_n(self) -> int: ...
-
-
 def resolve_quantized_moe_regime(
     inp: Int8MoEPlanInputs | TrellisMoEPlanInputs,
 ) -> tuple[Literal["m1", "batched", "prefill"], int, int, int]:
@@ -899,55 +910,6 @@ def is_trellis_gluon_proj_eligible(inp: TrellisGluonPrefillInputs, *, is_down: b
     return out_f * max_stored < 2**31 and out_f * (in_f // bs) * max_stored < 2**33
 
 
-def plan_paired_trellis_gluon_specs[SpecT: _GluonLaunchSpec](
-    inp: TrellisGluonPrefillInputs,
-    resolve_spec: Callable[[int, int, int | None], SpecT | None],
-) -> tuple[int, SpecT | None, SpecT | None]:
-    """Resolve paired up/down Gluon prefill specs sharing one ``bucket_block_m``."""
-    num_pairs = inp.chunk_rows * inp.top_k
-    avg_m = cdiv(num_pairs, max(1, effective_active_slots(inp.num_slots, inp.active_slots_hint)))
-
-    def _select(
-        is_down: bool, *, eligible: bool = True, bucket_block_m: int | None = None
-    ) -> SpecT | None:
-        if not eligible or not is_trellis_gluon_proj_eligible(inp, is_down=is_down):
-            return None
-        bs = inp.down_block_size if is_down else inp.up_block_size
-        return resolve_spec(avg_m, bs, bucket_block_m)
-
-    up_spec = _select(False)
-    dn_spec = _select(True)
-    if up_spec is not None and dn_spec is not None:
-        if up_spec.block_m != dn_spec.block_m:
-            dn_spec = _select(True, bucket_block_m=up_spec.block_m)
-        if dn_spec is not None:
-            return up_spec.block_m, up_spec, dn_spec
-    fb = inp.fallback_block_m
-    return (
-        fb,
-        _select(False, eligible=up_spec is not None, bucket_block_m=fb),
-        _select(True, eligible=dn_spec is not None, bucket_block_m=fb),
-    )
-
-
-def plan_paired_trellis_gluon_prefill[SpecT: _GluonLaunchSpec](
-    inp: TrellisGluonPrefillInputs,
-    resolve_spec: Callable[[int, int, int | None], SpecT | None],
-    bind_launch: Callable[[SpecT], TrellisGluonLaunchFn],
-) -> TrellisGluonPrefillPlan:
-    """Build a paired ``TrellisGluonPrefillPlan`` from vendor spec resolver and launcher."""
-    bucket_bm, up_spec, dn_spec = plan_paired_trellis_gluon_specs(inp, resolve_spec)
-    return TrellisGluonPrefillPlan(
-        bucket_block_m=bucket_bm,
-        up_plan=None
-        if up_spec is None
-        else TrellisGluonProjPlan(up_spec.block_m, up_spec.block_n, bind_launch(up_spec)),
-        down_plan=None
-        if dn_spec is None
-        else TrellisGluonProjPlan(dn_spec.block_m, dn_spec.block_n, bind_launch(dn_spec)),
-    )
-
-
 class MoEBackend(Protocol):
     """Protocol implemented by vendor 1-shot MoE planners."""
 
@@ -958,9 +920,7 @@ class MoEBackend(Protocol):
 
     def lds_only_fences(self, target: AcceleratorTarget) -> bool: ...
 
-    def epilogue_config(self, target: AcceleratorTarget) -> EpiloguePlan: ...
-
-    def trellis_scratch_bytes(self, target: AcceleratorTarget) -> int: ...
+    def weighted_reduce_warps(self, target: AcceleratorTarget) -> int: ...
 
     def int8_accumulator_seed(
         self, target: AcceleratorTarget, reduction_width: int, output_tiles: int
@@ -989,25 +949,24 @@ class MoEBackend(Protocol):
 
 __all__ = [
     "ACTIVATE_BLOCK_SIZE",
+    "ACTIVATE_NUM_WARPS",
     "BATCH_BLOCK_M",
-    "BATCH_MAX_ROWS",
     "BUCKET_MAX_PAIRS",
     "INT8_ACTIVATE_SPLIT_REDUCE_BLOCK",
     "MAX_GRID_Y",
     "PREFILL_BUCKET_BLOCK_P",
+    "PREFILL_BUCKET_NUM_WARPS",
     "PREFILL_BUCKET_SCAN_BLOCK_S",
     "PREFILL_GROUP_M",
     "PREFILL_WORKSPACE_BYTES",
     "SHARED_STAGES",
-    "TRELLIS_GEMV_BATCH_BLOCK_M",
-    "TRELLIS_GEMV_SPARSE_BLOCK_M",
     "TRELLIS_GLUON_BLOCK_SIZES",
-    "TRELLIS_GLUON_W8A8_MAX_AVG_M",
+    "TRELLIS_LARGE_LLC_MIN_BYTES",
+    "TRELLIS_LARGE_SCRATCH_BYTES",
     "TRELLIS_SCRATCH_BYTES",
     "WEIGHTED_REDUCE_BLOCK_N",
     "ChunkRoutingOperands",
     "CompileCallback",
-    "EpiloguePlan",
     "Int8ActivatePlan",
     "Int8GemvPlan",
     "Int8GemvTilePlan",
@@ -1040,25 +999,25 @@ __all__ = [
     "TrellisUpSwigluOperands",
     "UnquantizedPrefillPlan",
     "cdiv",
+    "clamp_batched_gemv_block_m",
     "effective_active_slots",
     "expected_bucket_tiles",
+    "expected_skewed_m_tiles",
     "is_trellis_gluon_proj_eligible",
     "max_bucket_tiles",
     "max_prefill_pairs",
     "moe_2d_tile_grid",
-    "plan_paired_trellis_gluon_prefill",
-    "plan_paired_trellis_gluon_specs",
     "prefill_bytes_per_pair",
     "resolve_int8_vec_u32",
     "resolve_quantized_moe_regime",
+    "resolve_trellis_scratch_bytes",
     "select_bucket_num_warps",
+    "select_decode_split_k",
     "select_int8_activate_schedule",
     "select_moe_execution_regime",
     "select_prefill_block_m",
     "select_prefill_chunk_rows",
-    "select_trellis_split_k",
     "select_unquantized_prefill_plan",
-    "select_weighted_reduce_num_warps",
     "select_weighted_reduce_vec_k",
     "use_int8_activate_split",
 ]
