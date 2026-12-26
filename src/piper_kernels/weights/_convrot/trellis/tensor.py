@@ -402,11 +402,12 @@ class ConvRotTrellisTensor(QuantizedWeight):
         ``[num_slots, out]`` for 3-D), with every value an exact rung in
         :func:`~piper_kernels.weights.trellis.supported_code_bits`.
 
-        Optionally pass ``hessian`` (a raw 2-D unrotated second-moment matrix
-        ``[in, in]`` or a reusable :class:`~piper_kernels.weights.trellis.TrellisHessian`)
-        and ``hessian_damping`` (default ``0.1`` for raw tensors) to run Block-LDLQ
-        error feedback across blocks from right to left. ``act_per_tensor_scale`` is
-        accepted on 2-D weights only.
+        Optionally pass ``hessian`` (a raw unrotated second-moment matrix ``[in, in]``,
+        a per-slot 3-D stack ``[num_slots, in, in]`` for 3-D weights, or a reusable
+        :class:`~piper_kernels.weights.trellis.TrellisHessian`) and ``hessian_damping``
+        (default ``0.1`` for raw tensors) to run Block-LDLQ error feedback with
+        intra-block Schur-metric ``block_scales`` refitting and closed-form H-optimal
+        ``scale`` refitting. ``act_per_tensor_scale`` is accepted on 2-D weights only.
         """
         source = hp_tensor.detach()
         validate_hp_weight(source, group_size, ndims=(2, 3))

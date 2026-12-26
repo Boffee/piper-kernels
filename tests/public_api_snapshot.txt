@@ -405,8 +405,9 @@ module trellis -> piper_kernels.weights.trellis
 [piper_kernels.weights.trellis]
 class TrellisHessian:
   classmethod from_hessian(cls, hessian: torch.Tensor, *, group_size: int, block_size: int | None = None, damping: float = 0.1, device: torch.device | str | None = None) -> TrellisHessian
-  def __init__(self, feedback: torch.Tensor, group_size: int, block_size: int, damping: float = 0.1) -> None
+  def __init__(self, feedback: torch.Tensor, group_size: int, block_size: int, damping: float = 0.1, block_factors: torch.Tensor | None = None) -> None
   def to(self, device: torch.device | str) -> TrellisHessian
+  field block_factors: torch.Tensor | None
   field block_size: int
   field damping: float
   field feedback: torch.Tensor
