@@ -1,29 +1,27 @@
-"""AMD RDNA4 1-shot planner backend bridging ``tuning.json`` to ``launch.py``."""
+"""AMD RDNA4 1-shot planner backend bridging V2 ``tuning.json`` to ``launch.py``."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
 
-from piper_kernels._triton.targets import AcceleratorTarget, int8_accumulator_seed_for_width
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    gfx1201_int8_accumulator_seed,
+    resolve_multiprocessor_count,
+)
+from piper_kernels._tuning import WarpTileConfig
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES
 
 from .._planning import (
-    resolve_epilogue_plan,
-    resolve_int8_gemv_routing,
-    resolve_int8_gemv_rows_per_warp,
+    build_trellis_gluon_prefill_plan,
+    plan_trellis_gemm_tiles,
+    resolve_int8_moe_plan,
     resolve_int8_prefill_plan,
 )
 from ..contracts import (
     BATCH_BLOCK_M,
     MAX_GRID_Y,
-    TRELLIS_GEMV_BATCH_BLOCK_M,
-    TRELLIS_GEMV_SPARSE_BLOCK_M,
-    TRELLIS_GLUON_W8A8_MAX_AVG_M,
-    TRELLIS_SCRATCH_BYTES,
-    EpiloguePlan,
-    Int8GemvPlan,
-    Int8GemvTilePlan,
     Int8MoEPlan,
     Int8MoEPlanInputs,
     Int8PrefillInputs,
@@ -36,13 +34,18 @@ from ..contracts import (
     TrellisMoEPlan,
     TrellisMoEPlanInputs,
     cdiv,
+    clamp_batched_gemv_block_m,
     expected_bucket_tiles,
     max_bucket_tiles,
-    plan_paired_trellis_gluon_prefill,
-    plan_paired_trellis_gluon_specs,
     resolve_quantized_moe_regime,
 )
-from .kernels import M1_UP_LDS_WARPS
+from .kernels import (
+    BATCHED_GENERAL_WARPS,
+    BATCHED_SHORT_ROWS_PER_WARP,
+    BATCHED_SHORT_WARPS,
+    FUSED_DOWN_COOP_WARPS_K,
+    M1_UP_LDS_WARPS,
+)
 from .launch import (
     AmdTrellisDownFusedLaunch,
     AmdTrellisGemvLaunch,
@@ -61,17 +64,19 @@ from .launch import (
     resolve_trellis_up_swiglu_grid_n,
 )
 from .tuning import (
+    FUSED_DOWN_COOP_MAX_BPR,
     M1_UP_LDS_MAX_BPR,
     M1_UP_LDS_MIN_BPR,
     AmdArchTuning,
-    match_trellis_gemv_config,
-    match_trellis_gluon_config,
+    clamp_batched_lds_warps,
     resolve_arch_tuning,
 )
 
-_TRELLIS_GEMV_WIDE_BLOCK_M = 8
-_DEFAULT_EPILOGUE = EpiloguePlan(2, 2)
-
+_RDNA4_COOP_GRID_PAD_CTAS = 4
+_RDNA4_TARGET_WARPS_PER_WGP = 32
+_BATCHED_SHORT_MAX_BPR = 3
+_BATCHED_LDS_MAX_BPR = 16
+_DEFAULT_WEIGHTED_REDUCE_WARPS = 2
 
 type _AmdDecodeSpecs = tuple[
     bool,
@@ -82,34 +87,52 @@ type _AmdDecodeSpecs = tuple[
 ]
 
 
-def _select_int8_gemv_tile(
+def _resolve_amd_trellis_gemv_mode(
     arch: AmdArchTuning,
+    inp: TrellisMoEPlanInputs,
     *,
     batched: bool,
-    chunk_rows: int,
-    logical_dtype_supported: bool,
-    out_features: int,
-    in_features: int,
     is_down: bool,
-    use_fused_down: bool,
-) -> Int8GemvTilePlan | None:
-    gv = arch.int8_gemv
+    block_size: int,
+    bpr: int,
+    out_features: int,
+    num_pairs: int,
+    allow_m1_up_lds: bool,
+) -> tuple[str, int, int, int]:
+    """Return ``(kind, num_warps, rows_per_warp, unroll_k)`` from hardware ABI and V2 stages."""
+    if batched:
+        if block_size == 256 and 1 <= bpr <= _BATCHED_SHORT_MAX_BPR:
+            return "batched_short", BATCHED_SHORT_WARPS, BATCHED_SHORT_ROWS_PER_WARP, 1
+        if block_size == 256 and _BATCHED_SHORT_MAX_BPR < bpr <= _BATCHED_LDS_MAX_BPR:
+            return (
+                "batched_lds",
+                clamp_batched_lds_warps(bpr, arch.trellis_gemv_batched.warps_n),
+                1,
+                1,
+            )
+        if block_size in (64, 128, 256):
+            return "batched_general", BATCHED_GENERAL_WARPS, 1, 1
+        w_cfg = arch.trellis_gemv.select(block_size=block_size)
+        return "1w", 1, 1, w_cfg.num_stages
+
     if (
-        not logical_dtype_supported
-        or out_features <= 0
-        or in_features <= 0
-        or in_features % 4 != 0
-        or (batched and chunk_rows > gv.max_batched_rows)
+        allow_m1_up_lds
+        and not is_down
+        and block_size == 256
+        and M1_UP_LDS_MIN_BPR <= bpr <= M1_UP_LDS_MAX_BPR
     ):
-        return None
-    rpw = resolve_int8_gemv_rows_per_warp(
-        is_down=is_down,
-        use_fused_down=use_fused_down,
-        out_features=out_features,
-        warps_n=gv.warps_n,
-        fused_down_rows_per_warp=gv.fused_down_rows_per_warp,
-    )
-    return Int8GemvTilePlan(gv.batched_block_m if batched else 1, gv.warps_n, rpw)
+        lds_cfg = arch.trellis_up_lds
+        nw = lds_cfg.warps_n
+        sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
+        target_warps = sms * _RDNA4_TARGET_WARPS_PER_WGP
+        # At bpr == 16 (4096 B LDS), cap rpw=1 to stay within gfx1201's <=84-VGPR occupancy tier.
+        rpw = 1 if bpr >= M1_UP_LDS_MAX_BPR else (lds_cfg.block_n // nw)
+        while rpw > 1 and cdiv(out_features, nw * rpw) * max(1, num_pairs) * nw < target_warps:
+            rpw //= 2
+        return "m1_up_lds", nw, rpw, 1
+
+    w_cfg = arch.trellis_gemv.select(block_size=block_size)
+    return "1w", 1, 1, w_cfg.num_stages
 
 
 def _select_trellis_gemv_launch(
@@ -134,34 +157,30 @@ def _select_trellis_gemv_launch(
         or in_features % block_size != 0
     ):
         return None
-    if batched and cdiv(num_pairs, max(1, expected_slots)) > arch.coop_decode.max_avg_m:
+    if batched and cdiv(num_pairs, max(1, expected_slots)) > arch.trellis_gemv_max_avg_m.limit:
         return None
-    cfg = match_trellis_gemv_config(
-        arch.trellis_gemv,
+    bpr = in_features // block_size
+    kind, num_warps, rpw, unroll_k = _resolve_amd_trellis_gemv_mode(
+        arch,
+        inp,
         batched=batched,
         is_down=is_down,
         block_size=block_size,
-        blocks_per_row=in_features // block_size,
-        total_rows=out_features * num_pairs,
+        bpr=bpr,
+        out_features=out_features,
+        num_pairs=num_pairs,
         allow_m1_up_lds=allow_m1_up_lds,
     )
-    if not batched:
-        bm = 1
-    elif chunk_rows <= TRELLIS_GEMV_SPARSE_BLOCK_M:
-        bm = TRELLIS_GEMV_SPARSE_BLOCK_M
-    elif chunk_rows <= TRELLIS_GEMV_BATCH_BLOCK_M:
-        bm = TRELLIS_GEMV_BATCH_BLOCK_M
-    else:
-        bm = _TRELLIS_GEMV_WIDE_BLOCK_M
-    block_n = cfg.num_warps * cfg.rows_per_warp
-    pad_ctas = arch.coop_decode.coop_grid_pad_ctas
-    if batched and cfg.kind != "1w" and num_pairs > 0 and inp.num_slots > 0:
+    bm = clamp_batched_gemv_block_m(arch.trellis_gemv_batched.block_m, chunk_rows) if batched else 1
+    block_n = num_warps * rpw
+    pad_ctas = _RDNA4_COOP_GRID_PAD_CTAS
+    if batched and kind != "1w" and num_pairs > 0 and inp.num_slots > 0:
         grid_tiles = max_bucket_tiles(num_pairs, inp.num_slots, bm)
-        _, eff_nw, eff_bn = batched_launch_dims(cfg.kind, cfg.num_warps, block_n)
+        _, eff_nw, eff_bn = batched_launch_dims(kind, num_warps, block_n)
         grid_n = resolve_trellis_batched_grid_n(
             out_features, eff_bn, grid_tiles, eff_nw, pad_ctas=pad_ctas
         )
-    elif not batched and cfg.kind == "m1_up_lds" and num_pairs > 0:
+    elif not batched and kind == "m1_up_lds" and num_pairs > 0:
         grid_y = min(num_pairs, MAX_GRID_Y)
         grid_z = cdiv(num_pairs, grid_y)
         grid_n = resolve_trellis_up_swiglu_grid_n(
@@ -172,9 +191,9 @@ def _select_trellis_gemv_launch(
     return AmdTrellisGemvLaunch(
         block_m=bm,
         block_n=block_n,
-        num_warps=cfg.num_warps,
-        unroll_k=cfg.unroll_k,
-        kind=cfg.kind,
+        num_warps=num_warps,
+        unroll_k=unroll_k,
+        kind=kind,
         coop_grid_pad_ctas=pad_ctas,
         is_down=is_down,
         batched=batched,
@@ -224,12 +243,12 @@ def _resolve_trellis_decode_specs(
     )
     if up_spec is None or down_spec is None:
         return None
-    cd = arch.coop_decode
+    pad_ctas = _RDNA4_COOP_GRID_PAD_CTAS
     use_coop = (
         down_spec.num_warps == 1
         and inp.down_block_size == 256
-        and inp.top_k >= cd.fused_down_coop_min_top_k
-        and 1 <= (inp.intermediate_size // inp.down_block_size) <= cd.fused_down_coop_max_bpr
+        and inp.top_k >= FUSED_DOWN_COOP_WARPS_K
+        and 1 <= (inp.intermediate_size // inp.down_block_size) <= FUSED_DOWN_COOP_MAX_BPR
     )
     if use_fused_up:
         num_pairs = chunk_rows * inp.top_k
@@ -239,48 +258,50 @@ def _resolve_trellis_decode_specs(
                 inp.intermediate_size,
                 grid_y * cdiv(num_pairs, grid_y),
                 cta_n=M1_UP_LDS_WARPS,
-                pad_ctas=cd.coop_grid_pad_ctas,
+                pad_ctas=pad_ctas,
             )
             if grid_y > 0
             else 0
         )
         fused_up: AmdTrellisUpSwigluLaunch | None = AmdTrellisUpSwigluLaunch(
-            cd.coop_grid_pad_ctas, fused_up_grid_n
+            pad_ctas, fused_up_grid_n
         )
     else:
         fused_up = None
     fused_dn = (
         None
         if eff_batched
-        else AmdTrellisDownFusedLaunch(
-            down_spec.num_warps, down_spec.unroll_k, use_coop, cd.coop_grid_pad_ctas
-        )
+        else AmdTrellisDownFusedLaunch(down_spec.num_warps, down_spec.unroll_k, use_coop, pad_ctas)
     )
     return eff_batched, up_spec, down_spec, fused_up, fused_dn
 
 
-def _resolve_trellis_gluon_launch(
-    arch: AmdArchTuning,
-    *,
-    avg_m: int,
-    block_size: int,
-    bucket_block_m: int | None = None,
+def _build_gluon_launch(
+    tile: WarpTileConfig | None, block_size: int
 ) -> AmdTrellisGluonLaunch | None:
-    if avg_m > TRELLIS_GLUON_W8A8_MAX_AVG_M:
-        return None
-    cfg = match_trellis_gluon_config(
-        arch.trellis_gluon, avg_m=avg_m, block_size=block_size, bucket_block_m=bucket_block_m
-    )
-    if cfg is None:
+    if tile is None:
         return None
     return AmdTrellisGluonLaunch(
-        cfg.block_m,
-        cfg.block_n,
-        cfg.warps_m,
-        cfg.num_warps,
-        cfg.block_k,
-        cfg.num_stages,
+        tile.block_m,
+        tile.block_n,
+        tile.warps_m,
+        tile.num_warps,
+        min(tile.block_k, block_size),
+        tile.num_stages,
         block_size,
+    )
+
+
+def _plan_trellis_gluon_specs(
+    arch: AmdArchTuning, inp: TrellisGluonPrefillInputs
+) -> tuple[int, AmdTrellisGluonLaunch | None, AmdTrellisGluonLaunch | None]:
+    bm, up_t, dn_t = plan_trellis_gemm_tiles(
+        arch.trellis_gemm, inp, max_avg_m=arch.trellis_gemm_max_avg_m.limit
+    )
+    return (
+        bm,
+        _build_gluon_launch(up_t, inp.up_block_size),
+        _build_gluon_launch(dn_t, inp.down_block_size),
     )
 
 
@@ -304,23 +325,16 @@ class AmdMoEBackend:
     def lds_only_fences(self, target: AcceleratorTarget) -> bool:
         return self._resolve_arch(target) is not None
 
-    def epilogue_config(self, target: AcceleratorTarget) -> EpiloguePlan:
+    def weighted_reduce_warps(self, target: AcceleratorTarget) -> int:
         arch = self._resolve_arch(target)
-        return resolve_epilogue_plan(
-            None if arch is None else arch.epilogue, default=_DEFAULT_EPILOGUE
-        )
-
-    def trellis_scratch_bytes(self, target: AcceleratorTarget) -> int:
-        arch = self._resolve_arch(target)
-        return TRELLIS_SCRATCH_BYTES if arch is None else arch.trellis_scratch_bytes
+        return _DEFAULT_WEIGHTED_REDUCE_WARPS if arch is None else arch.weighted_reduce.num_warps
 
     def int8_accumulator_seed(
         self, target: AcceleratorTarget, reduction_width: int, output_tiles: int
     ) -> int:
-        arch = self._resolve_arch(target)
-        if arch is None or not arch.use_int8_accumulator_seed:
+        if self._resolve_arch(target) is None:
             return 0
-        return int8_accumulator_seed_for_width(reduction_width, output_tiles)
+        return gfx1201_int8_accumulator_seed(target, reduction_width, output_tiles)
 
     def trellis_qdata_alignment(self, block_size: int) -> tuple[int, int, bool]:
         del block_size
@@ -328,44 +342,18 @@ class AmdMoEBackend:
 
     def plan_int8_prefill(self, inp: Int8PrefillInputs) -> Int8PrefillPlan:
         arch = self._resolve_arch(inp.target)
-        return resolve_int8_prefill_plan(inp, None if arch is None else arch.int8_prefill)
+        return resolve_int8_prefill_plan(
+            inp, None if arch is None else arch.int8_gemm, is_amd_hip=True
+        )
 
     def plan_int8_moe(self, inp: Int8MoEPlanInputs) -> Int8MoEPlan:
-        regime, chunk_rows, prefill_rows, expected_slots = resolve_quantized_moe_regime(inp)
         arch = self._resolve_arch(inp.target)
-        if arch is not None and inp.weights_aligned and regime != "prefill":
-            gv = arch.int8_gemv
-            eff_chunk = min(inp.rows, chunk_rows)
-            eff_batched, use_fused_down = resolve_int8_gemv_routing(
-                is_batched_regime=regime == "batched",
-                eff_chunk=eff_chunk,
-                top_k=inp.top_k,
-                expected_slots=expected_slots,
-                unbatched_max_rows=gv.unbatched_max_rows,
-                fused_down_max_pair_ratio_denom=gv.fused_down_max_pair_ratio_denom,
-            )
-
-            def _tile(out_f: int, in_f: int, is_down: bool) -> Int8GemvTilePlan | None:
-                return _select_int8_gemv_tile(
-                    arch,
-                    batched=eff_batched,
-                    chunk_rows=eff_chunk,
-                    logical_dtype_supported=inp.logical_dtype_supported,
-                    out_features=out_f,
-                    in_features=in_f,
-                    is_down=is_down,
-                    use_fused_down=use_fused_down and is_down,
-                )
-
-            up, dn = (
-                _tile(inp.gate_up_out, inp.hidden_size, False),
-                _tile(inp.hidden_size, inp.intermediate_size, True),
-            )
-            if up is not None and dn is not None:
-                return Int8MoEPlan(
-                    "gemv", chunk_rows, Int8GemvPlan(eff_batched, up, dn, use_fused_down)
-                )
-        return Int8MoEPlan("prefill", prefill_rows)
+        return resolve_int8_moe_plan(
+            inp,
+            int8_gemv=None if arch is None else arch.int8_gemv,
+            int8_down_fused=None if arch is None else arch.int8_down_fused,
+            max_avg_m=0 if arch is None else arch.int8_gemv_max_avg_m.limit,
+        )
 
     def _decode_specs(self, inp: TrellisMoEPlanInputs) -> tuple[int, int, _AmdDecodeSpecs | None]:
         regime, chunk_rows, prefill_rows, expected_slots = resolve_quantized_moe_regime(inp)
@@ -418,12 +406,13 @@ class AmdMoEBackend:
         arch = self._resolve_arch(inp.target)
         if arch is None:
             return None
-        return plan_paired_trellis_gluon_prefill(
-            inp,
-            lambda avg_m, bs, bm: _resolve_trellis_gluon_launch(
-                arch, avg_m=avg_m, block_size=bs, bucket_block_m=bm
-            ),
-            lambda spec: partial(launch_trellis_gluon, spec=spec),
+        bucket_bm, up_spec, dn_spec = _plan_trellis_gluon_specs(arch, inp)
+        return build_trellis_gluon_prefill_plan(
+            bucket_bm,
+            up_spec,
+            dn_spec,
+            shape_of=lambda s: (s.block_m, s.block_n),
+            launch_fn=launch_trellis_gluon,
         )
 
     def plan_trellis_decode_compile(self, inp: MoECompileInputs) -> tuple[MoECompileCandidate, ...]:
@@ -460,11 +449,8 @@ class AmdMoEBackend:
         if arch is None:
             return ()
         fb = self.plan_int8_prefill(inp.to_int8_prefill_inputs(chunk_rows)).block_m
-        bucket_bm, up_spec, dn_spec = plan_paired_trellis_gluon_specs(
-            inp.to_trellis_gluon_inputs(chunk_rows, fallback_block_m=fb),
-            lambda avg_m, bs, bm: _resolve_trellis_gluon_launch(
-                arch, avg_m=avg_m, block_size=bs, bucket_block_m=bm
-            ),
+        bucket_bm, up_spec, dn_spec = _plan_trellis_gluon_specs(
+            arch, inp.to_trellis_gluon_inputs(chunk_rows, fallback_block_m=fb)
         )
         tiles = expected_bucket_tiles(
             chunk_rows * inp.top_k,

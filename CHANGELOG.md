@@ -7,6 +7,25 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning`, `piper_kernels.ops`: migrated `ops/_moe` (NVIDIA SM80–SM121 + AMD
+  RDNA4 `gfx1200`/`gfx1201`) onto V2 closed-vocabulary tuning schemas (`TileConfig`,
+  `WarpTileConfig`, `BlockConfig`, `TraitTable`, `WaveSchedule`, and allowlisted
+  `DispatchThreshold`), shrinking `_LEGACY_TUNING_FEATURES` (2 → 1, leaving only
+  `attention/_trellis_kv`), retiring `ops/_moe/_tuning.py` in favor of Triton-free `_planning.py`,
+  exporting L0 `select_paired_tiles` with K-weighted asymmetric projection pairing, deleting the
+  dead 0-DOF `activate_quant` stage / `EpiloguePlan` (replacing it with a single
+  `MoEBackend.weighted_reduce_warps` across decode and prefill), applying NVIDIA Gluon
+  `tile.maxnreg` uniformly across `block_size in (64, 128, 256)`, deriving Trellis scratch capacity
+  from live target LLC bytes (`96 MiB` threshold), unifying INT8 GEMV fused-down routing
+  (`use_fused_down = not eff_batched`), and removing dead `block_k=64` from AMD `trellis_gemm`. Fixed a cross-stream race
+  in `scripts/autotune/engine.py` (`bench_cudagraph_cold_ms` / `do_bench_cudagraph`), fixed
+  Trellis variable-row `row_offsets` unit scaling in `scripts/autotune/moe/_harness.py`, wired
+  stage-owned `spill_kernels` and full compile-mode spill probes across all 12 NVIDIA + 12 AMD MoE
+  stages, and re-autotuned RTX 5090 (`sm120`) with `--require-zero-spill` (eliminating `main`'s
+  88 B `int8_gemm` `128x128`, 20 B `int8_gemv` Split-K, and 4 B `int8_down_fused` spills; all 64
+  V2 stages `FRESH`; `0.997×` cold-DRAM CUDA-Graph geomean parity across 50 MoE shapes vs. `main`,
+  up to `1.108×` on `trellis_e8_k2_bs256_m256`, `1.073×` on `int8_e64_k8_zipf_m4`, and `1.20×` on
+  `int8_e8_k2_m1024`).
 - `piper_kernels._tuning`, `piper_kernels.ops`, `piper_kernels.attention`, `piper_kernels.cache`:
   moved `split_fixed` from `WaveTile` onto `WaveSchedule` (reflecting schedule-wide Split-K
   launch/barrier latency and eliminating per-tile intercept pooling), simplified

@@ -70,6 +70,89 @@ def select_tile[TileT: (TileConfig, WarpTileConfig)](
     return best
 
 
+def select_paired_tiles[TileT: (TileConfig, WarpTileConfig)](
+    schedule: WaveSchedule[TileT],
+    *,
+    m_tiles_for_bm: Callable[[int], int],
+    up_shape: tuple[int, int],
+    down_shape: tuple[int, int],
+    num_multiprocessors: int,
+    up_eligible: bool = True,
+    down_eligible: bool = True,
+    shared_tile: bool = False,
+    fallback_block_m: int = 16,
+) -> tuple[int, TileT | None, TileT | None]:
+    """Select K-weighted paired ``(up, down)`` tiles sharing ``block_m`` by 2-term wave cost.
+
+    ``up_shape`` and ``down_shape`` are ``(out_cols, reduction_k)`` pairs. Weighting each
+    projection body by its exact integer reduction depth ``k`` ensures asymmetric SwiGLU MoE
+    shapes (``H -> 2*I -> H``) are scored proportionally to actual work while keeping
+    ``torch.compile(fullgraph=True, dynamic=True)`` free of ``SymFloat`` restarts.
+    """
+    if not schedule.tiles or not (up_eligible or down_eligible):
+        return fallback_block_m, None, None
+
+    wave_slots = max(1, num_multiprocessors)
+    eff_up_cols, eff_up_k = max(1, up_shape[0]), max(1, up_shape[1])
+    eff_dn_cols, eff_dn_k = max(1, down_shape[0]), max(1, down_shape[1])
+
+    def _proj_body(entry: WaveTile[TileT], cost_scaled: int, *, m_tiles: int, out_cols: int) -> int:
+        ctas = max(1, m_tiles) * ((out_cols + entry.config.block_n - 1) // entry.config.block_n)
+        waves = (ctas + wave_slots - 1) // wave_slots
+        return _wave_body_scaled(waves, cost_scaled, entry._scaled_cta_cost)
+
+    if shared_tile and up_eligible and down_eligible:
+        best_shared: tuple[tuple[int, int, int], TileT] | None = None
+        for entry, cost_scaled in zip(schedule.tiles, schedule._scaled_costs, strict=True):
+            cfg = entry.config
+            m_tiles = m_tiles_for_bm(cfg.block_m)
+            u_body = _proj_body(entry, cost_scaled, m_tiles=m_tiles, out_cols=eff_up_cols)
+            d_body = _proj_body(entry, cost_scaled, m_tiles=m_tiles, out_cols=eff_dn_cols)
+            key = (u_body * eff_up_k + d_body * eff_dn_k, cost_scaled, -(cfg.block_m * cfg.block_n))
+            if best_shared is None or key < best_shared[0]:
+                best_shared = (key, cfg)
+        assert best_shared is not None
+        return best_shared[1].block_m, best_shared[1], best_shared[1]
+
+    def _best_for_bm(bm: int, out_cols: int) -> tuple[tuple[int, int, int], TileT] | None:
+        m_tiles = m_tiles_for_bm(bm)
+        best: tuple[tuple[int, int, int], TileT] | None = None
+        for entry, cost_scaled in zip(schedule.tiles, schedule._scaled_costs, strict=True):
+            cfg = entry.config
+            if cfg.block_m != bm:
+                continue
+            body = _proj_body(entry, cost_scaled, m_tiles=m_tiles, out_cols=out_cols)
+            key = (body, cost_scaled, -(cfg.block_m * cfg.block_n))
+            if best is None or key < best[0]:
+                best = (key, cfg)
+        return best
+
+    if up_eligible and down_eligible:
+        best_pair: tuple[tuple[int, int, int], int, TileT, TileT] | None = None
+        for bm in dict.fromkeys(e.config.block_m for e in schedule.tiles):
+            up_pick = _best_for_bm(bm, eff_up_cols)
+            dn_pick = _best_for_bm(bm, eff_dn_cols)
+            if up_pick is None or dn_pick is None:
+                continue
+            u_key, u_cfg = up_pick
+            d_key, d_cfg = dn_pick
+            pair_key = (
+                u_key[0] * eff_up_k + d_key[0] * eff_dn_k,
+                u_key[1] * eff_up_k + d_key[1] * eff_dn_k,
+                u_key[2] + d_key[2],
+            )
+            if best_pair is None or pair_key < best_pair[0]:
+                best_pair = (pair_key, bm, u_cfg, d_cfg)
+        if best_pair is None:
+            return fallback_block_m, None, None
+        return best_pair[1], best_pair[2], best_pair[3]
+
+    bm = fallback_block_m
+    up_cfg = None if (not up_eligible or (u := _best_for_bm(bm, eff_up_cols)) is None) else u[1]
+    dn_cfg = None if (not down_eligible or (d := _best_for_bm(bm, eff_dn_cols)) is None) else d[1]
+    return bm, up_cfg, dn_cfg
+
+
 def clamp_pow2_block_size(
     max_block_size: int,
     *,
@@ -381,6 +464,7 @@ __all__ = [
     "analytical_wave_cost",
     "clamp_pow2_block_size",
     "plan_split_k",
+    "select_paired_tiles",
     "select_splitk_tile",
     "select_tile",
 ]

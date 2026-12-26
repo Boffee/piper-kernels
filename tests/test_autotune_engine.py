@@ -429,38 +429,36 @@ def test_write_stage_rules_and_patch_contracts_with_inherits(tmp_path: Path) -> 
         before_qkv_prep,
     )
 
-    # 3. Top-level scalar patch (USE_PDL): child sm121 False shadows parent sm120 True.
-    nv_moe_t, nv_dest = nv_moe_stages.nv_tuning, tmp_path / "nv_moe_tuning.json"
-    shutil.copy(nv_moe_t.TUNING_DATA_PATH, nv_dest)
+    # 3. Top-level scalar patch (PDL_EPILOGUE): child sm121 False shadows parent sm120 True.
     assert engine.write_stage_patch(
-        nv_moe_stages.USE_PDL, _SM121, False, provenance=prov_5090, dest_override=nv_dest
+        nv_stages.PDL_EPILOGUE, _SM121, False, provenance=prov_5090, dest_override=dest
     )[1]
-    rel_nv = engine.load_arch_tunings(nv_dest, nv_moe_t.NvidiaArchTuning)
-    assert (rel_nv["sm120"].use_pdl, rel_nv["sm121"].use_pdl) == (True, False)
-    assert _load_json(nv_dest)["sm121"]["provenance"]["use_pdl"]["gpu"] == "RTX 5090"
+    rel_nv = engine.load_arch_tunings(dest, nv_t.NvidiaArchTuning, tag_types=nv_t.TAG_TYPES)
+    assert (rel_nv["sm120"].pdl_epilogue, rel_nv["sm121"].pdl_epilogue) == (True, False)
+    assert _load_json(dest)["sm121"]["provenance"]["pdl_epilogue"]["gpu"] == "RTX 5090"
 
     # 4. Whole legacy sub-dataclass patches are rejected (prevents inherits leak).
-    whole_legacy, sm121_moe = (
-        nv_moe_t.ARCH_TUNINGS["sm120"].trellis_gemv,
-        nv_moe_t.ARCH_TUNINGS["sm121"],
+    whole_legacy, sm121_kv = (
+        nv_t.ARCH_TUNINGS["sm120"].frozen,
+        nv_t.ARCH_TUNINGS["sm121"],
     )
     bad_patches = (
         (
             "field mapping patch",
-            lambda: engine.apply_stage_patch(sm121_moe, "trellis_gemv", whole_legacy),
+            lambda: engine.apply_stage_patch(sm121_kv, "frozen", whole_legacy),
         ),
         (
             "JSON scalar or sequence",
-            lambda: engine.apply_stage_patch(sm121_moe, "trellis_gemv", {"rules": whole_legacy}),
+            lambda: engine.apply_stage_patch(sm121_kv, "frozen", {"rules": whole_legacy}),
         ),
         (
             "JSON scalar or sequence",
-            lambda: engine.write_tuning_patch(nv_dest, "sm121", "trellis_gemv", whole_legacy),
+            lambda: engine.write_tuning_patch(dest, "sm121", "frozen", whole_legacy),
         ),
         (
             "field mapping patch",
             lambda: engine.write_stage_patch(
-                nv_moe_stages.TRELLIS_GEMV, _SM121, whole_legacy, dest_override=nv_dest
+                nv_stages.FROZEN, _SM121, whole_legacy, dest_override=dest
             ),
         ),
     )
@@ -1366,7 +1364,8 @@ def test_registered_autotune_coverage_cli_pdl_and_registry_guards() -> None:
         (("ops/_conv3d/convrot/int8/_nvidia", "preparation", "block_size"), "writable"),
         (("ops/_conv3d/convrot/int8/_amd", "convolution", "tiles"), "writable"),
         (("ops/_linear/convrot/trellis/_nvidia", "gemm_max_rows", "limit"), "writable"),
-        (("ops/_moe/_nvidia", "int8_gemv", "batched_warps_n"), "writable"),
+        (("ops/_moe/_nvidia", "int8_gemv", "warps_n"), "writable"),
+        (("ops/_moe/_nvidia", "trellis_gemm", "tiles"), "writable"),
         (("ops/_linear/convrot/trellis/_nvidia", "gemv_max_rows", "limit"), "writable"),
         (("attention/_trellis_kv/_nvidia", "encoder", "l2_budget_mb"), "untuned"),
     ):
@@ -1382,7 +1381,9 @@ def test_registered_autotune_coverage_cli_pdl_and_registry_guards() -> None:
         assert parser.parse_args(argv).require_zero_spill is exp_zero
 
     pdl_stages = [s for s in engine.discover_plugins() if "pdl" in s.stage_id]
-    assert {"qkv_prepare.pdl_max_tokens", "moe.use_pdl"} <= {s.stage_id for s in pdl_stages}
+    assert {"qkv_prepare.pdl_max_tokens", "trellis_kv.pdl_epilogue"} <= {
+        s.stage_id for s in pdl_stages
+    }
     for stage in pdl_stages:
         assert stage.use_cuda_graph is True, stage.stage_id
         assert stage.cold_l2 is True, stage.stage_id
@@ -1510,7 +1511,7 @@ def test_lossless_rule_stages_roundtrip_varied_nonconstant_winners() -> None:
         lossless_checked += not defn.smooths_rules
         smoothed_checked += defn.smooths_rules
     assert lossless_checked > 0
-    assert smoothed_checked > 0
+    assert smoothed_checked == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1786,6 +1787,7 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
 
     patch = monkeypatch.setattr
     patch(torch.cuda, "is_available", lambda: True)
+    patch(torch.cuda, "synchronize", lambda: events.append("sync"))
     patch(
         engine,
         "bench_cudagraph_cold_ms",
@@ -1811,7 +1813,7 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
         engine._bench_ms(_noop, warmup_ms=2, rep_ms=5, use_cuda_graph=True, cold_l2=False) == 0.75
     )
     assert engine._bench_ms(_noop, warmup_ms=2, rep_ms=5, use_cuda_graph=False) == 2.0
-    assert events == ["cold:2:5", "hot:5:median", "eager:2:5:median"]
+    assert events == ["cold:2:5", "sync", "hot:5:median", "eager:2:5:median"]
 
     patch(
         engine,
@@ -1826,11 +1828,14 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
         (nv_linear_stages.GEMV, False),
         (nv_int8_linear_stages.GEMM, False),
         (nv_int8_linear_stages.DP4A_GEMV_MAX_ROWS, False),
+        (nv_moe_stages.INT8_GEMM, False),
+        (nv_moe_stages.TRELLIS_GEMM, False),
         (nv_moe_stages.TRELLIS_GEMV, True),
         (nv_moe_stages.INT8_GEMV, True),
+        (amd_moe_stages.INT8_GEMM, False),
         (amd_moe_stages.TRELLIS_GEMV, True),
         (amd_moe_stages.INT8_GEMV, True),
-        (amd_moe_stages.COOP_DECODE, None),
+        (amd_moe_stages.TRELLIS_UP_LDS, True),
     ):
         assert stage.use_cuda_graph is True
         if exp_cold is not None:

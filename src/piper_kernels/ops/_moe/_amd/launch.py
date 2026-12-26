@@ -39,6 +39,7 @@ from ..contracts import (
     moe_2d_tile_grid,
 )
 from .kernels import (
+    BATCHED_GENERAL_WARPS,
     BATCHED_SHORT_ROWS_PER_WARP,
     BATCHED_SHORT_WARPS,
     FUSED_DOWN_COOP_ROWS_PER_CTA,
@@ -145,7 +146,7 @@ def batched_launch_dims(
         return _MODE_SHORT, BATCHED_SHORT_WARPS, BATCHED_SHORT_WARPS * BATCHED_SHORT_ROWS_PER_WARP
     if kind == "batched_lds" and not is_splitk:
         return _MODE_LDS, num_warps, block_n
-    return _MODE_GENERAL, 4, 4
+    return _MODE_GENERAL, BATCHED_GENERAL_WARPS, BATCHED_GENERAL_WARPS
 
 
 def _batched_opts(
@@ -441,7 +442,11 @@ def launch_trellis_proj(operands: TrellisProjLaunchOperands, *, spec: AmdTrellis
         x_q = x_q.clone()
     is_splitk = operands.split_k > 1
     grid = moe_2d_tile_grid(
-        operands.out_features, grid_tiles, num_warps=1, is_amd_hip=True, split_k=operands.split_k
+        operands.out_features,
+        grid_tiles,
+        num_warps=1,
+        is_amd_hip=True,
+        split_k=operands.split_k,
     )
     const = _gemv_1w_const(
         spec, w.block_size, r.has_slot_map, is_splitk, has_row_offsets=meta.has_row_offsets
@@ -527,13 +532,9 @@ def launch_trellis_down_fused(
                 *head, *tail, **const, **opts
             )
         return
-    # Dodge gfx1201's dispatch stall cliff at grid_x in 2033..2048 wave32 CTAs;
+    # Dodge gfx1201's dispatch stall cliff near multiples of 2048 wave32 CTAs;
     # extra CTAs immediately return on `n0 >= out_features`.
-    grid_n = (
-        2064
-        if (spec.num_warps == 1 and 2033 <= operands.out_features <= 2048)
-        else operands.out_features
-    )
+    grid_n = dodge_rdna4_wave_cliff(operands.out_features, spec.num_warps, pad_ctas=16)
     with device_context(x_q.device):
         moe_trellis_int8_dot4_down_fused_amd_kernel[(grid_n, operands.output.shape[0])](
             *head, bpr, *tail, **const, **opts

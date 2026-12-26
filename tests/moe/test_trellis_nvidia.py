@@ -96,6 +96,12 @@ def _assert_m1_slot_map_acc_and_misses(
     return base
 
 
+def _assert_within_one_ulp(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Assert ``actual`` matches ``expected`` within <=1 ULP in its storage dtype."""
+    ulp = (torch.nextafter(expected, torch.full_like(expected, float("inf"))) - expected).abs()
+    assert bool(((actual - expected).abs() <= ulp).all())
+
+
 def _assert_pdl_and_router_graphs(
     w: MoEFixture,
     w_i8: MoEFixture,
@@ -113,7 +119,8 @@ def _assert_pdl_and_router_graphs(
         out_buf: torch.Tensor,
         capture_fn: Callable[[], Any],
         seeds: tuple[int, ...],
-        expected_fn: Callable[[], torch.Tensor],
+        eager_fn: Callable[[], torch.Tensor],
+        expected_i8_fn: Callable[[], torch.Tensor],
     ) -> None:
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
@@ -125,7 +132,10 @@ def _assert_pdl_and_router_graphs(
             out_buf.zero_()
             graph.replay()
             torch.cuda.synchronize()
-            assert torch.equal(out_buf, expected_fn())
+            # CUDA Graph replay must be bit-exact with eager Trellis, and <=1 ULP vs INT8
+            # (batched Trellis tree-reduces top_k via weighted_reduce vs serial fused INT8).
+            assert torch.equal(out_buf, eager_fn())
+            _assert_within_one_ulp(out_buf, expected_i8_fn())
 
     # Full internal PDL chain (prepare_input -> up -> act_quant -> down [-> reduce]).
     sx, out_full = x.clone(), torch.zeros_like(x)
@@ -135,6 +145,7 @@ def _assert_pdl_and_router_graphs(
         out_full,
         lambda: call_moe(sx, w, ids, wts, out=out_full),
         full_seeds,
+        lambda: call_moe(sx, w, ids, wts),
         lambda: call_moe(sx, w_i8, ids, wts),
     )
 
@@ -153,6 +164,7 @@ def _assert_pdl_and_router_graphs(
         out_r,
         _capture_router,
         router_seeds,
+        lambda: call_moe(sxr, w, *moe_router(sxr, router_w, top_k=top_k, renormalize=True)),
         lambda: call_moe(sxr, w_i8, *moe_router(sxr, router_w, top_k=top_k, renormalize=True)),
     )
 
@@ -175,7 +187,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
     ):
         bound = 7.0 if label == "bf16_clamped" else None
         w, w_int8 = make_trellis_pair(
-            4,
+            8,
             hidden,
             inter,
             up_bs=up_bs,
@@ -190,7 +202,7 @@ def test_gpu_sm120_trellis_w8a8_decode_and_prefill_bit_exact() -> None:
         for rows in (1, 4):
             x, ids, wts = (
                 rand_x(rows, hidden, dtype),
-                randint_ids(rows, 2, 4),
+                randint_ids(rows, 2, 8),
                 rand_wts(rows, 2, dtype),
             )
             prep = prep_moe(x, w) if use_prep else None
@@ -342,7 +354,7 @@ def test_gpu_sm80_trellis_midbatch_avgm_dispatch_parity_compile_and_cudagraph() 
         ).to(torch.int64)
         return rand_x(rows, hidden), ids, softmax_wts(rows, top_k)
 
-    # rows=20 (pairs=60 <= 64) -> bucketed dp4a GEMV; hint=8 & rows=36 -> Gluon prefill.
+    # rows=20 (pairs=60 <= 64) -> bucketed dp4a GEMV; hint=8 & rows=150 (avg_m=8) -> Gluon prefill.
     x20, ids20, wts20 = _make_batch(20)
     out20, launches20 = run_moe_and_record(x20, weights, ids20, wts20)
     assert _BUCKET in launches20
@@ -357,19 +369,19 @@ def test_gpu_sm80_trellis_midbatch_avgm_dispatch_parity_compile_and_cudagraph() 
     assert not any(_GEMV in n for n in launches20_hint)
     assert torch.equal(out20_hint, out20)
 
-    x36, ids36, wts36 = _make_batch(36)
-    out36, launches36 = run_moe_and_record(x36, weights, ids36, wts36)
-    assert sum(_GEMM in n for n in launches36) == 2
-    assert not any(_GEMV in n for n in launches36)
-    assert torch.equal(out36, call_moe(x36, w_i8, ids36, wts36))
+    x150, ids150, wts150 = _make_batch(150)
+    out150, launches150 = run_moe_and_record(x150, weights, ids150, wts150)
+    assert sum(_GEMM in n for n in launches150) == 2
+    assert not any(_GEMV in n for n in launches150)
+    assert torch.equal(out150, call_moe(x150, w_i8, ids150, wts150))
 
-    # Dynamic torch.compile(fullgraph=True, dynamic=True) stays single-frame across M=5..36.
+    # Dynamic torch.compile(fullgraph=True, dynamic=True) stays single-frame across M=5..150.
     compile_batches = (
         (_make_batch(5), None),
         (_make_batch(12), None),
         ((x20, ids20, wts20), out20),
         (_make_batch(24), None),
-        ((x36, ids36, wts36), out36),
+        ((x150, ids150, wts150), out150),
     )
     torch.compiler.reset()
     try:
@@ -645,7 +657,7 @@ def test_gpu_sm80_plus_trellis_w8a8_m1_fused_up_swiglu_variable_row() -> None:
 
 def test_gpu_sm80_plus_trellis_w8a8_bs256_align8_and_4b_fallback() -> None:
     """Verify bs=256 MoE uses 8B v2.u32 loads on 8B-aligned slots and falls back on 4B qdata."""
-    w_base = make_trellis_weights(12, 512, 512, group_size=256, bpw=6.0, seed=11220)
+    w_base = make_trellis_weights(16, 512, 512, group_size=256, bpw=6.0, seed=11220)
 
     # 1. 8-byte-aligned (non-16B) slot_offsets stay on the fused bs=256 dp4a v2.u32 path.
     w_gap8, _, up_off8, _, dn_off8 = repack_trellis_fixture_with_gap(w_base, gap_bytes=8)
@@ -654,7 +666,7 @@ def test_gpu_sm80_plus_trellis_w8a8_bs256_align8_and_4b_fallback() -> None:
     w_i8 = decode_trellis_moe_weights_to_int8(w_gap8)
     for rows in (1, 4):
         x = rand_x(rows, 512)
-        ids = torch.arange(rows * 4, device="cuda", dtype=torch.int64).view(rows, 4) % 12
+        ids = torch.arange(rows * 4, device="cuda", dtype=torch.int64).view(rows, 4) % 16
         wts = const_wts(rows, 4, 0.25)
         actual, launches = run_moe_and_record(x, w_gap8, ids, wts)
         if rows == 1:
@@ -698,19 +710,24 @@ def test_gpu_sm80_plus_trellis_w8a8_batched_edge_cases() -> None:
         )
     ):
         w, w_i8 = make_trellis_pair(
-            20, hidden, inter, up_bs=bs, bpw=6.0, dtype=dtype, seed=11260 + idx
+            24, hidden, inter, up_bs=bs, bpw=6.0, dtype=dtype, seed=11260 + idx
         )
         for rows in (2, 4, 6):
             x, ids, wts = rand_x(rows, hidden, dtype), ids6[:rows], softmax_wts(rows, 4, dtype)
             actual, launches = run_moe_and_record(prep_moe(x, w), w, ids, wts)
             assert launches == _BATCHED_LAUNCHES
-            assert torch.equal(actual, call_moe(x, w_i8, ids, wts)), (
-                f"mismatch on bs={bs} dtype={dtype} M={rows}"
-            )
+            expected_i8 = call_moe(x, w_i8, ids, wts)
+            if dtype in (_BF16, _FP16):
+                assert torch.equal(actual, expected_i8), (
+                    f"mismatch on bs={bs} dtype={dtype} M={rows}"
+                )
+            else:
+                # Batched Trellis tree-reduces top_k vs serial fused INT8 down_proj (<=1 ULP).
+                torch.testing.assert_close(actual, expected_i8, atol=1e-6, rtol=1e-6)
             assert_matches_i8_ref(actual, x, w_i8, ids, wts)
 
     # Strided expert metadata (has_slot_stride=True), partial & all-miss rows.
-    w_full = make_trellis_weights(16, 768, 256, bpw=6.0, up_first=True, seed=11280)
+    w_full = make_trellis_weights(32, 768, 256, bpw=6.0, up_first=True, seed=11280)
     w_strided = slice_strided_trellis_weights(w_full, contiguous_slot_offsets=True)
     w_strided_i8 = decode_trellis_moe_weights_to_int8(w_strided)
     slot_map = cuda_i64([0, -1, 1, 2, -1, 3, 4, 5, 6, 7])
@@ -751,9 +768,9 @@ def test_gpu_sm80_plus_trellis_w8a8_pdl_and_router_graphs() -> None:
         for rows in (2, 4, 6):
             x_m = rand_x(rows, 512)
             r_ids0, r_wts0 = moe_router(x_m, router_w, top_k=9, renormalize=True)
-            assert torch.equal(
-                compiled_fn(x_m, r_ids0, r_wts0), call_moe(x_m, w_g_i8, r_ids0, r_wts0)
-            )
+            compiled_out = compiled_fn(x_m, r_ids0, r_wts0)
+            assert torch.equal(compiled_out, call_moe(x_m, w_g, r_ids0, r_wts0))
+            _assert_within_one_ulp(compiled_out, call_moe(x_m, w_g_i8, r_ids0, r_wts0))
             _assert_pdl_and_router_graphs(
                 w_g,
                 w_g_i8,

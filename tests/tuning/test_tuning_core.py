@@ -32,6 +32,7 @@ from piper_kernels._tuning import (
     parse_trait_key,
     plan_split_k,
     read_raw_tuning_tables,
+    select_paired_tiles,
     select_splitk_tile,
     select_tile,
     serialize_tuning_value,
@@ -124,6 +125,72 @@ def test_wave_schedule_select_tile_measured_and_analytical_priors() -> None:
     # Batched grid scales CTA count by batch.
     assert select_tile(measured, rows=64, cols=64, batch=1, num_multiprocessors=32) == small
     assert select_tile(measured, rows=64, cols=64, batch=64, num_multiprocessors=32) == large
+
+
+def test_select_paired_tiles_k_weighting_shared_and_single_eligible() -> None:
+    """Verify L0 select_paired_tiles K-weighting, shared vs asymmetric tiles, and fallback."""
+    t16_32 = WarpTileConfig(16, 32, 128, 1, 4)
+    t16_64 = WarpTileConfig(16, 64, 128, 1, 4)
+    t64_64 = WarpTileConfig(64, 64, 128, 4, 4)
+    sched = WaveSchedule(
+        tiles=(
+            WaveTile(t16_32, wave_cost=1.0, cta_cost=1.0),
+            WaveTile(t16_64, wave_cost=1.9, cta_cost=1.9),
+            WaveTile(t64_64, wave_cost=3.0, cta_cost=3.0),
+        )
+    )
+    # 1. K-weighting: up_proj prefers bm=16 (1.9 vs 3.0), down_proj prefers bm=64 (12 vs 30.4).
+    m_fn = lambda bm: 1024 // bm  # noqa: E731
+    bm_up_heavy, u1, d1 = select_paired_tiles(
+        sched,
+        m_tiles_for_bm=m_fn,
+        up_shape=(64, 32768),
+        down_shape=(1024, 64),
+        num_multiprocessors=64,
+        shared_tile=True,
+    )
+    assert (bm_up_heavy, u1, d1) == (16, t16_64, t16_64)
+
+    bm_dn_heavy, u2, d2 = select_paired_tiles(
+        sched,
+        m_tiles_for_bm=m_fn,
+        up_shape=(64, 64),
+        down_shape=(1024, 32768),
+        num_multiprocessors=64,
+        shared_tile=True,
+    )
+    assert (bm_dn_heavy, u2, d2) == (64, t64_64, t64_64)
+
+    # 2. shared_tile=False allows distinct block_n per projection while sharing block_m.
+    bm_asym, u3, d3 = select_paired_tiles(
+        sched,
+        m_tiles_for_bm=lambda _bm: 1,
+        up_shape=(32, 2048),
+        down_shape=(8192, 2048),
+        num_multiprocessors=64,
+        shared_tile=False,
+    )
+    assert bm_asym == 16
+    assert (u3, d3) == (t16_32, t16_64)
+
+    # 3. Single-eligible pins to fallback_block_m; empty schedule degrades cleanly.
+    assert select_paired_tiles(
+        sched,
+        m_tiles_for_bm=lambda _bm: 1,
+        up_shape=(32, 2048),
+        down_shape=(8192, 2048),
+        num_multiprocessors=64,
+        down_eligible=False,
+        fallback_block_m=16,
+    ) == (16, t16_32, None)
+    assert select_paired_tiles(
+        WaveSchedule(tiles=()),
+        m_tiles_for_bm=lambda _bm: 1,
+        up_shape=(64, 64),
+        down_shape=(64, 64),
+        num_multiprocessors=64,
+        fallback_block_m=32,
+    ) == (32, None, None)
 
 
 def test_clamp_pow2_block_size_preserves_occupancy() -> None:

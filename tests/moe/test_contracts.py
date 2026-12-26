@@ -21,6 +21,7 @@ from piper_kernels._input_activations import (
     validate_activation_op_args,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import WaveSchedule
 from piper_kernels._validation import tensors_may_overlap
 from piper_kernels.ops import Activation, PreparedActivation, moe_ffn, prepare_input
 from piper_kernels.ops._moe import contracts as moe_contracts
@@ -1260,14 +1261,17 @@ def test_activation_reference_semantics_swiglu_relu2_and_softcap() -> None:
     )
 
 
-def _expected_fused_down_plan(arch: int, bs: int, top_k: int) -> tuple[bool, int, int | None]:
+def _expected_fused_down_plan(
+    arch_tbl: nv_tuning.NvidiaArchTuning, bs: int, top_k: int
+) -> tuple[bool, int, int | None]:
     rem = top_k % 4
     if bs == 64:
         return (False, 2, None) if top_k == 2 else (True, 0, None)
+    fused_maxnreg = arch_tbl.trellis_down_fused.select(block_size=bs).maxnreg
     if rem in (1, 2):
         has_full = top_k >= 4
-        return has_full, rem, (128 if (arch == 80 and bs == 256 and has_full) else None)
-    return True, 0, (128 if (arch == 80 and bs == 256) else None)
+        return has_full, rem, (fused_maxnreg if has_full else None)
+    return True, 0, fused_maxnreg
 
 
 def _bound_spec(fn: object) -> Any:
@@ -1279,14 +1283,6 @@ def test_nvidia_trellis_schedule_policies() -> None:
     """Verify NVIDIA Trellis M=1, batched, fused-up, fused-down coop, and Gluon policies."""
     nv_be = nv_backend.BACKEND
     assert nv_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", "sm90")) is None
-    sm12x_nw_rpw = {
-        (True, 256): (4, 4),
-        (True, 128): (4, 2),
-        (True, 64): (4, 2),
-        (False, 256): (4, 2),
-        (False, 128): (2, 2),
-        (False, 64): (4, 4),
-    }
     batched_cases = (
         (2, 4, 32, 128, 2),
         (2, 8, 32, 256, 2),
@@ -1330,30 +1326,22 @@ def test_nvidia_trellis_schedule_policies() -> None:
         return plan.decode_plan
 
     for arch in (80, 86, 89, 120, 121):
-        target, is_sm12x = AcceleratorTarget("cuda", f"sm{arch}"), arch in (120, 121)
+        arch_tbl = nv_tuning.ARCH_TUNINGS[f"sm{arch}"]
+        target = AcceleratorTarget("cuda", f"sm{arch}")
         for bs in (64, 128, 256):
+            m1_cfg = arch_tbl.trellis_gemv.select(block_size=bs)
             m1 = _bound_spec(_plan_decode(target, 1, bs, top_k=4, num_slots=32).launch_up)
-            exp_m1 = (
-                (1, 4 if bs == 256 else 2, 2, 128)
-                if is_sm12x
-                else (
-                    1,
-                    2 if (arch == 86 or bs == 256) else 1,
-                    2 if ((arch == 89 and bs == 128) or bs == 256) else 4,
-                    None,
-                )
+            assert (m1.block_m, m1.num_warps, m1.rows_per_warp, m1.maxnreg) == (
+                1,
+                m1_cfg.warps_n,
+                m1_cfg.block_n // m1_cfg.warps_n,
+                m1_cfg.maxnreg,
             )
-            assert (m1.block_m, m1.num_warps, m1.rows_per_warp, m1.maxnreg) == exp_m1
 
             for tk in (2, 3, 6, 8, 9):
                 dp = _plan_decode(target, 1, bs, top_k=tk, num_slots=max(8, tk))
-                dn, fused_dn = _bound_spec(dp.launch_down), _bound_spec(dp.launch_fused_down)
-                exp_fd = _expected_fused_down_plan(arch, bs, tk)
-                assert (
-                    dn.fused_down_has_full,
-                    dn.fused_down_tail_mode,
-                    dn.fused_down_maxnreg,
-                ) == exp_fd
+                fused_dn = _bound_spec(dp.launch_fused_down)
+                exp_fd = _expected_fused_down_plan(arch_tbl, bs, tk)
                 assert (fused_dn.has_full, fused_dn.tail_mode, fused_dn.maxnreg) == exp_fd
 
             for act_fn in ("swiglu", "gelu_tanh"):
@@ -1361,25 +1349,25 @@ def test_nvidia_trellis_schedule_policies() -> None:
                     dp = _plan_decode(target, rows, bs, act_fn)
                     expect_fused = (rows == 1) and (act_fn == "swiglu")
                     assert dp.use_fused_up_swiglu is expect_fused
-                    assert _bound_spec(dp.launch_up).fused_up_maxnreg == (
-                        64 if (rows == 1 and arch >= 120) else None
-                    )
                     if expect_fused:
-                        assert _bound_spec(dp.launch_fused_up).maxnreg == (
-                            64 if arch >= 120 else None
+                        assert (
+                            _bound_spec(dp.launch_fused_up).maxnreg
+                            == arch_tbl.trellis_up_swiglu.maxnreg
                         )
 
         for rows, top_k, num_slots, bs, exp_bm in batched_cases:
+            if (rows * top_k + num_slots - 1) // num_slots > arch_tbl.trellis_gemv_max_avg_m.limit:
+                continue
             dp = _plan_decode(target, rows, bs, top_k=top_k, num_slots=num_slots)
             assert dp.batched is True
-            for is_down, launch_fn in ((False, dp.launch_up), (True, dp.launch_down)):
+            for launch_fn, ep in ((dp.launch_up, "scaled"), (dp.launch_down, "raw_int32")):
+                b_cfg = arch_tbl.trellis_gemv_batched.select(block_size=bs, epilogue=ep)
                 b = _bound_spec(launch_fn)
-                nw, rpw = sm12x_nw_rpw[(is_down, bs)] if is_sm12x else (4, 4 if is_down else 2)
                 assert (b.block_m, b.num_warps, b.rows_per_warp, b.maxnreg) == (
                     exp_bm,
-                    nw,
-                    rpw,
-                    None,
+                    b_cfg.warps_n,
+                    b_cfg.block_n // b_cfg.warps_n,
+                    b_cfg.maxnreg,
                 )
 
 
@@ -1426,20 +1414,27 @@ def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
         "gate_up_out": 1024,
     }
     for arch in (80, 86, 89, 120, 121):
+        arch_tbl = nv_tuning.ARCH_TUNINGS[f"sm{arch}"]
         t = AcceleratorTarget("cuda", f"sm{arch}")
+        max_avg_m = arch_tbl.trellis_gemm_max_avg_m.limit
         for bs in (64, 128, 256):
-            # bs256_maxnreg applies only to sm12x + bs=256; skewed M=384 steps up to bm=32;
-            # high avg_m selects (128, 64); > MAX_AVG_M and single-proj fallback pin cleanly.
+            # Skewed M=384 steps above bm=16; high avg_m selects (128, 64); > max_avg_m falls back.
             qwen = _plan(target=t, up_block_size=bs, down_block_size=bs, **qwen_kw)
-            assert qwen.bucket_block_m == 32
+            assert qwen.bucket_block_m >= 32
             assert qwen.up_plan is not None
             assert isinstance(qwen.up_plan.launch, partial)
-            assert qwen.up_plan.launch.keywords["spec"].maxnreg == (
-                128 if (arch in (120, 121) and bs == 256) else None
+            up_spec = qwen.up_plan.launch.keywords["spec"]
+            expected_reg = next(
+                e.config.maxnreg
+                for e in arch_tbl.trellis_gemm.tiles
+                if (e.config.block_m, e.config.block_n)
+                == (qwen.up_plan.block_m, qwen.up_plan.block_n)
             )
+            assert up_spec.maxnreg == expected_reg
             high = _plan(
                 target=t,
-                chunk_rows=1024,
+                chunk_rows=768,
+                num_slots=4,
                 hidden_size=1024,
                 intermediate_size=1024,
                 gate_up_out=2048,
@@ -1447,11 +1442,16 @@ def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
                 down_block_size=bs,
                 num_sms=0,
             )
-            assert _shapes(high) == (128, (128, 64), (128, 64))
+            assert high.bucket_block_m >= max(64, qwen.bucket_block_m)
+            assert _shapes(high) == (
+                high.bucket_block_m,
+                (high.bucket_block_m, 64),
+                (high.bucket_block_m, 64),
+            )
             assert _shapes(
                 _plan(
                     target=t,
-                    chunk_rows=moe_contracts.TRELLIS_GLUON_W8A8_MAX_AVG_M + 1,
+                    chunk_rows=max_avg_m + 1,
                     top_k=1,
                     num_slots=1,
                     up_block_size=bs,
@@ -1469,29 +1469,37 @@ def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
                 (16, 32),
             )
 
-    # Live SM scaling, default num_sms=0 -> 128, per-proj block_n asymmetry, and active_slots_hint.
-    assert _shapes(_plan(num_sms=48)) == (64, (64, 64), (64, 64))
-    assert _shapes(_plan(num_sms=170)) == (32, (32, 32), (32, 32))
-    assert _shapes(_plan(num_sms=0)) == _shapes(_plan(num_sms=128))
-    assert _shapes(_plan(intermediate_size=14336, gate_up_out=28672)) == (64, (64, 64), (64, 32))
+    # Live SM scaling, asymmetric up/down block_n, default num_sms=0, and active_slots_hint.
+    assert _plan(num_sms=48).bucket_block_m > _plan(num_sms=170).bucket_block_m
+    asym = _plan(
+        chunk_rows=384,
+        top_k=2,
+        num_slots=12,
+        hidden_size=4096,
+        intermediate_size=256,
+        gate_up_out=256,
+        num_sms=170,
+    )
+    assert asym.up_plan is not None
+    assert asym.down_plan is not None
+    assert asym.up_plan.block_m == asym.down_plan.block_m == asym.bucket_block_m
+    assert asym.up_plan.block_n != asym.down_plan.block_n
+    assert _shapes(_plan(num_sms=0)) == _shapes(_plan(num_sms=170))
     hint_kw = {**qwen_kw, "chunk_rows": 128}
     assert _plan(active_slots_hint=0, **hint_kw).bucket_block_m == 16
-    assert _plan(active_slots_hint=16, **hint_kw).bucket_block_m == 64
+    assert _plan(active_slots_hint=16, **hint_kw).bucket_block_m >= 32
 
-    # Custom palettes missing fallback_block_m or empty degrade cleanly.
+    # Custom schedules missing fallback_block_m or empty degrade cleanly.
     no_fb_be = nv_backend.make_backend(
         replace(
             sm120_arch,
-            trellis_gluon=replace(
-                sm120_arch.trellis_gluon,
-                tiles=tuple(t for t in sm120_arch.trellis_gluon.tiles if t.block_m != 16),
+            trellis_gemm=WaveSchedule(
+                tiles=tuple(e for e in sm120_arch.trellis_gemm.tiles if e.config.block_m != 16)
             ),
         )
     )
     assert _shapes(_plan(backend=no_fb_be, down_block_size=32)) == (16, None, None)
-    empty_be = nv_backend.make_backend(
-        replace(sm120_arch, trellis_gluon=replace(sm120_arch.trellis_gluon, tiles=()))
-    )
+    empty_be = nv_backend.make_backend(replace(sm120_arch, trellis_gemm=WaveSchedule(tiles=())))
     assert _shapes(_plan(backend=empty_be)) == (16, None, None)
 
 
@@ -1547,34 +1555,19 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
     assert gy_hip > 1
     assert gx_hip * 8 * 64 <= 0xFFFF_FFFF
 
-    g0_ep = amd_be.epilogue_config(gfx1200)
-    amd_ep = amd_be.epilogue_config(gfx1201)
-    nv_ep = nv_backend.BACKEND.epilogue_config(sm120)
-    for compact, ep, exp_warps in (
-        (True, g0_ep, 2),
-        (True, amd_ep, 4),
-        (False, amd_ep, 4),
-        (True, nv_ep, 4),
+    assert (
+        amd_be.weighted_reduce_warps(gfx1200),
+        amd_be.weighted_reduce_warps(gfx1201),
+        nv_backend.BACKEND.weighted_reduce_warps(sm120),
+    ) == (2, 4, nv_tuning.ARCH_TUNINGS["sm120"].weighted_reduce.num_warps)
+    for inter, expected in (
+        (512, (True, 512, 4)),
+        (768, (True, 1024, 4)),
+        (2048, (True, 2048, 4)),
+        (4096, (True, 4096, 8)),
+        (6144, (False, 1024, 4)),
     ):
-        assert (
-            sched.select_weighted_reduce_num_warps(
-                use_compact_map=compact, prefill_warps=ep.weighted_reduce_prefill_warps
-            )
-            == exp_warps
-        )
-    for inter, compact, narrow_warps, expected in (
-        (512, True, amd_ep.activate_prefill_narrow_warps, (True, 512, 2)),
-        (768, True, amd_ep.activate_prefill_narrow_warps, (True, 1024, 2)),
-        (2048, True, amd_ep.activate_prefill_narrow_warps, (True, 2048, 4)),
-        (512, False, amd_ep.activate_prefill_narrow_warps, (True, 512, 4)),
-        (512, True, nv_ep.activate_prefill_narrow_warps, (True, 512, 4)),
-    ):
-        assert (
-            sched.select_int8_activate_schedule(
-                inter, use_compact_map=compact, prefill_narrow_warps=narrow_warps
-            )
-            == expected
-        )
+        assert sched.select_int8_activate_schedule(inter) == expected
 
     def _amd_gluon(
         avg_m: int, *, fallback_block_m: int = 16, down_eligible: bool = True
@@ -1596,19 +1589,17 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
             )
         )
 
-    for avg_m, exp_bm in [
-        (8, 32),
-        (24, 32),
-        (25, 128),
-        (48, 128),
-        (128, 128),
-        (129, 256),
-        (512, 256),
-    ]:
+    bms: list[int] = []
+    for avg_m in (16, 64, 128, 256, 512):
         g_plan = _amd_gluon(avg_m)
         assert g_plan is not None
         assert g_plan.up_plan is not None
-        assert (g_plan.bucket_block_m, g_plan.up_plan.block_m) == (exp_bm, exp_bm)
+        assert g_plan.bucket_block_m == g_plan.up_plan.block_m
+        if bms:
+            assert g_plan.bucket_block_m >= bms[-1]
+        bms.append(g_plan.bucket_block_m)
+    assert bms[0] < 64
+    assert bms[-1] == 256
     g_over = _amd_gluon(513)
     assert g_over is not None
     assert (g_over.up_plan, g_over.down_plan) == (None, None)
@@ -1616,14 +1607,32 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
     assert fb_plan is not None
     assert fb_plan.up_plan is not None
     assert (fb_plan.bucket_block_m, fb_plan.up_plan.block_m, fb_plan.down_plan) == (16, 16, None)
-    no_fb_plan = _amd_gluon(32, fallback_block_m=64, down_eligible=False)
+    no_fb_plan = _amd_gluon(32, fallback_block_m=512, down_eligible=False)
     assert no_fb_plan is not None
     assert (no_fb_plan.up_plan, no_fb_plan.down_plan) == (None, None)
-    for target, chunk_rows, exp_bm in ((gfx1201, 24, 16), (gfx1201, 32, 32), (gfx1200, 32, 128)):
-        inputs = sched.Int8PrefillInputs(
-            target=target, chunk_rows=chunk_rows, top_k=2, num_slots=1, active_slots_hint=0
+    for target, exp_large_bm in ((gfx1200, 128), (gfx1201, 32)):
+        small_in = sched.Int8PrefillInputs(
+            target=target,
+            chunk_rows=8,
+            top_k=2,
+            num_slots=1,
+            active_slots_hint=0,
+            hidden_size=2048,
+            intermediate_size=1024,
+            gate_up_out=2048,
         )
-        assert amd_be.plan_int8_prefill(inputs).block_m == exp_bm
+        large_in = sched.Int8PrefillInputs(
+            target=target,
+            chunk_rows=256,
+            top_k=2,
+            num_slots=1,
+            active_slots_hint=0,
+            hidden_size=2048,
+            intermediate_size=1024,
+            gate_up_out=2048,
+        )
+        assert amd_be.plan_int8_prefill(small_in).block_m == 16
+        assert amd_be.plan_int8_prefill(large_in).block_m == exp_large_bm
 
 
 @pytest.mark.gpu

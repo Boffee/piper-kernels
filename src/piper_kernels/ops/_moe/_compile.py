@@ -143,14 +143,13 @@ def _compile_weighted_reduce(
 ) -> triton.compiler.CompiledKernel:
     eff_int8 = False if use_compact_map else is_int8
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
-    ep = cfg.backend.epilogue_config(cfg.accel)
     const, opts, _ = _launch.weighted_reduce_opts(
         cfg.top_k,
         1 if use_compact_map else cfg.split_k,
         eff_int8,
         eff_slot_map,
         cfg.accumulate,
-        ep.weighted_reduce_prefill_warps,
+        cfg.backend.weighted_reduce_warps(cfg.accel),
         use_compact_map,
         use_pdl,
     )
@@ -180,14 +179,12 @@ def _compile_int8_activate_quant(
     pre_activated: bool = False,
 ) -> dict[str, triton.compiler.CompiledKernel]:
     eff_slot_map = False if use_compact_map else cfg.has_slot_map
-    ep = cfg.backend.epilogue_config(cfg.accel)
     plan = _launch.resolve_int8_activate_plan(
         cfg.accel,
         intermediate_size=cfg.intermediate_size,
         num_pairs=num_pairs,
         group_size=cfg.group_size,
         use_compact_map=use_compact_map,
-        prefill_narrow_warps=ep.activate_prefill_narrow_warps,
         allow_pdl=cfg.backend.use_pdl(cfg.accel),
         lds_only_fences=cfg.backend.lds_only_fences(cfg.accel),
     )
@@ -387,7 +384,7 @@ def _compile_int8_gemv(
     else:
         compiled["int8_gemv_down"] = _launch.compile_int8_gemv(
             cfg.target,
-            schedule=dn_s,
+            schedule=up_s,
             in_features=cfg.intermediate_size,
             logical_dtype=cfg.logical_dtype,
             has_slot_map=cfg.has_slot_map,

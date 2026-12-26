@@ -132,11 +132,11 @@ def test_gpu_trellis_prepared_waves_and_misses() -> None:
 @pytest.mark.parametrize("rows", [1, 4, 8])
 def test_gpu_trellis_m1_and_batched_parity(rows: int) -> None:
     torch.manual_seed(960 + rows)
-    # 12 slots keeps rows=4 (avg_m=1 -> bm=2) and rows=8 (avg_m=2 -> bm=4) on batched GEMV.
-    weights = _trellis(12, 256, 128, up_first=(rows == 4), seed=961 + rows)
-    x, ids, wts = rand_x(rows, 256, scale=1.0), randint_ids(rows, 3, 14), rand_wts(rows, 3)
+    # 24 slots keeps rows=4 and rows=8 at avg_m=1 across any trellis_gemv_max_avg_m >= 1.
+    weights = _trellis(24, 256, 128, up_first=(rows == 4), seed=961 + rows)
+    x, ids, wts = rand_x(rows, 256, scale=1.0), randint_ids(rows, 3, 26), rand_wts(rows, 3)
     ids[0, 0] = ids[0, 1] = 2  # duplicate slot hit within row
-    slot_map = cuda_i64([1, -1, 0, 3, -1, 2, 5, 4, 7, 6, 9, 8, 11, 10])
+    slot_map = cuda_i64([1, -1, 0, 3, -1, 2, *(i ^ 1 for i in range(4, 24))])
 
     out, launches = run_moe_and_record(x, weights, ids, wts, expert_to_slot=slot_map)
     assert any(_expected_decode_gemv(rows) in n for n in launches)
@@ -146,8 +146,8 @@ def test_gpu_trellis_m1_and_batched_parity(rows: int) -> None:
     _assert_all_miss_strided_out_preserved(x, weights, 3, wts, fill_val=2.5)
     prep = prep_moe(x, weights)
     waves = (
-        cuda_i64([1, -1, 0, -1, -1, -1, 5, -1, 7, -1, 9, -1, 11, -1]),
-        cuda_i64([-1, -1, -1, 3, -1, 2, -1, 4, -1, 6, -1, 8, -1, 10]),
+        cuda_i64([1, -1, 0, -1, -1, -1, *(i ^ 1 if i % 2 == 0 else -1 for i in range(4, 24))]),
+        cuda_i64([-1, -1, -1, 3, -1, 2, *(i ^ 1 if i % 2 == 1 else -1 for i in range(4, 24))]),
     )
     acc = torch.full_like(x, 0.5)
     acc_before = acc.clone()
@@ -174,7 +174,7 @@ def test_gpu_trellis_m1_and_batched_parity(rows: int) -> None:
             ids_sk = torch.zeros((sk_rows, 1), device="cuda", dtype=torch.int64)
             wts_sk = const_wts(sk_rows, 1, 0.75)
             out_sk, launches_sk = run_moe_and_record(
-                x_sk, w_sk, ids_sk, wts_sk, active_slots_hint=1
+                x_sk, w_sk, ids_sk, wts_sk, active_slots_hint=sk_rows
             )
             exp_sk = (
                 _expected_decode_gemv(sk_rows)

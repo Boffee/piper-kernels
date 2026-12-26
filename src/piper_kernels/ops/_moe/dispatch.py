@@ -11,7 +11,11 @@ import triton
 
 from piper_kernels._input_activations import Activation
 from piper_kernels._triton import runtime
-from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    device_last_level_cache_bytes,
+    device_multiprocessor_count,
+)
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
@@ -44,8 +48,9 @@ from .contracts import (
     max_bucket_tiles,
     prefill_bytes_per_pair,
     resolve_int8_vec_u32,
+    resolve_trellis_scratch_bytes,
+    select_decode_split_k,
     select_prefill_chunk_rows,
-    select_trellis_split_k,
     select_unquantized_prefill_plan,
 )
 
@@ -167,7 +172,6 @@ def _run_prefill_pipeline[TAct](
     down_out = torch.empty((num_pairs, ctx.hidden_size), device=device, dtype=torch.float32)
     run_down(act, buckets, down_out)
     del act
-    epilogue = ctx.backend.epilogue_config(ctx.target)
     _launch.launch_weighted_reduce(
         down_out,
         None,
@@ -186,7 +190,7 @@ def _run_prefill_pipeline[TAct](
         has_slot_map=False,
         accumulate=ctx.accumulate,
         is_amd_hip=ctx.backend.is_amd_hip,
-        prefill_warps=epilogue.weighted_reduce_prefill_warps,
+        num_warps=ctx.backend.weighted_reduce_warps(ctx.target),
         use_compact_map=True,
     )
 
@@ -250,14 +254,12 @@ def _run_w8a8_chunk(  # noqa: PLR0913 - shared W8A8 MoE chunk driver
 
     act_q = torch.empty((routing.num_pairs, ctx.intermediate_size), device=device, dtype=torch.int8)
     act_s = torch.empty((routing.num_pairs,), device=device, dtype=torch.float32)
-    epilogue = ctx.backend.epilogue_config(ctx.target)
     act_plan = _launch.resolve_int8_activate_plan(
         ctx.target,
         intermediate_size=ctx.intermediate_size,
         num_pairs=routing.num_pairs,
         group_size=w.group_size,
         use_compact_map=False,
-        prefill_narrow_warps=epilogue.activate_prefill_narrow_warps,
         allow_pdl=ctx.backend.use_pdl(ctx.target),
         lds_only_fences=ctx.backend.lds_only_fences(ctx.target),
     )
@@ -304,7 +306,7 @@ def _run_w8a8_chunk(  # noqa: PLR0913 - shared W8A8 MoE chunk driver
         has_slot_map=routing.has_slot_map,
         accumulate=ctx.accumulate,
         is_amd_hip=ctx.backend.is_amd_hip,
-        prefill_warps=epilogue.weighted_reduce_prefill_warps,
+        num_warps=ctx.backend.weighted_reduce_warps(ctx.target),
         use_pdl=reduce_pdl,
     )
 
@@ -368,7 +370,9 @@ def _run_prefill_int8_proj(  # noqa: PLR0913 - executes one INT8/Trellis prefill
         )
         return
 
-    scratch_bytes = ctx.backend.trellis_scratch_bytes(ctx.target)
+    scratch_bytes = resolve_trellis_scratch_bytes(
+        ctx.target, last_level_cache_bytes=device_last_level_cache_bytes(x_q.device)
+    )
     slot_decoded_bytes = out_features * in_features
     if slot_decoded_bytes <= scratch_bytes:
         max_chunk_slots = min(ctx.num_slots, scratch_bytes // max(1, slot_decoded_bytes))
@@ -475,6 +479,7 @@ def _run_int8_prefill_chunk(
     chunk_rows = input_q_chunk.shape[0]
     top_k = topk_ids_chunk.shape[1]
     num_pairs = chunk_rows * top_k
+    num_sms = device_multiprocessor_count(device)
     schedule = ctx.backend.plan_int8_prefill(
         Int8PrefillInputs(
             target=ctx.target,
@@ -482,6 +487,10 @@ def _run_int8_prefill_chunk(
             top_k=top_k,
             num_slots=ctx.num_slots,
             active_slots_hint=ctx.active_slots_hint,
+            hidden_size=ctx.hidden_size,
+            intermediate_size=ctx.intermediate_size,
+            gate_up_out=ctx.gate_up_out,
+            num_sms=num_sms,
         )
     )
     compiler_options = _launch.int8_prefill_compiler_options(schedule)
@@ -509,7 +518,7 @@ def _run_int8_prefill_chunk(
                     and _is_trellis_qdata_u32_aligned(w.gate_up_qdata)
                 ),
                 down_eligible=_is_trellis_qdata_u32_aligned(w.down_qdata),
-                num_sms=device_multiprocessor_count(device),
+                num_sms=num_sms,
             )
         )
         if gluon_plan is not None:
@@ -532,7 +541,6 @@ def _run_int8_prefill_chunk(
         ctx.intermediate_size,
         expected_tiles * triton.cdiv(ctx.hidden_size, down_block_n),
     )
-    epilogue = ctx.backend.epilogue_config(ctx.target)
 
     def _up(buckets: PrefillBucketOperands, mid: torch.Tensor) -> None:
         _run_prefill_int8_proj(
@@ -561,7 +569,6 @@ def _run_int8_prefill_chunk(
             num_pairs=num_pairs,
             group_size=ctx.weights.group_size,
             use_compact_map=True,
-            prefill_narrow_warps=epilogue.activate_prefill_narrow_warps,
             allow_pdl=ctx.backend.use_pdl(ctx.target),
             lds_only_fences=ctx.backend.lds_only_fences(ctx.target),
         )
@@ -747,14 +754,14 @@ def _dispatch_w8a8_gemv_chunks(  # noqa: PLR0913 - shared GEMV input-prep and ch
             active_tiles = expected_bucket_tiles(
                 num_pairs, ctx.num_slots, ctx.active_slots_hint, batched=False
             )
-        split_k_up = select_trellis_split_k(
+        split_k_up = select_decode_split_k(
             num_sms,
             active_tiles,
             up_n_tiles,
             up_k_iters,
             max(1, active_tiles * up_tile_bytes),
         )
-        split_k_down = select_trellis_split_k(
+        split_k_down = select_decode_split_k(
             num_sms,
             (end - start) if fused_down_cb is not None else active_tiles,
             down_n_tiles,
@@ -823,7 +830,7 @@ def _build_int8_gemv_launchers(
             per_expert_input=per_expert_input,
             is_splitk=split_k > 1,
             is_amd_hip=is_amd_hip,
-            schedule=down_sched if per_expert_input else up_sched,
+            schedule=up_sched,
             pdl_wait=use_pdl if per_expert_input else up_pdl_wait,
             pdl_launch_dependents=use_pdl,
         )
@@ -1089,6 +1096,7 @@ def _dispatch_trellis_moe(
             up_qdata_align8=_is_trellis_qdata_u32_aligned(
                 w.gate_up_qdata, min_bytes=8, align_bytes=8
             ),
+            num_sms=device_multiprocessor_count(input_2d.device),
         )
     )
     if plan.kind == "w8a8_decode":
