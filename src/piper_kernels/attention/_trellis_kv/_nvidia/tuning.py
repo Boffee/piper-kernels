@@ -1,37 +1,31 @@
-"""NVIDIA CUDA Trellis KV tuning schema, wave math, invariants, and JSON table loader.
-
-Per-GPU tuning data lives in sibling ``tuning.json`` (loaded once at import time into frozen
-typed dataclasses via :func:`piper_kernels._tuning_io.load_arch_tunings`).
-"""
+"""NVIDIA CUDA Trellis KV V2 closed-vocabulary tuning schema and hardware helpers."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning_io import load_arch_tunings
-
-from .._tuning import (
-    ReduceConfig,
-    ReduceRule,
-    Rule,
-    SparseUnionRule,
-    SparseUnionTuning,
-    TailConfig,
-    clamp_sparse_union,
-    is_power_of_2,
-    match_rule,
-    match_sparse_union,
-    match_split_k_rule,
-    validate_head_dim_rules,
-    validate_reduce_rules,
-    validate_sparse_union_tuning,
-    validate_tail_rules,
-    wave_align_split_k,
+from piper_kernels._triton.targets import (
+    SUPPORTED_NVIDIA_ARCHITECTURES,
+    AcceleratorTarget,
+    resolve_last_level_cache_bytes,
 )
+from piper_kernels._tuning import (
+    BlockConfig,
+    BlockSpec,
+    DispatchThreshold,
+    ThresholdSpec,
+    TileConfig,
+    TileSpec,
+    TraitTable,
+    TraitTableSpec,
+    TraitValue,
+    TuningSchema,
+    WaveSchedule,
+    WaveScheduleSpec,
+)
+
 from ..contracts import TRELLIS_KV_STATE_BITS
 
 # NVIDIA SMEM lock-free hash-table sparse union hardware table constants (~62.5% max load):
@@ -44,170 +38,169 @@ NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K = 5120
 # 31 guarantees (blk << 5) | dup_idx can never collide with EMPTY=0xffffffff even at blk=2^27-1.
 NVIDIA_SPARSE_UNION_HASH_MAX_DUPS = 31
 NVIDIA_SPARSE_UNION_HASH_WARPS = 16
+NVIDIA_ENCODER_RHT_WARPS = 4
+NVIDIA_DECODE_MAX_SPLITS = 512
+NVIDIA_PREFILL_MAX_SPLITS = 256
 
-
-# ---------------------------------------------------------------------------
-# NVIDIA-specific concrete kernel config dataclasses
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaDecodeM0Config:
-    """NVIDIA MODE 0 (low-M Split-N / Split-D) frozen-KV decode kernel config."""
-
-    bm: int
-    warps: int
-    tile: int
-    ctas: int
-    maxnreg: int
-    max_splits: int = 512
-    pdl: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaPrefillM1Config:
-    """NVIDIA synchronous MODE 1 (cooperative prefill/MTP) kernel config."""
-
-    bm: int
-    warps: int
-    tile: int
-    ctas: int
-    maxnreg: int | None = None
-    max_splits: int = 256
-    min_tiles_per_split: int = 1
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaPrefillM1WSConfig:
-    """NVIDIA TMA warp-specialized ping-pong MODE 1 prefill/MTP kernel config."""
-
-    bm: int
-    warps: int
-    tile: int
-    ctas: int
-    maxnreg: int | None = None
-    max_splits: int = 256
-    min_tiles_per_split: int = 1
-
-
-type NvidiaFrozenConfig = NvidiaDecodeM0Config | NvidiaPrefillM1Config | NvidiaPrefillM1WSConfig
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaEncoderConfig:
-    """NVIDIA fused circular Viterbi + paged traceback encoder kernel config."""
-
-    thr: int
-    st: int
-    ctas: int
-    grps: int = 1
-    pairs: int = 1
-    smem_bp: bool = False
-    dbuf: bool = False
-
-    def __post_init__(self) -> None:
-        if self.pairs not in (1, 4):
-            raise ValueError(f"NvidiaEncoderConfig.pairs must be 1 or 4, got {self.pairs}")
-        if self.smem_bp and (self.grps != 1 or self.pairs != 1):
-            raise ValueError("NvidiaEncoderConfig with smem_bp=True requires grps=1 and pairs=1")
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaEncoderRule:
-    """Flat first-match-wins Viterbi encoder rule over ``(bpw, d, total_pairs / num_sms)``."""
-
-    bpw: int
-    cfg: NvidiaEncoderConfig
-    d: int | None = None
-    max_pps: int | None = None
-
-
-# ---------------------------------------------------------------------------
-# Per-stage tuning tables
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaEncoderTuning:
-    """Encoder RHT warps, L2 scratch budget, and first-match rule table."""
-
-    rht_num_warps: int
-    l2_budget_mb: int
-    rules: tuple[NvidiaEncoderRule, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaFrozenTuning:
-    """Frozen attention workspace cap and per-head_dim kernel rule table."""
-
-    split_k_workspace_bytes: int
-    rules: tuple[Rule[NvidiaFrozenConfig], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaTailTuning:
-    """Live-tail fused-cap thresholds, SM residency, and separate-tail rule table."""
-
-    fused_max_seq_q: int
-    fused_max_cap: int
-    ctas_per_sm: int
-    rules: tuple[Rule[TailConfig], ...]
-    max_splits: int = 16
-
-
-@dataclass(frozen=True, slots=True)
-class NvidiaReduceTuning:
-    """Split-KV reduction two-stage cutoffs and unrotate rule table."""
-
-    stage1_min_split_k: int
-    stage1_chunk_s: int
-    rules: tuple[ReduceRule, ...]
-    stage1_warps: int = 4
-    stage1_max_rows_div: int = 2
+_MIN_ENCODER_L2_BUDGET_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
 class NvidiaArchTuning:
-    """Complete, self-contained tuning profile for one NVIDIA architecture."""
+    """Complete, self-contained V2 tuning profile for one NVIDIA architecture."""
 
-    pdl_epilogue: bool
-    encoder: NvidiaEncoderTuning
-    sparse_union: SparseUnionTuning
-    frozen: NvidiaFrozenTuning
-    tail: NvidiaTailTuning
-    reduce: NvidiaReduceTuning
-    pdl_max_prep_grid_x: int = 256
-    pdl_max_epilogue_tokens: int = 8
+    encoder: TraitTable[BlockConfig]
+    sparse_union: BlockConfig
+    frozen_d128: WaveSchedule[TileConfig]
+    frozen_d256: WaveSchedule[TileConfig]
+    tail_d128: WaveSchedule[TileConfig]
+    tail_d256: WaveSchedule[TileConfig]
+    reduce: BlockConfig
+    fused_tail_max_cap: DispatchThreshold
 
 
-# ---------------------------------------------------------------------------
-# Declarative JSON table loading and target routing
-# ---------------------------------------------------------------------------
+def _check_encoder_entry(key: tuple[TraitValue, ...], cfg: BlockConfig, _arch: str | None) -> None:
+    bpw = key[0]
+    if not isinstance(bpw, int) or bpw not in (2, 3, 4, 5, 6):
+        raise ValueError(f"Unsupported NVIDIA encoder bits_per_weight={bpw!r}")
+    cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
+    thr = cfg.block_size
+    threads = cfg.num_warps * 32
+    if cap % thr != 0 or threads % thr != 0:
+        raise ValueError(f"NVIDIA encoder geometry mismatch for bpw={bpw}: {cfg}")
+    st = cap // thr
+    grps = threads // thr
+    valid_st = (4,) if bpw <= 4 else (1, 2)
+    if not 32 <= threads <= 128 or grps < 1 or (grps > 1 and thr != 32) or st not in valid_st:
+        raise ValueError(f"Invalid NVIDIA encoder BlockConfig for bpw={bpw}: {cfg}")
+
+
+def _check_frozen_tile(head_dim: int, cfg: TileConfig, arch: str | None) -> None:
+    if cfg.variant == "decode_m0":
+        valid_warps = (2,) if head_dim == 256 else (2, 4)
+        expected_bk = 32 if head_dim == 256 else cfg.num_warps * 32
+        if (
+            cfg.block_m != 16
+            or cfg.num_warps not in valid_warps
+            or cfg.block_k != expected_bk
+            or cfg.maxnreg is None
+        ):
+            raise ValueError(f"Invalid NVIDIA decode_m0 tile for d={head_dim}: {cfg}")
+        return
+    if arch is not None:
+        supports_tma = AcceleratorTarget("cuda", arch).supports_tma
+        if cfg.variant == "prefill_m1_ws" and not supports_tma:
+            raise ValueError(f"prefill_m1_ws requires TMA support, invalid for {arch}")
+        if cfg.variant == "prefill_m1" and supports_tma:
+            raise ValueError(f"TMA arch {arch} uses warp-specialized prefill_m1_ws, not prefill_m1")
+    expected_warps = 4 if (head_dim == 128 and cfg.block_m == 64) else 8
+    if cfg.block_m not in (64, 128) or cfg.block_k != 64 or cfg.num_warps != expected_warps:
+        raise ValueError(f"Invalid NVIDIA {cfg.variant} tile for d={head_dim}: {cfg}")
+
+
+def _check_tail_tile(head_dim: int, cfg: TileConfig, _arch: str | None) -> None:
+    max_area = 4096 if head_dim == 128 else 1024
+    if cfg.block_m * cfg.block_k > max_area:
+        raise ValueError(f"NVIDIA tail tile exceeds SMEM area {max_area} for d={head_dim}: {cfg}")
+
+
+def _check_reduce_cfg(cfg: BlockConfig, _arch: str | None) -> None:
+    if cfg.num_warps > cfg.block_size // 4:
+        raise ValueError(f"NVIDIA reduce requires num_warps <= block_size // 4, got {cfg}")
+
+
+def _frozen_spec(head_dim: int) -> WaveScheduleSpec:
+    return WaveScheduleSpec(
+        tile=TileSpec(
+            block_m_values=(16, 64, 128),
+            block_n_values=(head_dim,),
+            block_k_values=(64, 128) if head_dim == 128 else (32, 64),
+            num_warps_values=(2, 4, 8) if head_dim == 128 else (2, 8),
+            num_stages_values=(1,),
+            maxnreg_values=(None, 128, 168, 255),
+            variant_values=("decode_m0", "prefill_m1", "prefill_m1_ws"),
+            extra_check=lambda cfg, arch, d=head_dim: _check_frozen_tile(d, cfg, arch),
+        )
+    )
+
+
+def _tail_spec(head_dim: int) -> WaveScheduleSpec:
+    return WaveScheduleSpec(
+        tile=TileSpec(
+            block_m_values=(16, 32, 64),
+            block_n_values=(head_dim,),
+            block_k_values=(32, 64) if head_dim == 128 else (16, 32),
+            num_warps_values=(4, 8),
+            num_stages_values=(2, 3),
+            extra_check=lambda cfg, arch, d=head_dim: _check_tail_tile(d, cfg, arch),
+        )
+    )
+
+
+SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
+    arch_type=NvidiaArchTuning,
+    supported_archs=SUPPORTED_NVIDIA_ARCHITECTURES,
+    stages={
+        "encoder": TraitTableSpec(
+            traits=("bits_per_weight",),
+            keys=((2,), (3,), (4,), (5,), (6,)),
+            leaf=BlockSpec(
+                block_size_values=(32, 64, 128),
+                num_warps_values=(1, 2, 4),
+                num_stages_values=(1, 2),
+            ),
+            key_check=_check_encoder_entry,
+        ),
+        "sparse_union": BlockSpec(
+            block_size_values=(4096, 8192),
+            num_warps_values=(4, 8, 16),
+        ),
+        "frozen_d128": _frozen_spec(128),
+        "frozen_d256": _frozen_spec(256),
+        "tail_d128": _tail_spec(128),
+        "tail_d256": _tail_spec(256),
+        "reduce": BlockSpec(
+            block_size_values=(16, 32),
+            num_warps_values=(2, 4, 8),
+            extra_check=_check_reduce_cfg,
+        ),
+        "fused_tail_max_cap": ThresholdSpec(
+            min_limit=0,
+            max_limit=256,
+            candidate_limits=(4, 8, 16, 32, 64, 128),
+        ),
+    },
+)
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
-VENDOR_STAGES: frozenset[str] = frozenset(
-    {"pdl_epilogue", "pdl_max_prep_grid_x", "pdl_max_epilogue_tokens"}
-)
-TAG_TYPES: Mapping[str, type] = MappingProxyType(
-    {
-        "decode_m0": NvidiaDecodeM0Config,
-        "prefill_m1": NvidiaPrefillM1Config,
-        "prefill_m1_ws": NvidiaPrefillM1WSConfig,
-    }
-)
-ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = load_arch_tunings(
-    TUNING_DATA_PATH, NvidiaArchTuning, tag_types=TAG_TYPES
-)
+VENDOR_STAGES: frozenset[str] = frozenset()
+ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
-    """Resolve the self-contained tuning table for a supported NVIDIA target, or ``None``."""
+    """Resolve the self-contained V2 tuning table for a supported NVIDIA target, or ``None``."""
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
-# ---------------------------------------------------------------------------
-# NVIDIA encoder matcher, hardware SMEM formula, and wave-aligned Split-K
-# ---------------------------------------------------------------------------
+def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
+    """Validate physical, ABI, and completeness invariants for an NVIDIA Trellis KV table."""
+    SCHEMA.validate(tuning, arch=arch)
+
+
+def target_supports_pdl(target: AcceleratorTarget) -> bool:
+    """Return whether ``target`` supports Programmatic Dependent Launch (PDL)."""
+    return target.supports_pdl
+
+
+def target_smem_bytes(target: AcceleratorTarget) -> int:
+    """Return per-SM usable shared memory budget in bytes for ``target``."""
+    return target.max_shared_mem_bytes or 98_304
+
+
+def target_encoder_l2_budget_bytes(target: AcceleratorTarget, llc_bytes: int = 0) -> int:
+    """Derive persistent Viterbi backpointer scratch budget from hardware L2 size."""
+    eff_llc = resolve_last_level_cache_bytes(target, llc_bytes)
+    return max(_MIN_ENCODER_L2_BUDGET_BYTES, 4 * eff_llc)
 
 
 def smem_bytes_for_1pair_bp(bpw: int, head_dim: int, double_buf: bool) -> int:
@@ -219,242 +212,59 @@ def smem_bytes_for_1pair_bp(bpw: int, head_dim: int, double_buf: bool) -> int:
     return q_bytes + ws_words * 4 + head_dim * bp_step_bytes
 
 
-def _validate_encoder_config(cfg: NvidiaEncoderConfig, bpw: int) -> NvidiaEncoderConfig:
-    cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
-    if cfg.thr * cfg.st != cap:
-        raise ValueError(f"Encoder geometry mismatch for bpw={bpw}: {cfg.thr} * {cfg.st} != {cap}")
-    return cfg
-
-
-def match_throughput_encoder(tuning: NvidiaEncoderTuning, *, bpw: int) -> NvidiaEncoderConfig:
-    """Return the catch-all large-batch throughput encoder config for ``bpw``."""
-    for rule in tuning.rules:
-        if rule.bpw == bpw and rule.d is None and rule.max_pps is None:
-            return _validate_encoder_config(rule.cfg, bpw)
-    raise ValueError(f"No throughput encoder rule matched bpw={bpw}")
-
-
-def match_encoder_rule(
-    tuning: NvidiaEncoderTuning,
+def smem_bytes_for_persistent_encoder(
+    bpw: int,
+    grps: int,
+    double_buf: bool,
     *,
+    pairs: int = 4,
+) -> int:
+    """Return physical SMEM bytes/CTA for non-SMEM-BP persistent Viterbi encoder kernels."""
+    cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
+    q_bytes = (1 << TRELLIS_KV_STATE_BITS) * 4
+    ws_bytes = grps * (2 if double_buf else 1) * cap * pairs * 4
+    return q_bytes + ws_bytes
+
+
+def smem_tier_encoder_geometry(
     bpw: int,
     head_dim: int,
-    total_pairs: int,
-    num_sms: int,
-) -> NvidiaEncoderConfig:
-    """Return the first Viterbi encoder config matching ``(bpw, head_dim, pairs / num_sms)``."""
-    if total_pairs <= 0 or num_sms <= 0:
-        return match_throughput_encoder(tuning, bpw=bpw)
-    for rule in tuning.rules:
-        if rule.bpw != bpw:
-            continue
-        if rule.d is not None and rule.d != head_dim:
-            continue
-        if rule.max_pps is None or total_pairs <= rule.max_pps * num_sms:
-            return _validate_encoder_config(rule.cfg, bpw)
-    raise ValueError(f"No encoder rule matched bpw={bpw}, head_dim={head_dim}")
-
-
-def select_split_k(
-    frozen: NvidiaFrozenConfig,
     *,
-    workspace_bytes: int,
-    base_ctas: int,
-    total_tiles: int,
-    num_sms: int,
-    bytes_per_split: int,
-) -> int:
-    """Compute wave-aligned Split-KV count bounded by SM residency and ``workspace_bytes``."""
-    target_ctas = max(1, num_sms * frozen.ctas)
-    desired_splits: int | None = None
-    if (
-        isinstance(frozen, (NvidiaPrefillM1Config, NvidiaPrefillM1WSConfig))
-        and frozen.min_tiles_per_split > 1
-        and base_ctas > 0
-    ):
-        desired_splits = min(
-            max(1, target_ctas // base_ctas),
-            max(1, total_tiles // frozen.min_tiles_per_split),
-        )
-    return wave_align_split_k(
-        total_tiles=total_tiles,
-        base_ctas=base_ctas,
-        target_ctas=target_ctas,
-        max_cfg_splits=frozen.max_splits,
-        workspace_bytes=workspace_bytes,
-        bytes_per_split=bytes_per_split,
-        desired_splits=desired_splits,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Physical, ABI, and completeness invariant validation
-# ---------------------------------------------------------------------------
-
-
-def _validate_nvidia_encoder(enc: NvidiaEncoderTuning, *, arch: str | None) -> None:
-    smem_cap = (
-        AcceleratorTarget("cuda", arch).max_shared_mem_bytes if arch is not None else None
-    ) or 98_304
-    if not is_power_of_2(enc.rht_num_warps) or enc.l2_budget_mb < 1:
-        raise ValueError(f"Invalid NVIDIA NvidiaEncoderTuning: {enc}")
-    for bpw in (2, 3, 4, 5, 6):
-        tp = match_throughput_encoder(enc, bpw=bpw)
-        if tp.pairs != 4 or tp.smem_bp:
-            raise ValueError(
-                f"Throughput encoder rule for bpw={bpw} must use pairs=4, smem_bp=False"
-            )
-    for rule in enc.rules:
-        if rule.bpw not in (2, 3, 4, 5, 6):
-            raise ValueError(f"Unsupported encoder bpw={rule.bpw}")
-        if rule.d is not None and rule.d not in (128, 256):
-            raise ValueError(f"Unsupported encoder head_dim={rule.d}")
-        cfg = _validate_encoder_config(rule.cfg, rule.bpw)
-        threads = cfg.grps * cfg.thr
-        valid_st = (
-            ((4,) if rule.bpw <= 4 else (1, 2))
-            if cfg.pairs == 4
-            else ((1, 2, 4) if rule.bpw <= 4 else (1, 2))
-        )
-        if (
-            cfg.thr % 32 != 0
-            or threads % 32 != 0
-            or not 32 <= threads <= 128
-            or cfg.grps < 1
-            or (cfg.grps > 1 and cfg.thr != 32)
-            or cfg.st not in valid_st
-            or cfg.ctas < 1
-        ):
-            raise ValueError(f"Invalid NVIDIA NvidiaEncoderConfig for bpw={rule.bpw}: {cfg}")
-        if cfg.smem_bp and arch is not None:
-            dims = (rule.d,) if rule.d is not None else (128, 256)
-            for d in dims:
-                smem_bytes = smem_bytes_for_1pair_bp(rule.bpw, d, cfg.dbuf)
-                if smem_bytes * cfg.ctas > smem_cap:
-                    raise ValueError(
-                        f"SMEM overflow for {arch} bpw={rule.bpw} d={d}: "
-                        f"{smem_bytes} * {cfg.ctas} > {smem_cap}"
-                    )
-
-
-def _validate_nvidia_frozen_cfg(
-    d: int, cfg: NvidiaFrozenConfig, *, target: AcceleratorTarget | None, arch: str | None
-) -> None:
-    if cfg.ctas < 1 or cfg.max_splits < 1 or cfg.tile < 32 or cfg.tile % 32 != 0:
-        raise ValueError(f"Invalid NVIDIA frozen config for d={d}: {cfg}")
-    if cfg.maxnreg is not None and not 64 <= cfg.maxnreg <= 255:
-        raise ValueError(f"Invalid maxnreg in NVIDIA frozen config {cfg}")
-    if isinstance(cfg, NvidiaDecodeM0Config):
-        expected_tile = 32 if d == 256 else cfg.warps * 32
-        valid_warps = (2,) if d == 256 else (2, 4)
-        if cfg.bm != 16 or cfg.warps not in valid_warps or cfg.tile != expected_tile:
-            raise ValueError(f"Invalid NVIDIA NvidiaDecodeM0Config for d={d}: {cfg}")
-        if target is not None and not target.supports_pdl and cfg.pdl:
-            raise ValueError(f"NvidiaDecodeM0Config.pdl requires PDL support, invalid for {arch}")
-    elif isinstance(cfg, NvidiaPrefillM1WSConfig):
-        if target is not None and not target.supports_tma:
-            raise ValueError(f"NvidiaPrefillM1WSConfig requires TMA, invalid for {arch}")
-        expected_warps = 4 if (d == 128 and cfg.bm == 64) else 8
-        if (
-            cfg.bm not in (64, 128)
-            or cfg.warps != expected_warps
-            or cfg.tile != 64
-            or cfg.min_tiles_per_split < 1
-        ):
-            raise ValueError(f"Invalid NVIDIA NvidiaPrefillM1WSConfig for d={d}: {cfg}")
-    else:
-        expected_warps = 4 if (d == 128 and cfg.bm == 64) else 8
-        if (
-            cfg.bm not in (64, 128)
-            or cfg.warps != expected_warps
-            or cfg.tile != 64
-            or cfg.min_tiles_per_split < 1
-        ):
-            raise ValueError(f"Invalid NVIDIA NvidiaPrefillM1Config for d={d}: {cfg}")
-
-
-def _validate_nvidia_frozen(tuning: NvidiaFrozenTuning, *, arch: str | None) -> None:
-    target = AcceleratorTarget("cuda", arch) if arch is not None else None
-    if tuning.split_k_workspace_bytes < 1:
-        raise ValueError("frozen.split_k_workspace_bytes must be >= 1")
-    for d, d_rules in validate_head_dim_rules(tuning.rules, stage="frozen").items():
-        for r in d_rules:
-            _validate_nvidia_frozen_cfg(d, r.cfg, target=target, arch=arch)
-
-
-def _validate_nvidia_tail_and_reduce(tail: NvidiaTailTuning, red: NvidiaReduceTuning) -> None:
-    if tail.fused_max_seq_q < 0 or tail.fused_max_cap < 0:
-        raise ValueError("tail fused caps must be >= 0")
-    if tail.ctas_per_sm < 1 or tail.max_splits < 1:
-        raise ValueError("tail.ctas_per_sm and tail.max_splits must be >= 1")
-    validate_tail_rules(tail.rules, vendor="NVIDIA")
-    if (
-        red.stage1_min_split_k < 1
-        or red.stage1_chunk_s < 1
-        or red.stage1_warps < 1
-        or red.stage1_max_rows_div < 1
-    ):
-        raise ValueError("Invalid NVIDIA NvidiaReduceTuning stage1 parameters")
-    validate_reduce_rules(red.rules, vendor="NVIDIA")
-
-
-def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
-    """Validate physical, ABI, and completeness invariants for an NVIDIA Trellis KV table."""
-    if (
-        arch is not None
-        and not AcceleratorTarget("cuda", arch).supports_pdl
-        and tuning.pdl_epilogue
-    ):
-        raise ValueError(f"pdl_epilogue requires PDL support, invalid for arch={arch}")
-    if tuning.pdl_max_prep_grid_x < 1 or tuning.pdl_max_epilogue_tokens < 1:
-        raise ValueError("PDL grid/token caps must be >= 1")
-    _validate_nvidia_encoder(tuning.encoder, arch=arch)
-    _validate_nvidia_frozen(tuning.frozen, arch=arch)
-    _validate_nvidia_tail_and_reduce(tuning.tail, tuning.reduce)
-    validate_sparse_union_tuning(
-        tuning.sparse_union,
-        allowed_bms=(64, 128),
-        max_hash_ucap=NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
-        vendor="NVIDIA",
-    )
+    smem_cap: int,
+) -> tuple[int, int, bool, int]:
+    """Return ``(thr, st, dbuf, max_ctas_per_sm)`` for the Tier-1 in-SMEM-BP encoder."""
+    cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
+    thr = min(128, max(32, cap // 2)) if bpw <= 4 else min(64, cap)
+    st = cap // thr
+    dbuf = bpw <= 5
+    smem_bytes = smem_bytes_for_1pair_bp(bpw, head_dim, dbuf)
+    if dbuf and smem_bytes > smem_cap:
+        dbuf = False
+        smem_bytes = smem_bytes_for_1pair_bp(bpw, head_dim, False)
+    return thr, st, dbuf, max(1, smem_cap // smem_bytes)
 
 
 __all__ = [
     "ARCH_TUNINGS",
+    "NVIDIA_DECODE_MAX_SPLITS",
+    "NVIDIA_ENCODER_RHT_WARPS",
+    "NVIDIA_PREFILL_MAX_SPLITS",
     "NVIDIA_SPARSE_UNION_HASH_CAP_32K",
     "NVIDIA_SPARSE_UNION_HASH_CAP_64K",
     "NVIDIA_SPARSE_UNION_HASH_MAX_DUPS",
     "NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K",
     "NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K",
     "NVIDIA_SPARSE_UNION_HASH_WARPS",
-    "TAG_TYPES",
+    "SCHEMA",
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "NvidiaArchTuning",
-    "NvidiaDecodeM0Config",
-    "NvidiaEncoderConfig",
-    "NvidiaEncoderRule",
-    "NvidiaEncoderTuning",
-    "NvidiaFrozenConfig",
-    "NvidiaFrozenTuning",
-    "NvidiaPrefillM1Config",
-    "NvidiaPrefillM1WSConfig",
-    "NvidiaReduceTuning",
-    "NvidiaTailTuning",
-    "ReduceConfig",
-    "ReduceRule",
-    "Rule",
-    "SparseUnionRule",
-    "SparseUnionTuning",
-    "TailConfig",
-    "clamp_sparse_union",
-    "match_encoder_rule",
-    "match_rule",
-    "match_sparse_union",
-    "match_split_k_rule",
-    "match_throughput_encoder",
     "resolve_arch_tuning",
-    "select_split_k",
     "smem_bytes_for_1pair_bp",
+    "smem_bytes_for_persistent_encoder",
+    "smem_tier_encoder_geometry",
+    "target_encoder_l2_budget_bytes",
+    "target_smem_bytes",
+    "target_supports_pdl",
     "validate_tuning",
 ]

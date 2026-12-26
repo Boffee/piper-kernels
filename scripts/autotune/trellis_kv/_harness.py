@@ -1,465 +1,199 @@
-"""Shared GPU workload harnesses for Trellis KV autotuning (used by AMD & NVIDIA stages)."""
+"""Shared V2 GPU workload harnesses, calibration, and spill probes for Trellis KV autotuning."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Hashable, Mapping, Sequence
-from dataclasses import dataclass, replace
-from typing import Any, Literal, Protocol
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from functools import cache
+from types import ModuleType
+from typing import Any
 
 import torch
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.runtime import device_context, device_multiprocessor_count
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_multiprocessor_count
+from piper_kernels._tuning import (
+    BlockConfig,
+    DispatchThreshold,
+    TileConfig,
+    WaveSchedule,
+    WaveTile,
+)
 from piper_kernels.attention import TrellisKVPagePool
 from piper_kernels.attention._trellis_kv import kernels as trellis_kernels
-from piper_kernels.attention._trellis_kv._tuning import (
-    ReduceConfig,
-    ReduceRule,
-    Rule,
-    SparseUnionRule,
-    SparseUnionTuning,
-    TailConfig,
-    match_rule,
-    match_sparse_union,
-    match_split_k_rule,
+from piper_kernels.attention._trellis_kv._planning import resolve_reduce_config
+from piper_kernels.attention._trellis_kv.contracts import (
+    AttentionInputs,
+    AttentionPlan,
+    EncoderPlan,
+    TrellisKVBackend,
 )
-from piper_kernels.attention._trellis_kv.contracts import TrellisKVBackend
 from piper_kernels.attention._trellis_kv.dispatch import (
     freeze_trellis_kv_pages_dispatch,
     run_trellis_kv_attention_dispatch,
 )
 
+from .._v2 import (
+    WaveTileShape,
+    make_wave_calibrator,
+    prepare_fixed_field,
+    register_fixed_stage,
+    register_threshold_stage,
+    register_wave_schedule_stage,
+)
 from ..engine import (
-    FixedCandidate,
-    Guard,
-    SpaceEntry,
     StageDefinition,
     StageHarness,
-    StageReport,
-    VendorPlugin,
     all_launched_spills,
-    compress_rules,
-    register_stage,
+    resolve_prod_tuning,
     unaligned_spills,
 )
 
 KV_HEADS = 4
-FROZEN_PAGE_COUNTS = (16, 32, 128, 512)
+FROZEN_PAGE_COUNTS = (32, 128, 512)
 FROZEN_BPWS = (4, 6)
-TAIL_LENS = (64, 256)
-TAIL_SHAPES: tuple[tuple[int, int], ...] = tuple(
-    (d, m) for d in (128, 256) for m in (1, 8, 16, 32, 64, 128, 256)
+FROZEN_CALIB_K = 8192
+TAIL_LENS = (128, 256, 512)
+TAIL_CALIB_K = 1024
+
+_FROZEN_I64_NAMES: frozenset[str] = frozenset(
+    {
+        "pt_sb",
+        "pt_sp",
+        "bt_s0",
+        "bt_s1",
+        "bt_sq",
+        "nb_sb",
+        "nb_sh",
+        "nb_sq",
+        "window_left",
+        "window_right",
+        "q_offset_scalar",
+    }
 )
-REDUCE_SHAPES: tuple[int, ...] = (4, 8, 16, 32)
-_SPARSE_UNION_PQ_PAIRS: tuple[tuple[int, int], ...] = (
-    (512, 1),
-    (1024, 1),
-    (2048, 1),
-    (4096, 1),
-    (256, 4),
-    (512, 4),
-    (1024, 4),
-    (2048, 4),
-    (4096, 4),
+_FROZEN_I64_M0_VARIANTS: tuple[tuple[dict[str, str], dict[str, object]], ...] = (
+    (
+        {},
+        {
+            "has_tail_len": True,
+            "has_q_offsets": True,
+            "has_win_left": True,
+            "has_win_right": True,
+            "pack_gqa": True,
+            "gqa": 8,
+        },
+    ),
+    (
+        {},
+        {
+            "is_sparse": True,
+            "sparse_per_head": True,
+            "sparse_per_query": True,
+            "has_frozen_page_cap": True,
+            "has_num_blocks": True,
+            "has_q_offsets": True,
+            "has_win_left": True,
+            "has_win_right": True,
+            "is_fallback_m0": True,
+            "fallback_m_pad": 64,
+            "block_tokens": 4,
+            "pack_gqa": True,
+            "gqa": 8,
+        },
+    ),
 )
-SPARSE_UNION_SHAPES: tuple[tuple[bool, int, int, int, int, int], ...] = tuple(
-    (True, d, gqa, seq_q, blks, bt)
-    for d in (128, 256)
-    for gqa in (4, 8, 16)
-    for seq_q in (8, 16, 64, 256)
-    for blks, bt in _SPARSE_UNION_PQ_PAIRS
-) + tuple(
-    (False, d, gqa, seq_q, blks, bt)
-    for d in (128, 256)
-    for gqa in (4, 8, 16)
-    for seq_q in (64, 256)
-    for bt in (1, 4)
-    for blks in (512, 2048)
+_FROZEN_I64_M1_VARIANTS: tuple[tuple[dict[str, str], dict[str, object]], ...] = (
+    (
+        {},
+        {
+            "has_tail_len": True,
+            "has_q_offsets": True,
+            "has_win_left": True,
+            "has_win_right": True,
+        },
+    ),
+    (
+        {},
+        {
+            "is_sparse": True,
+            "sparse_per_head": True,
+            "sparse_per_query": True,
+            "has_union_mask": True,
+            "has_num_blocks": True,
+            "has_frozen_page_cap": True,
+            "has_win_left": False,
+            "has_win_right": False,
+            "has_q_offsets": False,
+            "sparse_group_q": 32,
+            "block_tokens": 4,
+            "pack_gqa": True,
+            "gqa": 8,
+        },
+    ),
 )
 
 
-def build_dm_rules[CfgT](report: StageReport[tuple[int, int], CfgT]) -> tuple[Rule[CfgT], ...]:
-    """Compress winning ``(head_dim, m)`` attention configs into minimal ``Rule`` rows."""
-    rows = compress_rules(report.results, exact_key=lambda s: s[0], range_key=lambda s: s[1])
-    return tuple(Rule(d=d, max_m=max_m, cfg=cfg) for d, max_m, cfg in rows)
+class _PinnedAttentionBackend:
+    """Delegate ``TrellisKVBackend`` pinning Split-K and disabling PDL for clean 2-term calib."""
 
+    def __init__(
+        self,
+        base: TrellisKVBackend,
+        *,
+        reduce_cfg: BlockConfig,
+        eff_split_k: int | None = None,
+        tail_split_k: int | None = None,
+    ) -> None:
+        self._base = base
+        self._reduce_cfg = reduce_cfg
+        self._eff_split_k = eff_split_k
+        self._tail_split_k = tail_split_k
 
-def build_reduce_rules(report: StageReport[int, ReduceConfig]) -> tuple[ReduceRule, ...]:
-    """Compress winning Split-KV reduction configs into minimal ``ReduceRule`` rows."""
-    rows = compress_rules(report.results, exact_key=lambda _s: 0, range_key=lambda s: s)
-    return tuple(ReduceRule(max_split_k=max_sk, cfg=cfg) for _, max_sk, cfg in rows)
-
-
-_SPARSE_UNION_GQA_BOUNDS = {4: 6, 8: 8, 16: 16}
-
-type _SparseUnionRun1D = tuple[int, int | None]
-type _CellAxis = Literal["gqa", "sq", "bt"]
-
-
-@dataclass(frozen=True, slots=True)
-class _SparseUnionCell:
-    """One disjoint axis-aligned hyperrectangle of ``(d, gqa, seq_q, block_tokens)`` rules."""
-
-    d: int | None
-    gqa: tuple[int, int]
-    sq: tuple[int, int]
-    bt: tuple[int, int]
-    runs: tuple[_SparseUnionRun1D, ...]
-
-
-def _desired_sparse_union_ub_b(
-    blks: int,
-    *,
-    per_query: bool,
-    hash_cap_ub: int,
-    bitonic_ub: int,
-    max_band_blks: int | None,
-) -> int:
-    if not per_query:
-        ub = max(blks, 8192)
-    elif blks <= hash_cap_ub:
-        ub = max(blks, hash_cap_ub)
-    else:
-        ub = max(blks, bitonic_ub)
-    return min(ub, max_band_blks) if max_band_blks is not None else ub
-
-
-def _compress_sparse_union_1d(
-    pts: list[tuple[int, int | None]],
-    *,
-    per_query: bool,
-    hash_cap_ub: int,
-    bitonic_ub: int,
-    max_band_blks: int | None,
-    keep_trailing_none: bool,
-) -> tuple[_SparseUnionRun1D, ...]:
-    """Compress ascending ``(blks, bm)`` points for one ``block_tokens`` tier into minimal runs."""
-    runs: list[_SparseUnionRun1D] = []
-    for blks, bm in sorted(pts, key=lambda p: p[0]):
-        if runs and runs[-1][1] == bm:
-            runs[-1] = (blks, bm)
-        else:
-            runs.append((blks, bm))
-    had_trailing_none = bool(runs and runs[-1][1] is None)
-    if not keep_trailing_none:
-        while runs and runs[-1][1] is None:
-            runs.pop()
-    if runs:
-        last_b, last_bm = runs[-1]
-        if last_bm is None:
-            ub_b = max(last_b, max_band_blks) if max_band_blks is not None else last_b
-        elif had_trailing_none:
-            ub_b = last_b
-        else:
-            ub_b = _desired_sparse_union_ub_b(
-                last_b,
-                per_query=per_query,
-                hash_cap_ub=hash_cap_ub,
-                bitonic_ub=bitonic_ub,
-                max_band_blks=max_band_blks,
-            )
-        runs[-1] = (ub_b, last_bm)
-    return tuple(runs)
-
-
-def _merge_cells_along_axis(
-    cells: list[_SparseUnionCell], axis: _CellAxis
-) -> list[_SparseUnionCell]:
-    """Merge adjacent cells along index-range ``axis`` when all other fields match identically."""
-    grouped: dict[_SparseUnionCell, list[tuple[int, int]]] = {}
-    sentinel = (-1, -1)
-    for cell in cells:
-        rng: tuple[int, int] = getattr(cell, axis)
-        key = replace(cell, **{axis: sentinel})
-        grouped.setdefault(key, []).append(rng)
-    merged: list[_SparseUnionCell] = []
-    for key, ranges in grouped.items():
-        ranges.sort()
-        collapsed: list[tuple[int, int]] = []
-        for lo, hi in ranges:
-            if collapsed and collapsed[-1][1] + 1 == lo:
-                collapsed[-1] = (collapsed[-1][0], hi)
-            else:
-                collapsed.append((lo, hi))
-        for rng in collapsed:
-            merged.append(replace(key, **{axis: rng}))
-    return merged
-
-
-def _merge_cells_across_d(cells: list[_SparseUnionCell]) -> list[_SparseUnionCell]:
-    """Collapse identical ``d=128`` and ``d=256`` cells into ``d=None``."""
-    by_rest: dict[_SparseUnionCell, set[int | None]] = {}
-    for cell in cells:
-        by_rest.setdefault(replace(cell, d=None), set()).add(cell.d)
-    out: list[_SparseUnionCell] = []
-    for base_cell, ds in by_rest.items():
-        if ds == {128, 256}:
-            out.append(base_cell)
-        else:
-            for d_val in sorted(d for d in ds if d is not None):
-                out.append(replace(base_cell, d=d_val))
-    return out
-
-
-def _sq_tier_bounds(sq_tiers: list[int], min_sq_base: int) -> list[tuple[int, int | None]]:
-    """Map sorted ``seq_q`` anchor tiers to disjoint inclusive ``(min_seq_q, max_seq_q)`` bounds."""
-    lows = [
-        min_sq_base if idx == 0 else (sq if sq <= 2 * sq_tiers[idx - 1] else sq // 2)
-        for idx, sq in enumerate(sq_tiers)
-    ]
-    return [
-        (lows[idx], lows[idx + 1] - 1 if idx + 1 < len(lows) else None) for idx in range(len(lows))
-    ]
-
-
-def _bt_tier_bounds(bt_tiers: list[int]) -> list[tuple[int | None, int | None]]:
-    """Map sorted ``block_tokens`` tiers to disjoint inclusive ``(min_bt, max_bt)`` bounds."""
-    return [
-        (
-            None if idx == 0 else bt_tiers[idx - 1] + 1,
-            None if idx + 1 == len(bt_tiers) else bt_tiers[idx],
-        )
-        for idx in range(len(bt_tiers))
-    ]
-
-
-def _emit_merged_cells(
-    cells: list[_SparseUnionCell],
-    *,
-    per_query: bool,
-    gqa_tiers: list[int],
-    sq_tiers: list[int],
-    bt_tiers: list[int],
-    min_sq_base: int,
-) -> list[SparseUnionRule]:
-    """Merge identical disjoint cells along ``bt -> sq -> gqa -> d`` and emit flat rules."""
-    merged = _merge_cells_along_axis(cells, "bt")
-    merged = _merge_cells_along_axis(merged, "sq")
-    merged = _merge_cells_along_axis(merged, "gqa")
-    merged = _merge_cells_across_d(merged)
-
-    gqa_bounds = [
-        (
-            None if idx == 0 else _SPARSE_UNION_GQA_BOUNDS[gqa_tiers[idx - 1]] + 1,
-            _SPARSE_UNION_GQA_BOUNDS[gqa],
-        )
-        for idx, gqa in enumerate(gqa_tiers)
-    ]
-    sq_bounds = _sq_tier_bounds(sq_tiers, min_sq_base)
-    bt_bounds = _bt_tier_bounds(bt_tiers)
-
-    merged.sort(key=lambda c: (c.d or 0, c.gqa[0], -c.sq[0], c.bt[0]))
-    rules: list[SparseUnionRule] = []
-    for cell in merged:
-        g0, g1 = cell.gqa
-        s0, s1 = cell.sq
-        t0, t1 = cell.bt
-        min_g, max_g = gqa_bounds[g0][0], gqa_bounds[g1][1]
-        min_sq, max_sq = sq_bounds[s0][0], sq_bounds[s1][1]
-        min_bt, max_bt = bt_bounds[t0][0], bt_bounds[t1][1]
-        for max_b, bm in cell.runs:
-            rules.append(
-                SparseUnionRule(
-                    per_query=per_query,
-                    d=cell.d,
-                    min_gqa=min_g,
-                    max_gqa=max_g,
-                    min_seq_q=min_sq,
-                    max_seq_q=max_sq,
-                    min_block_tokens=min_bt,
-                    max_block_tokens=max_bt,
-                    max_blocks=max_b,
-                    bm=bm,
-                )
-            )
-    return rules
-
-
-def _build_band_runs(
-    by_shape: Mapping[tuple[bool, int, int, int, int, int], int | None],
-    *,
-    per_query: bool,
-    pairs: list[tuple[int, int]],
-    gqa_tiers: list[int],
-    sq_tiers: list[int],
-    bt_tiers: list[int],
-    hash_cap_ub: int,
-    bitonic_ub: int,
-    max_band_blks: int | None,
-    later_runs: Mapping[tuple[int, int, int, int], tuple[_SparseUnionRun1D, ...]] | None = None,
-) -> dict[tuple[int, int, int, int], tuple[_SparseUnionRun1D, ...]]:
-    """Compress each ``(d, g_i, s_i, t_i)`` slice in one capacity band into 1-D block runs."""
-    out: dict[tuple[int, int, int, int], tuple[_SparseUnionRun1D, ...]] = {}
-    for d in (128, 256):
-        for g_i, gqa in enumerate(gqa_tiers):
-            for s_i, sq in enumerate(sq_tiers):
-                for t_i, bt in enumerate(bt_tiers):
-                    pts = [
-                        (b, by_shape[(per_query, d, gqa, sq, b, bt)])
-                        for b, pair_bt in pairs
-                        if pair_bt == bt
-                    ]
-                    out[(d, g_i, s_i, t_i)] = _compress_sparse_union_1d(
-                        pts,
-                        per_query=per_query,
-                        hash_cap_ub=hash_cap_ub,
-                        bitonic_ub=bitonic_ub,
-                        max_band_blks=max_band_blks,
-                        keep_trailing_none=bool(later_runs and later_runs.get((d, g_i, s_i, t_i))),
-                    )
-    return out
-
-
-def _cells_from_runs(
-    band_runs: Mapping[tuple[int, int, int, int], tuple[_SparseUnionRun1D, ...]],
-) -> list[_SparseUnionCell]:
-    return [
-        _SparseUnionCell(d=d, gqa=(g_i, g_i), sq=(s_i, s_i), bt=(t_i, t_i), runs=runs)
-        for (d, g_i, s_i, t_i), runs in band_runs.items()
-        if runs
-    ]
-
-
-def build_sparse_union_rules(
-    report: StageReport[tuple[bool, int, int, int, int, int], int | None],
-    *,
-    hash_cap_ub: int = 2560,
-    bitonic_ub: int = 4096,
-) -> tuple[SparseUnionRule, ...]:
-    """Compress ``(per_query, d, gqa, seq_q, blks, bt)`` ``bm`` winners into minimal rules."""
-    by_shape = {r.shape: r.winner for r in report.results}
-    out: list[SparseUnionRule] = []
-    for pq in (True, False):
-        pq_shapes = [s for s in by_shape if s[0] == pq]
-        if not pq_shapes:
-            continue
-        blk_bt_pairs = sorted({(s[4], s[5]) for s in pq_shapes})
-        gqa_tiers = sorted({s[2] for s in pq_shapes})
-        sq_tiers = sorted({s[3] for s in pq_shapes})
-        bt_tiers = sorted({s[5] for s in pq_shapes})
-        min_sq_base = sq_tiers[0] if pq else 2
-        if pq:
-            low_pairs = [p for p in blk_bt_pairs if p[0] <= hash_cap_ub]
-            high_pairs = [p for p in blk_bt_pairs if p[0] > hash_cap_ub]
-            max_low_b = min(hash_cap_ub, min(p[0] for p in high_pairs) - 1) if high_pairs else None
-            bands = tuple(b for b in ((low_pairs, max_low_b), (high_pairs, None)) if b[0])
-        else:
-            bands = ((blk_bt_pairs, None),)
-
-        high_runs = (
-            _build_band_runs(
-                by_shape,
-                per_query=pq,
-                pairs=bands[1][0],
-                gqa_tiers=gqa_tiers,
-                sq_tiers=sq_tiers,
-                bt_tiers=bt_tiers,
-                hash_cap_ub=hash_cap_ub,
-                bitonic_ub=bitonic_ub,
-                max_band_blks=None,
-            )
-            if len(bands) == 2
-            else {}
-        )
-        low_runs = _build_band_runs(
-            by_shape,
-            per_query=pq,
-            pairs=bands[0][0],
-            gqa_tiers=gqa_tiers,
-            sq_tiers=sq_tiers,
-            bt_tiers=bt_tiers,
-            hash_cap_ub=hash_cap_ub,
-            bitonic_ub=bitonic_ub,
-            max_band_blks=bands[0][1],
-            later_runs=high_runs,
-        )
-        for band_runs in (low_runs, high_runs) if len(bands) == 2 else (low_runs,):
-            out.extend(
-                _emit_merged_cells(
-                    _cells_from_runs(band_runs),
-                    per_query=pq,
-                    gqa_tiers=gqa_tiers,
-                    sq_tiers=sq_tiers,
-                    bt_tiers=bt_tiers,
-                    min_sq_base=min_sq_base,
-                )
-            )
-    return tuple(out)
-
-
-def build_sparse_union_space(
-    *,
-    vendor: str,
-    allowed_bms: tuple[int, ...],
-    max_hash_ucap: int,
-    bitonic_max_pad: int | Callable[[AcceleratorTarget], int],
-    bitonic_pad_label: str,
-) -> tuple[SpaceEntry[int | None], ...]:
-    """Build the flat ``bm: int | None`` search space for ``trellis_kv.sparse_union``."""
-    pad_fn: Callable[[AcceleratorTarget], int]
-    if isinstance(bitonic_max_pad, int):
-        fixed_pad = bitonic_max_pad
-
-        def _fixed_pad(_target: AcceleratorTarget, /) -> int:
-            return fixed_pad
-
-        pad_fn = _fixed_pad
-    else:
-        pad_fn = bitonic_max_pad
-
-    def _bm_allowed(bm: int) -> Guard[Any]:
-        def _check(t: AcceleratorTarget, s: tuple[bool, int, int, int, int, int]) -> bool:
-            pq, d, gqa, seq_q, blks, _bt = s
-            if not pq:
-                gq = min(32, bm // gqa, seq_q)
-                return gq >= 2 and (bm == 64 or gq * gqa > bm // 2)
-            if blks * 2 <= max_hash_ucap:
-                gq = min(32, bm // gqa, seq_q)
-                if gq < 2 or (bm > 64 and gq * gqa <= bm // 2):
-                    return False
-                return (not t.is_nvidia_cuda) or bm == 64 or d == 256
-            return (
-                bm == 64
-                and blks * 2 <= pad_fn(t)
-                and min(16, 64 // gqa, seq_q, pad_fn(t) // blks) >= 2
-            )
-
-        return Guard(
-            f"tile bm={bm} fits {vendor} hash<={max_hash_ucap // 2} / "
-            f"bitonic<={bitonic_pad_label} and fills >bm/2 rows",
-            _check,
+    def plan_encoder(
+        self,
+        device: torch.device,
+        *,
+        bpw: int,
+        head_dim: int,
+        total_tokens: int,
+        fuse_kv: bool,
+    ) -> EncoderPlan:
+        return self._base.plan_encoder(
+            device, bpw=bpw, head_dim=head_dim, total_tokens=total_tokens, fuse_kv=fuse_kv
         )
 
-    return (
-        FixedCandidate(None, reason="baseline without sparse block union"),
-        *(
-            FixedCandidate(bm, reason=f"sparse union tile bm={bm}", when=_bm_allowed(bm))
-            for bm in allowed_bms
-        ),
-    )
-
-
-class _HasSparseUnion(Protocol):
-    sparse_union: SparseUnionTuning
-
-
-def match_sparse_union_prod(
-    arch: _HasSparseUnion, shape: tuple[bool, int, int, int, int, int]
-) -> int | None:
-    """Return effective clamped ``sparse_union`` ``bm`` for ``(pq, d, gqa, seq_q, blks, bt)``."""
-    per_query, d, gqa, seq_q, blks, block_tokens = shape
-    sched = match_sparse_union(
-        arch.sparse_union,
-        head_dim=d,
-        gqa=gqa,
-        seq_q=seq_q,
-        max_blocks=blks,
-        per_query=per_query,
-        block_tokens=block_tokens,
-    )
-    return None if sched is None else sched[1]
+    def plan_attention(self, device: torch.device, inputs: AttentionInputs) -> AttentionPlan:
+        plan = self._base.plan_attention(device, inputs)
+        updates: dict[str, object] = {
+            "prep_kwargs": {},
+            "tail_kwargs": {k: v for k, v in plan.tail_kwargs.items() if k != "launch_pdl"},
+            "reduce_kwargs": {
+                k: v for k, v in plan.reduce_kwargs.items() if k not in ("pdl_wait", "launch_pdl")
+            },
+            "pdl_epilogue_max_tokens": 0,
+            "run_pre_reduce": None,
+        }
+        if plan.frozen_pass is not None:
+            updates["frozen_pass"] = replace(
+                plan.frozen_pass,
+                kwargs={
+                    k: v
+                    for k, v in plan.frozen_pass.kwargs.items()
+                    if k not in ("pdl_wait", "pdl_launch_dependents", "launch_pdl")
+                },
+            )
+        if self._eff_split_k is not None:
+            rbs, rnw = resolve_reduce_config(
+                self._reduce_cfg, has_frozen=inputs.has_frozen, split_k=self._eff_split_k
+            )
+            updates["eff_split_k"] = self._eff_split_k
+            updates["reduce_block_s"] = rbs
+            updates["reduce_num_warps"] = rnw
+        if self._tail_split_k is not None:
+            updates["tail_split_k"] = self._tail_split_k
+        return replace(plan, **updates)
 
 
 def make_pool(
@@ -471,7 +205,7 @@ def make_pool(
     kv_heads: int = KV_HEADS,
 ) -> TrellisKVPagePool:
     """Create and encode a deterministic synthetic TrellisKVPagePool on ``dev``."""
-    gen = torch.Generator(device=dev).manual_seed(42 + bpw)
+    gen = torch.Generator(device=dev).manual_seed(42 + bpw + kv_heads * 7)
     k = torch.randn((num_pages, 64, kv_heads, d), generator=gen, device=dev, dtype=torch.bfloat16)
     v = torch.randn((num_pages, 64, kv_heads, d), generator=gen, device=dev, dtype=torch.bfloat16)
     pool = TrellisKVPagePool.empty(
@@ -561,49 +295,161 @@ def run_attn(  # noqa: PLR0913
     return out
 
 
-def prepare_frozen_stage[CfgT](
+def _launch_frozen_stage1_only(  # noqa: PLR0913 - direct Gluon launch harness
+    dev: torch.device,
+    *,
+    plan: AttentionPlan,
+    pool: TrellisKVPagePool,
+    q_int8: torch.Tensor,
+    q_scale: torch.Tensor,
+    num_pages: torch.Tensor,
+    out_rot: torch.Tensor,
+    lse: torch.Tensor,
+    batch: int,
+    seq_q: int,
+    pages: int,
+    head_dim: int,
+) -> torch.Tensor:
+    """Launch only the Stage-1 frozen Gluon kernel at ``split_k=1`` for pure wave calibration."""
+    assert plan.frozen_pass is not None
+    fp = plan.frozen_pass
+    k_bs, k_sc, v_bs, v_sc = pool.buffers()
+    num_pool_pages = pool.key_bitstreams.shape[0]
+    k_bs_s0 = k_bs.stride(0) if num_pool_pages > 1 else 0
+    k_sc_s0 = k_sc.stride(0) if num_pool_pages > 1 else 0
+    v_bs_s0 = v_bs.stride(0) if num_pool_pages > 1 else 0
+    v_sc_s0 = v_sc.stride(0) if num_pool_pages > 1 else 0
+    clean_kw = {
+        k: v
+        for k, v in fp.kwargs.items()
+        if k not in ("pdl_wait", "pdl_launch_dependents", "launch_pdl")
+    }
+    with device_context(dev):
+        fp.kernel[(plan.m_blocks, batch * plan.h_eff_frozen, 1)](
+            q_int8,
+            q_scale,
+            k_bs,
+            k_sc,
+            v_bs,
+            v_sc,
+            num_pages,
+            num_pages,
+            num_pages,
+            num_pages,
+            num_pages,
+            num_pages,
+            num_pages,
+            num_pages,
+            out_rot,
+            lse,
+            k_bs_s0,
+            k_sc_s0,
+            v_bs_s0,
+            v_sc_s0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            seq_q,
+            plan.m_pad,
+            num_pool_pages,
+            pages,
+            0,
+            0,
+            -1,
+            -1,
+            0,
+            1,
+            plan.h_eff_frozen,
+            1,
+            gqa=plan.gqa,
+            pack_gqa=plan.pack_gqa_frozen,
+            has_page_table=False,
+            is_sparse=False,
+            sparse_per_head=False,
+            sparse_per_query=False,
+            has_q_offsets=False,
+            has_win_left=False,
+            has_win_right=False,
+            has_tail_len=False,
+            block_m=fp.block_m,
+            head_dim=head_dim,
+            page_tok=64,
+            k_bpw=int(pool.key_bpw),
+            v_bpw=int(pool.value_bpw),
+            block_tokens=1,
+            has_num_blocks=False,
+            has_union_mask=False,
+            sparse_group_q=1,
+            is_fallback_m0=False,
+            fallback_m_pad=1,
+            has_frozen_page_cap=False,
+            **clean_kw,
+        )
+    return out_rot
+
+
+def prepare_frozen_wave_stage(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    make_be: Callable[[int, CfgT], TrellisKVBackend],
-    shapes: Sequence[tuple[int, int]],
-    page_counts_for_m: Callable[[int], Sequence[int]] | None = None,
-    include_amd_sgpr: Callable[[CfgT], bool] | None = None,
-) -> StageHarness[tuple[int, int], CfgT]:
-    """Bind short-to-long x bpw=(4, 6) runners and bpw=6 windowed spill probes for frozen KV."""
-    pages_fn: Callable[[int], Sequence[int]] = (
-        (lambda _m: FROZEN_PAGE_COUNTS) if page_counts_for_m is None else page_counts_for_m
+    head_dim: int,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], TrellisKVBackend],
+    stage_field: str,
+    page_counts_for_variant: Callable[[str | None], Sequence[int]] | None = None,
+    include_amd_sgpr: Callable[[TileConfig], bool] | None = None,
+    spill_kernels: Sequence[object] = (),
+    enable_i64_spills: bool = False,
+) -> StageHarness[WaveTileShape, TileConfig]:
+    """Build a V2 WaveSchedule harness with 2-term hardware calibration for frozen KV."""
+    prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+    num_mps = resolve_multiprocessor_count(target, device_multiprocessor_count(dev))
+    pages_fn: Callable[[str | None], Sequence[int]] = (
+        (lambda _v: FROZEN_PAGE_COUNTS)
+        if page_counts_for_variant is None
+        else page_counts_for_variant
     )
-    max_pages = max(n for _, m in shapes for n in pages_fn(m))
-    pools = {
-        (d, bpw): make_pool(dev, d, max_pages, bpw=bpw) for d in (128, 256) for bpw in FROZEN_BPWS
-    }
-    # Keep separate 2-page pools so spill probes compile the unaligned num_pool_pages path.
-    pools_bpw6 = {d: make_pool(dev, d, 2, bpw=6) for d in (128, 256)}
+    max_pages = max(*pages_fn("decode_m0"), *pages_fn("prefill_m1"), FROZEN_CALIB_K // 64)
+
+    @cache
+    def _make_be(cfg: TileConfig) -> TrellisKVBackend:
+        return make_backend(replace(prod, **{stage_field: WaveSchedule(tiles=(WaveTile(cfg),))}))
+
+    pools = {bpw: make_pool(dev, head_dim, max_pages, bpw=bpw) for bpw in FROZEN_BPWS}
+    pool_bpw6 = make_pool(dev, head_dim, 2, bpw=6)
     probe_pages = (
         torch.arange(2, dtype=torch.int32, device=dev).unsqueeze(0),
         torch.tensor([2], dtype=torch.int32, device=dev),
     )
-    probe_q = {d: make_q(dev, d, 64, 150) for d in (128, 256)}
+    probe_q_m0 = make_q(dev, head_dim, 8, 150)
+    probe_q_m1 = make_q(dev, head_dim, 64, 150)
     probe_bi_bt1 = torch.arange(32, dtype=torch.int32, device=dev).view(1, 1, 32)
+    cal_pool_1h = make_pool(dev, head_dim, FROZEN_CALIB_K // 64, bpw=4, kv_heads=1)
 
-    def spills(shape: tuple[int, int], cfg: CfgT) -> int:
-        d = shape[0]
-        be = make_be(d, cfg)
+    def spills(_shape: WaveTileShape, cfg: TileConfig) -> int:
+        be = _make_be(cfg)
         check_sgpr = None if include_amd_sgpr is None else include_amd_sgpr(cfg)
-        return all_launched_spills(
+        is_m0 = cfg.variant == "decode_m0"
+        probe_q = probe_q_m0 if is_m0 else probe_q_m1
+        dense_probe = lambda: run_attn(  # noqa: E731
+            probe_q,
+            pool=pool_bpw6,
+            pages=probe_pages,
+            window=(64, 0),
+            backend=be,
+        )
+        rt_spills = all_launched_spills(
             target,
             [
+                dense_probe,
                 lambda: run_attn(
-                    probe_q[d],
-                    pool=pools_bpw6[d],
-                    pages=probe_pages,
-                    window=(64, 0),
-                    backend=be,
-                ),
-                lambda: run_attn(
-                    probe_q[d],
-                    pool=pools_bpw6[d],
+                    probe_q,
+                    pool=pool_bpw6,
                     pages=probe_pages,
                     sparse=(probe_bi_bt1, None),
                     block_tokens=1,
@@ -612,12 +458,27 @@ def prepare_frozen_stage[CfgT](
                     backend=be,
                 ),
             ],
+            kernels=spill_kernels or None,
             include_amd_sgpr=check_sgpr,
         )
+        if not (enable_i64_spills and spill_kernels):
+            return rt_spills
+        i64_spills = unaligned_spills(
+            target,
+            dense_probe,
+            kernels=spill_kernels,
+            keep_ptr_div16=True,
+            widen_i64=lambda n: n in _FROZEN_I64_NAMES or n.endswith("_s0"),
+            variants=_FROZEN_I64_M0_VARIANTS if is_m0 else _FROZEN_I64_M1_VARIANTS,
+            include_amd_sgpr=check_sgpr,
+        )
+        return max(rt_spills, i64_spills)
 
-    def runners(shape: tuple[int, int]) -> list[Callable[[CfgT], torch.Tensor]]:
-        d, m = shape
-        q = make_q(dev, d, m, 100)
+    def runners(shape: WaveTileShape) -> list[Callable[[TileConfig], torch.Tensor]]:
+        variant = shape[0] if len(shape) == 3 else None
+        bm = shape[1] if len(shape) == 3 else shape[0]
+        m_val = 8 if variant == "decode_m0" else max(bm, 128)
+        q = make_q(dev, head_dim, m_val, 100)
         workloads = [
             (
                 bpw,
@@ -626,48 +487,173 @@ def prepare_frozen_stage[CfgT](
                     torch.tensor([n], dtype=torch.int32, device=dev),
                 ),
             )
-            for n in pages_fn(m)
+            for n in pages_fn(variant)
             for bpw in FROZEN_BPWS
         ]
         return [
-            lambda cfg, bpw=bpw, w=w: run_attn(
-                q, pool=pools[(d, bpw)], pages=w, backend=make_be(d, cfg)
-            )
+            lambda cfg, bpw=bpw, w=w: run_attn(q, pool=pools[bpw], pages=w, backend=_make_be(cfg))
             for bpw, w in workloads
         ]
 
-    return StageHarness(runners=runners, spills=spills)
+    def _cal_probe(
+        cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        eff_k = FROZEN_CALIB_K if k is None else k
+        pages = max(1, eff_k // 64)
+        is_m0 = cfg.variant == "decode_m0"
+        if is_m0:
+            batch, seq_q, q_heads = base_ctas, 1, 8
+        else:
+            batch, seq_q, q_heads = 1, base_ctas * cfg.block_m, 1
+        gen = torch.Generator(device=dev).manual_seed(700 + head_dim + cfg.block_m + base_ctas)
+        np_t = torch.full((batch,), pages, dtype=torch.int32, device=dev)
+        be = _make_be(cfg)
+        if k is None:
+            plan = be.plan_attention(
+                dev,
+                AttentionInputs(
+                    batch=batch,
+                    seq_q=seq_q,
+                    q_heads=q_heads,
+                    kv_heads=1,
+                    head_dim=head_dim,
+                    page_tokens=64,
+                    max_pages=pages,
+                    max_blocks=0,
+                    tail_cap=0,
+                    has_frozen=True,
+                    has_tail=False,
+                    is_sparse=False,
+                    sparse_per_query=False,
+                    has_sparse_window=False,
+                    frozen_left=-1,
+                    needs_rot_buf=False,
+                ),
+            )
+            q_int8 = torch.randint(
+                -127,
+                128,
+                (batch, plan.h_eff_frozen, plan.m_pad, head_dim),
+                dtype=torch.int8,
+                device=dev,
+            )
+            q_scale = torch.ones(
+                (batch, plan.h_eff_frozen, plan.m_pad), dtype=torch.float32, device=dev
+            )
+            out_rot = torch.empty(
+                (batch, plan.h_eff_frozen, 1, plan.m_out, head_dim), dtype=torch.float32, device=dev
+            )
+            lse = torch.empty(
+                (batch, plan.h_eff_frozen, 1, plan.m_out), dtype=torch.float32, device=dev
+            )
+            return (
+                lambda _p=plan, _qi=q_int8, _qs=q_scale, _np=np_t, _o=out_rot, _l=lse: (
+                    _launch_frozen_stage1_only(
+                        dev,
+                        plan=_p,
+                        pool=cal_pool_1h,
+                        q_int8=_qi,
+                        q_scale=_qs,
+                        num_pages=_np,
+                        out_rot=_o,
+                        lse=_l,
+                        batch=batch,
+                        seq_q=seq_q,
+                        pages=pages,
+                        head_dim=head_dim,
+                    )
+                ),
+                1,
+            )
+        q = torch.randn(
+            (batch, seq_q, q_heads, head_dim), generator=gen, device=dev, dtype=torch.bfloat16
+        )
+        pinned = _PinnedAttentionBackend(be, reduce_cfg=prod.reduce, eff_split_k=split_k)
+        return (
+            lambda _q=q, _np=np_t, _be=pinned: run_attn(
+                _q, pool=cal_pool_1h, pages=(None, _np), backend=_be
+            ),
+            1,
+        )
+
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        calibrate=make_wave_calibrator(
+            num_mps=num_mps,
+            make_probe=_cal_probe,
+            k_ref=FROZEN_CALIB_K,
+        ),
+    )
+
+
+def register_frozen_wave_stages(
+    *,
+    backends: tuple[str, ...],
+    vendor_name: str,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], TrellisKVBackend],
+    page_counts_for_variant: Callable[[str | None], Sequence[int]] | None = None,
+    include_amd_sgpr: Callable[[TileConfig], bool] | None = None,
+    spill_kernels: Sequence[object] = (),
+    enable_i64_spills: bool = False,
+) -> tuple[StageDefinition[WaveTileShape, TileConfig], StageDefinition[WaveTileShape, TileConfig]]:
+    """Register V2 ``trellis_kv.frozen_d128`` and ``trellis_kv.frozen_d256`` WaveSchedule stages."""
+    stages: list[StageDefinition[WaveTileShape, TileConfig]] = []
+    for head_dim in (128, 256):
+        stage_field = f"frozen_d{head_dim}"
+        stages.append(
+            register_wave_schedule_stage(
+                stage_id=f"trellis_kv.{stage_field}",
+                backends=backends,
+                description=(
+                    f"Tune {vendor_name} {stage_field} WaveSchedule across 2k/8k/32k x bpw=(4,6) "
+                    "with 2-term Split-KV calibration and bpw=6 spills."
+                ),
+                tuning=tuning,
+                stage_field=stage_field,
+                prepare=lambda dev, tgt, hd=head_dim, sf=stage_field: prepare_frozen_wave_stage(
+                    dev,
+                    tgt,
+                    head_dim=hd,
+                    tuning=tuning,
+                    make_backend=make_backend,
+                    stage_field=sf,
+                    page_counts_for_variant=page_counts_for_variant,
+                    include_amd_sgpr=include_amd_sgpr,
+                    spill_kernels=spill_kernels,
+                    enable_i64_spills=enable_i64_spills,
+                ),
+                use_cuda_graph=True,
+                cold_l2=True,
+            )
+        )
+    return stages[0], stages[1]
 
 
 def _make_tail_probes(
     dev: torch.device,
-) -> dict[
-    int,
+    head_dim: int,
+) -> tuple[
     tuple[
-        tuple[
-            torch.Tensor,
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-            tuple[torch.Tensor, torch.Tensor],
-        ],
-        ...,
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor],
     ],
+    ...,
 ]:
-    # Probe all 3 sparse+window regimes of trellis_kv_live_tail_attn_kernel:
-    # - seq_q=1:  PACK_GQA=True,  SPARSE_PER_QUERY=False (shared mask)
-    # - seq_q=2:  PACK_GQA=True,  SPARSE_PER_QUERY=True  (per-query mask)
-    # - seq_q=64: PACK_GQA=False, SPARSE_PER_QUERY=True  (prefill per-query mask)
     def _one(
-        d: int, seq_q: int
+        seq_q: int,
     ) -> tuple[
         torch.Tensor,
         tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         tuple[torch.Tensor, torch.Tensor],
     ]:
         return (
-            torch.randn((1, seq_q, KV_HEADS * 8, d), device=dev, dtype=torch.bfloat16),
+            torch.randn((1, seq_q, KV_HEADS * 8, head_dim), device=dev, dtype=torch.bfloat16),
             (
-                torch.randn((1, 256, KV_HEADS, d), device=dev, dtype=torch.bfloat16),
-                torch.randn((1, 256, KV_HEADS, d), device=dev, dtype=torch.bfloat16),
+                torch.randn((1, 256, KV_HEADS, head_dim), device=dev, dtype=torch.bfloat16),
+                torch.randn((1, 256, KV_HEADS, head_dim), device=dev, dtype=torch.bfloat16),
                 torch.tensor([256], dtype=torch.int32, device=dev),
             ),
             (
@@ -679,22 +665,41 @@ def _make_tail_probes(
             ),
         )
 
-    return {d: tuple(_one(d, seq_q) for seq_q in (1, 2, 64)) for d in (128, 256)}
+    return tuple(_one(seq_q) for seq_q in (1, 2, 64))
 
 
-def prepare_tail_stage(
+def prepare_tail_wave_stage(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    make_be: Callable[[int, TailConfig], TrellisKVBackend],
-) -> StageHarness[tuple[int, int], TailConfig]:
-    """Bind short+long (64/256) live-tail runners and runtime + general-i64 spill probes."""
-    probe_inputs = _make_tail_probes(dev)
+    head_dim: int,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], TrellisKVBackend],
+    stage_field: str,
+) -> StageHarness[WaveTileShape, TileConfig]:
+    """Build a V2 WaveSchedule harness with 2-term calibration and 3-regime spills for tail."""
+    prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+    num_mps = resolve_multiprocessor_count(target, device_multiprocessor_count(dev))
+    extra_kw: dict[str, Any] = lds_only_fence_options(True) if target.is_amd_hip else {}
+    tail_kernel: Any = trellis_kernels.trellis_kv_live_tail_attn_kernel
+
+    @cache
+    def _make_be(cfg: TileConfig) -> TrellisKVBackend:
+        return make_backend(
+            replace(
+                prod,
+                **{
+                    stage_field: WaveSchedule(tiles=(WaveTile(cfg),)),
+                    "fused_tail_max_cap": DispatchThreshold(limit=0),
+                },
+            )
+        )
+
+    probe_inputs = _make_tail_probes(dev, head_dim)
     empty_pages = (None, torch.zeros((1,), dtype=torch.int32, device=dev))
 
-    def spills(shape: tuple[int, int], cfg: TailConfig) -> int:
-        d, m = shape
-        be = make_be(d, cfg)
+    def spills(_shape: WaveTileShape, cfg: TileConfig) -> int:
+        be = _make_be(cfg)
         rt_probes = [
             lambda q_p=q_p, tail_p=tail_p, sparse_p=sparse_p, bt=bt: run_attn(
                 q_p,
@@ -706,11 +711,15 @@ def prepare_tail_stage(
                 window=(128, 128),
             )
             for bt in (1, 4)
-            for q_p, tail_p, sparse_p in probe_inputs[d]
+            for q_p, tail_p, sparse_p in probe_inputs
         ]
-        rt_spills = all_launched_spills(target, rt_probes)
+        rt_spills = all_launched_spills(
+            target,
+            rt_probes,
+            kernels=(trellis_kernels.trellis_kv_live_tail_attn_kernel,),
+        )
         gqa = 8 if target.is_amd_hip else 4
-        pack_modes = (True,) if target.is_amd_hip else ((True, False) if m <= 64 else (False,))
+        pack_modes = (True,) if target.is_amd_hip else (True, False)
         i64_variants = tuple(
             (
                 {},
@@ -744,205 +753,587 @@ def prepare_tail_stage(
         )
         return max(rt_spills, i64_spills)
 
-    def runners(shape: tuple[int, int]) -> list[Callable[[TailConfig], torch.Tensor]]:
-        d, m = shape
-        q = make_q(dev, d, m, 200)
+    def runners(shape: WaveTileShape) -> list[Callable[[TileConfig], torch.Tensor]]:
+        bm = shape[1] if len(shape) == 3 else shape[0]
+        m_val = max(bm, 64)
+        q = make_q(dev, head_dim, m_val, 200)
         workloads = []
         for tlen in TAIL_LENS:
-            gen = torch.Generator(device=dev).manual_seed(250 + d + m + tlen)
-            tail = (
-                torch.randn(
-                    (1, tlen, KV_HEADS, d), generator=gen, device=dev, dtype=torch.bfloat16
-                ),
-                torch.randn(
-                    (1, tlen, KV_HEADS, d), generator=gen, device=dev, dtype=torch.bfloat16
-                ),
-                torch.tensor([tlen], dtype=torch.int32, device=dev),
-            )
-            workloads.append(tail)
-        return [lambda cfg, t=t: run_attn(q, backend=make_be(d, cfg), tail=t) for t in workloads]
-
-    return StageHarness(runners=runners, spills=spills)
-
-
-def prepare_sparse_union_stage(
-    dev: torch.device,
-    *,
-    make_be: Callable[[bool, int | None], TrellisKVBackend],
-) -> StageHarness[tuple[bool, int, int, int, int, int], int | None]:
-    """Bind per-query (low/high token drift) and shared-mask sparse-union routing runners."""
-    num_pages = 256
-    pools = {d: make_pool(dev, d, num_pages) for d in (128, 256)}
-    pages = (
-        torch.arange(num_pages, dtype=torch.int32, device=dev).unsqueeze(0),
-        torch.tensor([num_pages], dtype=torch.int32, device=dev),
-    )
-
-    def runners(
-        shape: tuple[bool, int, int, int, int, int],
-    ) -> list[Callable[[int | None], torch.Tensor]]:
-        per_query, d, gqa, seq_q, max_blocks, block_tokens = shape
-        total_blks = num_pages * (64 // block_tokens)
-        gen = torch.Generator(device=dev).manual_seed(
-            300 + int(per_query) * 17 + d + gqa + seq_q + max_blocks + block_tokens * 1009
-        )
-        q = torch.randn(
-            (1, seq_q, KV_HEADS * gqa, d), generator=gen, device=dev, dtype=torch.bfloat16
-        )
-        base = torch.arange(max_blocks, dtype=torch.int32, device=dev)
-        if not per_query:
-            # Shared-mask union activates only with a bounded sparse window + query offsets.
-            # Place blocks at the end of the page cache so causal masking spans the diagonal.
-            shared_base = torch.arange(
-                total_blks - max_blocks, total_blks, dtype=torch.int32, device=dev
-            )
-            bt = (
-                shared_base.view(1, 1, 1, max_blocks)
-                .expand(1, 1, KV_HEADS, max_blocks)
-                .contiguous()
-            )
-            nb = torch.tensor([[max_blocks]], dtype=torch.int32, device=dev)
-            q_offset = num_pages * 64 - seq_q
-            return [
-                lambda cfg: run_attn(
-                    q,
-                    pool=pools[d],
-                    pages=pages,
-                    sparse=(bt, nb),
-                    block_tokens=block_tokens,
-                    is_causal=True,
-                    query_offset_scalar=q_offset,
-                    backend=make_be(False, cfg),
-                )
-            ]
-        nb_pq = torch.full((1, seq_q), max_blocks, dtype=torch.int32, device=dev)
-        # Match token-level drift across block_tokens (8 / 128 tokens per query, capped at 12.5%
-        # per-query turnover for small K so bt=1 K=256/512 don't degrade into 50% disjointness).
-        step_lo = max(1, 8 // block_tokens)
-        step_hi = max(step_lo, min(128 // block_tokens, max(1, max_blocks // 8)))
-        sparse_regimes = [
-            (
+            gen = torch.Generator(device=dev).manual_seed(250 + head_dim + m_val + tlen)
+            workloads.append(
                 (
-                    (
-                        base[None, :]
-                        + (torch.arange(seq_q, dtype=torch.int32, device=dev) * step)[:, None]
-                    )
-                    % total_blks
+                    torch.randn(
+                        (1, tlen, KV_HEADS, head_dim),
+                        generator=gen,
+                        device=dev,
+                        dtype=torch.bfloat16,
+                    ),
+                    torch.randn(
+                        (1, tlen, KV_HEADS, head_dim),
+                        generator=gen,
+                        device=dev,
+                        dtype=torch.bfloat16,
+                    ),
+                    torch.tensor([tlen], dtype=torch.int32, device=dev),
                 )
-                .view(1, seq_q, 1, max_blocks)
-                .expand(1, seq_q, KV_HEADS, max_blocks)
-                .contiguous(),
-                nb_pq,
             )
-            for step in (step_lo, step_hi)
-        ]
-        return [
-            lambda cfg, sp=sp: run_attn(
-                q,
-                pool=pools[d],
-                pages=pages,
-                sparse=sp,
-                block_tokens=block_tokens,
-                backend=make_be(True, cfg),
-            )
-            for sp in sparse_regimes
-        ]
+        return [lambda cfg, t=t: run_attn(q, backend=_make_be(cfg), tail=t) for t in workloads]
 
-    return StageHarness(runners=runners)
+    def _cal_probe(
+        cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        eff_k = TAIL_CALIB_K if k is None else k
+        seq_q = base_ctas * cfg.block_m
+        gen = torch.Generator(device=dev).manual_seed(750 + head_dim + cfg.block_m + base_ctas)
+        q = torch.randn((1, seq_q, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16)
+        tk = torch.randn((1, eff_k, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16)
+        tv = torch.randn((1, eff_k, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16)
+        tlen = torch.tensor([eff_k], dtype=torch.int32, device=dev)
+        if k is None:
+            tail_out = torch.empty((1, 1, 1, seq_q, head_dim), dtype=torch.float32, device=dev)
+            tail_lse = torch.empty((1, 1, 1, seq_q), dtype=torch.float32, device=dev)
+            dummy_i32 = tlen
+            sm_scale = 1.0 / math.sqrt(head_dim)
 
+            def _run_stage1() -> torch.Tensor:
+                with device_context(dev):
+                    tail_kernel[(base_ctas, 1, 1)](
+                        q,
+                        tk,
+                        tv,
+                        tlen,
+                        tail_out,
+                        tail_lse,
+                        0,
+                        0,
+                        q.stride(1),
+                        0,
+                        0,
+                        tk.stride(1),
+                        0,
+                        0,
+                        tv.stride(1),
+                        seq_q,
+                        eff_k,
+                        seq_q,
+                        1,
+                        1,
+                        sm_scale,
+                        -1,
+                        -1,
+                        dummy_i32,
+                        0,
+                        0,
+                        0,
+                        0,
+                        gqa=1,
+                        pack_gqa=False,
+                        has_left=False,
+                        has_right=False,
+                        block_m=cfg.block_m,
+                        block_n=cfg.block_k,
+                        head_dim=head_dim,
+                        sparse_tail=False,
+                        sparse_per_head=False,
+                        sparse_per_query=False,
+                        block_tokens=1,
+                        num_warps=cfg.num_warps,
+                        num_stages=cfg.num_stages,
+                        **extra_kw,
+                    )
+                return tail_out
 
-_DEFAULT_REDUCE_WORKLOADS: tuple[tuple[int, int, int], ...] = (
-    (KV_HEADS, 8, 1),
-    (KV_HEADS, 8, 16),
-)
+            return _run_stage1, 1
+        pinned = _PinnedAttentionBackend(
+            _make_be(cfg), reduce_cfg=prod.reduce, tail_split_k=split_k
+        )
+        return lambda _q=q, _t=(tk, tv, tlen), _be=pinned: run_attn(_q, backend=_be, tail=_t), 1
 
-
-def prepare_reduce_stage(
-    dev: torch.device,
-    target: AcceleratorTarget,
-    *,
-    workloads_for_split_k: Callable[[int], Sequence[tuple[int, int, int]]] | None = None,
-) -> StageHarness[int, ReduceConfig]:
-    """Bind ``trellis_kv_split_reduce_unrotate_kernel`` across decode/prefill & D=128/256."""
-    extra_kw: dict[str, Any] = lds_only_fence_options(True) if target.is_amd_hip else {}
-    reduce_kernel: Any = trellis_kernels.trellis_kv_split_reduce_unrotate_kernel
-    workloads_fn: Callable[[int], Sequence[tuple[int, int, int]]] = (
-        (lambda _sk: _DEFAULT_REDUCE_WORKLOADS)
-        if workloads_for_split_k is None
-        else workloads_for_split_k
+    return StageHarness(
+        runners=runners,
+        spills=spills,
+        calibrate=make_wave_calibrator(
+            num_mps=num_mps,
+            make_probe=_cal_probe,
+            k_ref=TAIL_CALIB_K,
+        ),
     )
 
-    def _make_runner(
-        split_k: int,
-        seq_q: int,
-        d: int,
-        *,
-        kv_heads: int = KV_HEADS,
-        gqa: int = 8,
-    ) -> Callable[[ReduceConfig], torch.Tensor]:
-        q_heads = kv_heads * gqa
-        m_out = seq_q * gqa
-        total_rows = seq_q * q_heads
-        gen = torch.Generator(device=dev).manual_seed(400 + split_k + seq_q * 7 + d + kv_heads * 13)
-        out_rot = torch.randn(
-            (1, kv_heads, split_k, m_out, d), generator=gen, device=dev, dtype=torch.float32
+
+def register_tail_wave_stages(
+    *,
+    backends: tuple[str, ...],
+    vendor_name: str,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], TrellisKVBackend],
+) -> tuple[StageDefinition[WaveTileShape, TileConfig], StageDefinition[WaveTileShape, TileConfig]]:
+    """Register V2 ``trellis_kv.tail_d128`` and ``trellis_kv.tail_d256`` WaveSchedule stages."""
+    stages: list[StageDefinition[WaveTileShape, TileConfig]] = []
+    for head_dim in (128, 256):
+        stage_field = f"tail_d{head_dim}"
+        stages.append(
+            register_wave_schedule_stage(
+                stage_id=f"trellis_kv.{stage_field}",
+                backends=backends,
+                description=(
+                    f"Tune {vendor_name} {stage_field} WaveSchedule across tail_len=128/256/512 "
+                    "with 2-term calibration and 3-regime spill checks."
+                ),
+                tuning=tuning,
+                stage_field=stage_field,
+                prepare=lambda dev, tgt, hd=head_dim, sf=stage_field: prepare_tail_wave_stage(
+                    dev,
+                    tgt,
+                    head_dim=hd,
+                    tuning=tuning,
+                    make_backend=make_backend,
+                    stage_field=sf,
+                ),
+                use_cuda_graph=True,
+                cold_l2=True,
+            )
         )
-        lse = torch.randn(
-            (1, kv_heads, split_k, m_out), generator=gen, device=dev, dtype=torch.float32
-        )
-        dummy = torch.empty((1,), device=dev, dtype=torch.float32)
-        final_out = torch.empty((1, seq_q, q_heads, d), device=dev, dtype=torch.bfloat16)
-        final_lse = torch.empty((1, q_heads, seq_q), device=dev, dtype=torch.float32)
+    return stages[0], stages[1]
 
-        def _run(cfg: ReduceConfig) -> torch.Tensor:
-            with device_context(dev):
-                reduce_kernel[(total_rows,)](
-                    out_rot,
-                    lse,
-                    dummy,
-                    dummy,
-                    dummy,
-                    final_out,
-                    final_lse,
-                    0,
-                    q_heads,
-                    kv_heads,
-                    seq_q,
-                    m_out,
-                    split_k,
-                    1,
-                    1,
-                    gqa=gqa,
-                    pack_gqa=True,
-                    head_dim=d,
-                    has_frozen=True,
-                    has_tail=False,
-                    has_sinks=False,
-                    block_s=cfg.block_s,
-                    accelerator_backend=target.backend,
-                    num_warps=cfg.warps,
-                    **extra_kw,
-                )
-            return final_out
 
-        return _run
+def register_reduce_stage(
+    *,
+    backends: tuple[str, ...],
+    vendor_name: str,
+    tuning: ModuleType,
+    split_ks: Sequence[int],
+    workloads_for_split_k: Callable[[int], Sequence[tuple[int, int, int]]],
+) -> StageDefinition[str, BlockConfig]:
+    """Register a V2 ``trellis_kv.reduce`` BlockConfig stage."""
 
-    spill_probes = {d: _make_runner(32, 1, d) for d in (128, 256)}
+    def _prepare(dev: torch.device, target: AcceleratorTarget) -> StageHarness[str, BlockConfig]:
+        extra_kw: dict[str, Any] = lds_only_fence_options(True) if target.is_amd_hip else {}
+        reduce_kernel: Any = trellis_kernels.trellis_kv_split_reduce_unrotate_kernel
 
-    def runners(split_k: int) -> list[Callable[[ReduceConfig], torch.Tensor]]:
-        return [
-            _make_runner(split_k, seq_q, d, kv_heads=kvh, gqa=gqa)
-            for kvh, gqa, seq_q in workloads_fn(split_k)
+        def _make_runner(
+            split_k: int, seq_q: int, d: int, *, kv_heads: int, gqa: int
+        ) -> Callable[[BlockConfig], torch.Tensor]:
+            q_heads = kv_heads * gqa
+            m_out = seq_q * gqa
+            total_rows = seq_q * q_heads
+            gen = torch.Generator(device=dev).manual_seed(
+                400 + split_k + seq_q * 7 + d + kv_heads * 13
+            )
+            out_rot = torch.randn(
+                (1, kv_heads, split_k, m_out, d), generator=gen, device=dev, dtype=torch.float32
+            )
+            lse = torch.randn(
+                (1, kv_heads, split_k, m_out), generator=gen, device=dev, dtype=torch.float32
+            )
+            dummy = torch.empty((1,), device=dev, dtype=torch.float32)
+            final_out = torch.empty((1, seq_q, q_heads, d), device=dev, dtype=torch.bfloat16)
+            final_lse = torch.empty((1, q_heads, seq_q), device=dev, dtype=torch.float32)
+
+            def _run(cfg: BlockConfig) -> torch.Tensor:
+                block_s, warps = resolve_reduce_config(cfg, has_frozen=True, split_k=split_k)
+                with device_context(dev):
+                    reduce_kernel[(total_rows,)](
+                        out_rot,
+                        lse,
+                        dummy,
+                        dummy,
+                        dummy,
+                        final_out,
+                        final_lse,
+                        0,
+                        q_heads,
+                        kv_heads,
+                        seq_q,
+                        m_out,
+                        split_k,
+                        1,
+                        1,
+                        gqa=gqa,
+                        pack_gqa=True,
+                        head_dim=d,
+                        has_frozen=True,
+                        has_tail=False,
+                        has_sinks=False,
+                        block_s=block_s,
+                        accelerator_backend=target.backend,
+                        num_warps=warps,
+                        **extra_kw,
+                    )
+                return final_out
+
+            return _run
+
+        def _make_spill_probe(d: int) -> Callable[[BlockConfig], torch.Tensor]:
+            kv_heads, gqa, seq_q = KV_HEADS, 8, 1
+            q_heads = kv_heads * gqa
+            m_out = seq_q * gqa
+            total_rows = seq_q * q_heads
+            out_rot = torch.zeros((1, kv_heads, max_sk, m_out, d), device=dev, dtype=torch.float32)
+            lse = torch.zeros((1, kv_heads, max_sk, m_out), device=dev, dtype=torch.float32)
+            sinks = torch.zeros((q_heads,), device=dev, dtype=torch.float32)
+            gate = torch.ones((1, seq_q, q_heads, d), device=dev, dtype=torch.bfloat16)
+            q_bf16 = torch.zeros((1, seq_q, q_heads, d), device=dev, dtype=torch.bfloat16)
+            tk = torch.zeros((1, 16, kv_heads, d), device=dev, dtype=torch.bfloat16)
+            tv = torch.zeros((1, 16, kv_heads, d), device=dev, dtype=torch.bfloat16)
+            tlen = torch.tensor([16], device=dev, dtype=torch.int32)
+            tmask = torch.ones((1, kv_heads, seq_q, 1), device=dev, dtype=torch.int32)
+            dummy_f32 = torch.empty((1,), device=dev, dtype=torch.float32)
+            dummy_i32 = torch.zeros((1,), device=dev, dtype=torch.int32)
+            final_lse = torch.empty((1, q_heads, seq_q), device=dev, dtype=torch.float32)
+            final_out = torch.empty((1, seq_q, q_heads, d), device=dev, dtype=torch.bfloat16)
+            rot_buf = torch.empty((1, seq_q, q_heads, d), device=dev, dtype=torch.float32)
+            grp_amax = torch.zeros((1, seq_q, q_heads), device=dev, dtype=torch.float32)
+            scale_out = torch.empty((1, seq_q, q_heads), device=dev, dtype=torch.float32)
+            final_i8 = torch.empty((1, seq_q, q_heads, d), device=dev, dtype=torch.int8)
+
+            def _run(cfg: BlockConfig) -> torch.Tensor:
+                block_s, warps = resolve_reduce_config(cfg, has_frozen=True, split_k=max_sk)
+                with device_context(dev):
+                    # High-register-pressure fused-tail + gate + sinks probe.
+                    reduce_kernel[(total_rows,)](
+                        out_rot,
+                        lse,
+                        dummy_f32,
+                        dummy_f32,
+                        sinks,
+                        final_out,
+                        final_lse,
+                        0,
+                        q_heads,
+                        kv_heads,
+                        seq_q,
+                        m_out,
+                        max_sk,
+                        1,
+                        1,
+                        gate_ptr=gate,
+                        gate_sb=gate.stride(0),
+                        gate_sq=gate.stride(1),
+                        gate_sh=gate.stride(2),
+                        gate_sd=gate.stride(3),
+                        q_ptr=q_bf16,
+                        tk_ptr=tk,
+                        tv_ptr=tv,
+                        tail_len_ptr=tlen,
+                        tail_mask_ptr=tmask,
+                        q_sb=q_bf16.stride(0),
+                        q_sh=q_bf16.stride(2),
+                        q_ss=q_bf16.stride(1),
+                        tk_sb=tk.stride(0),
+                        tk_sh=tk.stride(2),
+                        tk_st=tk.stride(1),
+                        tv_sb=tv.stride(0),
+                        tv_sh=tv.stride(2),
+                        tv_st=tv.stride(1),
+                        tm_sb=tmask.stride(0),
+                        tm_sh=tmask.stride(1),
+                        tm_sq=tmask.stride(2),
+                        tail_left=16,
+                        tail_right=16,
+                        tail_cap=16,
+                        sm_scale_log2=1.0,
+                        gqa=gqa,
+                        pack_gqa=True,
+                        head_dim=d,
+                        has_frozen=True,
+                        has_tail=True,
+                        has_sinks=True,
+                        block_s=block_s,
+                        has_gate=True,
+                        fused_tail=True,
+                        has_tail_left=True,
+                        has_tail_right=True,
+                        sparse_tail=True,
+                        sparse_per_head=True,
+                        sparse_per_query=True,
+                        tail_mask_words=1,
+                        block_tokens=4,
+                        accelerator_backend=target.backend,
+                        num_warps=warps,
+                        **extra_kw,
+                    )
+                    if target.is_amd_hip:
+                        reduce_kernel[(total_rows,)](
+                            out_rot,
+                            lse,
+                            dummy_f32,
+                            dummy_f32,
+                            sinks,
+                            final_i8,
+                            final_lse,
+                            0,
+                            q_heads,
+                            kv_heads,
+                            seq_q,
+                            m_out,
+                            max_sk,
+                            1,
+                            1,
+                            rot_buf_ptr=rot_buf,
+                            grp_amax_ptr=grp_amax,
+                            done_cnt_ptr=dummy_i32,
+                            scale_ptr=scale_out,
+                            gqa=gqa,
+                            pack_gqa=True,
+                            head_dim=d,
+                            has_frozen=True,
+                            has_tail=False,
+                            has_sinks=True,
+                            block_s=block_s,
+                            convrot_h4_groups=1,
+                            use_last_cta_quant=True,
+                            num_heads_pad=q_heads,
+                            accelerator_backend=target.backend,
+                            num_warps=max(4, warps),
+                            **extra_kw,
+                        )
+                return final_out
+
+            return _run
+
+        max_sk = max(split_ks)
+        spill_probes = [
+            *(_make_runner(max_sk, 1, d, kv_heads=KV_HEADS, gqa=8) for d in (128, 256)),
+            *(_make_spill_probe(d) for d in (128, 256)),
+        ]
+        all_runners = [
+            _make_runner(sk, sq, d, kv_heads=kvh, gqa=gqa)
+            for sk in split_ks
+            for kvh, gqa, sq in workloads_for_split_k(sk)
             for d in (128, 256)
         ]
 
-    def spills(_split_k: int, cfg: ReduceConfig) -> int:
-        return all_launched_spills(
-            target,
-            [lambda fn=fn: fn(cfg) for fn in spill_probes.values()],
+        return StageHarness(
+            runners=lambda _s: all_runners,
+            spills=lambda _s, cfg: all_launched_spills(
+                target,
+                [lambda fn=fn: fn(cfg) for fn in spill_probes],
+                kernels=(trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,),
+            ),
         )
 
-    return StageHarness(runners=runners, spills=spills)
+    return register_fixed_stage(
+        stage_id="trellis_kv.reduce",
+        backends=backends,
+        description=f"Tune {vendor_name} Split-KV reduce BlockConfig ceiling across D=128/256.",
+        tuning=tuning,
+        stage_field="reduce",
+        prepare=_prepare,
+        use_cuda_graph=True,
+        cold_l2=True,
+    )
+
+
+def register_sparse_union_stage(
+    *,
+    backends: tuple[str, ...],
+    vendor_name: str,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], TrellisKVBackend],
+) -> StageDefinition[str, BlockConfig]:
+    """Register a V2 ``trellis_kv.sparse_union`` BlockConfig stage (bitonic pad & warp cap)."""
+
+    def _build(
+        dev: torch.device,
+        target: AcceleratorTarget,
+        make_be: Callable[[BlockConfig], TrellisKVBackend],
+    ) -> StageHarness[str, BlockConfig]:
+        num_pages = 512
+        pool = make_pool(dev, 128, num_pages)
+        pages = (
+            torch.arange(num_pages, dtype=torch.int32, device=dev).unsqueeze(0),
+            torch.tensor([num_pages], dtype=torch.int32, device=dev),
+        )
+        # Cover shared 2048/4096/8192-block windows (exercises bitonic warps 4/8/16 and
+        # bitonic_max_pad 4096 vs 8192) plus per-query 2600-block bt=4.
+        specs: list[tuple[bool, int, int, int]] = [
+            (False, 256, 2048, 4),
+            (False, 256, 4096, 4),
+            (False, 256, 8192, 4),
+            (True, 256, 2600, 4),
+        ]
+        workloads: list[Callable[[BlockConfig], torch.Tensor]] = []
+        for per_query, seq_q, max_blocks, bt in specs:
+            total_blks = num_pages * (64 // bt)
+            gen = torch.Generator(device=dev).manual_seed(350 + int(per_query) * 19 + max_blocks)
+            q = torch.randn(
+                (1, seq_q, KV_HEADS * 8, 128), generator=gen, device=dev, dtype=torch.bfloat16
+            )
+            if not per_query:
+                base = torch.arange(
+                    total_blks - max_blocks, total_blks, dtype=torch.int32, device=dev
+                )
+                bt_t = (
+                    base.view(1, 1, 1, max_blocks).expand(1, 1, KV_HEADS, max_blocks).contiguous()
+                )
+                nb_t = torch.tensor([[max_blocks]], dtype=torch.int32, device=dev)
+                q_off = num_pages * 64 - seq_q
+                workloads.append(
+                    lambda cfg, q=q, sp=(bt_t, nb_t), bt=bt, qo=q_off: run_attn(
+                        q,
+                        pool=pool,
+                        pages=pages,
+                        sparse=sp,
+                        block_tokens=bt,
+                        is_causal=True,
+                        query_offset_scalar=qo,
+                        backend=make_be(cfg),
+                    )
+                )
+            else:
+                base = torch.arange(max_blocks, dtype=torch.int32, device=dev)
+                bt_t = (
+                    (
+                        (
+                            base[None, :]
+                            + (torch.arange(seq_q, dtype=torch.int32, device=dev) * 2)[:, None]
+                        )
+                        % total_blks
+                    )
+                    .view(1, seq_q, 1, max_blocks)
+                    .expand(1, seq_q, KV_HEADS, max_blocks)
+                    .contiguous()
+                )
+                nb_t = torch.full((1, seq_q), max_blocks, dtype=torch.int32, device=dev)
+                workloads.append(
+                    lambda cfg, q=q, sp=(bt_t, nb_t), bt=bt: run_attn(
+                        q,
+                        pool=pool,
+                        pages=pages,
+                        sparse=sp,
+                        block_tokens=bt,
+                        backend=make_be(cfg),
+                    )
+                )
+
+        def _spills(_s: str, cfg: BlockConfig) -> int:
+            # Shared 2048/4096 always launch bitonic; 8192 + per-query 2600 launch when pad >= 8192.
+            probes = workloads if cfg.block_size >= 8192 else workloads[:2]
+            return all_launched_spills(
+                target,
+                [lambda fn=fn: fn(cfg) for fn in probes],
+                kernels=(trellis_kernels.trellis_kv_sparse_block_union_kernel,),
+            )
+
+        return StageHarness(runners=lambda _s: workloads, spills=_spills)
+
+    return register_fixed_stage(
+        stage_id="trellis_kv.sparse_union",
+        backends=backends,
+        description=f"Tune {vendor_name} sparse_union bitonic pad and warp ceiling.",
+        tuning=tuning,
+        stage_field="sparse_union",
+        prepare=prepare_fixed_field(
+            tuning=tuning,
+            make_backend=make_backend,
+            stage_field="sparse_union",
+            build_harness=_build,
+        ),
+        use_cuda_graph=True,
+        cold_l2=True,
+    )
+
+
+def register_fused_tail_threshold_stage(
+    *,
+    backends: tuple[str, ...],
+    vendor_name: str,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], TrellisKVBackend],
+) -> StageDefinition[int, bool]:
+    """Register V2 ``trellis_kv.fused_tail_max_cap`` crossover DispatchThreshold stage."""
+
+    def _prepare(dev: torch.device, target: AcceleratorTarget) -> StageHarness[int, bool]:
+        prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+        pool = make_pool(dev, 128, 32)
+        pool_256 = make_pool(dev, 256, 32)
+        pages = (
+            torch.arange(32, dtype=torch.int32, device=dev).unsqueeze(0),
+            torch.tensor([32], dtype=torch.int32, device=dev),
+        )
+
+        @cache
+        def _make_be(limit: int) -> TrellisKVBackend:
+            return make_backend(replace(prod, fused_tail_max_cap=DispatchThreshold(limit=limit)))
+
+        def runners(cap: int) -> list[Callable[[bool], torch.Tensor]]:
+            out: list[Callable[[bool], torch.Tensor]] = []
+            for d, p in ((128, pool), (256, pool_256)):
+                for seq_q in (1, 4, 8):
+                    gen = torch.Generator(device=dev).manual_seed(640 + d + seq_q * 11 + cap)
+                    q = torch.randn(
+                        (1, seq_q, KV_HEADS * 8, d), generator=gen, device=dev, dtype=torch.bfloat16
+                    )
+                    tk = torch.randn(
+                        (1, cap, KV_HEADS, d), generator=gen, device=dev, dtype=torch.bfloat16
+                    )
+                    tv = torch.randn(
+                        (1, cap, KV_HEADS, d), generator=gen, device=dev, dtype=torch.bfloat16
+                    )
+                    tl = torch.tensor([cap], dtype=torch.int32, device=dev)
+                    out.append(
+                        lambda on, q=q, p=p, tail=(tk, tv, tl), c=cap: run_attn(
+                            q,
+                            pool=p,
+                            pages=pages,
+                            tail=tail,
+                            backend=_make_be(c if on else 0),
+                        )
+                    )
+            return out
+
+        @cache
+        def _spill_probes(cap: int) -> tuple[Callable[[], torch.Tensor], ...]:
+            probes: list[Callable[[], torch.Tensor]] = []
+            for d, p in ((128, pool), (256, pool_256)):
+                gen = torch.Generator(device=dev).manual_seed(640 + d + 11 + cap)
+                q = torch.randn(
+                    (1, 1, KV_HEADS * 8, d), generator=gen, device=dev, dtype=torch.bfloat16
+                )
+                tk = torch.randn(
+                    (1, cap, KV_HEADS, d), generator=gen, device=dev, dtype=torch.bfloat16
+                )
+                tv = torch.randn(
+                    (1, cap, KV_HEADS, d), generator=gen, device=dev, dtype=torch.bfloat16
+                )
+                tl = torch.tensor([cap], dtype=torch.int32, device=dev)
+                probes.append(
+                    lambda q=q, p=p, tail=(tk, tv, tl), c=cap: run_attn(
+                        q,
+                        pool=p,
+                        pages=pages,
+                        tail=tail,
+                        backend=_make_be(c),
+                    )
+                )
+            return tuple(probes)
+
+        def spills(cap: int, enabled: bool) -> int:
+            if not enabled:
+                return 0
+            return all_launched_spills(
+                target,
+                _spill_probes(cap),
+                kernels=(trellis_kernels.trellis_kv_split_reduce_unrotate_kernel,),
+            )
+
+        return StageHarness(runners=runners, spills=spills)
+
+    return register_threshold_stage(
+        stage_id="trellis_kv.fused_tail_max_cap",
+        backends=backends,
+        description=(
+            f"Tune {vendor_name} fused_tail_max_cap crossover between 1-D fused tail in reduce "
+            "and separate 2-D FlashAttention live-tail."
+        ),
+        tuning=tuning,
+        stage_field="fused_tail_max_cap",
+        prepare=_prepare,
+        enable_reason="fuse live tail inside Split-KV reduce",
+        disable_reason="launch separate FlashAttention live-tail kernel",
+        use_cuda_graph=True,
+        cold_l2=True,
+    )
 
 
 def make_encoder_runner[CfgT](
@@ -953,7 +1344,7 @@ def make_encoder_runner[CfgT](
     bpw: int,
     seed_base: int,
     make_be: Callable[[CfgT], TrellisKVBackend],
-    freeze_fn: Callable[..., object] = freeze_trellis_kv_pages_dispatch,
+    freeze_fn: Callable[..., object] | None = None,
 ) -> Callable[[CfgT], torch.Tensor]:
     """Build a deterministic Viterbi page-encoder benchmark runner for ``(num_pages, d, bpw)``."""
     gen = torch.Generator(device=dev).manual_seed(seed_base + num_pages + d + bpw)
@@ -965,7 +1356,8 @@ def make_encoder_runner[CfgT](
     )
 
     def _run(cfg: CfgT) -> torch.Tensor:
-        freeze_fn(
+        fn = freeze_trellis_kv_pages_dispatch if freeze_fn is None else freeze_fn
+        fn(
             k,
             v,
             pids,
@@ -982,197 +1374,22 @@ def make_encoder_runner[CfgT](
     return _run
 
 
-def register_frozen_stage[ArchT, BackendT: TrellisKVBackend, CfgT: Hashable](
-    vendor: VendorPlugin[ArchT, BackendT],
-    *,
-    description: str,
-    shapes: tuple[tuple[int, int], ...],
-    space: tuple[SpaceEntry[Any], ...],
-    spill_key: Callable[[tuple[int, int], CfgT], Hashable],
-    page_counts_for_m: Callable[[int], Sequence[int]] | None = None,
-    include_amd_sgpr: Callable[[CfgT], bool] | None = None,
-    use_cuda_graph: bool = False,
-) -> StageDefinition[tuple[int, int], CfgT]:
-    """Register a vendor ``trellis_kv.frozen`` stage backed by ``vendor.rules_backend``."""
-
-    def _prepare(
-        dev: torch.device, target: AcceleratorTarget
-    ) -> StageHarness[tuple[int, int], CfgT]:
-        make_be = vendor.rules_backend(target, "frozen", lambda d, cfg: Rule(d=d, cfg=cfg))
-        return prepare_frozen_stage(
-            dev,
-            target,
-            make_be=make_be,
-            shapes=shapes,
-            page_counts_for_m=page_counts_for_m,
-            include_amd_sgpr=include_amd_sgpr,
-        )
-
-    return register_stage(
-        StageDefinition(
-            stage_id="trellis_kv.frozen",
-            backends=vendor.backends,
-            description=description,
-            tuning=vendor.tuning,
-            rules_field="frozen",
-            shapes=shapes,
-            space=space,
-            spill_key=spill_key,
-            prod_cfg=lambda arch, s: match_rule(arch.frozen.rules, head_dim=s[0], m=s[1]),
-            build_rules=build_dm_rules,
-            candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
-            prepare=_prepare,
-            use_cuda_graph=use_cuda_graph,
-        )
-    )
-
-
-def register_tail_stage[ArchT, BackendT: TrellisKVBackend](
-    vendor: VendorPlugin[ArchT, BackendT],
-    *,
-    vendor_name: str,
-    space: tuple[SpaceEntry[TailConfig], ...],
-    spill_key: Callable[[tuple[int, int], TailConfig], Hashable],
-    tail_overrides: Mapping[str, object],
-) -> StageDefinition[tuple[int, int], TailConfig]:
-    """Register a vendor ``trellis_kv.tail`` stage backed by ``vendor.rules_backend``."""
-
-    def _prepare(
-        dev: torch.device, target: AcceleratorTarget
-    ) -> StageHarness[tuple[int, int], TailConfig]:
-        make_be = vendor.rules_backend(
-            target,
-            "tail",
-            lambda d, cfg: Rule(d=d, cfg=cfg),
-            stage_overrides=tail_overrides,
-        )
-        return prepare_tail_stage(dev, target, make_be=make_be)
-
-    return register_stage(
-        StageDefinition(
-            stage_id="trellis_kv.tail",
-            backends=vendor.backends,
-            description=(
-                f"Tune {vendor_name} tail.rules across tail_len=64/256 with 3-regime spill checks."
-            ),
-            tuning=vendor.tuning,
-            rules_field="tail",
-            shapes=TAIL_SHAPES,
-            space=space,
-            spill_key=spill_key,
-            prod_cfg=lambda arch, s: match_rule(arch.tail.rules, head_dim=s[0], m=s[1]),
-            build_rules=build_dm_rules,
-            candidate_rule=lambda s, c: Rule(d=s[0], max_m=s[1], cfg=c),
-            prepare=_prepare,
-        )
-    )
-
-
-def register_reduce_stage[ArchT, BackendT](
-    vendor: VendorPlugin[ArchT, BackendT],
-    *,
-    description: str,
-    space: tuple[SpaceEntry[ReduceConfig], ...],
-    shapes: tuple[int, ...] = REDUCE_SHAPES,
-    workloads_for_split_k: Callable[[int], Sequence[tuple[int, int, int]]] | None = None,
-    use_cuda_graph: bool = False,
-) -> StageDefinition[int, ReduceConfig]:
-    """Register a vendor ``trellis_kv.reduce`` stage."""
-    return register_stage(
-        StageDefinition(
-            stage_id="trellis_kv.reduce",
-            backends=vendor.backends,
-            description=description,
-            tuning=vendor.tuning,
-            rules_field="reduce",
-            shapes=shapes,
-            space=space,
-            spill_key=lambda _s, c: c,
-            prod_cfg=lambda arch, sk: match_split_k_rule(
-                arch.reduce.rules, has_frozen=True, split_k=sk
-            ),
-            build_rules=build_reduce_rules,
-            candidate_rule=lambda sk, c: ReduceRule(max_split_k=sk, cfg=c),
-            prepare=lambda dev, target: prepare_reduce_stage(
-                dev, target, workloads_for_split_k=workloads_for_split_k
-            ),
-            use_cuda_graph=use_cuda_graph,
-        )
-    )
-
-
-def register_sparse_union_stage[ArchT, BackendT: TrellisKVBackend](
-    vendor: VendorPlugin[ArchT, BackendT],
-    *,
-    vendor_name: str,
-    allowed_bms: tuple[int, ...],
-    max_hash_ucap: int,
-    bitonic_max_pad: int | Callable[[AcceleratorTarget], int],
-    bitonic_pad_label: str,
-) -> StageDefinition[tuple[bool, int, int, int, int, int], int | None]:
-    """Register a vendor ``trellis_kv.sparse_union`` stage backed by ``vendor.rules_backend``."""
-
-    def _prepare(
-        dev: torch.device, target: AcceleratorTarget
-    ) -> StageHarness[tuple[bool, int, int, int, int, int], int | None]:
-        make_be = vendor.rules_backend(
-            target,
-            "sparse_union",
-            lambda pq, bm: SparseUnionRule(per_query=pq, bm=bm),
-        )
-        return prepare_sparse_union_stage(dev, make_be=make_be)
-
-    return register_stage(
-        StageDefinition(
-            stage_id="trellis_kv.sparse_union",
-            backends=vendor.backends,
-            description=(
-                f"Tune {vendor_name} per-query and shared sparse_union.rules across "
-                "gqa=4/8/16 and block_tokens=1/4."
-            ),
-            tuning=vendor.tuning,
-            rules_field="sparse_union",
-            shapes=SPARSE_UNION_SHAPES,
-            space=build_sparse_union_space(
-                vendor=vendor_name,
-                allowed_bms=allowed_bms,
-                max_hash_ucap=max_hash_ucap,
-                bitonic_max_pad=bitonic_max_pad,
-                bitonic_pad_label=bitonic_pad_label,
-            ),
-            prod_cfg=match_sparse_union_prod,
-            build_rules=lambda rep: build_sparse_union_rules(rep, hash_cap_ub=max_hash_ucap // 2),
-            candidate_rule=lambda s, c: SparseUnionRule(per_query=s[0], bm=c),
-            prepare=_prepare,
-            coarse_anchor_only=False,
-            use_cuda_graph=True,
-        )
-    )
-
-
 __all__ = [
     "FROZEN_BPWS",
+    "FROZEN_CALIB_K",
     "FROZEN_PAGE_COUNTS",
     "KV_HEADS",
-    "REDUCE_SHAPES",
-    "SPARSE_UNION_SHAPES",
+    "TAIL_CALIB_K",
     "TAIL_LENS",
-    "TAIL_SHAPES",
-    "build_dm_rules",
-    "build_reduce_rules",
-    "build_sparse_union_rules",
-    "build_sparse_union_space",
     "make_encoder_runner",
     "make_pool",
     "make_q",
-    "match_sparse_union_prod",
-    "prepare_frozen_stage",
-    "prepare_reduce_stage",
-    "prepare_sparse_union_stage",
-    "prepare_tail_stage",
-    "register_frozen_stage",
+    "prepare_frozen_wave_stage",
+    "prepare_tail_wave_stage",
+    "register_frozen_wave_stages",
+    "register_fused_tail_threshold_stage",
     "register_reduce_stage",
     "register_sparse_union_stage",
-    "register_tail_stage",
+    "register_tail_wave_stages",
     "run_attn",
 ]

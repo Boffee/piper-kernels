@@ -49,7 +49,7 @@ _FOUR_ROLE_PUBLIC_FILES: frozenset[str] = frozenset(
     }
 )
 _FOUR_ROLE_COMMON_PRIVATE_FILES: frozenset[str] = frozenset(
-    {"_compile.py", "_launch.py", "_planning.py", "_tuning.py"}
+    {"_compile.py", "_launch.py", "_planning.py"}
 )
 FOUR_ROLE_EXTRA_PRIVATE_FILES: dict[str, frozenset[str]] = {
     "attention/_piper": frozenset({"_budget.py", "_coarse.py", "_prepared.py", "_routing.py"}),
@@ -173,7 +173,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
     "weights/trellis/_nvidia": ("weight_vendor_toolbox", frozenset()),
 }
 _ROOT_EXACT_FILES: frozenset[str] = frozenset(
-    {"__init__.py", "_source_hash.py", "_tuning_io.py", "_validation.py", "py.typed"}
+    {"__init__.py", "_source_hash.py", "_validation.py", "py.typed"}
 )
 _L0_ROLE_REQUIRED_FILES: frozenset[str] = frozenset(
     {"__init__.py", "validation.py", "dispatch.py", "kernels.py"}

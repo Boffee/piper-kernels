@@ -476,7 +476,7 @@ def test_hyper_connections_wave_calibrators_emit_two_term_roofline_and_splitk(
     ):
         harness = stage_defn.prepare(cpu, target)
         assert harness.calibrate is not None
-        sample_tile = getattr(arch_table, stage_defn.target_field or "").tiles[0].config
+        sample_tile = getattr(arch_table, stage_defn.patch_field or "").tiles[0].config
         captured.clear()
         calls = 0
 

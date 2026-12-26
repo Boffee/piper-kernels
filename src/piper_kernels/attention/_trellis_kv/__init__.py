@@ -9,7 +9,6 @@ Module map:
   live tail, Split-KV reduction) and NVIDIA/AMD backend routing.
 - ``contracts.py``: 1-shot backend plan and input contracts plus shared codebook constants.
 - ``_planning.py``: shared Triton-free pure integer geometry and stage preparation.
-- ``_tuning.py``: shared Triton-free rule types, matchers, and physical sparse-union clamps.
 - ``_overlap.py``: alignment and slot-strided layout guards shared with ``_pool.py`` and
   ``validation.py``.
 - ``kernels/``: pure GPU shared Triton and Gluon compute kernels (RHT pack, query prep,

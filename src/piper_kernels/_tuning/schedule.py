@@ -175,14 +175,38 @@ def clamp_pow2_block_size(
     return block_size
 
 
-def _split_k_candidates(limit: int, *, pow2: bool) -> list[int]:
-    if not pow2:
+def _split_k_candidates(limit: int, total_k_tiles: int, *, pow2: bool) -> list[int]:
+    if pow2:
+        out: list[int] = []
+        s = 1
+        while s <= limit:
+            out.append(s)
+            s <<= 1
+        return out
+    if limit <= 32:
         return list(range(1, limit + 1))
-    out: list[int] = []
-    s = 1
-    while s <= limit:
-        out.append(s)
-        s <<= 1
+    if total_k_tiles <= 1:
+        return [1]
+    # Every optimal split_k minimizes s within its ceil(total_k_tiles / s) quotient bucket.
+    # Enumerate s <= root directly, then emit depth-1 bucket starts (T - 1) // q + 1 for
+    # remaining quotients q (no recurrence on s, avoiding SymPy expression blowup in Dynamo).
+    root = 32
+    while root < limit and root * root < total_k_tiles:
+        root <<= 1
+    root = min(root, limit)
+    out = list(range(1, root + 1))
+    if root >= limit:
+        return out
+    q_hi = (total_k_tiles - 1) // (root + 1) + 1
+    q_lo = max(1, (total_k_tiles - 1) // limit + 1)
+    prev = root
+    for q in range(q_hi, q_lo - 1, -1):
+        s = (total_k_tiles - 1) // q + 1
+        if s > limit:
+            break
+        if s > prev:
+            out.append(s)
+            prev = s
     return out
 
 
@@ -199,7 +223,8 @@ def _splitk_wave_cost_num(
     """Return exact integer numerator for Split-K cost over ``total_k_tiles`` (no ``k_ref``)."""
     sm_waves = (base_ctas * split_k + num_mps - 1) // num_mps
     k_tiles_per_cta = (total_k_tiles + split_k - 1) // split_k
-    split_overhead = 0 if split_k == 1 else _SPLIT_K_OVERHEAD_SCALED * (split_k - 1)
+    extra_waves = max(0, sm_waves - target_waves)
+    split_overhead = 0 if split_k == 1 else (_SPLIT_K_OVERHEAD_SCALED * extra_waves + 1)
     if cta_scaled is None:
         eff_waves = max(target_waves, sm_waves)
         return eff_waves * (k_tiles_per_cta * cost_scaled + split_overhead * total_k_tiles)
@@ -233,7 +258,7 @@ def _best_split_k(
         )
     best_s = 1
     best_num: int | None = None
-    for s in _split_k_candidates(limit, pow2=pow2):
+    for s in _split_k_candidates(limit, total_k_tiles, pow2=pow2):
         num = _splitk_wave_cost_num(
             base_ctas=base_ctas,
             total_k_tiles=total_k_tiles,
@@ -290,7 +315,7 @@ def _best_calibrated_split_k[TileT: (TileConfig, WarpTileConfig)](
     cands = (
         [1]
         if (limit <= 1 or split_fixed_scaled is None or tile._scaled_split_slope is None)
-        else _split_k_candidates(limit, pow2=pow2)
+        else _split_k_candidates(limit, total_k_tiles, pow2=pow2)
     )
     sf_scaled = 0 if split_fixed_scaled is None else split_fixed_scaled
     best_s = 1

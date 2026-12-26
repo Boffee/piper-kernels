@@ -73,7 +73,7 @@ ROLE_SPECS: dict[str, RoleSpec] = {
         forbid_triton="all",
         forbid_arch_predicates=False,
         require_public_all=True,
-        class_suffixes=("Config", "Rule", "Tuning"),
+        class_suffixes=("ArchTuning",),
     ),
     "contracts": RoleSpec(
         forbid_torch="runtime",
@@ -134,7 +134,6 @@ class RoleImportRule:
     own_exact: frozenset[str] = frozenset()
     own_subtrees: tuple[str, ...] = ()
     own_vendor_subtrees: tuple[str, ...] = ()
-    own_vendor_only_exact: frozenset[str] = frozenset()
     allow_own_extra_private: bool = False
     allow_own_extra_subset: frozenset[str] = frozenset()
     allow_three_role_child_contracts: bool = False
@@ -189,13 +188,10 @@ _KERNEL_WEIGHT_EXT = frozenset(
 ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
     "tuning": RoleImportRule(
         own_vendor_subtrees=("tuning",),
-        own_vendor_only_exact=frozenset({"_tuning"}),
         contracts_mode="data_only",
         parent_vendor=("_isa",),
         vendor_scope="same_if_vendor",
-        external_exact=frozenset(
-            {"piper_kernels._tuning", "piper_kernels._tuning_io", "piper_kernels._triton.targets"}
-        ),
+        external_exact=frozenset({"piper_kernels._tuning", "piper_kernels._triton.targets"}),
     ),
     "contracts": RoleImportRule(
         parent_shared=frozenset({"_launch"}),
@@ -204,14 +200,13 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         composite_suffixes=("._splitk", "._budget", ".contracts"),
     ),
     "planning": RoleImportRule(
-        own_exact=frozenset({"_tuning"}),
         contracts_mode="any",
         external_exact=_CONTRACTS_EXT | {"piper_kernels._tuning"},
         parent_feature_suffixes=("._splitk", "._budget", ".contracts"),
         composite_suffixes=("._splitk", "._budget", ".contracts"),
     ),
     "backend": RoleImportRule(
-        own_exact=frozenset({"_tuning", "_planning", "_launch"}),
+        own_exact=frozenset({"_planning", "_launch"}),
         own_vendor_subtrees=("tuning", "launch", "kernels"),
         contracts_mode="any",
         parent_shared=frozenset({"_launch", "_tiles"}),
@@ -375,10 +370,7 @@ def _is_own_import_allowed(
         or _matches_prefix(sub, rule.own_subtrees)
         or (
             vendor is not None
-            and (
-                sub in rule.own_vendor_only_exact
-                or _matches_prefix(sub, tuple(f"{vendor}.{s}" for s in rule.own_vendor_subtrees))
-            )
+            and _matches_prefix(sub, tuple(f"{vendor}.{s}" for s in rule.own_vendor_subtrees))
         )
         or (
             sub in extra_priv
@@ -731,7 +723,6 @@ _FOUR_ROLE_ROOT_MAP: dict[str, str] = {
     "contracts": "contracts",
     "dispatch": "dispatch",
     "kernels": "shared_kernels",
-    "_tuning": "tuning",
     "_planning": "planning",
     "_launch": "launch",
 }
@@ -1124,7 +1115,7 @@ def test_role_spec_engine_accepts_valid_modules() -> None:
     """Verify valid role modules pass cleanly and L0 purity detector catches regressions."""
     assert (
         _check_role_source(
-            'class NvidiaFooConfig: pass\n__all__ = ["NvidiaFooConfig"]\n',
+            'class NvidiaArchTuning: pass\n__all__ = ["NvidiaArchTuning"]\n',
             "tuning",
             feature_rel="ops/_linear/convrot/trellis",
             vendor="_nvidia",
