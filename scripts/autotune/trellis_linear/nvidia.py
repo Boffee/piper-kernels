@@ -35,6 +35,7 @@ from ..engine import (
     all_launched_spills,
     compiled_spills,
     resolve_prod_tuning,
+    run_cold_weight_ring,
 )
 from ._harness import (
     PreparedLinearFixture,
@@ -142,13 +143,12 @@ def _prepare_nv_gemm(
                         )
         return all_launched_spills(target, probes)
 
+    ring = ColdWeightRing(dev, dtype=torch.uint8)
+
     def runners(
         shape: tuple[int, int],
     ) -> list[Callable[[WarpTileConfig], torch.Tensor]]:
         bm, bn = shape
-        # Run exactly _GEMM_CALIB_WAVES SM-waves (4 CTAs/SM) per tile under cold-L2 CUDA Graphs
-        # so winner_ms is directly proportional to 1-SM-wave cost and exposes 4-CTA/SM occupancy
-        # cliffs (e.g. maxnreg=128 on 16x32) without ColdWeightRing slot-count distortion across bn.
         fix = make_prepared_fixture(
             dev,
             rows=bm,
@@ -158,7 +158,14 @@ def _prepare_nv_gemm(
         )
         inp = fixture_plan_inputs(target, fix, num_sms=num_sms)
         return [
-            make_cached_plan_runner(make_be, fix, inp, label="NVIDIA GEMM", expected_plan="gemm")
+            make_cached_plan_runner(
+                make_be,
+                fix,
+                inp,
+                label="NVIDIA GEMM",
+                expected_plan="gemm",
+                bitstream_ring=ring.views(fix.bitstreams) or None,
+            )
         ]
 
     def _cal_probe(
@@ -182,12 +189,13 @@ def _prepare_nv_gemm(
             split_k=split_k,
             maxnreg=cfg.maxnreg,
         )
+        views = ring.views(fix.bitstreams, max_slots=2048)
 
-        def _run() -> torch.Tensor:
+        def _step(bs_t: torch.Tensor) -> torch.Tensor:
             nv_launch.launch_gemm(
                 fix.input_qdata,
                 fix.input_scale,
-                fix.bitstreams,
+                bs_t,
                 fix.block_scales,
                 fix.scale,
                 fix.row_offsets,
@@ -197,7 +205,9 @@ def _prepare_nv_gemm(
             )
             return fix.output
 
-        return _run, 1
+        if not views:
+            return lambda: _step(fix.bitstreams), 1
+        return lambda: run_cold_weight_ring(views, _step), len(views)
 
     return StageHarness(
         runners=runners,
@@ -216,7 +226,7 @@ GEMM = register_wave_schedule_stage(
     backends=("cuda",),
     description=(
         "Tune NVIDIA Trellis gemm WaveSchedule[WarpTileConfig] with 2-term hardware "
-        "occupancy and Split-K calibration under cold-L2 CUDA Graphs."
+        "occupancy and Split-K calibration under cold-DRAM CUDA Graphs."
     ),
     tuning=nv_tuning,
     stage_field="gemm",
@@ -224,7 +234,7 @@ GEMM = register_wave_schedule_stage(
     prune_dominated=False,
     prepare=_prepare_nv_gemm,
     use_cuda_graph=True,
-    cold_l2=True,
+    cold_l2=False,
 )
 
 

@@ -107,8 +107,8 @@ class _PinnedSplitKBackend:
             1, (inputs.hidden_size + resolved.splitk.block_k - 1) // resolved.splitk.block_k
         )
         k_tiles_per_cta = max(1, (total_k_tiles + self._split_k - 1) // self._split_k)
-        # Disable Blackwell PDL during calibration so K_ref (Stage-1) and K_red s=1,2,4
-        # (Stage-1+Stage-2) keep identical K-loop staging and cancel Stage-2 cleanly.
+        # Disable Blackwell PDL during calibration so K_ref (Stage-1) and K-depth / Split-K
+        # (Stage-1+Stage-2) probes keep identical K-loop staging and cancel Stage-2 cleanly.
         return replace(
             resolved,
             use_pdl=False,
@@ -560,8 +560,8 @@ def build_tc_wave_harness(
                 ),
                 len(views),
             )
-        # Split-K probe (s=1,2,4 at reduced k): end-to-end Stage-1 + Stage-2 captures partial
-        # writes and Stage-2 reads while fixed Stage-2 s=1 latency cancels in (T(s) - T(1)).
+        # K-depth / Split-K probe (s=1 at k_ref/k_red and saturated splits at k_ref): end-to-end
+        # Stage-1 + Stage-2 captures partial writes/reads while fixed Stage-2 s=1 latency cancels.
         return (
             lambda _fix=fix, _be=pinned, _v=views: run_cold_weight_ring(
                 _v,

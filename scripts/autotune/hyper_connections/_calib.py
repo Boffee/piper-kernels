@@ -25,8 +25,9 @@ CALIB_HIDDEN_DIM = 2048
 CALIB_FLAT_DIM = CALIB_NUM_STREAMS * CALIB_HIDDEN_DIM
 CALIB_DOWN_MAX_RANK = 256
 CALIB_UP_RANK = 256
-# Calibrate down kernels at realistic split_k=16 (16 full waves/CU, ~60-150 us) and up kernels
-# at 32 full waves/CU (~100-160 us) so GPU ~2 us hardware timer ticks stay below 2% quantization.
+# Tournament screening runs down kernels at split_k=16 (16 full waves/CU) and up kernels at
+# 32 full waves/CU so ~2 us hardware timer ticks stay below 2% quantization; post-tournament
+# 2-term roofline & NNLS Split-K calibration probes explicit (base_ctas, split_k, k) points.
 CALIB_DOWN_SPLIT_K = 16
 CALIB_UP_TARGET_WAVES = 32
 
@@ -38,15 +39,15 @@ def zero_tail_grid(target_tiles: int, *, max_dim1_tiles: int) -> tuple[int, int]
     return max(1, target_tiles // dim1), dim1
 
 
-def down_calib_dims_for_ctas(base_ctas: int, bm: int, bn: int) -> tuple[int, int]:
-    """Factor ``base_ctas`` at constant bottleneck rank ``CALIB_DOWN_MAX_RANK``.
+def down_calib_dims_for_ctas(base_ctas: int, bm: int, bn: int, *, eff_mps: int) -> tuple[int, int]:
+    """Factor ``base_ctas`` with zero wave tail at rank <= ``CALIB_DOWN_MAX_RANK``.
 
-    Holding ``calib_rank`` constant across every ``bn`` and wave count keeps the weight matrix
-    size identical across ``w=1, 4, 8, 16`` and Split-K probes on both pow2 and non-pow2 GPUs
-    without spilling into a partial tail wave.
+    Choosing ``n_tiles`` as the largest divisor of ``eff_mps`` with ``n_tiles * bn <=
+    CALIB_DOWN_MAX_RANK`` keeps the weight matrix compact and eliminates partial tail waves across
+    all ``w = 1, 4, 8, 12, 16, 24, 32`` and Split-K probes on both pow2 and non-pow2 GPUs.
     """
-    n_tiles = max(1, CALIB_DOWN_MAX_RANK // bn)
-    m_tiles = max(1, base_ctas // n_tiles)
+    _, n_tiles = zero_tail_grid(eff_mps, max_dim1_tiles=max(1, CALIB_DOWN_MAX_RANK // bn))
+    m_tiles = max(1, (base_ctas + n_tiles - 1) // n_tiles)
     return m_tiles * bm, n_tiles * bn
 
 
@@ -77,9 +78,15 @@ def make_tc_down_calib_tensors(
         device=dev, dtype=torch.bfloat16
     )
     b = (torch.randn((calib_rank,), generator=gen) * 0.05).to(device=dev, dtype=torch.bfloat16)
-    partials = torch.empty((split_k * calib_m * calib_rank,), dtype=torch.float32, device=dev)
-    done_cnt = torch.zeros(((calib_m // 16) * (calib_rank // 16),), dtype=torch.int32, device=dev)
     h_act = torch.empty((calib_m, calib_rank), dtype=torch.bfloat16, device=dev)
+    if split_k > 1:
+        partials = torch.empty((split_k * calib_m * calib_rank,), dtype=torch.float32, device=dev)
+        done_cnt = torch.zeros(
+            ((calib_m // 16) * (calib_rank // 16),), dtype=torch.int32, device=dev
+        )
+    else:
+        partials = h_act
+        done_cnt = h_act
     return x, w, b, partials, done_cnt, h_act
 
 

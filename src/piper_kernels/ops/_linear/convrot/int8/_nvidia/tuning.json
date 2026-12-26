@@ -32,7 +32,7 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "9cc3b308",
+        "git": "34ef2713",
         "src_hash": "ccad757c747c",
         "zero_spill": true,
         "cuda_graph": true
@@ -53,23 +53,27 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "9cc3b308",
+        "git": "34ef2713",
         "src_hash": "ccad757c747c",
         "zero_spill": true,
         "cuda_graph": true
       }
     },
-    "dp4a_gemv_max_rows": {"limit": 3},
+    "dp4a_gemv_max_rows": {"limit": 4},
     "multi_gemm": {"block_m": 16, "block_n": 128, "block_k": 128, "num_warps": 2, "num_stages": 4},
     "gemm": {
       "tiles": [
-        {"config": {"block_m": 16, "block_n": 32, "block_k": 128, "num_stages": 4, "variant": "triton"}, "wave_cost": 1.0},
-        {"config": {"block_m": 16, "block_n": 64, "block_k": 128, "num_stages": 4, "variant": "triton"}, "wave_cost": 1.67},
-        {"config": {"block_m": 32, "block_n": 64, "block_k": 128, "num_stages": 3, "variant": "triton"}, "wave_cost": 2.13},
-        {"config": {"block_m": 64, "block_n": 64, "block_k": 128, "num_stages": 4, "variant": "triton"}, "wave_cost": 3.01},
-        {"config": {"block_m": 64, "block_n": 128, "block_k": 128, "num_stages": 3, "variant": "triton"}, "wave_cost": 4.72},
-        {"config": {"block_m": 128, "block_n": 128, "block_k": 64, "num_stages": 3, "group_size_m": 16, "variant": "triton"}, "wave_cost": 7.9},
-        {"config": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 3, "group_size_m": 16, "variant": "gluon_tma"}, "wave_cost": 14.21}
+        {"config": {"block_m": 16, "block_n": 32, "block_k": 128, "num_stages": 4, "variant": "triton"}, "wave_cost": 1.0, "cta_cost": 1.06},
+        {"config": {"block_m": 16, "block_n": 64, "block_k": 128, "num_stages": 4, "variant": "triton"}, "wave_cost": 1.99, "cta_cost": 1.99},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 128, "num_stages": 3, "variant": "triton"}, "wave_cost": 2.02, "cta_cost": 2.02},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 128, "num_stages": 4, "variant": "triton"}, "wave_cost": 2.11, "cta_cost": 2.26},
+        {"config": {"block_m": 64, "block_n": 128, "block_k": 128, "num_stages": 3, "variant": "triton"}, "wave_cost": 4.05, "cta_cost": 4.05},
+        {"config": {"block_m": 128, "block_n": 128, "block_k": 64, "num_stages": 3, "group_size_m": 16, "variant": "triton"}, "wave_cost": 6.13, "cta_cost": 6.13},
+        {
+          "config": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 3, "group_size_m": 16, "variant": "gluon_tma"},
+          "wave_cost": 9.47,
+          "cta_cost": 9.47
+        }
       ]
     }
   },

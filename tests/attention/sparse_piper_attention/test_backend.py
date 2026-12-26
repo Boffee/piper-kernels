@@ -256,7 +256,7 @@ def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_h
     primary = torch.empty(1, 2, 256, 128)
     tile_areas = []
     block_ms = []
-    for query_blocks in (1, 32, 65, 128, 384, 385):
+    for query_blocks in (1, 32, 65, 128, 384, 385, 1024, 2048):
         query = torch.empty(1, 2 * query_heads_per_kv_head, query_blocks, 128)
         selected = dispatch.select_minmax_scores(query, primary, primary, target=target)
         assert callable(selected)

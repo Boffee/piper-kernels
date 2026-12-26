@@ -9,8 +9,10 @@ import pytest
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import TileConfig
 from piper_kernels.ops._hyper_connections.contracts import HcPrepareInputs, MhcRmsProjInputs
 from scripts.autotune import engine
+from scripts.autotune.hyper_connections import _calib as hc_calib
 from scripts.autotune.hyper_connections import _harness as hc_harness
 from scripts.autotune.hyper_connections import amd as amd_hc_stages
 from scripts.autotune.hyper_connections import nvidia as nv_hc_stages
@@ -134,8 +136,8 @@ def _install_hc_plan_capture(
         )
 
     def _capture_calib(tag: str) -> Any:
-        def _fn(tensors: tuple[Any, ...], *args: Any, **_kwargs: Any) -> torch.Tensor:
-            captured.append((tag, args[-1]))
+        def _fn(tensors: tuple[Any, ...], *args: Any, **kwargs: Any) -> torch.Tensor:
+            captured.append((tag, args[-1], tuple(sorted(kwargs.items()))))
             return tensors[-1]
 
         return _fn
@@ -391,23 +393,117 @@ def test_hyper_connections_wave_schedule_spill_probes_are_kernel_scoped(
         assert unaligned_log
         assert captured
         assert all(kind in ("tc", "int8_tc") for kind, _ in captured)
+        if stage_defn is nv_hc_stages.TC_DOWN:
+            # Forced max-split pass hits split_k=32 on every TC_DOWN spill spec (live + unaligned).
+            assert sum(plan.split_k == 32 for _, plan in captured) >= len(captured) // 2
+        elif stage_defn is amd_hc_stages.INT8_TC_DOWN:
+            # Forced max-split pass hits split_k=32 on both h=2048 specs (rows=16 and rows=64 on
+            # 32-WGP gfx1201) and stream-aligned max (>= 16) on h=2560 (not divisible by 32*bk).
+            assert sum(plan.split_k == 32 for _, plan in captured) >= 4
+            assert sum(plan.split_k >= 16 for _, plan in captured) >= len(captured) // 2
+
+
+def test_int8_tc_down_calib_reduce_uses_pow4_convrot_group_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Stage-3 reduce calibration picks a valid H4 power-of-4 group_size for any rank."""
+    recorded: list[tuple[int, float]] = []
+
+    class _FakeKernel:
+        def __init__(self, record: bool) -> None:
+            self._record = record
+
+        def __getitem__(self, _grid: Any) -> Any:
+            def _launch(*_args: Any, **kwargs: Any) -> None:
+                if self._record:
+                    recorded.append((int(kwargs["group_size"]), float(kwargs["inv_sqrt_g"])))
+
+            return _launch
+
+    monkeypatch.setattr(hc_calib, "hc_down_int8_tc_kernel", _FakeKernel(False))
+    monkeypatch.setattr(hc_calib, "hc_reduce_rot_quant_kernel", _FakeKernel(True))
+    cfg = TileConfig(block_m=16, block_n=16, block_k=128)
+    target = AcceleratorTarget("cuda", "sm86")
+    for calib_rank in (32, 128, 256, 320):
+        tensors = hc_calib.make_int8_tc_down_calib_tensors(
+            torch.device("cpu"),
+            16,
+            calib_rank,
+            seed=1,
+            flat_dim=512,
+            split_k=2,
+        )
+        hc_calib.run_int8_tc_down_calib(tensors, target, cfg, split_k=2, run_reduce=True)
+    assert [gs for gs, _ in recorded] == [16, 64, 256, 64]
+    for gs, inv_sqrt_g in recorded:
+        assert inv_sqrt_g == pytest.approx(gs**-0.5)
+
+    # Zero-tail down grid yields exact w * eff_mps CTAs on both pow2 and non-pow2 GPUs.
+    for eff_mps in (28, 32, 82, 108, 128, 170):
+        for bn in (16, 32, 64):
+            for w in (1, 4, 8, 12, 24):
+                m, r = hc_calib.down_calib_dims_for_ctas(w * eff_mps, 16, bn, eff_mps=eff_mps)
+                assert r <= hc_calib.CALIB_DOWN_MAX_RANK
+                assert (m // 16) * (r // bn) == w * eff_mps
+
+
+@pytest.mark.parametrize(
+    ("backend", "arch", "sms", "mod", "arch_table"),
+    [
+        ("cuda", "sm120", 170, nv_hc_stages, nv_hc_stages.nv_tuning.ARCH_TUNINGS["sm120"]),
+        ("hip", "gfx1201", 32, amd_hc_stages, amd_hc_stages.amd_tuning.ARCH_TUNINGS["gfx1201"]),
+    ],
+)
+def test_hyper_connections_wave_calibrators_emit_two_term_roofline_and_splitk(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    arch: str,
+    sms: int,
+    mod: Any,
+    arch_table: Any,
+) -> None:
+    """Verify all 4 HC WaveSchedule stages attach 2-term roofline (+ NNLS Split-K on down)."""
+    cpu = torch.device("cpu")
+    _install_meta_hc_fixtures(monkeypatch)
+    target = AcceleratorTarget(backend, arch)
+    captured = _install_hc_plan_capture(monkeypatch, target, sms)
+
+    for stage_defn, expect_k_ref, expect_reduce in (
+        (mod.TC_DOWN, 8192, False),
+        (mod.TC_UP, None, False),
+        (mod.INT8_TC_DOWN, 8192, True),
+        (mod.INT8_TC_UP, None, False),
+    ):
+        harness = stage_defn.prepare(cpu, target)
         assert harness.calibrate is not None
+        sample_tile = getattr(arch_table, stage_defn.target_field or "").tiles[0].config
+        captured.clear()
+        calls = 0
+
+        def _fake_measure(fn: Any) -> float:
+            nonlocal calls
+            fn()
+            calls += 1
+            # Synthetic times: 1w=0.05, 4w=0.12, 8w=0.24, then k_ref/k_red s=1 + s_lo/s_hi probes.
+            return (0.05, 0.12, 0.24, 0.05, 0.02, 0.03, 0.04)[min(calls - 1, 6)]
+
         cal = harness.calibrate(
-            (sample_tile.block_m, sample_tile.block_n),
-            sample_tile,
-            lambda fn: (fn(), 1.0)[1],
+            (sample_tile.block_m, sample_tile.block_n), sample_tile, _fake_measure
         )
         assert cal.wave_ms > 0.0
         assert cal.cta_ms is not None
         assert cal.cta_ms >= cal.wave_ms
-        if stage_defn.stage_id.endswith("_down"):
-            assert cal.k_ref == hc_harness.CALIB_FLAT_DIM
-            assert cal.split_fixed_ms is not None
-            assert cal.split_slope_ms is not None
-        else:
-            assert cal.k_ref is None
+        assert cal.k_ref == expect_k_ref
+        if expect_k_ref is None:
             assert cal.split_fixed_ms is None
             assert cal.split_slope_ms is None
+        else:
+            assert cal.split_fixed_ms is not None
+            assert cal.split_fixed_ms >= 0.0
+            assert cal.split_slope_ms is not None
+            assert cal.split_slope_ms >= 0.0
+            if expect_reduce:
+                assert any(("run_reduce", True) in kw for _, _, kw in captured)
 
 
 def test_hyper_connections_wave_ring_rotates_weight_slot_for_bf16_and_int8(

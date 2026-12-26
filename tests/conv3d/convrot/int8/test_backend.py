@@ -176,9 +176,10 @@ def test_default_execution_plan_uses_live_device_multiprocessor_count_when_targe
     default_plan = dispatch.default_execution_plan(
         x, w, (1, 1, 1), padding=pads, target=AcceleratorTarget("cuda", "sm120")
     )
-    # 4096 rows x 128 outputs fills 1 wave of 128x128 on a 32-SM GPU, vs smaller tiles on 170 SMs.
-    assert (live_plan.convolution.block_m, live_plan.convolution.block_n) == (128, 128)
-    assert (default_plan.convolution.block_m, default_plan.convolution.block_n) != (128, 128)
+    # 4096 rows x 128 outputs saturates a 32-SM GPU (larger tile) vs 170-SM arch default.
+    live_area = live_plan.convolution.block_m * live_plan.convolution.block_n
+    default_area = default_plan.convolution.block_m * default_plan.convolution.block_n
+    assert live_area > default_area
 
 
 @pytest.mark.parametrize("architecture", ["sm80", "sm86", "sm89"])

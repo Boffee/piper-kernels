@@ -197,19 +197,14 @@ class WaveTile[TileT: (TileConfig, WarpTileConfig)]:
     config: TileT
     wave_cost: float | None = None
     cta_cost: float | None = None
-    split_fixed: float | None = None
     split_slope: float | None = None
     _scaled_wave_cost: int | None = field(init=False, repr=False, compare=False)
     _scaled_cta_cost: int | None = field(init=False, repr=False, compare=False)
-    _scaled_split_fixed: int | None = field(init=False, repr=False, compare=False)
     _scaled_split_slope: int | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_scaled_wave_cost", _scale_wave_cost(self.wave_cost))
         object.__setattr__(self, "_scaled_cta_cost", _scale_wave_cost(self.cta_cost))
-        object.__setattr__(
-            self, "_scaled_split_fixed", _scale_wave_cost(self.split_fixed, allow_zero=True)
-        )
         object.__setattr__(
             self, "_scaled_split_slope", _scale_wave_cost(self.split_slope, allow_zero=True)
         )
@@ -221,8 +216,10 @@ class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
 
     tiles: tuple[WaveTile[TileT], ...]
     k_ref: int | None = None
+    split_fixed: float | None = None
     _scaled_costs: tuple[int, ...] = field(init=False, repr=False, compare=False)
     _has_two_term: bool = field(init=False, repr=False, compare=False)
+    _scaled_split_fixed: int | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         areas = [
@@ -253,6 +250,9 @@ class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
             costs.append(wc_scaled)
         object.__setattr__(self, "_scaled_costs", tuple(costs))
         object.__setattr__(self, "_has_two_term", self.k_ref is not None or has_cta)
+        object.__setattr__(
+            self, "_scaled_split_fixed", _scale_wave_cost(self.split_fixed, allow_zero=True)
+        )
 
     @property
     def has_two_term_costs(self) -> bool:

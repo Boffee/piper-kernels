@@ -956,22 +956,23 @@ def test_hc_prepare_shipped_wave_tiles_compile_zero_spills(target: GPUTarget) ->
     )
     for entry in tbl.tc_down.tiles:
         cfg = entry.config
-        _compile(
-            hc_down_tc_kernel,
-            target,
-            _flags(
-                "use_silu has_down_bias has_inj has_inj_bias",
-                split_k=16,
-                block_m=cfg.block_m,
-                block_n=cfg.block_n,
-                block_k=cfg.block_k,
-                accelerator_backend=accel.backend,
-                use_pdl=use_pdl,
-            ),
-            cfg.num_warps,
-            cfg.num_stages,
-            sig=tc_down_sig,
-        )
+        for split_k in (16, 32):
+            _compile(
+                hc_down_tc_kernel,
+                target,
+                _flags(
+                    "use_silu has_down_bias has_inj has_inj_bias",
+                    split_k=split_k,
+                    block_m=cfg.block_m,
+                    block_n=cfg.block_n,
+                    block_k=cfg.block_k,
+                    accelerator_backend=accel.backend,
+                    use_pdl=use_pdl,
+                ),
+                cfg.num_warps,
+                cfg.num_stages,
+                sig=tc_down_sig,
+            )
 
     for entry in tbl.tc_up.tiles:
         cfg = entry.config
@@ -1005,24 +1006,26 @@ def test_hc_prepare_shipped_wave_tiles_compile_zero_spills(target: GPUTarget) ->
 
     for entry in tbl.int8_tc_down.tiles:
         cfg = entry.config
-        _compile(
-            hc_down_int8_tc_kernel,
-            target,
-            {
-                "inject_mode": 1,
-                "split_k": 16,
-                "block_m": cfg.block_m,
-                "block_n": cfg.block_n,
-                "block_k": cfg.block_k,
-                "use_pdl": use_pdl,
-                "num_streams": 4,
-                "hidden_dim": 2048,
-                "one_shot": False,
-            },
-            cfg.num_warps,
-            cfg.num_stages,
-            hip_fences=True,
-        )
+        for split_k in (16, 32):
+            one_shot = (4 * 2048) // (split_k * cfg.block_k) == 1
+            _compile(
+                hc_down_int8_tc_kernel,
+                target,
+                {
+                    "inject_mode": 1,
+                    "split_k": split_k,
+                    "block_m": cfg.block_m,
+                    "block_n": cfg.block_n,
+                    "block_k": cfg.block_k,
+                    "use_pdl": use_pdl,
+                    "num_streams": 4,
+                    "hidden_dim": 2048,
+                    "one_shot": one_shot,
+                },
+                cfg.num_warps,
+                cfg.num_stages,
+                hip_fences=True,
+            )
 
     for entry in tbl.int8_tc_up.tiles:
         cfg = entry.config

@@ -7,6 +7,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning`, `piper_kernels.ops`, `piper_kernels.attention`, `piper_kernels.cache`:
+  moved `split_fixed` from `WaveTile` onto `WaveSchedule` (reflecting schedule-wide Split-K
+  launch/barrier latency and eliminating per-tile intercept pooling), simplified
+  `make_wave_calibrator` / `build_wave_schedule` with launch y-intercept stripping, a 3-pair
+  `(4, 8) -> (12, 24) -> (16, 32)` occupancy-residency ladder, 60 µs effective timer-span gating,
+  supremum `cta_ms` lower-bounding across Stage-1 y-intercept and `w=1` K-depth difference, and
+  N-point saturated NNLS Split-K fitting (plus `ColdWeightRing` on NVIDIA `trellis_linear.gemm`,
+  balanced 2-D `piper_attention` / zero-tail `hc_down` / N-scaled `hc_up` calibration probes, and
+  `tc_down` `split_k=32` spill coverage). Migrated existing AMD `gfx1201` Split-K tables
+  (`trellis_linear`, `moe_router`, `hyper_connections`) to schedule-level `split_fixed` and
+  re-autotuned RTX 5090 (`sm120`) across all 6 `WaveSchedule` operators and `slot_cache` so all 52
+  V2 stages on `sm120` are `FRESH` with zero spills (`1.027×` overall cold-L2 CUDA-Graph geomean
+  across 78 benchmark shapes vs. `main`, including `1.085×` on `trellis_linear` up to `1.620×`,
+  `1.026×` on `hyper_connections` up to `1.142×`, and `1.026×` on `piper_attention` up to
+  `1.125×`).
 - `piper_kernels._tuning`, `piper_kernels.ops`, `piper_kernels.attention`: wired the L0 2-term
   hardware roofline + Split-K calibrator (`make_wave_calibrator` with `ColdWeightRing`) across all
   4 `hyper_connections` `WaveSchedule` stages (`tc_down`, `tc_up`, `int8_tc_down`, `int8_tc_up`),

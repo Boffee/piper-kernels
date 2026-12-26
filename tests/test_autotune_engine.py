@@ -1822,7 +1822,7 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     assert events[-1] == "eager:3:7:median"
 
     for stage, exp_cold in (
-        (nv_linear_stages.GEMM, True),
+        (nv_linear_stages.GEMM, False),
         (nv_linear_stages.GEMV, False),
         (nv_int8_linear_stages.GEMM, False),
         (nv_int8_linear_stages.DP4A_GEMV_MAX_ROWS, False),
@@ -1838,7 +1838,7 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
 
     by_key = {(d.backends[0], d.stage_id): d for d in engine.discover_plugins()}
     for backend_name, stage_id, exp_pair in (
-        ("cuda", "trellis_linear.gemm", (True, True)),
+        ("cuda", "trellis_linear.gemm", (True, False)),
         ("hip", "trellis_linear.gemm", (True, False)),
         ("hip", "trellis_linear.gemv", (True, False)),
         ("hip", "trellis_linear.gemv_lds", (True, False)),
@@ -2098,7 +2098,7 @@ def test_two_term_wave_calibrator_and_schedule_builder() -> None:
     # t64 is already saturated at w=4 (cta/wave=1.5), exercising the (4, 8) fast path.
     truth = {
         t32: {"wave": 0.005, "cta": 0.030, "sf": 0.0015, "ss": 0.0006},
-        t64: {"wave": 0.012, "cta": 0.018, "sf": 0.0018, "ss": 0.0007},
+        t64: {"wave": 0.012, "cta": 0.018, "sf": 0.0015, "ss": 0.0007},
     }
     last_probe: list[tuple[TileConfig, int, int, int | None, int]] = []
 
@@ -2122,14 +2122,15 @@ def test_two_term_wave_calibrator_and_schedule_builder() -> None:
         k_per_cta = (k_tiles + sk - 1) // sk
         body = max(p["cta"], sm_waves * p["wave"]) * (k_per_cta / (4096 // cfg.block_k))
         red = 0.0 if sk == 1 else (p["sf"] + p["ss"] * sk * (base_ctas / 32.0))
-        launch_const = 0.002 if raw_k is not None else 0.0
+        # Constant launch/epilogue latency is present on EVERY probe (both full-K and Split-K).
+        launch_const = 0.005
         return (body + red + launch_const) * n_launches
 
     cal_fn = _v2.make_wave_calibrator(num_mps=32, make_probe=_make_probe, k_ref=4096)
     cal32 = cal_fn((32, 32), t32, _sim_measure)
     cal64 = cal_fn((64, 64), t64, _sim_measure)
     assert any(p[3] is None for p in last_probe)
-    assert any(p[3] == 1024 for p in last_probe)
+    assert any(p[3] == 4096 for p in last_probe)
     assert cal32.k_ref == 4096
     assert cal64.k_ref == 4096
     assert cal32.wave_ms == pytest.approx(0.005, rel=1e-6)
@@ -2138,7 +2139,7 @@ def test_two_term_wave_calibrator_and_schedule_builder() -> None:
     assert cal32.split_slope_ms == pytest.approx(0.0006, rel=1e-6)
     assert cal64.wave_ms == pytest.approx(0.012, rel=1e-6)
     assert cal64.cta_ms == pytest.approx(0.018, rel=1e-6)
-    assert cal64.split_fixed_ms == pytest.approx(0.0018, rel=1e-6)
+    assert cal64.split_fixed_ms == pytest.approx(0.0015, rel=1e-6)
     assert cal64.split_slope_ms == pytest.approx(0.0007, rel=1e-6)
 
     rep = engine.StageReport(
@@ -2153,6 +2154,7 @@ def test_two_term_wave_calibrator_and_schedule_builder() -> None:
     )
     sched = _v2.build_wave_schedule(rep, prune_dominated=False, label="cal_test")
     assert sched.k_ref == 4096
+    assert sched.split_fixed == pytest.approx(0.3)
     bad_rep = engine.StageReport(
         "bad_kref",
         (
@@ -2182,12 +2184,8 @@ def test_two_term_wave_calibrator_and_schedule_builder() -> None:
         "inconsistent calibration k_ref",
         lambda: _v2.build_wave_schedule(bad_rep, prune_dominated=False, label="bad_kref"),
     )
-    assert sched.tiles[0] == WaveTile(
-        t32, wave_cost=1.0, cta_cost=6.0, split_fixed=0.3, split_slope=0.12
-    )
-    assert sched.tiles[1] == WaveTile(
-        t64, wave_cost=2.4, cta_cost=3.6, split_fixed=0.36, split_slope=0.14
-    )
+    assert sched.tiles[0] == WaveTile(t32, wave_cost=1.0, cta_cost=6.0, split_slope=0.12)
+    assert sched.tiles[1] == WaveTile(t64, wave_cost=2.4, cta_cost=3.6, split_slope=0.14)
     formatted = engine.format_report(rep)
     assert "cta=" in formatted
     assert "sk=" in formatted
@@ -2196,17 +2194,17 @@ def test_two_term_wave_calibrator_and_schedule_builder() -> None:
 
 
 def test_two_term_calibrator_edge_cases_and_pareto_dominance() -> None:
-    """Verify flat-slope fallback, NNLS Split-K edge cases, and 2-inequality Pareto dominance."""
+    """Verify flat-slope fallback, N-point NNLS Split-K, residency ladder, and Pareto dominance."""
     t32 = TileConfig(32, 32, 128, num_warps=4, num_stages=2)
     t64_32 = TileConfig(64, 32, 128, num_warps=4, num_stages=2)
     t64 = TileConfig(64, 64, 128, num_warps=8, num_stages=2)
-    last_probe: list[tuple[int, int, int]] = []
+    last_probe: list[tuple[int, int, int | None]] = []
 
     def _probe(
         _cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
     ) -> tuple[Callable[[], object], int]:
         def _run() -> None:
-            last_probe.append((base_ctas, split_k, 4096 if k is None else k))
+            last_probe.append((base_ctas, split_k, k))
 
         return _run, 1
 
@@ -2219,21 +2217,23 @@ def test_two_term_calibrator_edge_cases_and_pareto_dominance() -> None:
 
     def _measure_nnls(fn: Callable[[], object]) -> float:
         fn()
-        _base_ctas, sk, k_val = last_probe[-1]
-        if k_val == 4096:
+        _base_ctas, sk, raw_k = last_probe[-1]
+        if raw_k is None:
             return 32.0  # flat T -> steps to (16, 32) -> wave_ms = 32/32 = 1.0
-        b = max(32.0, sk * 1.0) * (((k_val // 128 + sk - 1) // sk) / 32.0)
-        return b + {1: 0.0, 2: 1.0, 4: 4.0}[sk]
+        b = max(32.0, sk * 1.0) * (((raw_k // 128 + sk - 1) // sk) / 32.0)
+        # probe_s=(4, 8) -> s_hi * 1.0 < s_lo * 4.0 -> active a=0, b=(4*1+8*4)/(16+64)=0.45.
+        return b + {1: 0.0, 4: 1.0, 8: 4.0}[sk]
 
     res_nnls = cal_edge((32, 32), t32, _measure_nnls)
     assert (res_nnls.wave_ms, res_nnls.cta_ms) == pytest.approx((1.0, 32.0))
-    assert (res_nnls.split_fixed_ms, res_nnls.split_slope_ms) == pytest.approx((0.0, 0.9))
+    assert (res_nnls.split_fixed_ms, res_nnls.split_slope_ms) == pytest.approx((0.0, 0.45))
     res_unsplit = cal_edge((64, 64), t64, _measure_nnls)
     assert res_unsplit.split_fixed_ms is None
     assert res_unsplit.split_slope_ms is None
 
-    # Non-linear knee at w=4 (t_4 >= 2*t_1 yet t_8 < 1.5*t_4) must step to (8, 16).
-    knee_curve = {32: 14.2, 128: 33.8, 256: 39.9, 512: 74.8}
+    # Non-linear knee at w=4 (t_4 >= 1.8*t_1 yet t_8 < 1.75*t_4) steps to (12, 24) and strips
+    # the linear launch y-intercept from t_1 to recover pure cta_ms.
+    knee_curve = {32: 14.2, 128: 33.8, 256: 39.9, 384: 57.35, 768: 109.7}
     cal_knee = _v2.make_wave_calibrator(num_mps=32, make_probe=_probe)
 
     def _measure_knee(fn: Callable[[], object]) -> float:
@@ -2241,16 +2241,33 @@ def test_two_term_calibrator_edge_cases_and_pareto_dominance() -> None:
         return knee_curve[last_probe[-1][0]]
 
     res_knee = cal_knee((32, 32), t32, _measure_knee)
-    assert res_knee.cta_ms == pytest.approx(14.2)
-    assert res_knee.wave_ms == pytest.approx((74.8 - 39.9) / 8.0)
+    exp_slope = (109.7 - 57.35) / 12.0
+    assert res_knee.wave_ms == pytest.approx(exp_slope)
+    assert res_knee.cta_ms == pytest.approx(14.2 - (57.35 - 12.0 * exp_slope))
+
+    # All exact residencies {3, 6, 8, 12, 16} CTAs/SM — including occ=12 where T(12)==T(1) and
+    # fast occ=3 where (12, 24) fails the 60 us span floor — must recover exact wave_ms & cta_ms.
+    for occ, cta_ms in ((3, 80.0), (3, 0.012), (6, 80.0), (8, 80.0), (12, 80.0), (16, 80.0)):
+        launch = 0.004 if cta_ms < 1.0 else 5.0
+        occ_curve = {
+            32 * w: launch + ((w + occ - 1) // occ) * cta_ms for w in (1, 4, 8, 12, 16, 24, 32)
+        }
+
+        def _measure_occ(fn: Callable[[], object], _curve: dict[int, float] = occ_curve) -> float:
+            fn()
+            return _curve[last_probe[-1][0]]
+
+        res_occ = cal_knee((32, 32), t32, _measure_occ)
+        assert res_occ.wave_ms == pytest.approx(cta_ms / occ)
+        assert res_occ.cta_ms == pytest.approx(cta_ms)
 
     def _measure_decline(fn: Callable[[], object]) -> float:
         fn()
-        base_ctas, sk, k_val = last_probe[-1]
-        if k_val == 4096:
+        base_ctas, sk, raw_k = last_probe[-1]
+        if raw_k is None:
             return max(3.0, (base_ctas / 32.0) * 1.0)
-        b = max(3.0, sk * 1.0) * (((k_val // 128 + sk - 1) // sk) / 32.0)
-        return b + {1: 0.0, 2: 0.6, 4: 0.2}[sk]
+        b = max(3.0, sk * 1.0) * (((raw_k // 128 + sk - 1) // sk) / 32.0)
+        return b + {1: 0.0, 4: 0.6, 8: 0.2}[sk]
 
     res_dec = cal_edge((32, 32), t32, _measure_decline)
     assert (res_dec.split_fixed_ms, res_dec.split_slope_ms) == pytest.approx((0.4, 0.0))
@@ -2259,7 +2276,7 @@ def test_two_term_calibrator_edge_cases_and_pareto_dominance() -> None:
         wave_ms=1.0, cta_ms=2.0, split_fixed_ms=0.1, split_slope_ms=0.05
     )
     cal_sk_pricey = engine.WaveTileCalibration(
-        wave_ms=1.0, cta_ms=2.0, split_fixed_ms=0.5, split_slope_ms=0.2
+        wave_ms=1.0, cta_ms=2.0, split_fixed_ms=0.1, split_slope_ms=0.2
     )
     assert not _v2._tile_dominated(t32, 1.0, cal_sk_cheap, t64_32, 1.0, cal_sk_pricey)
     assert _v2._tile_dominated(t32, 1.0, cal_sk_pricey, t64_32, 1.0, cal_sk_cheap)
@@ -2271,3 +2288,179 @@ def test_two_term_calibrator_edge_cases_and_pareto_dominance() -> None:
         1.0,
         engine.WaveTileCalibration(wave_ms=1.0, cta_ms=5.0),
     )
+
+
+def test_two_term_calibrator_avoids_short_span_quantization_and_splitk_knee() -> None:
+    """Short spans step until effective timer span >= 60 us; Split-K uses N-point saturated NNLS."""
+    t_fast = TileConfig(32, 32, 128, num_warps=4, num_stages=1)
+    t_sk = TileConfig(32, 16, 128, num_warps=4, num_stages=1)
+    probes: list[tuple[int, int, int | None]] = []
+
+    def _probe(
+        _cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        def _run() -> None:
+            probes.append((base_ctas, split_k, k))
+
+        return _run, 1
+
+    # 1) Fast 2 us/wave single-launch kernel quantized to 2.048 us ticks must step past (4, 8)
+    #    where (t_hi - t_lo) * min(n_lo, n_hi) < 60 us.
+    tick_ms = 0.002048
+    cal_fast = _v2.make_wave_calibrator(num_mps=32, make_probe=_probe)
+
+    def _measure_quantized(fn: Callable[[], object]) -> float:
+        fn()
+        waves = probes[-1][0] // 32
+        raw = 0.004 + waves * 0.002
+        return round(raw / tick_ms) * tick_ms
+
+    res_fast = cal_fast((32, 32), t_fast, _measure_quantized)
+    assert max(p[0] // 32 for p in probes) >= 32
+    assert res_fast.wave_ms == pytest.approx(0.002, rel=0.08)
+
+    # 1b) Multi-launch cold-weight ring probe (n_launches=64) already spans >60 us at (4, 8)
+    #     even for a 2 us/wave kernel, so it accepts (4, 8) without stepping to (12, 24).
+    probes.clear()
+    cal_ring = _v2.make_wave_calibrator(
+        num_mps=32,
+        make_probe=lambda cfg, ctas, sk, k: (_probe(cfg, ctas, sk, k)[0], 64),
+    )
+
+    def _measure_ring(fn: Callable[[], object]) -> float:
+        fn()
+        waves = probes[-1][0] // 32
+        return (0.001 + waves * 0.002) * 64
+
+    res_ring = cal_ring((32, 32), t_fast, _measure_ring)
+    assert max(p[0] // 32 for p in probes) == 8
+    assert res_ring.wave_ms == pytest.approx(0.002, rel=1e-6)
+
+    # 1c) Unsaturated (4, 8) (t_lo == t_1, ratio 2.0) must NEVER override an accepted saturated
+    #     (12, 24) pair even when sublinear cache/L2 effects make T(24)/T(12) slightly below 1.90.
+    probes.clear()
+    sat_override = {32: 0.035, 128: 0.035, 256: 0.070, 384: 0.100, 768: 0.185}
+    res_sat = cal_fast((32, 32), t_fast, lambda fn: (fn(), sat_override[probes[-1][0]])[1])
+    assert res_sat.wave_ms == pytest.approx((0.185 - 0.100) / 12.0)
+
+    # 2) Tile with cta/wave = 2.27 (e.g. tc_down 32x32) and a sub-saturation knee at s=2 (+0.008 ms)
+    #    must skip s=2 and fit N-point NNLS across all saturated splits [4, 8, 16] at k_ref=8192.
+    probes.clear()
+    cal_sk = _v2.make_wave_calibrator(num_mps=32, make_probe=_probe, k_ref=8192)
+
+    def _measure_sk_knee(fn: Callable[[], object]) -> float:
+        fn()
+        base_ctas, sk, raw_k = probes[-1]
+        k_val = 8192 if raw_k is None else raw_k
+        waves = (base_ctas * sk + 31) // 32
+        k_tiles = (k_val + 127) // 128
+        k_per_cta = (k_tiles + sk - 1) // sk
+        body = max(0.0681, waves * 0.030) * (k_per_cta / 64.0)
+        knee_bump = 0.008 if (raw_k is not None and sk == 2) else 0.0
+        red = 0.0 if sk == 1 else (0.002 + 0.0004 * sk)
+        return 0.004 + body + knee_bump + red
+
+    res_sk = cal_sk((32, 16), t_sk, _measure_sk_knee)
+    sk_probes = [(sk, raw_k) for _, sk, raw_k in probes if raw_k is not None]
+    assert [sk for sk, _ in sk_probes if sk > 1] == [4, 8, 16]
+    assert all(raw_k == 8192 for sk, raw_k in sk_probes if sk > 1)
+    assert res_sk.split_fixed_ms == pytest.approx(0.002, rel=1e-6)
+    assert res_sk.split_slope_ms == pytest.approx(0.0004, rel=1e-6)
+
+
+def test_two_term_calibrator_k_depth_cta_and_schedule_split_fixed() -> None:
+    """Verify K-depth cta_ms isolation, 3-point NNLS, and schedule-level split_fixed."""
+    t_fast = TileConfig(32, 32, 128, num_warps=4, num_stages=1)
+    probes: list[tuple[int, int, int | None]] = []
+
+    def _probe(
+        _cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        def _run() -> None:
+            probes.append((base_ctas, split_k, k))
+
+        return _run, 1
+
+    # Noisy/sublinear wave curve (2*t_12 - t_24 = 0.015 ms while true launch is 0.004 ms) must
+    # still recover exact cta_ms and (split_fixed_ms, split_slope_ms) via w=1 K-depth diff.
+    cal_drift = _v2.make_wave_calibrator(num_mps=32, make_probe=_probe, k_ref=4096)
+
+    def _measure_drift(fn: Callable[[], object]) -> float:
+        fn()
+        base_ctas, sk, raw_k = probes[-1]
+        if raw_k is None:
+            w = base_ctas // 32
+            return {1: 0.021, 4: 0.048, 8: 0.095, 12: 0.135, 24: 0.255}[w]
+        k_tiles = (raw_k + 127) // 128
+        k_per_cta = (k_tiles + sk - 1) // sk
+        body = max(0.017, sk * 0.010) * (k_per_cta / 32.0)
+        red = 0.0 if sk == 1 else (0.003 + 0.0005 * sk)
+        return 0.004 + body + red
+
+    res_drift = cal_drift((32, 32), t_fast, _measure_drift)
+    assert [sk for _, sk, raw_k in probes if raw_k is not None and sk > 1] == [2, 4, 8]
+    assert res_drift.cta_ms == pytest.approx(0.017, rel=1e-6)
+    assert res_drift.split_fixed_ms == pytest.approx(0.003, rel=1e-6)
+    assert res_drift.split_slope_ms == pytest.approx(0.0005, rel=1e-6)
+
+    # build_wave_schedule lifts split_fixed onto WaveSchedule (median) while preserving R(s_hi).
+    t16 = TileConfig(16, 32, 128)
+    t64 = TileConfig(64, 64, 128)
+    t128 = TileConfig(128, 64, 128)
+    cal_a = engine.WaveTileCalibration(
+        wave_ms=0.010, cta_ms=0.020, split_fixed_ms=0.008, split_slope_ms=0.0, k_ref=4096
+    )
+    cal_b = engine.WaveTileCalibration(
+        wave_ms=0.025, cta_ms=0.030, split_fixed_ms=0.0, split_slope_ms=0.0002, k_ref=4096
+    )
+    cal_unsplit = engine.WaveTileCalibration(wave_ms=0.040, cta_ms=0.040)
+    sched = _v2.build_wave_schedule(
+        engine.StageReport(
+            "sf_test",
+            (
+                engine.ShapeResult((16, 32), t16, 1.0, 0, t16, 1.0, 1, calibration=cal_a),
+                engine.ShapeResult((64, 64), t64, 1.0, 0, t64, 1.0, 1, calibration=cal_b),
+                engine.ShapeResult((128, 64), t128, 1.0, 0, t128, 1.0, 1, calibration=cal_unsplit),
+            ),
+            0.0,
+            0.0,
+            0.0,
+        ),
+        prune_dominated=False,
+        label="sf_test",
+    )
+    assert sched.k_ref == 4096
+    assert sched.split_fixed == pytest.approx(0.4)
+    # Monotonic R(s_hi=8) preservation across tiles sharing block_k: 0.004 / 8 / 0.010 = 0.05.
+    assert sched.tiles[0].split_slope == pytest.approx(0.05)
+    assert sched.tiles[1].split_slope == pytest.approx(0.0)
+    assert sched.tiles[2].split_slope is None
+
+
+def test_two_term_calibrator_preserves_pipeline_fill_cta_lower_bound() -> None:
+    """Verify w=1 K-depth diff does not overwrite a larger Stage-1 pipeline-fill cta_ms bound."""
+    tile = TileConfig(32, 64, 128)
+    probes: list[tuple[int, int, int | None]] = []
+    cal_fn = _v2.make_wave_calibrator(
+        num_mps=32,
+        make_probe=lambda _c, bc, sk, k: ((lambda: probes.append((bc, sk, k))), 1),
+        k_ref=4096,
+    )
+
+    def _measure(fn: Callable[[], object]) -> float:
+        fn()
+        bc, sk, raw_k = probes[-1]
+        if raw_k is None:
+            # launch=0.001, wave=0.018, Stage-1 cta=0.021 (c_pipe=0.004 + c_K=0.017).
+            return {1: 0.022, 4: 0.073, 8: 0.145}[bc // 32]
+        # At w=1 K-depth probes, K-scaling slope c_K=0.017 < wave_ms=0.018 < Stage-1 cta=0.021.
+        k_frac = ((raw_k + 127) // 128 // sk) / 32.0
+        body = max(0.021, sk * 0.018) * k_frac
+        red = 0.0 if sk == 1 else 0.001 * sk
+        return 0.001 + (0.004 if sk == 1 else 0.0) + (0.017 * k_frac if sk == 1 else body) + red
+
+    res = cal_fn((32, 64), tile, _measure)
+    assert res.wave_ms == pytest.approx(0.018, rel=1e-6)
+    assert res.cta_ms == pytest.approx(0.021, rel=1e-6)
+    assert res.split_fixed_ms == pytest.approx(0.0, abs=1e-9)
+    assert res.split_slope_ms == pytest.approx(0.001, rel=1e-6)

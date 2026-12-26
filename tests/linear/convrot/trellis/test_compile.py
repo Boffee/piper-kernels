@@ -240,7 +240,14 @@ def test_rdna4_trellis_policy_contract() -> None:
         ("non-empty", replace(tbl, gemm=WaveSchedule(tiles=()))),
         (
             "duplicate WaveSchedule tile shape",
-            replace(tbl, gemm=WaveSchedule(tiles=(tbl.gemm.tiles[0],) * 2, k_ref=tbl.gemm.k_ref)),
+            replace(
+                tbl,
+                gemm=WaveSchedule(
+                    tiles=(tbl.gemm.tiles[0],) * 2,
+                    k_ref=tbl.gemm.k_ref,
+                    split_fixed=tbl.gemm.split_fixed,
+                ),
+            ),
         ),
         ("wave_cost", replace(tbl, gemm=WaveSchedule(tiles=(WaveTile(base_tile, wave_cost=0.0),)))),
         (
@@ -641,14 +648,16 @@ def test_trellis_excludes_ineligible_configs(
 
 _SM12X_GLUON_CASES = (
     ("sm120-m9-bs256-splitk", 120, 9, 4096, 4096, 256, _BF16, None, True),
-    ("sm120-m16-bs64-unsplit-fp16", 120, 16, 128, 256, 64, _FP16, _FP16, False),
+    ("sm120-m16-bs64-splitk-fp16", 120, 16, 128, 2048, 64, _FP16, _FP16, True),
     ("sm120-m32-bs256-narrow-splitk", 120, 32, 256, 4096, 256, _BF16, _BF16, True),
     ("sm120-m32-bs256-splitk-fp32bias", 120, 32, 4096, 14336, 256, _BF16, _FP32, True),
-    ("sm120-m24-bs128-unsplit-fp32", 120, 24, 128, 384, 128, _FP32, _FP32, False),
-    ("sm120-m48-bs64-unsplit-fp16", 120, 48, 256, 768, 64, _FP16, None, False),
+    ("sm120-m24-bs128-splitk-fp32", 120, 24, 128, 1024, 128, _FP32, _FP32, True),
+    ("sm120-m24-bs128-unsplit-fp32", 120, 24, 128, 128, 128, _FP32, _FP32, False),
+    ("sm120-m48-bs64-splitk-fp16", 120, 48, 256, 2048, 64, _FP16, None, True),
     ("sm120-m64-bs256-splitk", 120, 64, 5120, 14336, 256, _BF16, _BF16, True),
     ("sm120-m96-bs256-splitk", 120, 96, 4096, 14336, 256, _BF16, _FP32, True),
-    ("sm120-m128-bs128-unsplit", 120, 128, 14336, 4096, 128, _FP16, None, False),
+    ("sm120-m128-bs128-splitk", 120, 128, 14336, 4096, 128, _FP16, None, True),
+    ("sm120-m128-bs128-unsplit", 120, 128, 16384, 4096, 128, _FP16, None, False),
     ("sm120-m256-bs64-unsplit", 120, 256, 16384, 4096, 64, _BF16, None, False),
     ("sm120-m256-bs128-unsplit", 120, 256, 16384, 4096, 128, _FP16, None, False),
     ("sm120-m256-bs256-unsplit", 120, 256, 16384, 4096, 256, _FP16, None, False),

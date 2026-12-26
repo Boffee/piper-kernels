@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -480,16 +481,20 @@ def build_minmax_wave_harness(
     def runners(_shape: tuple[int, int]) -> Callable[[TileConfig], torch.Tensor]:
         return lambda cfg: run_minmax_score_fixture(sat_fix, make_be(cfg))
 
+    # Balanced exact 2-D tile factorization of num_mps with n_tiles >= m_tiles (K >= Q, matching
+    # long-context sparse attention) keeps Q/K summaries L2-resident with realistic 2-D reuse.
+    m_tiles = max((d for d in range(math.isqrt(num_mps), 0, -1) if num_mps % d == 0), default=1)
+    n_tiles = max(1, num_mps // m_tiles)
+
     def _cal_probe(
         cfg: TileConfig, base_ctas: int, _split_k: int, _k: int | None
     ) -> tuple[Callable[[], object], int]:
-        # Scale batch (not GQA heads) so Q and K summaries both scale symmetrically across waves.
         w_waves = max(1, base_ctas // num_mps)
         fix = make_minmax_score_fixture(
             dev,
-            batch=w_waves * num_mps,
-            query_blocks=cfg.block_m,
-            key_blocks=cfg.block_n,
+            batch=w_waves,
+            query_blocks=m_tiles * cfg.block_m,
+            key_blocks=n_tiles * cfg.block_n,
             heads=1,
             kv_heads=1,
             head_dim=128,
