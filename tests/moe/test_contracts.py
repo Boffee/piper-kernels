@@ -1554,11 +1554,10 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
         assert 1 <= chunk <= max_rows
         assert sched.cdiv(rows, chunk) == sched.cdiv(rows, max_rows)
 
-    assert sched.moe_2d_tile_grid(4, 70_000, num_warps=8, is_amd_hip=True) == (280_000, 1, 1)
-    gx_hip, gy_hip, gz_hip = sched.moe_2d_tile_grid(1024, 70_000, num_warps=8, is_amd_hip=True)
-    assert gz_hip == 1
-    assert gy_hip > 1
-    assert gx_hip * 8 * 64 <= 0xFFFF_FFFF
+    assert sched.moe_2d_tile_grid(4, 70_000, max_grid_x=amd_be.max_grid_x(8)) == (280_000, 1, 1)
+    gx_hip, gy_hip, gz_hip = sched.moe_2d_tile_grid(1024, 70_000, max_grid_x=amd_be.max_grid_x(8))
+    assert (gz_hip, gy_hip > 1, gx_hip * 8 * 64 <= 0xFFFF_FFFF) == (1, True, True)
+    assert nv_backend.BACKEND.max_grid_x(8) == 0x7FFF_FFFF
 
     assert (
         amd_be.weighted_reduce_warps(gfx1200),
@@ -1652,6 +1651,42 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
         )
         assert amd_be.plan_int8_prefill(small_in).block_m <= 32
         assert amd_be.plan_int8_prefill(large_in).block_m == 128
+
+
+def test_vendor_backend_int8_compiler_flags_and_batch_x_loads() -> None:
+    sched, amd_be, nv_be = moe_contracts, amd_backend.BACKEND, nv_backend.BACKEND
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    unknown_hip = AcceleratorTarget("hip", "gfx999")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+
+    amd_prefill = amd_be.plan_int8_prefill(
+        sched.Int8PrefillInputs(gfx1201, 256, 2, 1, 0, 2048, 1024, 2048)
+    )
+    unknown_prefill = amd_be.plan_int8_prefill(
+        sched.Int8PrefillInputs(unknown_hip, 256, 2, 1, 0, 2048, 1024, 2048)
+    )
+    nv_prefill = nv_be.plan_int8_prefill(
+        sched.Int8PrefillInputs(sm120, 256, 2, 1, 0, 2048, 1024, 2048)
+    )
+    assert (amd_prefill.lds_only_fences, amd_prefill.use_iterative_ilp) == (True, True)
+    assert (unknown_prefill.lds_only_fences, unknown_prefill.use_iterative_ilp) == (False, False)
+    assert (nv_prefill.lds_only_fences, nv_prefill.use_iterative_ilp) == (False, False)
+
+    amd_batched = amd_be.plan_int8_moe(
+        sched.Int8MoEPlanInputs(gfx1201, 16, 8, 64, 0, 2, 2048, 1024, 2048, True, True)
+    )
+    amd_m1 = amd_be.plan_int8_moe(
+        sched.Int8MoEPlanInputs(gfx1201, 1, 8, 64, 0, 2, 2048, 1024, 2048, True, True)
+    )
+    nv_batched = nv_be.plan_int8_moe(
+        sched.Int8MoEPlanInputs(sm120, 16, 8, 64, 0, 2, 2048, 1024, 2048, True, True)
+    )
+    assert amd_batched.gemv_plan is not None
+    assert amd_batched.gemv_plan.up_schedule.batch_x_loads
+    assert amd_m1.gemv_plan is not None
+    assert not amd_m1.gemv_plan.up_schedule.batch_x_loads
+    assert nv_batched.gemv_plan is not None
+    assert not nv_batched.gemv_plan.up_schedule.batch_x_loads
 
 
 @pytest.mark.gpu

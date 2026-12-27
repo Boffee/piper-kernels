@@ -229,7 +229,7 @@ def _planned_dispatched_kernels(
     planned = _plan_moe_operands(ops, backend=backend, target=target)
     if planned.kind == "trellis_decode":
         dp = planned.plan.decode_plan
-        up_k, dn_k = _resolve_trellis_decode_kernels(dp, is_amd_hip=backend.is_amd_hip)
+        up_k, dn_k = _resolve_trellis_decode_kernels(dp, is_amd_hip=target.is_amd_hip)
         kernels = {up_k, dn_k}
         if not dp.use_fused_up_swiglu:
             kernels.add("moe_int8_activate_quant_kernel")
@@ -249,7 +249,7 @@ def _planned_dispatched_kernels(
         gluon = planned.gluon
         gluon_kernel = (
             "moe_trellis_w8a8_gemm_amd_kernel"
-            if backend.is_amd_hip
+            if target.is_amd_hip
             else "moe_trellis_w8a8_gemm_nvidia_kernel"
         )
         up_k = (

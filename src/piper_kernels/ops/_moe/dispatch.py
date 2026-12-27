@@ -172,6 +172,7 @@ def _run_prefill_pipeline[TAct](
     down_out = torch.empty((num_pairs, ctx.hidden_size), device=device, dtype=torch.float32)
     run_down(act, buckets, down_out)
     del act
+    reduce_warps = ctx.backend.weighted_reduce_warps(ctx.target)
     _launch.launch_weighted_reduce(
         down_out,
         None,
@@ -189,8 +190,8 @@ def _run_prefill_pipeline[TAct](
         is_int8=False,
         has_slot_map=False,
         accumulate=ctx.accumulate,
-        is_amd_hip=ctx.backend.is_amd_hip,
-        num_warps=ctx.backend.weighted_reduce_warps(ctx.target),
+        max_grid_x=ctx.backend.max_grid_x(reduce_warps),
+        num_warps=reduce_warps,
         use_compact_map=True,
     )
 
@@ -288,6 +289,7 @@ def _run_w8a8_chunk(  # noqa: PLR0913 - shared W8A8 MoE chunk driver
     )
     launch_proj(True, act_q, act_s, routing, down_partial, split_k_down)
     del act_q
+    reduce_warps = ctx.backend.weighted_reduce_warps(ctx.target)
     _launch.launch_weighted_reduce(
         down_partial,
         act_s,
@@ -305,8 +307,8 @@ def _run_w8a8_chunk(  # noqa: PLR0913 - shared W8A8 MoE chunk driver
         is_int8=True,
         has_slot_map=routing.has_slot_map,
         accumulate=ctx.accumulate,
-        is_amd_hip=ctx.backend.is_amd_hip,
-        num_warps=ctx.backend.weighted_reduce_warps(ctx.target),
+        max_grid_x=ctx.backend.max_grid_x(reduce_warps),
+        num_warps=reduce_warps,
         use_pdl=reduce_pdl,
     )
 
@@ -811,7 +813,6 @@ def _build_int8_gemv_launchers(
     down_scale = w.down_scale
     eff_batched = gemv_plan.batched
     up_sched, down_sched = gemv_plan.up_schedule, gemv_plan.down_schedule
-    is_amd_hip = ctx.backend.is_amd_hip
 
     def _launch_step(
         per_expert_input: bool,
@@ -835,7 +836,8 @@ def _build_int8_gemv_launchers(
             batched=eff_batched,
             per_expert_input=per_expert_input,
             is_splitk=split_k > 1,
-            is_amd_hip=is_amd_hip,
+            target=ctx.target,
+            max_grid_x=ctx.backend.max_grid_x(up_sched.warps_n),
             schedule=up_sched,
             pdl_wait=use_pdl if per_expert_input else up_pdl_wait,
             pdl_launch_dependents=use_pdl,
@@ -860,7 +862,7 @@ def _build_int8_gemv_launchers(
             in_features=ctx.intermediate_size,
             num_slots=ctx.num_slots,
             accumulate=ctx.accumulate,
-            is_amd_hip=is_amd_hip,
+            target=ctx.target,
             schedule=down_sched,
             pdl_wait=use_pdl,
         )
@@ -1201,6 +1203,7 @@ def _run_unquantized_chunk(
             num_pairs=num_pairs,
             activation=ctx.activation,
             target=ctx.target,
+            max_grid_x=ctx.backend.max_grid_x(_launch.ACTIVATE_NUM_WARPS),
         )
         return act
 

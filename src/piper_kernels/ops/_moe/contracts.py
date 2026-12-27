@@ -39,10 +39,6 @@ SHARED_STAGES: frozenset[str] = frozenset(
 )
 
 MAX_GRID_Y = 65535
-_CUDA_MAX_GRID_X = 0x7FFF_FFFF
-_HIP_MAX_WORKITEMS_X = 0xFFFF_FFFF
-# Conservative wave64 bound covers both wave32 (RDNA) and wave64 (CDNA) HIP targets.
-_HIP_MAX_WARP_SIZE = 64
 
 TRELLIS_SCRATCH_BYTES = 32 * 1024 * 1024
 TRELLIS_LARGE_SCRATCH_BYTES = 64 * 1024 * 1024
@@ -96,16 +92,12 @@ def moe_2d_tile_grid(
     n_tiles: int,
     item_count: int,
     *,
-    num_warps: int,
-    is_amd_hip: bool,
+    max_grid_x: int,
     split_k: int = 1,
 ) -> tuple[int, int, int]:
-    """Pack ``(n_tiles, item_count)`` across ``(grid_x, grid_y, split_k)`` safely."""
+    """Pack ``(n_tiles, item_count)`` across ``(grid_x, grid_y, split_k)`` within ``max_grid_x``."""
     if n_tiles <= 0 or item_count <= 0:
         return (0, 0, split_k)
-    max_grid_x = (
-        _HIP_MAX_WORKITEMS_X // (num_warps * _HIP_MAX_WARP_SIZE) if is_amd_hip else _CUDA_MAX_GRID_X
-    )
     if n_tiles * item_count <= max_grid_x:
         return (n_tiles * item_count, 1, split_k)
     items_per_x = max(1, max_grid_x // n_tiles)
@@ -770,6 +762,7 @@ class Int8GemvTilePlan:
     block_m: int
     warps_n: int
     rows_per_warp: int = 1
+    batch_x_loads: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -913,8 +906,7 @@ def is_trellis_gluon_proj_eligible(inp: TrellisGluonPrefillInputs, *, is_down: b
 class MoEBackend(Protocol):
     """Protocol implemented by vendor 1-shot MoE planners."""
 
-    @property
-    def is_amd_hip(self) -> bool: ...
+    def max_grid_x(self, num_warps: int) -> int: ...
 
     def use_pdl(self, target: AcceleratorTarget) -> bool: ...
 

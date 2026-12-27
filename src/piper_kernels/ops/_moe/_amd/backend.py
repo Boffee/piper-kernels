@@ -56,6 +56,7 @@ from .launch import (
     compile_trellis_gemv,
     compile_trellis_gluon,
     compile_trellis_up_swiglu,
+    hip_max_grid_x,
     launch_trellis_down_fused,
     launch_trellis_gluon,
     launch_trellis_proj,
@@ -311,12 +312,11 @@ class AmdMoEBackend:
     def __init__(self, arch: AmdArchTuning | None = None) -> None:
         self._arch = arch
 
-    @property
-    def is_amd_hip(self) -> bool:
-        return True
-
     def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning | None:
         return self._arch if self._arch is not None else resolve_arch_tuning(target)
+
+    def max_grid_x(self, num_warps: int) -> int:
+        return hip_max_grid_x(num_warps)
 
     def use_pdl(self, target: AcceleratorTarget) -> bool:
         del target
@@ -342,8 +342,12 @@ class AmdMoEBackend:
 
     def plan_int8_prefill(self, inp: Int8PrefillInputs) -> Int8PrefillPlan:
         arch = self._resolve_arch(inp.target)
+        use_amd_opts = arch is not None
         return resolve_int8_prefill_plan(
-            inp, None if arch is None else arch.int8_gemm, is_amd_hip=True
+            inp,
+            None if arch is None else arch.int8_gemm,
+            lds_only_fences=use_amd_opts,
+            use_iterative_ilp=use_amd_opts,
         )
 
     def plan_int8_moe(self, inp: Int8MoEPlanInputs) -> Int8MoEPlan:
@@ -353,6 +357,7 @@ class AmdMoEBackend:
             int8_gemv=None if arch is None else arch.int8_gemv,
             int8_down_fused=None if arch is None else arch.int8_down_fused,
             max_avg_m=0 if arch is None else arch.int8_gemv_max_avg_m.limit,
+            batch_x_loads=True,
         )
 
     def _decode_specs(self, inp: TrellisMoEPlanInputs) -> tuple[int, int, _AmdDecodeSpecs | None]:

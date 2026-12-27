@@ -42,6 +42,8 @@ from .kernels import (
     moe_trellis_w8a8_gemm_nvidia_kernel,
 )
 
+CUDA_MAX_GRID_X = 0x7FFF_FFFF
+
 
 @dataclass(frozen=True, slots=True)
 class NvidiaTrellisGemvLaunch:
@@ -231,8 +233,7 @@ def launch_trellis_proj(
     grid = moe_2d_tile_grid(
         n_tiles,
         grid_tiles,
-        num_warps=spec.num_warps,
-        is_amd_hip=False,
+        max_grid_x=CUDA_MAX_GRID_X,
         split_k=operands.split_k if operands.is_splitk else 1,
     )
     const, opts = _gemv_opts(
@@ -350,7 +351,7 @@ def launch_trellis_gluon(operands: TrellisGluonOperands, *, spec: NvidiaTrellisG
     _slots, out_f, bpr = w.block_scales.shape
     meta = resolve_trellis_3d_slot_meta(w.qdata, w.block_scales, w.row_offsets)
     grid = moe_2d_tile_grid(
-        triton.cdiv(out_f, spec.block_n), b.max_tiles, num_warps=spec.num_warps, is_amd_hip=False
+        triton.cdiv(out_f, spec.block_n), b.max_tiles, max_grid_x=CUDA_MAX_GRID_X
     )
     const, opts = _gluon_opts(spec, operands.gather_free, has_row_offsets=meta.has_row_offsets)
     with device_context(operands.x_q.device):
@@ -500,6 +501,7 @@ def compile_trellis_gluon(
 
 
 __all__ = [
+    "CUDA_MAX_GRID_X",
     "NvidiaTrellisDownFusedLaunch",
     "NvidiaTrellisGemvLaunch",
     "NvidiaTrellisGluonLaunch",

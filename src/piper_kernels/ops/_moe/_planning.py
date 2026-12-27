@@ -38,17 +38,25 @@ _MIN_BUCKET_DUPLICATE_HITS = 4
 
 
 def _default_int8_prefill_plan(
-    *, chunk_rows: int, top_k: int, num_slots: int, active_slots_hint: int, is_amd_hip: bool = False
+    *,
+    chunk_rows: int,
+    top_k: int,
+    num_slots: int,
+    active_slots_hint: int,
+    lds_only_fences: bool = False,
+    use_iterative_ilp: bool = False,
 ) -> Int8PrefillPlan:
     """Return the portable baseline ConvRot INT8 MoE grouped prefill schedule."""
     bm = select_prefill_block_m(
         chunk_rows, top_k, num_slots, active_slots_hint, sparse_m=16, dense_m=64
     )
     return (
-        Int8PrefillPlan(16, 64, 64, 4, 1, lds_only_fences=is_amd_hip, use_iterative_ilp=is_amd_hip)
+        Int8PrefillPlan(
+            16, 64, 64, 4, 1, lds_only_fences=lds_only_fences, use_iterative_ilp=use_iterative_ilp
+        )
         if bm == 16
         else Int8PrefillPlan(
-            64, 128, 64, 8, 1, lds_only_fences=is_amd_hip, use_iterative_ilp=is_amd_hip
+            64, 128, 64, 8, 1, lds_only_fences=lds_only_fences, use_iterative_ilp=use_iterative_ilp
         )
     )
 
@@ -57,7 +65,8 @@ def resolve_int8_prefill_plan(
     inp: Int8PrefillInputs,
     schedule: WaveSchedule[TileConfig] | None,
     *,
-    is_amd_hip: bool = False,
+    lds_only_fences: bool = False,
+    use_iterative_ilp: bool = False,
 ) -> Int8PrefillPlan:
     """Resolve ConvRot INT8 MoE grouped prefill tiling from V2 ``WaveSchedule`` or fallback."""
     if schedule is None or not schedule.tiles:
@@ -66,7 +75,8 @@ def resolve_int8_prefill_plan(
             top_k=inp.top_k,
             num_slots=inp.num_slots,
             active_slots_hint=inp.active_slots_hint,
-            is_amd_hip=is_amd_hip,
+            lds_only_fences=lds_only_fences,
+            use_iterative_ilp=use_iterative_ilp,
         )
     num_pairs = max(1, inp.chunk_rows * inp.top_k)
     eff_slots = max(1, effective_active_slots(inp.num_slots, inp.active_slots_hint))
@@ -87,8 +97,8 @@ def resolve_int8_prefill_plan(
         block_k=tile.block_k,
         num_warps=tile.num_warps,
         num_stages=tile.num_stages,
-        lds_only_fences=is_amd_hip,
-        use_iterative_ilp=is_amd_hip,
+        lds_only_fences=lds_only_fences,
+        use_iterative_ilp=use_iterative_ilp,
     )
 
 
@@ -151,6 +161,7 @@ def _select_int8_gemv_tile(
     in_features: int,
     is_down: bool,
     use_fused_down: bool,
+    batch_x_loads: bool = False,
 ) -> Int8GemvTilePlan | None:
     if not logical_dtype_supported or out_features <= 0 or in_features <= 0 or in_features % 4 != 0:
         return None
@@ -161,7 +172,8 @@ def _select_int8_gemv_tile(
             else 1
         )
         return Int8GemvTilePlan(1, int8_down_fused.warps_n, rpw)
-    return Int8GemvTilePlan(int8_gemv.block_m if eff_batched else 1, int8_gemv.warps_n, 1)
+    bm = int8_gemv.block_m if eff_batched else 1
+    return Int8GemvTilePlan(bm, int8_gemv.warps_n, 1, batch_x_loads=batch_x_loads and bm == 4)
 
 
 def resolve_int8_moe_plan(
@@ -170,6 +182,7 @@ def resolve_int8_moe_plan(
     int8_gemv: WarpTileConfig | None,
     int8_down_fused: WarpTileConfig | None,
     max_avg_m: int,
+    batch_x_loads: bool = False,
 ) -> Int8MoEPlan:
     """Resolve ConvRot INT8 MoE GEMV vs grouped prefill execution plan across vendors."""
     regime, chunk_rows, prefill_rows, expected_slots = resolve_quantized_moe_regime(inp)
@@ -197,6 +210,7 @@ def resolve_int8_moe_plan(
                 in_features=inp.hidden_size,
                 is_down=False,
                 use_fused_down=False,
+                batch_x_loads=batch_x_loads,
             )
             dn = _select_int8_gemv_tile(
                 int8_gemv=int8_gemv,
@@ -207,6 +221,7 @@ def resolve_int8_moe_plan(
                 in_features=inp.intermediate_size,
                 is_down=True,
                 use_fused_down=use_fused_down,
+                batch_x_loads=batch_x_loads,
             )
             if up is not None and dn is not None:
                 return Int8MoEPlan(

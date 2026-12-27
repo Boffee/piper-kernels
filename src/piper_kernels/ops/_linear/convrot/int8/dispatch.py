@@ -21,7 +21,11 @@ from piper_kernels._input_activations import (
 )
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual import apply_residual_add_triton as apply_residual_add
-from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    device_multiprocessor_count,
+    resolve_compute_unit_count,
+)
 from piper_kernels.ops._linear._common import group_multi_projection_chunks
 from piper_kernels.weights._convrot import dispatch as _convrot_dispatch
 from piper_kernels.weights._convrot.int8 import dispatch as _convrot_int8_dispatch
@@ -155,9 +159,8 @@ def _streaming_preparation_min_rows(target: AcceleratorTarget, num_sms: int) -> 
     """Return the minimum batch size where 1-CTA-per-row streaming saturates the GPU."""
     if num_sms <= 0:
         return _DEFAULT_STREAMING_PREPARATION_MIN_ROWS
-    # RDNA4 HIP devices report WGP counts (2 CUs / 4 SIMD32s per WGP),
-    # whereas NVIDIA CUDA reports per-SM counts.
-    return (4 if target.is_amd_hip else 2) * num_sms
+    # 2 CTAs per compute unit (SM on NVIDIA, CU = 2 per WGP on RDNA4) saturates streaming.
+    return 2 * resolve_compute_unit_count(target, num_sms)
 
 
 def _fill_zero_width_scales(row_scales: torch.Tensor, input_scale: torch.Tensor | None) -> None:

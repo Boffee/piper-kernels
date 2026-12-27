@@ -690,7 +690,9 @@ def build_int8_gemm_wave_harness(
     target: AcceleratorTarget,
 ) -> StageHarness[tuple[int, int], TileConfig]:
     """Build a 2-term ``ColdWeightRing`` ``StageHarness`` for ``moe.int8_gemm``."""
-    is_amd = target.is_amd_hip
+    backend = moe_dispatch.select_backend(target)
+    assert backend is not None
+    use_amd_opts = backend.lds_only_fences(target)
     spill_bm, spill_slots = _SPILL_BM_SLOTS
     spill_variants = (
         make_int8_grouped_operands(
@@ -720,8 +722,8 @@ def build_int8_gemm_wave_harness(
             block_k=cfg.block_k,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
-            lds_only_fences=is_amd,
-            use_iterative_ilp=is_amd,
+            lds_only_fences=use_amd_opts,
+            use_iterative_ilp=use_amd_opts,
         )
 
     def spills(_shape: tuple[int, int], cfg: TileConfig) -> int:
@@ -915,7 +917,8 @@ def build_weighted_reduce_harness(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[str, BlockConfig]:
     """Build a direct isolated ``StageHarness`` for ``moe_m1_weighted_reduce_kernel``."""
-    is_amd = target.is_amd_hip
+    backend = moe_dispatch.select_backend(target)
+    assert backend is not None
 
     def _run_fix(fix: _WeightedReduceFixture, cfg: BlockConfig) -> torch.Tensor:
         s = fix.spec
@@ -936,7 +939,7 @@ def build_weighted_reduce_harness(
             is_int8=not s.use_compact_map,
             has_slot_map=s.has_slot_map,
             accumulate=s.accumulate,
-            is_amd_hip=is_amd,
+            max_grid_x=backend.max_grid_x(cfg.num_warps),
             num_warps=cfg.num_warps,
             use_compact_map=s.use_compact_map,
         )
