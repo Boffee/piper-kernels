@@ -15,42 +15,16 @@ from piper_kernels._triton.primitives import arrive_last_cta
 
 from .isa import (
     gluon_decode_row_bounds,
+    gluon_load_bs_pair_u32,
     gluon_load_bs_word,
-    gluon_pack_subtile_meta_v2_shfl,
+    gluon_pack_block_meta_v2_shfl,
+    gluon_pack_bs256_meta_v2_shfl,
     gluon_prep_mb_dp4a,
     ptx_shfl_decode_v2_4w_packed,
+    ptx_shfl_decode_v2_8w,
 )
 
 _MMA_K = gl.constexpr(32)
-
-
-@gluon.jit
-def _prepare_subtile_meta(
-    sub: gl.constexpr,
-    g_u32,
-    step_bits,
-    wpb,
-    meta_valid,
-    block_k: gl.constexpr,
-    block_size: gl.constexpr,
-    whole_block: gl.constexpr = False,
-    scalar_rate: gl.constexpr = False,
-):
-    """Compute circular guard-free V=2 subtile packed warp-shuffle metadata."""
-    return gl.where(
-        meta_valid,
-        gluon_pack_subtile_meta_v2_shfl(
-            sub,
-            g_u32,
-            step_bits,
-            wpb,
-            block_k=block_k,
-            block_size=block_size,
-            whole_block=whole_block,
-            scalar_rate=scalar_rate,
-        ),
-        0,
-    )
 
 
 @gluon.jit
@@ -93,7 +67,32 @@ def _decode_store_mma(
 
 
 @gluon.jit
-def _loop_two_subtiles(
+def _decode_store_8w(
+    smem_b_u32_stage,
+    we,
+    wo,
+    meta,
+    aux,
+    mb_x4,
+    all_win64,
+    block_n: gl.constexpr,
+    b_store_layout: gl.constexpr,
+):
+    """Decode 8 weights/lane via half-warp 2-shuffle (win64) or 4-shuffle and store 64-bit SMEM."""
+    if all_win64:
+        p0, p1 = ptx_shfl_decode_v2_8w(
+            we, wo, meta, aux, mb_x4, win64=True, half_warp=True, is_pure=True
+        )
+    else:
+        p0, p1 = ptx_shfl_decode_v2_8w(
+            we, wo, meta, aux, mb_x4, win64=False, half_warp=True, is_pure=True
+        )
+    p01 = gl.join(p0, p1).reshape([block_n, 32])
+    smem_b_u32_stage.store(gl.convert_layout(p01, b_store_layout))
+
+
+@gluon.jit
+def _loop_bs256_halfwarp(
     smem_a,
     smem_b,
     smem_b_u32,
@@ -108,118 +107,126 @@ def _loop_two_subtiles(
     wpb,
     row_safe_1d,
     meta_valid,
-    g_u32,
+    g_pair,
     step_bits,
     zero_b,
     b_start,
     b_end,
+    uniform_bpb,
     a_dot_layout: gl.constexpr,
     b_dot_layout: gl.constexpr,
-    block_size: gl.constexpr,
-    block_k: gl.constexpr,
-    shfl_c: gl.constexpr,
+    b_store_layout: gl.constexpr,
+    block_n: gl.constexpr,
     has_row_offsets: gl.constexpr = True,
 ):
-    is_whole = wpb <= 32
-    need_sub1 = ~is_whole
-    blk_wb = row_wb + b_start * wpb
-    b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
+    """Run ``bs=256, bk=128`` K-loop with 2 rows/warp (16 lanes/row, 8w/lane, ``v2.u32`` loads).
+
+    A single ``(we, wo)`` register pair and packed ``aux = d1 | ((delta_off + 16) << 5) |
+    (row_safe << 10)`` hold all per-row loop state across ``b_start..b_end`` (with ``d1 <= 12``
+    leaving bit 4 clear so ``shf.r.wrap.b32`` masks ``aux & 31 == d1`` natively). A CTA-wide
+    ``gl.min`` reduction selects the 1-load/2-shuffle ``win64`` decode whenever every row in the
+    CTA tile is ``<= 3.0 bpw`` or ``4.0 bpw``; otherwise mixed 1..6 bpw tiles issue the second
+    subtile pair load directly into the dead ``(we, wo)`` registers.
+    """
     scalar_rate: gl.constexpr = not has_row_offsets
-    meta0 = gl.where(
-        is_whole,
-        _prepare_subtile_meta(
-            0, g_u32, step_bits, wpb, meta_valid, block_k, block_size, True, scalar_rate
-        ),
-        _prepare_subtile_meta(
-            0, g_u32, step_bits, wpb, meta_valid, block_k, block_size, False, scalar_rate
-        ),
-    )
-    meta1 = gl.where(
-        is_whole,
-        _prepare_subtile_meta(
-            1, g_u32, step_bits, wpb, meta_valid, block_k, block_size, True, scalar_rate
-        ),
-        _prepare_subtile_meta(
-            1, g_u32, step_bits, wpb, meta_valid, block_k, block_size, False, scalar_rate
-        ),
-    )
-    off0 = (meta0 >> 20).to(gl.int32)
-    off1 = (meta1 >> 20).to(gl.int32)
-    w_cur = gluon_load_bs_word(bs_u32_ptr, blk_wb + off0, True, False)
-    w_sub1_raw = gluon_load_bs_word(bs_u32_ptr, blk_wb + off1, need_sub1, True)
-    w_nxt = gl.where(is_whole, w_cur, w_sub1_raw)
-    async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + b_start * block_size, mask=a_m_mask)
+    half_wpb = wpb >> 1
+    is_whole = half_wpb <= 16
+
+    if has_row_offsets:
+        row_is_win64 = (wpb <= 24) | (wpb == 32)
+        all_win64 = gl.min(row_is_win64.to(gl.int32)) != 0
+    else:
+        all_win64 = (uniform_bpb <= 96) | (uniform_bpb == 128)
+
+    if all_win64:
+        meta0 = gluon_pack_bs256_meta_v2_shfl(
+            g_pair, step_bits, wpb, True, sub=0, scalar_rate=scalar_rate
+        )
+        meta1 = gluon_pack_bs256_meta_v2_shfl(
+            g_pair, step_bits, wpb, True, sub=1, scalar_rate=scalar_rate
+        )
+    else:
+        meta0 = gluon_pack_bs256_meta_v2_shfl(
+            g_pair, step_bits, wpb, False, sub=0, scalar_rate=scalar_rate
+        )
+        meta1 = gluon_pack_bs256_meta_v2_shfl(
+            g_pair, step_bits, wpb, False, sub=1, is_whole=is_whole, scalar_rate=scalar_rate
+        )
+    meta0 = gl.where(meta_valid, meta0, 0)
+    meta1 = gl.where(meta_valid, meta1, 0)
+    m0 = meta0 if has_row_offsets else (meta0 + zero_b)
+    m1 = meta1 if has_row_offsets else (meta1 + zero_b)
+
+    g_u32 = g_pair.to(gl.uint32) if scalar_rate else g_pair[None, :].to(gl.uint32)
+    hwpb_m1 = gl.maximum(half_wpb, 1).to(gl.uint32) - 1
+    off0 = gl.minimum(g_u32, hwpb_m1).to(gl.int32)
+    # Every valid bs=256 width is 16*k (wpb=4*k, half_wpb=2*k), so half_wpb >> 1 == step_bits
+    # on safe rows and 0 whenever wpb is masked to 0 on truncated/invalid rows; masking aux_step
+    # by row_safe_2d pins unsafe/OOB rows (including uniform rn_b >= n) to step_p == 0.
+    sb_u = (half_wpb >> 1).to(gl.uint32)
+    off1_split = gl.where(g_u32 == 15, 0, gl.minimum(sb_u + g_u32, hwpb_m1)).to(gl.int32)
+    if scalar_rate:
+        off0 = off0[None, :]
+        off1_split = off1_split[None, :]
+    off1 = gl.where(is_whole, off0, off1_split)
+    row_safe_2d = row_safe_1d[:, None]
+    aux_step = gl.where(row_safe_2d, sb_u + zero_b, 0)
+    aux = aux_step | (((off1 - off0) + 16).to(gl.uint32) << 5) | (row_safe_2d.to(gl.uint32) << 10)
+    blk_pair0 = (row_wb >> 1) + b_start * half_wpb + off0
+
+    we, wo = gluon_load_bs_pair_u32(bs_u32_ptr, blk_pair0 << 1)
+    b_sc_u8 = gl.load(b_scale_ptr + row_bscale_base + b_start)
+    async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + b_start * 256, mask=a_m_mask)
     async_copy.commit_group()
-    mb_x4_1d = gluon_prep_mb_dp4a(b_sc_u8, row_safe_1d)
-    mb_x4 = mb_x4_1d[:, None] + zero_b
-    packed = ptx_shfl_decode_v2_4w_packed(
-        w_cur, meta0 if has_row_offsets else (meta0 + zero_b), mb_x4, shfl_c
+    mb_x4 = gluon_prep_mb_dp4a(b_sc_u8[:, None] + zero_b.to(gl.uint8), ((aux >> 10) & 1) != 0)
+    _decode_store_8w(
+        smem_b_u32.index(0), we, wo, m0, aux, mb_x4, all_win64, block_n, b_store_layout
     )
-    smem_b_u32.index(0).store(packed)
+    if not all_win64:
+        doff = ((aux >> 5) & 31).to(gl.int32) - 16
+        we, wo = gluon_load_bs_pair_u32(bs_u32_ptr, (blk_pair0 + doff) << 1)
     async_copy.wait_group(0)
     gl.barrier()
 
-    for blk in range(b_start, b_end - 1):
+    for blk in range(b_start, b_end):
         nb = blk + 1
-        blk_wb = blk_wb + wpb
+        has_nxt = nb < b_end
         async_copy.async_load(
-            smem_a.index(1), a_ptr + a_row_base + (blk * block_size + block_k), mask=a_m_mask
+            smem_a.index(1), a_ptr + a_row_base + (blk * 256 + 128), mask=a_m_mask
         )
         async_copy.commit_group()
-        w_cur = gluon_load_bs_word(bs_u32_ptr, blk_wb + off0, True, False)
-        b_sc_nxt_u8 = gl.load(b_scale_ptr + row_bscale_base + nb)
-        acc = _decode_store_mma(
-            smem_a.index(0),
-            smem_b.index(0),
-            smem_b_u32.index(1),
-            acc,
-            w_nxt,
-            meta1 if has_row_offsets else (meta1 + zero_b),
-            mb_x4,
-            a_dot_layout,
-            b_dot_layout,
-            block_k,
-            shfl_c,
+        # Decode subtile 1 and launch next-block bitstream/scale loads BEFORE MMA(0) so both
+        # MMA(0) and MMA(1) hide the cold-DRAM load latency with zero extra registers.
+        _decode_store_8w(
+            smem_b_u32.index(1), we, wo, m1, aux, mb_x4, all_win64, block_n, b_store_layout
         )
+        step_p = ((aux & 31) << 1).to(gl.int32)
+        blk_pair0 = blk_pair0 + step_p
+        if has_nxt:
+            we, wo = gluon_load_bs_pair_u32(bs_u32_ptr, blk_pair0 << 1)
+        else:
+            we, wo = zero_b, zero_b
+        b_sc_nxt_u8 = gl.load(b_scale_ptr + row_bscale_base + nb, mask=has_nxt, other=0)
+        acc = _mma_2d(smem_a.index(0), smem_b.index(0), acc, a_dot_layout, b_dot_layout, 128)
+        async_copy.wait_group(0)
+        gl.barrier()
 
-        async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + nb * block_size, mask=a_m_mask)
-        async_copy.commit_group()
-        w_sub1_raw = gluon_load_bs_word(bs_u32_ptr, blk_wb + off1, need_sub1, True)
-        w_nxt = gl.where(is_whole, w_cur, w_sub1_raw)
-        mb_x4_1d = gluon_prep_mb_dp4a(b_sc_nxt_u8, row_safe_1d)
-        mb_x4 = mb_x4_1d[:, None] + zero_b
-        acc = _decode_store_mma(
-            smem_a.index(1),
-            smem_b.index(1),
-            smem_b_u32.index(0),
-            acc,
-            w_cur,
-            meta0 if has_row_offsets else (meta0 + zero_b),
-            mb_x4,
-            a_dot_layout,
-            b_dot_layout,
-            block_k,
-            shfl_c,
-        )
-
-    async_copy.async_load(
-        smem_a.index(1), a_ptr + a_row_base + ((b_end - 1) * block_size + block_k), mask=a_m_mask
-    )
-    async_copy.commit_group()
-    acc = _decode_store_mma(
-        smem_a.index(0),
-        smem_b.index(0),
-        smem_b_u32.index(1),
-        acc,
-        w_nxt,
-        meta1 if has_row_offsets else (meta1 + zero_b),
-        mb_x4,
-        a_dot_layout,
-        b_dot_layout,
-        block_k,
-        shfl_c,
-    )
-    return _mma_2d(smem_a.index(1), smem_b.index(1), acc, a_dot_layout, b_dot_layout, block_k)
+        if has_nxt:
+            async_copy.async_load(smem_a.index(0), a_ptr + a_row_base + nb * 256, mask=a_m_mask)
+            async_copy.commit_group()
+        acc = _mma_2d(smem_a.index(1), smem_b.index(1), acc, a_dot_layout, b_dot_layout, 128)
+        safe_2d = ((aux >> 10) & 1) != 0
+        mb_x4 = gluon_prep_mb_dp4a(b_sc_nxt_u8[:, None] + zero_b.to(gl.uint8), safe_2d)
+        if has_nxt:
+            _decode_store_8w(
+                smem_b_u32.index(0), we, wo, m0, aux, mb_x4, all_win64, block_n, b_store_layout
+            )
+            if not all_win64:
+                doff = ((aux >> 5) & 31).to(gl.int32) - 16
+                we, wo = gluon_load_bs_pair_u32(bs_u32_ptr, (blk_pair0 + doff) << 1)
+            async_copy.wait_group(0)
+            gl.barrier()
+    return acc
 
 
 @gluon.jit
@@ -250,8 +257,10 @@ def _loop_single_subtile(
     shfl_c: gl.constexpr,
     has_row_offsets: gl.constexpr = True,
 ):
-    meta0 = _prepare_subtile_meta(
-        0, g_u32, step_bits, wpb, meta_valid, block_k, block_size, scalar_rate=not has_row_offsets
+    meta0 = gl.where(
+        meta_valid,
+        gluon_pack_block_meta_v2_shfl(g_u32, step_bits, wpb, scalar_rate=not has_row_offsets),
+        0,
     )
     off0 = (meta0 >> 20).to(gl.int32)
     blk_wb0 = row_wb + b_start * wpb
@@ -413,12 +422,6 @@ def gemm_w8a8_tile_accumulate(
         a_load_layout: gl.constexpr = gl.BlockedLayout(
             [1, 16], [a_threads_m, a_threads_k], [num_warps_cfg, 1], [1, 0]
         )
-        b_threads_k: gl.constexpr = k_u32 if k_u32 <= 32 else 32
-        b_threads_n: gl.constexpr = 32 // b_threads_k
-        b_dec_layout: gl.constexpr = gl.BlockedLayout(
-            [1, 1], [b_threads_n, b_threads_k], [num_warps_cfg, 1], [1, 0]
-        )
-
         offs_m_a = gl.arange(0, block_m, layout=gl.SliceLayout(1, a_load_layout))
         rk_a = gl.arange(0, block_k, layout=gl.SliceLayout(0, a_load_layout))
         # Derive row stride from block_size (multiple of 64) so cp.async sees 16-byte contiguity.
@@ -436,12 +439,19 @@ def gemm_w8a8_tile_accumulate(
             a_m_mask = (offs_m_a < tile_len)[:, None]
             a_row_base = (m_start + offs_m_a)[:, None] * k_stride + rk_a[None, :]
 
+        if sub_tiles == 2:
+            gl.static_assert((block_size == 256) & (block_k == 128))
+            gl.static_assert(block_n >= 2 * num_warps_cfg)
+        b_threads_k: gl.constexpr = 16 if sub_tiles == 2 else k_u32
+        b_threads_n: gl.constexpr = 32 // b_threads_k
+        b_dec_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 1], [b_threads_n, b_threads_k], [num_warps_cfg, 1], [1, 0]
+        )
         rn_b = pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(1, b_dec_layout))
         rn_b_safe = gl.minimum(rn_b, n - 1)
-        g_u32 = gl.arange(0, k_u32, layout=gl.SliceLayout(0, b_dec_layout))
-
+        g_idx = gl.arange(0, b_threads_k, layout=gl.SliceLayout(0, b_dec_layout))
         row_bscale_base = rn_b_safe * blocks_per_row
-        zero_b = gl.zeros([block_n, k_u32], gl.uint32, layout=b_dec_layout)
+        zero_b = gl.zeros([block_n, b_threads_k], gl.uint32, layout=b_dec_layout)
 
         eff_step_bits, row_safe_1d, meta_valid, row_wb, wpb = gluon_decode_row_bounds(
             row_offsets_ptr,
@@ -455,7 +465,10 @@ def gemm_w8a8_tile_accumulate(
             scalar_meta=not has_row_offsets,
         )
         if sub_tiles == 2:
-            acc = _loop_two_subtiles(
+            b_store_layout: gl.constexpr = gl.BlockedLayout(
+                [1, 2], [2, 16], [num_warps_cfg, 1], [1, 0]
+            )
+            acc = _loop_bs256_halfwarp(
                 smem_a,
                 smem_b,
                 smem_b_u32,
@@ -470,16 +483,16 @@ def gemm_w8a8_tile_accumulate(
                 wpb,
                 row_safe_1d,
                 meta_valid,
-                g_u32,
+                g_idx,
                 eff_step_bits,
                 zero_b,
                 b_start,
                 b_end,
+                uniform_bpb,
                 a_dot_layout,
                 b_dot_layout,
-                block_size,
-                block_k,
-                shfl_c,
+                b_store_layout,
+                block_n,
                 has_row_offsets=has_row_offsets,
             )
         else:
@@ -498,7 +511,7 @@ def gemm_w8a8_tile_accumulate(
                 wpb,
                 row_safe_1d,
                 meta_valid,
-                g_u32,
+                g_idx,
                 eff_step_bits,
                 zero_b,
                 b_start,

@@ -28,6 +28,7 @@ from ._harness import (
 
 _NV_TRELLIS_GEMM_SHAPES: tuple[tuple[int, int], ...] = (
     (16, 32),
+    (16, 64),
     (32, 32),
     (32, 64),
     (64, 32),
@@ -302,7 +303,7 @@ def _nv_gluon_launcher(cfg: WarpTileConfig, block_size: int) -> TrellisGluonLaun
         warps_m=cfg.warps_m,
         warps_n=cfg.warps_n,
         block_size=block_size,
-        maxnreg=cfg.maxnreg,
+        maxnreg=cfg.maxnreg if block_size == 256 else None,
     )
     return partial(nv_backend.launch_trellis_gluon, spec=spec)
 

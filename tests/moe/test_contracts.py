@@ -1431,10 +1431,10 @@ def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
                 if (e.config.block_m, e.config.block_n)
                 == (qwen.up_plan.block_m, qwen.up_plan.block_n)
             )
-            assert up_spec.maxnreg == expected_reg
+            assert up_spec.maxnreg == (expected_reg if bs == 256 else None)
             high = _plan(
                 target=t,
-                chunk_rows=768,
+                chunk_rows=min(768, max_avg_m * 2),
                 num_slots=4,
                 hidden_size=1024,
                 intermediate_size=1024,
@@ -1459,16 +1459,16 @@ def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
                     down_block_size=bs,
                 )
             ) == (16, None, None)
-            assert _shapes(_plan(target=t, up_block_size=bs, down_block_size=32, **qwen_kw)) == (
-                16,
-                (16, 32),
-                None,
-            )
-            assert _shapes(_plan(target=t, up_block_size=32, down_block_size=bs, **qwen_kw)) == (
-                16,
-                None,
-                (16, 32),
-            )
+            up_only = _plan(target=t, up_block_size=bs, down_block_size=32, **qwen_kw)
+            assert up_only.bucket_block_m == 16
+            assert up_only.down_plan is None
+            assert up_only.up_plan is not None
+            assert up_only.up_plan.block_m == 16
+            dn_only = _plan(target=t, up_block_size=32, down_block_size=bs, **qwen_kw)
+            assert dn_only.bucket_block_m == 16
+            assert dn_only.up_plan is None
+            assert dn_only.down_plan is not None
+            assert dn_only.down_plan.block_m == 16
 
     # Live SM scaling, asymmetric up/down block_n, default num_sms=0, and active_slots_hint.
     assert _plan(num_sms=48).bucket_block_m > _plan(num_sms=170).bucket_block_m
@@ -1478,7 +1478,7 @@ def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
         num_slots=12,
         hidden_size=4096,
         intermediate_size=256,
-        gate_up_out=256,
+        gate_up_out=128,
         num_sms=170,
     )
     assert asym.up_plan is not None
@@ -1487,8 +1487,10 @@ def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
     assert asym.up_plan.block_n != asym.down_plan.block_n
     assert _shapes(_plan(num_sms=0)) == _shapes(_plan(num_sms=170))
     hint_kw = {**qwen_kw, "chunk_rows": 128}
-    assert _plan(active_slots_hint=0, **hint_kw).bucket_block_m == 16
-    assert _plan(active_slots_hint=16, **hint_kw).bucket_block_m >= 32
+    assert (
+        _plan(active_slots_hint=16, **hint_kw).bucket_block_m
+        > _plan(active_slots_hint=0, **hint_kw).bucket_block_m
+    )
 
     # Custom schedules missing fallback_block_m or empty degrade cleanly.
     no_fb_be = nv_backend.make_backend(

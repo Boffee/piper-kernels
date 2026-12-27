@@ -55,7 +55,8 @@ _NVIDIA_GEMM_TILE_SHAPES: tuple[tuple[int, int], ...] = (
     (128, 64),
     (256, 64),
 )
-_GEMM_CALIB_WAVES = 4
+# lcm(1, 2, 3, 4) eliminates tail-wave quantization bias against 3-CTA/SM kernels.
+_GEMM_CALIB_WAVES = 12
 _GEMM_CALIB_K = 4096
 _GEMM_CALIB_BLOCK_SIZE = 256
 _GEMM_SPILL_DIMS = (64, 1024, 2048)
@@ -185,7 +186,9 @@ def _prepare_nv_gemm(
                                 )
                             )
                         )
-                worst_multi = max(worst_multi, multi_spills(spec, bs, (True, False)))
+                worst_multi = max(
+                    worst_multi, multi_spills(replace(spec, maxnreg=None), bs, (True, False))
+                )
         return max(all_launched_spills(target, probes), worst_multi)
 
     ring = ColdWeightRing(dev, dtype=torch.uint8)

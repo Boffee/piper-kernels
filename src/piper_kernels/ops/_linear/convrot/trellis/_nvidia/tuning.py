@@ -44,7 +44,11 @@ def _check_nv_gemm_tile(cfg: WarpTileConfig, arch: str | None) -> None:
     label = arch or "nvidia"
     if cfg.num_warps > 32:
         raise ValueError(f"{label}: GEMM num_warps={cfg.num_warps} exceeds 32")
-    if cfg.block_m < 16 * cfg.warps_m or cfg.block_n < max(16, 8 * cfg.warps_n):
+    if (
+        cfg.block_m < 16 * cfg.warps_m
+        or cfg.block_n < max(16, 8 * cfg.warps_n)
+        or cfg.block_n < 2 * cfg.num_warps
+    ):
         raise ValueError(f"{label}: GEMM warp grid ({cfg.warps_m}x{cfg.warps_n}) exceeds tile")
     smem_cap = (
         AcceleratorTarget("cuda", arch).max_shared_mem_bytes if arch is not None else None
@@ -80,9 +84,9 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
                 block_n_values=_GEMM_BLOCK_N_VALUES,
                 block_k_values=(_GEMM_MAX_BLOCK_K,),
                 warps_m_values=(1, 2, 4),
-                warps_n_values=(4,),
+                warps_n_values=(2, 4),
                 warps_k_values=(1,),
-                maxnreg_values=(None, 128),
+                maxnreg_values=(None, 64, 80, 96, 128),
                 extra_check=_check_nv_gemm_tile,
             ),
         ),

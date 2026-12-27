@@ -360,7 +360,7 @@ def _assert_stage_spill_coverage(
             (
                 bs,
                 128 if bs in (128, 256) else 64,
-                cand.maxnreg,
+                cand.maxnreg if bs == 256 else None,
                 hro,
                 gf,
                 torch.bfloat16 if gf else torch.float32,
@@ -726,8 +726,8 @@ def test_moe_wave_schedule_exact_wave_runner(monkeypatch: pytest.MonkeyPatch) ->
     assert not callable(runners)
     assert len(runners) == 1
     runners[0](WarpTileConfig(32, 64, 128, 2, 4, maxnreg=128))
-    # 4 * 170 = 680 CTAs -> gcd(680, 8) = 8 slots x 85 N-tiles (85 * 64 = 5440) = exact 680 CTAs.
-    assert [c[:-1] for c in calls] == [((256, 2048), (256, 5440), 8, True, 128, 128)] * 2
+    # 12 * 170 = 2040 CTAs -> gcd(2040, 8) = 8 slots x 255 N-tiles (255 * 64 = 16320) = 2040 CTAs.
+    assert [c[:-1] for c in calls] == [((256, 2048), (256, 16320), 8, True, 128, 128)] * 2
     assert len({c[-1] for c in calls}) == 2
 
 

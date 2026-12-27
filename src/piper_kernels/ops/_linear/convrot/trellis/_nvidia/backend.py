@@ -227,7 +227,9 @@ def _select_gemm_launch(
     )
 
 
-def _with_maxnreg(spec: NvidiaGemvLaunch, maxnreg: int | None) -> NvidiaGemvLaunch:
+def _with_maxnreg[SpecT: (NvidiaGemvLaunch, NvidiaGemmLaunch)](
+    spec: SpecT, maxnreg: int | None
+) -> SpecT:
     return spec if spec.maxnreg == maxnreg else replace(spec, maxnreg=maxnreg)
 
 
@@ -238,17 +240,18 @@ def _gemv_effective_spec(spec: NvidiaGemvLaunch, *, has_bias: bool) -> NvidiaGem
     return _with_maxnreg(spec, spec.maxnreg if keep_maxnreg else None)
 
 
-def _multi_gemv_effective_spec(spec: NvidiaGemvLaunch) -> NvidiaGemvLaunch:
-    # Multi-projection GEMV carries 2-4x pointer sets; drop single-projection maxnreg caps.
+def _multi_effective_spec[SpecT: (NvidiaGemvLaunch, NvidiaGemmLaunch)](spec: SpecT) -> SpecT:
+    # Multi-projection GEMV/GEMM carry 2-4x pointer sets; drop single-projection maxnreg caps.
     return _with_maxnreg(spec, None)
 
 
 def _gemm_aligned(inp: LinearPlanInputs) -> bool:
+    align = 8 if inp.block_size == 256 else 4
     return (
         inp.x_ptr_align >= 16
-        and inp.bs_ptr_align >= 4
-        and inp.bs_len_align >= 4
-        and (inp.min_stream_bytes is None or inp.min_stream_bytes >= 4)
+        and inp.bs_ptr_align >= align
+        and inp.bs_len_align >= align
+        and (inp.min_stream_bytes is None or inp.min_stream_bytes >= align)
     )
 
 
@@ -283,11 +286,12 @@ class NvidiaBackend:
             return None
         gemv = _select_gemv_launch(arch, inp)
         if gemv is not None and gemv.split_k == 1 and _gemv_aligned(inp, gemv):
-            spec = _multi_gemv_effective_spec(gemv)
+            spec = _multi_effective_spec(gemv)
             return KernelPlan("gemv_multi", partial(launch_gemv_multi, spec=spec), spec)
         gemm = _select_gemm_launch(arch, inp)
         if gemm is not None and _gemm_aligned(inp):
-            return KernelPlan("gemm_multi", partial(launch_gemm_multi, spec=gemm), gemm)
+            spec = _multi_effective_spec(gemm)
+            return KernelPlan("gemm_multi", partial(launch_gemm_multi, spec=spec), spec)
         return None
 
     def plan_compile_candidates(self, inp: LinearPlanInputs) -> tuple[CompileCandidate, ...]:
@@ -312,10 +316,10 @@ class NvidiaBackend:
         if inp.num_projs > 1:
             gemv = _select_gemv_launch(arch, inp)
             if gemv is not None and gemv.split_k == 1:
-                candidates.append(_cand("gemv_multi", _multi_gemv_effective_spec(gemv)))
+                candidates.append(_cand("gemv_multi", _multi_effective_spec(gemv)))
             gemm = _select_gemm_launch(arch, inp)
             if gemm is not None:
-                candidates.append(_cand("gemm_multi", gemm))
+                candidates.append(_cand("gemm_multi", _multi_effective_spec(gemm)))
             return tuple(candidates)
 
         gemv = _select_gemv_launch(arch, inp)

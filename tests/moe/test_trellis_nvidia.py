@@ -676,13 +676,61 @@ def test_gpu_sm80_plus_trellis_w8a8_bs256_align8_and_4b_fallback() -> None:
             assert _GEMV in launches
         assert torch.equal(actual, call_moe(x, w_i8, ids, wts))
 
-    # 2. 4B-not-8B qdata base pointers fall back cleanly without misaligned-address faults.
+    # 2. 4B-not-8B qdata base pointers fall back cleanly on both decode and Gluon prefill.
     w_q4 = with_4b_trellis_qdata(w_gap8, shift_up=True, shift_down=True)
     x1, ids1, wts1 = rand_x(1, 512), cuda_i64([[0, 1, 2, 3]]), const_wts(1, 4, 0.25)
     out_q4, launches_q4 = run_moe_and_record(x1, w_q4, ids1, wts1)
     assert _UP_SWIGLU not in launches_q4
     assert _DOWN_FUSED not in launches_q4
+    assert _GEMM not in launches_q4
     assert_matches_i8_ref(out_q4, x1, w_i8, ids1, wts1)
+
+    x32 = rand_x(32, 512)
+    ids32 = torch.arange(32 * 4, device="cuda", dtype=torch.int64).view(32, 4) % 16
+    wts32 = const_wts(32, 4, 0.25)
+    out_q4_p, launches_q4_p = run_moe_and_record(x32, w_q4, ids32, wts32)
+    assert _GEMM not in launches_q4_p
+    assert torch.equal(out_q4_p, call_moe(x32, w_i8, ids32, wts32))
+
+
+def test_gpu_sm80_plus_trellis_gluon_skewed_win64_4shfl_and_truncated_slot() -> None:
+    """Verify NVIDIA MoE Gluon skewed routing, win64/4shfl parity, & truncated-slot safety."""
+    torch.manual_seed(11240)
+    num_slots, hidden, inter, top_k = 16, 512, 512, 2
+    rows = 128
+    # Skewed routing: expert 0 gets 96 hits (multi-tile hot expert), expert 1 gets 40 hits,
+    # experts 2..15 get 1..14 hits (partial tiles).
+    ids = torch.empty((rows, top_k), device="cuda", dtype=torch.int64)
+    ids[:96, 0] = 0
+    ids[96:, 0] = torch.arange(2, 16, device="cuda").repeat(3)[:32]
+    ids[:40, 1] = 1
+    ids[40:, 1] = torch.arange(2, 16, device="cuda").repeat(7)[:88]
+    for bpw, seed in ((4.0, 11241), (6.0, 11242)):
+        w, w_i8 = make_trellis_pair(num_slots, hidden, inter, up_bs=256, bpw=bpw, seed=seed)
+        x, wts = rand_x(rows, hidden), softmax_wts(rows, top_k)
+        actual, launches = run_moe_and_record(x, w, ids, wts)
+        assert sum(_GEMM in n for n in launches) == 2
+        assert not any(_DECODE_I8 in n for n in launches)
+        assert torch.equal(actual, call_moe(x, w_i8, ids, wts)), bpw
+
+    # Near-end 8B-aligned slot_offsets (truncated slot) must pin unsafe rows across both
+    # all_win64 (4.0 bpw) and 4-shuffle doff (6.0 bpw) without OOB reads.
+    x_tr = rand_x(32, 4096)
+    ids_tr = torch.ones((32, 1), device="cuda", dtype=torch.int64)
+    wts_tr = const_wts(32, 1, 1.0)
+    for bpw, seed in ((4.0, 11243), (6.0, 11244)):
+        w_trunc_base = make_trellis_weights(2, 4096, 256, group_size=256, bpw=bpw, seed=seed)
+        assert w_trunc_base.gate_up.slot_offsets is not None
+        up_so = w_trunc_base.gate_up.slot_offsets.clone()
+        up_so[1] = w_trunc_base.gate_up.bitstreams.numel() - 16
+        w_trunc = replace(
+            w_trunc_base,
+            gate_up=replace_trellis_proj(w_trunc_base.gate_up, slot_offsets=up_so),
+        )
+        out_tr, launches_tr = run_moe_and_record(x_tr, w_trunc, ids_tr, wts_tr)
+        assert sum(_GEMM in n for n in launches_tr) == 2
+        torch.cuda.synchronize()
+        assert torch.equal(out_tr, torch.zeros_like(out_tr)), bpw
 
 
 def test_gpu_sm80_plus_trellis_w8a8_batched_edge_cases() -> None:

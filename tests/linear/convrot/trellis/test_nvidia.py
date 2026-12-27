@@ -716,6 +716,97 @@ def test_gpu_sm120_misaligned_bitstream_rejected() -> None:
     _assert_misaligned_bitstream_rejected(4096, 4096, bs=256, gs=256, bpb=144, seed=960)
 
 
+@sm80_plus_mark
+def test_gpu_sm80_plus_trellis_gemm_halfwarp_mixed_bpw_single_block_and_4b_fallback() -> None:
+    """Verify bs=256 half-warp GEMM across all 11 rates, 1-block K, 4B fallback, & truncated OOB."""
+    # 1. Mixed 1..6 bpw across CTA tiles covering all 11 valid bs=256 widths (32..192 step 16):
+    #    CTA 0 (rows 0..63) all <=3 or 4 bpw (win64, incl. 1.5/2.5 bpw), CTA 1 (rows 64..127)
+    #    mixes 1..6 bpw incl. 3.5 bpw (112, is_whole=True with 4shfl), CTA 2+ pure 4 bpw + odd tail.
+    row_widths = (
+        [32, 48, 64, 80, 96, 128, 80, 48] * 8
+        + [32, 112, 128, 144, 160, 176, 192, 64] * 8
+        + [128] * 69
+    )
+    for in_f in (256, 768, 2048):
+        w, w_i8, _ = _make_gpu_trellis_and_int8(
+            len(row_widths), in_f, bs=256, gs=256, row_widths=row_widths, seed=1410 + in_f
+        )
+        bias = torch.randn(len(row_widths), dtype=_BF16, device="cuda") * 0.05
+        for rows in (16, 64, 128):
+            torch.manual_seed(1420 + in_f + rows)
+            x = torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.05
+            out, launched = record_triton_launches(lambda x_=x, w_=w, b_=bias: F.linear(x_, w_, b_))
+            assert _GEMM_KERNEL in launched, (in_f, rows, launched)
+            assert torch.equal(out, F.linear(x, w_i8, bias)), (in_f, rows)
+
+    # 2. Uniform 2-D bs=256 across win64 (2.5/4.0 bpw), whole-block 4shfl (3.5 bpw), and 6.0 bpw.
+    for bpb in (80, 112, 128, 192):
+        w_u = make_weight(
+            131,
+            768,
+            block_size=256,
+            group_size=256,
+            dtype=_BF16,
+            device="cuda",
+            bytes_per_block=bpb,
+            uniform_2d=True,
+            seed=1425 + bpb,
+        )
+        w_u_i8 = _decode_int8(w_u)
+        x32 = torch.randn(32, 768, dtype=_BF16, device="cuda") * 0.05
+        out_u, launched_u = record_triton_launches(lambda x_=x32, w_=w_u: F.linear(x_, w_))
+        assert _GEMM_KERNEL in launched_u, (bpb, launched_u)
+        assert torch.equal(out_u, F.linear(x32, w_u_i8)), bpb
+
+    # 3. 4B-not-8B bitstream base pointer falls back cleanly out of bs=256 v2.u32 GEMM.
+    bs_t, sc, scale, off = make_trellis_inputs(
+        128, 512, block_size=256, bytes_per_block=128, seed=1430
+    )
+    raw = torch.zeros(bs_t.numel() + 16, dtype=torch.uint8, device="cuda")
+    bs_4b = raw[4 : 4 + bs_t.numel()]
+    bs_4b.copy_(bs_t.cuda())
+    assert bs_4b.data_ptr() % 8 == 4
+    w_4b = ConvRotTrellisTensor.from_quantized(
+        bs_4b,
+        sc.cuda(),
+        scale.cuda(),
+        off.cuda(),
+        block_size=256,
+        group_size=256,
+        logical_dtype=_BF16,
+    )
+    w_4b_i8 = _decode_int8(w_4b)
+    x32 = torch.randn(32, 512, dtype=_BF16, device="cuda") * 0.05
+    out_4b, launched_4b = record_triton_launches(lambda: F.linear(x32, w_4b))
+    assert _GEMM_KERNEL not in launched_4b
+    assert torch.equal(out_4b, F.linear(x32, w_4b_i8))
+    outs_m4b, launched_m4b = record_triton_launches(lambda: linear_projections(x32, (w_4b, w_4b)))
+    assert _MULTI_GEMM_KERNEL not in launched_m4b
+    assert all(torch.equal(o, out_4b) for o in outs_m4b)
+
+    # 4. Truncated bs=256 variable-row stream inside _GEMM_KERNEL across both all_win64 (128 B/blk)
+    #    and 4-shuffle doff (192 B/blk): must pin unsafe rows (step_p=0) and zero-output them
+    #    without OOB reads.
+    bpr = 256
+    in_f = bpr * 256
+    q_trunc = torch.zeros(64 * bpr * 32, dtype=torch.uint8, device="cuda")
+    x16 = torch.randn(16, in_f, dtype=_BF16, device="cuda") * 0.05
+    for bpb_claim, safe_rows in ((128, 16), (192, 10)):
+        w_trunc = ConvRotTrellisTensor(
+            q_trunc,
+            torch.ones((64, bpr), dtype=torch.uint8, device="cuda"),
+            torch.ones((64, 1), dtype=_FP32, device="cuda"),
+            256,
+            256,
+            _BF16,
+            row_offsets=torch.arange(0, 65, dtype=torch.int32, device="cuda") * bpb_claim,
+        )
+        out_t, launched_t = record_triton_launches(lambda w_=w_trunc: F.linear(x16, w_))
+        assert _GEMM_KERNEL in launched_t
+        torch.cuda.synchronize()
+        assert torch.equal(out_t[:, safe_rows:], torch.zeros_like(out_t[:, safe_rows:]))
+
+
 def _gemv_warmup_checker(
     w: ConvRotTrellisTensor, rows: int, out_f: int, in_f: int, bs: int, req_sk: bool
 ) -> Callable[[list[str]], None]:

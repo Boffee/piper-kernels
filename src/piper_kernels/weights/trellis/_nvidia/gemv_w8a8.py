@@ -16,8 +16,8 @@ from .isa import (
     gluon_load_bs_pair_u32,
     gluon_load_bs_word,
     gluon_load_x_pair_u32,
+    gluon_pack_block_meta_v2_shfl,
     gluon_pack_bs256_meta_v2_shfl,
-    gluon_pack_subtile_meta_v2_shfl,
     gluon_prep_mb_dp4a,
     ptx_dp4a_s32,
     ptx_shfl_decode_v2_4w_packed,
@@ -203,7 +203,7 @@ def _loop_whole(
     else:
         meta = gl.where(
             row_safe_2d,
-            gluon_pack_subtile_meta_v2_shfl(0, g_u32, step_bits, wpb, 128, 128),
+            gluon_pack_block_meta_v2_shfl(g_u32, step_bits, wpb),
             0,
         )
         w_off = (meta >> 20).to(gl.int32)
@@ -312,7 +312,7 @@ def _loop_bs64(
     is_hi = half == 1
     meta0 = gl.where(
         row_safe_2d,
-        gluon_pack_subtile_meta_v2_shfl(0, g_loc, step_bits, wpb, 64, 64),
+        gluon_pack_block_meta_v2_shfl(g_loc, step_bits, wpb),
         0,
     )
     pair_off = (half[None, :] * wpb) + (meta0 >> 20).to(gl.int32)

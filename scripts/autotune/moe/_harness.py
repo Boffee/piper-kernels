@@ -60,7 +60,8 @@ from ..engine import (
     run_cold_weight_ring,
 )
 
-_WAVE_CALIB_WAVES = 4
+# lcm(1, 2, 3, 4) eliminates tail-wave quantization bias against 3-CTA/SM kernels.
+_WAVE_CALIB_WAVES = 12
 _WAVE_CALIB_K = 2048
 _GLUON_CALIB_BLOCK_SIZE = 256
 _GLUON_SPILL_BLOCK_SIZES = (256, 128, 64)

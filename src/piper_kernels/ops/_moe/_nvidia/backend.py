@@ -190,7 +190,7 @@ def _build_gluon_launch(
         tile.warps_m,
         tile.warps_n,
         block_size,
-        tile.maxnreg,
+        tile.maxnreg if block_size == 256 else None,
     )
 
 
