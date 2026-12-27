@@ -12,7 +12,7 @@ from typing import Any, Literal
 import pytest
 import torch
 import triton
-from _accelerators import convrot_int8_w8a8_available, forbid_triton_driver
+from _accelerators import convrot_int8_w8a8_available, forbid_triton_driver, rocm_fences_only_lds
 from _compile_matrix import arch_covering_params
 from _compile_resources import (
     REQUIRES_LINUX_HIP,
@@ -448,6 +448,7 @@ def _assert_amd_trellis_compiled_kernels(
     max_sgpr_spills: int | None = None,
     vgpr_caps: dict[str, int] | None = None,
     expected_shared: dict[str, int] | None = None,
+    split_k: int = 1,
 ) -> None:
     compiled_real = 0
     for name, kernel in compiled.items():
@@ -456,6 +457,8 @@ def _assert_amd_trellis_compiled_kernels(
         compiled_real += 1
         k_shared = kernel.metadata.shared
         is_gemv_lds = name.startswith("trellis_int8_gemv") and k_shared > 0
+        # Split-K up_proj uses arrive_last_cta (device-scope acq_rel atomic + mandatory global_inv).
+        has_splitk_atomic = name == "trellis_int8_gemv_up" and split_k > 1
         is_gluon = name.startswith("trellis_gluon_w8a8")
         amdgcn = assert_amdgcn_clean(
             kernel,
@@ -465,9 +468,15 @@ def _assert_amd_trellis_compiled_kernels(
             check_global_scratch=True,
             check_lds_only_fences=(name.startswith("int8_grouped") and arch == "gfx1201")
             or is_gluon
-            or is_gemv_lds,
+            or (is_gemv_lds and not has_splitk_atomic),
             context=f"{arch} {name}",
         )
+        if is_gemv_lds and has_splitk_atomic and rocm_fences_only_lds():
+            n_atomics = amdgcn.count("global_atomic_add_u32")
+            assert n_atomics > 0, f"missing arrive_last_cta atomic ({arch} {name})"
+            assert amdgcn.count("global_inv") == n_atomics, (
+                f"unexpected non-atomic global_inv ({arch} {name})"
+            )
         if expected_shared is not None and name in expected_shared:
             assert k_shared == expected_shared[name]
         if vgpr_caps is not None and name in vgpr_caps:
@@ -968,7 +977,7 @@ def test_offline_trellis_compile_matrix_zero_spills(
             _SCRATCH_KEYS | (_TRELLIS_GLUON_KEYS if expect_gluon else set()),
             _AMD_TRELLIS_GEMV_KEYS | (set() if expect_gluon else _TRELLIS_GLUON_KEYS),
         )
-    _assert_amd_trellis_compiled_kernels(compiled, arch)
+    _assert_amd_trellis_compiled_kernels(compiled, arch, split_k=split_k)
 
 
 @REQUIRES_LINUX_HIP
@@ -1081,7 +1090,8 @@ def test_offline_rdna4_trellis_moe_fast_paths_dense_batched_and_exclusions() -> 
         assert ("bucket" in compiled) == (rows > 1)
         _assert_amd_trellis_compiled_kernels(compiled, "gfx1201")
 
-    _assert_trellis_gluon_prefill_excluded(_GFX1201, ((2080, 64), (32, 32)))
+    over_rows = (amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit + 1) * 4
+    _assert_trellis_gluon_prefill_excluded(_GFX1201, ((over_rows, 64), (32, 32)))
     compiled_ex = _trellis(_GFX1201, 32, 2, slots=8, bs=32, group_size=16, fns=set())
     _assert_keys(compiled_ex, _SCRATCH_KEYS, _AMD_TRELLIS_GEMV_KEYS | _TRELLIS_GLUON_KEYS)
 
@@ -1887,7 +1897,7 @@ def test_offline_rdna4_trellis_policy_and_wave_cliff_dodger() -> None:
         *((1, 16, 256, h, act, False, "1w") for h in (512, 5120) for act in ("relu2", "swiglu")),
         *((1, 16, 128, 2048, act, False, "1w") for act in ("swiglu", "relu2")),
         (2, 16, 256, 2048, "swiglu", False, "batched_lds"),
-        (4, 8, 256, 2048, "swiglu", False, "batched_lds"),
+        (4, 12, 256, 2048, "swiglu", False, "batched_lds"),
     )
     lds_short = (
         ((2,), 2048, 256),
@@ -2200,6 +2210,7 @@ def test_offline_rdna4_trellis_batched_multiwarp_zero_spills(
         max_sgpr_spills=0,
         expected_shared={"trellis_int8_gemv_up": exp_up_sh, "trellis_int8_gemv_down": exp_dn_sh},
         vgpr_caps={"trellis_int8_gemv_up": max_up_v, "trellis_int8_gemv_down": max_dn_v},
+        split_k=split_k,
     )
 
 

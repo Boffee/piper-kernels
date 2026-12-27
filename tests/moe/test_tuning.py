@@ -113,10 +113,9 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
     gfx1200 = amd_tuning.ARCH_TUNINGS["gfx1200"]
     gfx1201 = amd_tuning.ARCH_TUNINGS["gfx1201"]
 
-    assert gfx1200.weighted_reduce.num_warps == 2
+    assert gfx1200 == gfx1201
     assert gfx1201.weighted_reduce.num_warps == 4
-    assert {e.config.block_m for e in gfx1201.int8_gemm.tiles} == {16, 32}
-    assert any(e.config.block_m == 64 for e in gfx1200.trellis_gemm.tiles)
+    assert {16, 32, 64, 128} <= {e.config.block_m for e in gfx1201.int8_gemm.tiles}
     assert any(e.config.block_m == 64 for e in gfx1201.trellis_gemm.tiles)
 
     with pytest.raises(ValueError, match="Unsupported architecture"):

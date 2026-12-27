@@ -18,6 +18,8 @@ from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops._moe._amd import tuning as amd_tuning
+from piper_kernels.ops._moe._nvidia import tuning as nv_tuning
 
 from ._helpers import (
     MOE_GPU_AVAILABLE,
@@ -872,17 +874,24 @@ def test_gpu_small_batch_edge_cases_big_k_and_launch_counts() -> None:
 
     ids_cnt = _cuda_ids([[0, 1], [1, 2], [2, 0], [0, 2]])
     wts_cnt, x_cnt = torch.full((4, 2), 0.5, device="cuda", dtype=_BF16), _cuda_randn(4, 256)
-    max_batched = (
-        8 if AcceleratorTarget.from_device(torch.device("cuda")).architecture == "gfx1201" else 4
+    target = AcceleratorTarget.from_device(torch.device("cuda"))
+    arch_cfg = (
+        amd_tuning.resolve_arch_tuning(target)
+        if rdna4_available()
+        else nv_tuning.resolve_arch_tuning(target)
     )
-    for rows_cnt in (4, 8, 16):
-        rep = rows_cnt // 4
+    max_avg_m = 0 if arch_cfg is None else arch_cfg.int8_gemv_max_avg_m.limit
+    for rows_cnt in (3, 4, 8, 16):
+        rep = (rows_cnt + 3) // 4
         _, launches = record_triton_launches(
-            lambda rep=rep: call_moe(
-                x_cnt.repeat(rep, 1), w, ids_cnt.repeat(rep, 1), wts_cnt.repeat(rep, 1)
+            lambda rep=rep, rc=rows_cnt: call_moe(
+                x_cnt.repeat(rep, 1)[:rc],
+                w,
+                ids_cnt.repeat(rep, 1)[:rc],
+                wts_cnt.repeat(rep, 1)[:rc],
             )
         )
-        if (rdna4_available() or sm80_plus_available()) and rows_cnt <= max_batched:
+        if (rdna4_available() or sm80_plus_available()) and ((rows_cnt * 2 + 2) // 3) <= max_avg_m:
             assert (launches.count("moe_bucket_tokens_kernel"), launches.count(_GEMV_KERNEL)) == (
                 1,
                 2,
@@ -907,11 +916,12 @@ def test_gpu_small_batch_edge_cases_big_k_and_launch_counts() -> None:
 @REQUIRE_MOE_GPU
 def test_gpu_small_batch_splitk_with_misses() -> None:
     torch.manual_seed(1026)
-    w = _int8_weights(2, 16384, 512, gs=256, seed=1027)
-    slot_map = _cuda_ids([1, -1, 0])
-    ids_base = _cuda_ids([[0, 1], [1, 2], [2, 0], [1, 1]])
+    # 3 slots, rows=3, top_k=2 -> avg_m=2 <= max_avg_m and duplicate hits 24 >= 24 (batched=True).
+    w = _int8_weights(3, 16384, 512, gs=256, seed=1027)
+    slot_map = _cuda_ids([1, -1, 0, 2])
+    ids_base = _cuda_ids([[0, 1], [1, 2], [3, 0], [1, 1]])
     wts_base = _cuda_wts([[0.6, 0.4], [0.3, 0.7], [0.5, 0.5], [0.5, 0.5]])
-    for rows in (2, 16):
+    for rows in (3, 16):
         rep = (rows + 3) // 4
         _, launches = _check_moe(
             _cuda_randn(rows, 16384),
@@ -919,27 +929,28 @@ def test_gpu_small_batch_splitk_with_misses() -> None:
             ids_base.repeat(rep, 1)[:rows],
             wts_base.repeat(rep, 1)[:rows],
             expert_to_slot=slot_map,
-            active_slots_hint=1,
+            active_slots_hint=3,
             capture_launches=True,
         )
-        assert (
-            _GEMV_KERNEL
-            if (rdna4_available() or sm80_plus_available()) and rows <= 2
-            else _GROUPED_GEMM_KERNEL
-        ) in launches
+        if (rdna4_available() or sm80_plus_available()) and rows <= 3:
+            assert _GEMV_KERNEL in launches
+            assert "moe_bucket_tokens_kernel" in launches
+        else:
+            assert _GROUPED_GEMM_KERNEL in launches
 
     if rdna4_available() or sm80_plus_available():
-        w_narrow = _int8_weights(2, 16384, 64, gs=64, seed=1028)
+        w_narrow = _int8_weights(3, 16384, 64, gs=64, activation_fn="gelu_tanh", seed=1028)
         _, launches2 = _check_moe(
-            _cuda_randn(2, 16384),
+            _cuda_randn(3, 16384),
             w_narrow,
-            ids_base[:2],
-            wts_base[:2],
+            ids_base[:3],
+            wts_base[:3],
             expert_to_slot=slot_map,
-            active_slots_hint=1,
+            active_slots_hint=3,
             capture_launches=True,
         )
         assert _GEMV_KERNEL in launches2
+        assert "moe_bucket_tokens_kernel" in launches2
         assert _SPLITK_REDUCE_KERNEL not in launches2
 
 
