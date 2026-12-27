@@ -63,7 +63,8 @@ _AMD_GEMM_TILE_SHAPES: tuple[tuple[int, int], ...] = (
     (256, 64),
     (512, 128),
 )
-_GEMM_CALIB_WAVES = 4
+# lcm(1, 2, 3, 4, 6) eliminates tail-wave quantization bias against 3-CTA/WGP and 3-CTA/CU kernels.
+_GEMM_CALIB_WAVES = 12
 _GEMM_CALIB_K = 4096
 _GEMM_CALIB_BLOCK_SIZE = 256
 _GEMM_SPILL_DIMS = (64, 1024, 2048)
@@ -80,7 +81,6 @@ def _prepare_amd_gemm(
 ) -> StageHarness[tuple[int, int], WarpTileConfig]:
     prod = resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
     num_sms = max(1, device_multiprocessor_count(dev))
-    n_wide = _GEMM_CALIB_WAVES * max(bn for _, bn in _AMD_GEMM_TILE_SHAPES) * num_sms
 
     max_gemm_bm = max(bm for bm, _ in _AMD_GEMM_TILE_SHAPES)
 
@@ -153,11 +153,11 @@ def _prepare_amd_gemm(
     def runners(
         shape: tuple[int, int],
     ) -> list[Callable[[WarpTileConfig], torch.Tensor]]:
-        bm, _bn = shape
+        bm, bn = shape
         fix = make_prepared_fixture(
             dev,
             rows=bm,
-            out_features=n_wide,
+            out_features=_GEMM_CALIB_WAVES * bn * num_sms,
             in_features=_GEMM_CALIB_K,
             block_size=_GEMM_CALIB_BLOCK_SIZE,
         )
@@ -169,7 +169,7 @@ def _prepare_amd_gemm(
                 inp,
                 label="AMD GEMM",
                 expected_plan="gemm",
-                bitstream_ring=ring.views(fix.bitstreams),
+                bitstream_ring=ring.views(fix.bitstreams) or None,
             )
         ]
 
@@ -204,24 +204,23 @@ def _prepare_amd_gemm(
         )
         views = ring.views(fix.bitstreams, max_slots=2048)
 
-        def _run() -> torch.Tensor:
-            def _step(bs_t: torch.Tensor) -> torch.Tensor:
-                amd_launch.launch_gemm(
-                    fix.input_qdata,
-                    fix.input_scale,
-                    bs_t,
-                    fix.block_scales,
-                    fix.scale,
-                    fix.row_offsets,
-                    None,
-                    fix.output,
-                    spec=spec,
-                )
-                return fix.output
+        def _step(bs_t: torch.Tensor) -> torch.Tensor:
+            amd_launch.launch_gemm(
+                fix.input_qdata,
+                fix.input_scale,
+                bs_t,
+                fix.block_scales,
+                fix.scale,
+                fix.row_offsets,
+                None,
+                fix.output,
+                spec=spec,
+            )
+            return fix.output
 
-            return run_cold_weight_ring(views, _step)
-
-        return _run, len(views)
+        if not views:
+            return lambda: _step(fix.bitstreams), 1
+        return lambda: run_cold_weight_ring(views, _step), len(views)
 
     return StageHarness(
         runners=runners,

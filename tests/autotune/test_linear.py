@@ -127,9 +127,18 @@ def test_amd_gemm_exact_wave_runner_and_spill_probes(
     h_1201 = amd_linear_stages.GEMM.prepare(cpu, AcceleratorTarget("hip", "gfx1201"))
     seen_fixtures.clear()
     h_1201.runners((64, 64))
-    assert seen_fixtures == [(64, 4 * 128 * 32)]
-    assert len(seen_specs) == 1
+    h_1201.runners((32, 32))
+    h_1201.runners((512, 128))
+    assert seen_fixtures == [(64, 12 * 64 * 32), (32, 12 * 32 * 32), (512, 12 * 128 * 32)]
+    assert len(seen_specs) == 3
     assert (seen_specs[0].block_m, seen_specs[0].block_n, seen_specs[0].split_k) == (64, 64, 1)
+
+    assert h_1201.calibrate is not None
+    cal_tile = WarpTileConfig(64, 64, 128, warps_m=4, warps_n=2, num_stages=2)
+    cal = h_1201.calibrate((64, 64), cal_tile, lambda fn: (fn(), 1.0)[1])
+    assert cal.wave_ms > 0.0
+    assert launched
+    launched.clear()
 
     assert h_1201.spills is not None
     small_tile = WarpTileConfig(32, 32, 128, warps_m=2, warps_n=2, num_stages=2)

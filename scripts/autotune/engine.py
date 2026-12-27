@@ -46,6 +46,7 @@ from ._io import (
     format_dataclass_literal,
     make_provenance,
     report_to_dict,
+    source_hash_files,
     write_json_run,
 )
 from ._precompile import (
@@ -1086,6 +1087,7 @@ __all__ = [
     "run_cold_weight_ring",
     "run_stage",
     "select_stages",
+    "source_hash_files",
     "stage_coverage_summary",
     "stage_provenance_status",
     "triton_spills",

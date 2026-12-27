@@ -37,6 +37,15 @@ from piper_kernels._tuning import (
     WaveScheduleSpec,
     WaveTile,
 )
+from piper_kernels.attention._piper._amd import tuning as amd_piper_tuning
+from piper_kernels.attention._piper._nvidia import tuning as nv_piper_tuning
+from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
+    tuning as nv_int8_piper_tuning,
+)
+from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_trellis_linear_tuning
+from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nv_trellis_linear_tuning
+from piper_kernels.ops._moe._amd import tuning as amd_moe_tuning
+from piper_kernels.ops._moe._nvidia import tuning as nv_moe_tuning
 from scripts.autotune import __main__ as cli_main
 from scripts.autotune import _precompile, _v2, engine
 from scripts.autotune.convrot_int8_linear import nvidia as nv_int8_linear_stages
@@ -1372,6 +1381,172 @@ def test_compute_source_hash_scopes_vendor_and_tracks_kernel_closure(tmp_path: P
     (feat / "kernels" / "shared.py").write_text("x = 2\n", encoding="utf-8")
     assert engine.compute_source_hash(nv_mod) != nv2
     assert engine.compute_source_hash(amd_mod) != amd1
+
+
+def test_compute_source_hash_tracks_init_helpers_triton_launch_and_device_constants(
+    tmp_path: Path,
+) -> None:
+    """Track local __init__ helpers, _triton launch helpers, star re-exports, and 2-hop consts."""
+    root = tmp_path / "piper_kernels"
+    files = {
+        "__init__.py": "",
+        "_validation.py": "V = 1\n",
+        "_triton/__init__.py": "",
+        "_triton/targets.py": "T = 1\n",
+        "_triton/runtime.py": "R = 1\n",
+        "_triton/amd_compiler_workarounds.py": "WA = 1\n",
+        "_triton/grid.py": "from ._amd.grid import amd_grid\nG = 1\n",
+        "_triton/_nvidia/__init__.py": "",
+        "_triton/_nvidia/tma.py": "TMA = 1\n",
+        "_triton/_amd/__init__.py": "",
+        "_triton/_amd/grid.py": "def amd_grid(): return 1\n",
+        "shared/__init__.py": "from .star_hub import *\nfrom .star_other import *\n",
+        "shared/star_hub.py": (
+            "from .used import used_kernel\nfrom .unrelated import unrelated_kernel\n"
+        ),
+        "shared/star_other.py": "import triton\n@triton.jit\ndef other_kernel(): pass\n",
+        "shared/tc_only.py": (
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    import triton.language as tl\n"
+            "X = 1\n"
+        ),
+        "shared/ce_mod.py": (
+            "import triton\n@triton.constexpr_function\ndef ce_helper(): return 1\n"
+        ),
+        "shared/_const_b.py": "B = 1\n",
+        "shared/_const_a.py": "from ._const_b import B\nC = B\n",
+        "shared/used.py": (
+            "from typing import TYPE_CHECKING\n"
+            "import triton\n"
+            "from ._const_a import C\n"
+            "if TYPE_CHECKING:\n"
+            "    from piper_kernels.shared.unrelated import unrelated_kernel\n"
+            "@triton.jit\n"
+            "def used_kernel(): pass\n"
+        ),
+        "shared/unrelated.py": "import triton\n@triton.jit\ndef unrelated_kernel(): pass\n",
+        "shared/_amd/__init__.py": (
+            "from piper_kernels._triton.amd_compiler_workarounds import WA\n"
+            "from piper_kernels.shared.star_other import *\n"
+            "from piper_kernels.shared.unrelated import unrelated_kernel\n"
+            "def amd_opts(): return WA\n"
+        ),
+        "ops/_demo/__init__.py": "",
+        "ops/_demo/_launch.py": (
+            "from piper_kernels._validation import V\n"
+            "from piper_kernels._triton.targets import T\n"
+            "from piper_kernels._triton.runtime import R\n"
+            "from piper_kernels._triton.grid import G\n"
+            "from piper_kernels.shared.tc_only import X\n"
+            "from piper_kernels.shared.ce_mod import ce_helper\n"
+        ),
+        "ops/_demo/_nvidia/tuning.py": "X = 1\n",
+        "ops/_demo/_nvidia/launch.py": (
+            "import piper_kernels._triton._nvidia.tma as nv_tma\n"
+            "from piper_kernels.shared import used_kernel\n"
+        ),
+        "ops/_demo/_amd/tuning.py": "X = 1\n",
+        "ops/_demo/_amd/launch.py": (
+            "from piper_kernels.shared import used_kernel\n"
+            "from piper_kernels.shared._amd import amd_opts\n"
+        ),
+    }
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    nv_mod = ModuleType("piper_kernels.ops._demo._nvidia.tuning")
+    nv_mod.__file__ = str(root / "ops" / "_demo" / "_nvidia" / "tuning.py")
+    amd_mod = ModuleType("piper_kernels.ops._demo._amd.tuning")
+    amd_mod.__file__ = str(root / "ops" / "_demo" / "_amd" / "tuning.py")
+
+    nv_h, amd_h = engine.compute_source_hash(nv_mod), engine.compute_source_hash(amd_mod)
+    assert nv_h is not None
+    assert amd_h is not None
+    assert nv_h != amd_h
+
+    def _mutate(rel: str, expect_nv: bool, expect_amd: bool) -> None:
+        nonlocal nv_h, amd_h
+        path = root / rel
+        path.write_text(path.read_text(encoding="utf-8") + "# mut\n", encoding="utf-8")
+        new_nv, new_amd = engine.compute_source_hash(nv_mod), engine.compute_source_hash(amd_mod)
+        assert (new_nv != nv_h, new_amd != amd_h) == (expect_nv, expect_amd), rel
+        nv_h, amd_h = new_nv, new_amd
+
+    for rel in (
+        "_validation.py",
+        "_triton/targets.py",
+        "_triton/runtime.py",
+        "shared/unrelated.py",
+        "shared/star_other.py",
+        "shared/tc_only.py",
+    ):
+        _mutate(rel, False, False)
+    for rel in (
+        "_triton/amd_compiler_workarounds.py",
+        "_triton/_amd/grid.py",
+        "shared/_amd/__init__.py",
+    ):
+        _mutate(rel, False, True)
+    _mutate("_triton/_nvidia/tma.py", True, False)
+    for rel in ("_triton/grid.py", "shared/ce_mod.py", "shared/used.py", "shared/_const_b.py"):
+        _mutate(rel, True, True)
+
+
+def test_source_hash_files_tracks_real_shared_kernel_deps() -> None:
+    """Verify real tuning modules track shared __init__ options, _triton launch, and constants."""
+    src_root = Path(nv_trellis_linear_tuning.__file__).resolve().parents[5]
+
+    def _tracked(mod: ModuleType) -> set[str]:
+        return {p.relative_to(src_root).as_posix() for p in engine.source_hash_files(mod)}
+
+    nv_trellis = _tracked(nv_trellis_linear_tuning)
+    assert {
+        "weights/trellis/_nvidia/__init__.py",
+        "weights/trellis/_nvidia/gemm_w8a8.py",
+        "weights/trellis/_nvidia/gemv_w8a8.py",
+        "weights/trellis/_nvidia/isa.py",
+        "weights/trellis/_layout.py",
+        "_triton/compiler.py",
+    } <= nv_trellis
+    assert "weights/trellis/_nvidia/viterbi_forward.py" not in nv_trellis
+    assert not any("_amd" in rel for rel in nv_trellis)
+
+    amd_trellis = _tracked(amd_trellis_linear_tuning)
+    assert {
+        "weights/trellis/_amd/__init__.py",
+        "weights/trellis/_amd/gemm_w8a8.py",
+        "weights/trellis/_layout.py",
+        "_triton/compiler.py",
+        "_triton/amd_compiler_workarounds.py",
+    } <= amd_trellis
+    assert not any("_nvidia" in rel for rel in amd_trellis)
+
+    assert {
+        "attention/_kernels/piper/__init__.py",
+        "attention/_kernels/qk_quantization/int8/sage/_rotation.py",
+        "attention/_piper/kernels/__init__.py",
+        "_triton/grid.py",
+    } <= _tracked(nv_piper_tuning)
+    assert "_triton/_amd/grid.py" not in _tracked(nv_piper_tuning)
+    assert {
+        "_triton/grid.py",
+        "_triton/_amd/grid.py",
+        "attention/_piper/kernels/__init__.py",
+    } <= _tracked(amd_piper_tuning)
+    assert {
+        "attention/_projected/convrot/_nvidia/_gluon_host.py",
+        "attention/_projected/convrot/_nvidia/_isa.py",
+        "attention/_projected/convrot/_launch.py",
+    } <= _tracked(nv_int8_piper_tuning)
+    assert {"_triton/grid.py", "weights/trellis/_nvidia/__init__.py"} <= _tracked(nv_moe_tuning)
+    assert {
+        "_triton/grid.py",
+        "_triton/_amd/grid.py",
+        "weights/trellis/_amd/__init__.py",
+    } <= _tracked(amd_moe_tuning)
 
 
 def test_cold_weight_ring_views_rotation_and_llc_target_sizing(
