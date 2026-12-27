@@ -7,6 +7,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning`, `piper_kernels._triton.targets`, and vendor `tuning.py`/`backend.py`
+  (behavior-preserving Tier 2 cleanup): removed dead L0 tuning fields (`waves_per_eu`, `warps_k`),
+  unused `ALLOWED_TRAIT_NAMES` (`gqa_group_size`, `group_size`, `is_causal`), and dead
+  `_tuning/__init__.py` re-exports; added `TuningSchema.table_check` to run cross-stage invariants
+  automatically during `SCHEMA.load` and `SCHEMA.validate` (deleting all 6 manual import-time loops);
+  allowed vendor `backend.py` modules to read `AcceleratorTarget` hardware capabilities directly
+  (deleting copy-pasted `target_supports_pdl`/`target_lds_bytes`/`target_smem_bytes`/TMA proxy
+  wrappers while keeping hardware predicates banned outside `_nvidia/` and `_amd/`); consolidated
+  inline LDS/SMEM/warp magic numbers and stale CDNA `_HIP_MAX_WARP_SIZE` onto canonical
+  `WARP_SIZE`, `resolve_max_shared_mem_bytes`, `resolve_warp_size`, `resolve_compute_unit_count`,
+  and `cdiv` helpers; and restamped `src_hash` only on already-`FRESH` entries.
 - `piper_kernels.ops._moe`, `piper_kernels.ops._linear.convrot.int8` (internal cleanup): removed
   leaky `is_amd_hip` plumbing across MoE contracts, planning, launch, and autotune harnesses
   (replacing `MoEBackend.is_amd_hip` with `MoEBackend.max_grid_x(num_warps)`, moving vendor grid

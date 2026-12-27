@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from piper_kernels._triton.targets import AcceleratorTarget, resolve_multiprocessor_count
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    resolve_compute_unit_count,
+    resolve_multiprocessor_count,
+    resolve_warp_size,
+)
 from piper_kernels._tuning import (
     BlockConfig,
     DispatchThreshold,
@@ -80,7 +85,7 @@ def _simt_max_block_k(
     if not single_row:
         return simt_cfg.block_size
     elem_bytes = 4 if is_fp32_weight else 2
-    warp_size = target.warp_size or 32
+    warp_size = resolve_warp_size(target)
     return (simt_cfg.num_warps * warp_size * _VECTOR_LOAD_BYTES) // elem_bytes
 
 
@@ -137,7 +142,7 @@ def build_router_plan(
             )
 
     eff_mps = resolve_multiprocessor_count(target, num_multiprocessors)
-    eff_cus = eff_mps * (target.cus_per_multiprocessor or 1)
+    eff_cus = resolve_compute_unit_count(target, num_multiprocessors)
     if use_tc:
         tile, split_k = select_splitk_tile(
             arch.tc,

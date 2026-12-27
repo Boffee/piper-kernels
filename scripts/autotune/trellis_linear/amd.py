@@ -111,7 +111,7 @@ def _prepare_amd_gemm(
         worst_multi = 0
         seeds = (0, GFX1201_INT8_ACCUMULATOR_SEED) if use_seed else (0,)
         for bs, fix in spill_fixtures.items():
-            block_k = amd_tuning.gemm_tile_block_k(cfg, bs)
+            block_k = amd_tuning.gemm_tile_block_k(cfg, bs, arch=target.architecture)
             uniform_bs = fix.bitstreams.view(fix.block_scales.shape[0], -1)
             for sk in (1, 2):
                 for seed in seeds:
@@ -195,7 +195,9 @@ def _prepare_amd_gemm(
             block_n=cfg.block_n,
             warps_m=cfg.warps_m,
             num_warps=cfg.num_warps,
-            block_k=amd_tuning.gemm_tile_block_k(cfg, _GEMM_CALIB_BLOCK_SIZE),
+            block_k=amd_tuning.gemm_tile_block_k(
+                cfg, _GEMM_CALIB_BLOCK_SIZE, arch=target.architecture
+            ),
             split_k=split_k,
             num_stages=cfg.num_stages,
             accumulator_seed=gfx1201_int8_accumulator_seed(

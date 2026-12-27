@@ -6,7 +6,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import (
+    SUPPORTED_AMD_ARCHITECTURES,
+    AcceleratorTarget,
+    resolve_warp_size,
+)
 from piper_kernels._tuning import (
     TileConfig,
     TileSpec,
@@ -41,7 +45,7 @@ class AmdArchTuning:
 
 
 def _check_amd_minmax_score(cfg: TileConfig, arch: str | None) -> None:
-    warp_size = AcceleratorTarget("hip", arch or "gfx1201").warp_size or 32
+    warp_size = resolve_warp_size(AcceleratorTarget("hip", arch))
     accum_vgprs = (cfg.block_m * 2 * cfg.block_n) // (warp_size * cfg.num_warps)
     if accum_vgprs > MINMAX_MAX_ACCUM_VGPRS_PER_LANE:
         raise ValueError(

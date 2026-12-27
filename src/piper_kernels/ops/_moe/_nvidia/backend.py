@@ -47,7 +47,7 @@ from .launch import (
     launch_trellis_proj,
     launch_trellis_up_swiglu,
 )
-from .tuning import NvidiaArchTuning, resolve_arch_tuning, target_supports_pdl
+from .tuning import NvidiaArchTuning, resolve_arch_tuning
 
 _W8A8_GEMV_BLOCK_SIZES = (64, 128, 256)
 _DEFAULT_WEIGHTED_REDUCE_WARPS = 4
@@ -133,7 +133,7 @@ def _resolve_trellis_decode_specs(
     num_pairs = chunk_rows * inp.top_k
     if batched and cdiv(num_pairs, max(1, expected_slots)) > arch.trellis_gemv_max_avg_m.limit:
         return None
-    use_pdl = target_supports_pdl(inp.target)
+    use_pdl = inp.target.supports_pdl
 
     def _sel(out_f: int, in_f: int, bs: int, is_down: bool) -> NvidiaTrellisGemvLaunch | None:
         return _select_trellis_gemv_launch(
@@ -222,7 +222,7 @@ class NvidiaMoEBackend:
         return CUDA_MAX_GRID_X
 
     def use_pdl(self, target: AcceleratorTarget) -> bool:
-        return False if self._resolve_arch(target) is None else target_supports_pdl(target)
+        return False if self._resolve_arch(target) is None else target.supports_pdl
 
     def lds_only_fences(self, target: AcceleratorTarget) -> bool:
         del target

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import torch
 
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import WARP_SIZE
 
 from ..contracts import (
     TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
@@ -34,10 +35,10 @@ def _nvidia_max_active_ctas_per_sm(
     max_blocks_per_sm: int = 24,
 ) -> int:
     """Compute exact SM80-SM121 resident CTAs/SM from compiled register & SMEM footprint."""
-    warps_cap = max(1, max_threads_per_sm // max(32, num_warps * 32))
+    warps_cap = max(1, max_threads_per_sm // max(WARP_SIZE, num_warps * WARP_SIZE))
     if n_regs > 0 and regs_per_sm > 0:
         # SM80-SM121 allocate registers across 4 warp schedulers in 8-reg/thread (256/warp) units.
-        regs_per_warp = ((n_regs + 7) // 8) * 8 * 32
+        regs_per_warp = ((n_regs + 7) // 8) * 8 * WARP_SIZE
         sub_warps = (regs_per_sm // 4) // max(256, regs_per_warp)
         reg_cap = (4 * sub_warps) // max(1, num_warps)
     else:

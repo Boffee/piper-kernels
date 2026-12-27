@@ -14,6 +14,7 @@ from piper_kernels._triton.targets import (
     GFX1201_MIN_FULL_GRID_TILES,
     SUPPORTED_AMD_ARCHITECTURES,
     SUPPORTED_NVIDIA_ARCHITECTURES,
+    WARP_SIZE,
     AcceleratorTarget,
     device_last_level_cache_bytes,
     device_multiprocessor_count,
@@ -21,7 +22,9 @@ from piper_kernels._triton.targets import (
     int8_accumulator_seed_for_width,
     resolve_compute_unit_count,
     resolve_last_level_cache_bytes,
+    resolve_max_shared_mem_bytes,
     resolve_multiprocessor_count,
+    resolve_warp_size,
 )
 
 
@@ -314,6 +317,26 @@ def test_default_multiprocessor_count_warp_size_and_resolver() -> None:
     assert resolve_compute_unit_count(gfx1201, 16) == 32
     assert resolve_compute_unit_count(gfx1201) == 64
     assert resolve_compute_unit_count(cpu) == 1
+    assert WARP_SIZE == 32
+    assert resolve_warp_size(sm120) == 32
+    assert resolve_warp_size(gfx1201) == 32
+    assert resolve_warp_size(AcceleratorTarget("cuda")) == 32
+    assert resolve_warp_size(AcceleratorTarget("hip")) == 32
+    for unsupported in (
+        cpu,
+        AcceleratorTarget("cuda", "sm75"),
+        AcceleratorTarget("cuda", "sm90"),
+        AcceleratorTarget("hip", "gfx942"),
+    ):
+        with pytest.raises(ValueError, match="Unsupported accelerator target"):
+            resolve_warp_size(unsupported)
+        with pytest.raises(ValueError, match="Unsupported accelerator target"):
+            resolve_max_shared_mem_bytes(unsupported)
+    assert resolve_max_shared_mem_bytes(AcceleratorTarget("cuda", "sm80")) == 163_840
+    assert resolve_max_shared_mem_bytes(sm120) == 98_304
+    assert resolve_max_shared_mem_bytes(AcceleratorTarget("cuda")) == 98_304
+    assert resolve_max_shared_mem_bytes(gfx1201) == 65_536
+    assert resolve_max_shared_mem_bytes(AcceleratorTarget("hip")) == 65_536
 
 
 def test_last_level_cache_bytes_defaults_and_device_probe(

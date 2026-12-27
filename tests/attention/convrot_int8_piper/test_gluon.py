@@ -21,9 +21,6 @@ from piper_kernels.attention._projected.convrot.int8_piper import (
 from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     backend as nv_backend,
 )
-from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
-    tuning as nv_tuning,
-)
 from piper_kernels.attention._projected.convrot.int8_piper.reference import (
     reconstruct_key_center,
 )
@@ -254,7 +251,7 @@ def test_every_target_uses_gluon_only_for_supported_projections(
         operation == "value" and head_dim == 128 and input_features % 64 == 0
     )
     expected_kernel = (
-        nv_tuning.gluon_kernel_variant(AcceleratorTarget("cuda", arch_name))
+        ("gluon_tma" if AcceleratorTarget("cuda", arch_name).supports_tma else "gluon_async_copy")
         if gluon_eligible
         else "triton"
     )

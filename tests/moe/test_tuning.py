@@ -37,7 +37,7 @@ def test_nvidia_arch_tuning_invariants_and_rejections() -> None:
         ("sm120", True),
         ("sm121", True),
     ):
-        assert nv_tuning.target_supports_pdl(AcceleratorTarget("cuda", arch)) is exp_pdl
+        assert AcceleratorTarget("cuda", arch).supports_pdl is exp_pdl
     for target_arch, exp_scratch in (
         (AcceleratorTarget("cuda", "sm120"), 64 * 1024 * 1024),
         (AcceleratorTarget("cuda", "sm121"), 32 * 1024 * 1024),

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from piper_kernels._triton.targets import AcceleratorTarget, resolve_multiprocessor_count
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_compute_unit_count
 
 SHARED_STAGES: frozenset[str] = frozenset({"stats", "compact", "reduce", "fallback"})
 
@@ -35,9 +35,7 @@ def compute_num_chunks(
 ) -> int:
     """Choose per-row chunk count to saturate SMs/CUs while keeping chunks >= MIN_CHUNK_ELEMS."""
     eff_rows = max(1, num_rows)
-    eff_cus = resolve_multiprocessor_count(target, num_multiprocessors) * (
-        target.cus_per_multiprocessor or 1
-    )
+    eff_cus = resolve_compute_unit_count(target, num_multiprocessors)
     max_by_vocab = max(1, (vocab_size + MIN_CHUNK_ELEMS - 1) // MIN_CHUNK_ELEMS)
     target_chunks = max(1, (TARGET_WAVES_PER_CU * eff_cus + eff_rows - 1) // eff_rows)
     return min(MAX_VOCAB_CHUNKS, max_by_vocab, target_chunks)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -1071,3 +1071,75 @@ def test_large_split_k_quotient_jump_matches_bruteforce_and_scales_to_512() -> N
     out = compiled(torch.zeros((2, 8192)))
     assert out.shape == (2, 8192)
     assert counter.frame_count == 1
+
+
+def test_tuning_schema_table_check_runs_on_validate_and_load(tmp_path: Path) -> None:
+    """Verify TuningSchema.table_check enforces cross-stage invariants during validate and load."""
+
+    def _require_pdl_limit_le_block(table: _DemoArchTuning, arch: str | None) -> None:
+        if table.pdl_max_tokens.limit > table.prep.block_size:
+            raise ValueError(f"{arch or 'demo'}: pdl_max_tokens exceeds prep.block_size")
+
+    base = _demo_schema()
+    schema = TuningSchema(
+        arch_type=base.arch_type,
+        supported_archs=base.supported_archs,
+        stages=base.stages,
+        table_check=_require_pdl_limit_le_block,
+    )
+    ok_json = {
+        "sm80": {
+            "prep": {"block_size": 32, "num_warps": 2},
+            "gemm": {"tiles": [{"config": {"block_m": 32, "block_n": 32, "block_k": 64}}]},
+            "gluon": {
+                "traits": ["head_dim"],
+                "entries": {
+                    "head_dim=64": {
+                        "block_m": 64,
+                        "block_n": 64,
+                        "block_k": 64,
+                        "warps_m": 4,
+                        "warps_n": 1,
+                    },
+                    "head_dim=128": {
+                        "block_m": 64,
+                        "block_n": 128,
+                        "block_k": 64,
+                        "warps_m": 4,
+                        "warps_n": 1,
+                    },
+                },
+            },
+            "pdl_max_tokens": {"limit": 16},
+        }
+    }
+    good_path = tmp_path / "good.json"
+    good_path.write_text(json.dumps(ok_json), encoding="utf-8")
+    loaded = schema.load(good_path)
+    schema.validate(loaded["sm80"], arch="sm80")
+
+    bad_json = json.loads(json.dumps(ok_json))
+    bad_json["sm80"]["pdl_max_tokens"]["limit"] = 64
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text(json.dumps(bad_json), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"pdl_max_tokens exceeds prep\.block_size"):
+        schema.load(bad_path)
+    with pytest.raises(ValueError, match=r"demo: pdl_max_tokens exceeds prep\.block_size"):
+        schema.validate(replace(loaded["sm80"], pdl_max_tokens=DispatchThreshold(64)), arch=None)
+
+    # Removed dead traits and dead leaf config fields fail closed.
+    for removed_trait in ("gqa_group_size", "group_size", "is_causal"):
+        with pytest.raises(ValueError, match="not allowed compile-time traits"):
+            TraitTable(traits=(removed_trait,), entries={(1,): BlockConfig(32, 4)})
+    bad_field_json = json.loads(json.dumps(ok_json))
+    bad_field_json["sm80"]["prep"]["waves_per_eu"] = 2
+    bad_field_path = tmp_path / "bad_field.json"
+    bad_field_path.write_text(json.dumps(bad_field_json), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"unknown field.*waves_per_eu"):
+        schema.load(bad_field_path)
+    bad_wk_json = json.loads(json.dumps(ok_json))
+    bad_wk_json["sm80"]["gluon"]["entries"]["head_dim=64"]["warps_k"] = 1
+    bad_wk_path = tmp_path / "bad_wk.json"
+    bad_wk_path.write_text(json.dumps(bad_wk_json), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"unknown field.*warps_k"):
+        schema.load(bad_wk_path)

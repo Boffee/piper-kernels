@@ -6,7 +6,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import (
+    SUPPORTED_AMD_ARCHITECTURES,
+    AcceleratorTarget,
+    resolve_max_shared_mem_bytes,
+    resolve_warp_size,
+)
 from piper_kernels._tuning import (
     BlockConfig,
     BlockSpec,
@@ -34,12 +39,6 @@ _TRELLIS_GEMV_BLOCK_SIZES: tuple[int, ...] = (16, 32, 64, 128, 256)
 _VALID_WMMA_WARP_SHAPES: frozenset[tuple[int, int]] = frozenset(
     {(4, 1), (4, 2), (8, 1), (8, 2), (8, 4), (16, 4), (16, 8)}
 )
-
-
-def _lds_cap_bytes(arch: str | None) -> int:
-    return (
-        AcceleratorTarget("hip", arch).max_shared_mem_bytes if arch is not None else None
-    ) or 65_536
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,13 +78,14 @@ def _check_int8_down_fused(cfg: WarpTileConfig, arch: str | None) -> None:
 
 def _check_amd_int8_gemm_tile(cfg: TileConfig, arch: str | None) -> None:
     label = arch or "amd"
-    acc_vgprs = (cfg.block_m * cfg.block_n) // (32 * cfg.num_warps)
+    target = AcceleratorTarget("hip", arch)
+    acc_vgprs = (cfg.block_m * cfg.block_n) // (resolve_warp_size(target) * cfg.num_warps)
     if acc_vgprs > _RDNA4_MAX_ACC_VGPRS_PER_LANE:
         raise ValueError(
             f"{label}: INT8 MoE GEMM accumulator footprint {acc_vgprs} VGPRs/lane exceeds "
             f"RDNA4 limit {_RDNA4_MAX_ACC_VGPRS_PER_LANE}: {cfg}"
         )
-    lds_cap = _lds_cap_bytes(arch)
+    lds_cap = resolve_max_shared_mem_bytes(target)
     lds_bytes = cfg.num_stages * (cfg.block_m + cfg.block_n) * cfg.block_k
     if lds_bytes > lds_cap:
         raise ValueError(
@@ -96,14 +96,27 @@ def _check_amd_int8_gemm_tile(cfg: TileConfig, arch: str | None) -> None:
 def _check_amd_trellis_gemm_tile(cfg: WarpTileConfig, arch: str | None) -> None:
     label = arch or "amd"
     num_warps = cfg.num_warps
+    lds_cap = resolve_max_shared_mem_bytes(AcceleratorTarget("hip", arch))
     lds_bytes = cfg.num_stages * (cfg.block_m + cfg.block_n) * cfg.block_k
     if (
         (num_warps, cfg.warps_m) not in _VALID_WMMA_WARP_SHAPES
         or cfg.block_m < 16 * cfg.warps_m
         or cfg.block_n < max(16 * cfg.warps_n, 4 * num_warps)
-        or lds_bytes > _lds_cap_bytes(arch)
+        or lds_bytes > lds_cap
     ):
         raise ValueError(f"{label}: invalid AMD Trellis MoE GEMM tile: {cfg}")
+
+
+def _check_amd_table(tuning: AmdArchTuning, arch: str | None) -> None:
+    label = arch or "amd"
+    if (
+        tuning.trellis_gemm_max_avg_m.limit != 0
+        and tuning.trellis_gemm_max_avg_m.limit <= tuning.trellis_gemv_max_avg_m.limit
+    ):
+        raise ValueError(
+            f"{label}: trellis_gemm_max_avg_m ({tuning.trellis_gemm_max_avg_m.limit}) must "
+            f"exceed trellis_gemv_max_avg_m ({tuning.trellis_gemv_max_avg_m.limit})"
+        )
 
 
 SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
@@ -116,7 +129,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             block_k_values=(128,),
             warps_m_values=(1,),
             warps_n_values=(2, 4, 8),
-            warps_k_values=(1,),
             extra_check=_check_block_n_eq_warps_n,
         ),
         "int8_down_fused": WarpTileSpec(
@@ -125,7 +137,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             block_k_values=(128,),
             warps_m_values=(1,),
             warps_n_values=(2, 4, 8),
-            warps_k_values=(1,),
             extra_check=_check_int8_down_fused,
         ),
         "int8_gemm": WaveScheduleSpec(
@@ -152,7 +163,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
                 block_k_values=(64,),
                 warps_m_values=(1,),
                 warps_n_values=(1,),
-                warps_k_values=(1,),
                 num_stages_values=(1, 2, 4),
             ),
         ),
@@ -162,7 +172,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             block_k_values=(256,),
             warps_m_values=(1,),
             warps_n_values=(4, 8),
-            warps_k_values=(1,),
             extra_check=_check_block_n_eq_warps_n,
         ),
         "trellis_up_lds": WarpTileSpec(
@@ -171,7 +180,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             block_k_values=(256,),
             warps_m_values=(1,),
             warps_n_values=(4,),
-            warps_k_values=(1,),
         ),
         "trellis_gemm": WaveScheduleSpec(
             tile=WarpTileSpec(
@@ -180,7 +188,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
                 block_k_values=(128,),
                 warps_m_values=(1, 2, 4, 8),
                 warps_n_values=(2, 4, 8),
-                warps_k_values=(1,),
                 num_stages_values=(1, 2),
                 extra_check=_check_amd_trellis_gemm_tile,
             ),
@@ -200,27 +207,17 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             num_warps_values=(2, 4),
         ),
     },
+    table_check=_check_amd_table,
 )
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and cross-stage invariants for an AMD MoE tuning table."""
     SCHEMA.validate(tuning, arch=arch)
-    label = arch or "amd"
-    if (
-        tuning.trellis_gemm_max_avg_m.limit != 0
-        and tuning.trellis_gemm_max_avg_m.limit <= tuning.trellis_gemv_max_avg_m.limit
-    ):
-        raise ValueError(
-            f"{label}: trellis_gemm_max_avg_m ({tuning.trellis_gemm_max_avg_m.limit}) must "
-            f"exceed trellis_gemv_max_avg_m ({tuning.trellis_gemv_max_avg_m.limit})"
-        )
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 ARCH_TUNINGS: Mapping[str, AmdArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
-for _arch_name, _arch_tuning in ARCH_TUNINGS.items():
-    validate_tuning(_arch_tuning, arch=_arch_name)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:

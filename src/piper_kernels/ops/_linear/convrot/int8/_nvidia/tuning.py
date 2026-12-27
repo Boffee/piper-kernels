@@ -6,7 +6,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import (
+    SUPPORTED_NVIDIA_ARCHITECTURES,
+    WARP_SIZE,
+    AcceleratorTarget,
+    resolve_max_shared_mem_bytes,
+)
 from piper_kernels._tuning import (
     DispatchThreshold,
     ThresholdSpec,
@@ -29,7 +34,6 @@ _TMA_TILE_SPEC = (128, 256, 64, 8, 3)  # (block_m, block_n, block_k, num_warps, 
 _ASYNC_COPY_BLOCK_K = 64
 _ASYNC_COPY_WARP_TILE = 64
 _ASYNC_COPY_STAGES = (3, 4)
-_DEFAULT_OPTIN_SMEM_BYTES = 98_304
 _DP4A_GEMV_MAX_ROWS_LIMIT = 4
 # Register-pressure ceilings (INT32 accumulators/thread) keeping Triton fallback / residual
 # epilogues 0-spill on SM120+ (unaligned loads expand scalar address regs; residual epilogue
@@ -75,14 +79,31 @@ def _check_nv_gemm_tile(cfg: TileConfig, arch: str | None) -> None:
         raise ValueError(
             f"{label}: Triton GEMM group_size_m={cfg.group_size_m} requires block_m >= 128"
         )
-    smem_cap = (
-        AcceleratorTarget("cuda", arch).max_shared_mem_bytes if arch is not None else None
-    ) or _DEFAULT_OPTIN_SMEM_BYTES
+    smem_cap = resolve_max_shared_mem_bytes(AcceleratorTarget("cuda", arch))
     smem_bytes = (cfg.block_m + cfg.block_n) * cfg.block_k * max(1, cfg.num_stages - 1)
     if smem_bytes > smem_cap:
         raise ValueError(
             f"{label}: Triton GEMM {cfg.block_m}x{cfg.block_n}x{cfg.block_k} "
             f"stages={cfg.num_stages} requires {smem_bytes} B SMEM > {smem_cap} B cap"
+        )
+
+
+def triton_tile_within_acc_budget(cfg: TileConfig, max_accs_per_thread: int) -> bool:
+    """Return whether a Triton tile stays within ``max_accs_per_thread`` INT32 accs/thread."""
+    return (
+        cfg.variant == "triton"
+        and cfg.block_m * cfg.block_n <= max_accs_per_thread * WARP_SIZE * cfg.num_warps
+    )
+
+
+def _check_nv_table(tuning: NvidiaArchTuning, arch: str | None) -> None:
+    if not any(
+        triton_tile_within_acc_budget(entry.config, TRITON_UNALIGNED_MAX_ACCS_PER_THREAD)
+        for entry in tuning.gemm.tiles
+    ):
+        raise ValueError(
+            f"{arch or 'nvidia'}: gemm WaveSchedule must include at least one triton fallback "
+            f"tile with <= {TRITON_UNALIGNED_MAX_ACCS_PER_THREAD} accumulators/thread"
         )
 
 
@@ -115,33 +136,13 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
             candidate_limits=(1, 2, 3, 4),
         ),
     },
+    table_check=_check_nv_table,
 )
-
-
-def triton_tile_within_acc_budget(cfg: TileConfig, max_accs_per_thread: int) -> bool:
-    """Return whether a Triton tile stays within ``max_accs_per_thread`` INT32 accs/thread."""
-    return (
-        cfg.variant == "triton"
-        and cfg.block_m * cfg.block_n <= max_accs_per_thread * 32 * cfg.num_warps
-    )
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and completeness invariants for an NVIDIA INT8 linear table."""
     SCHEMA.validate(tuning, arch=arch)
-    if not any(
-        triton_tile_within_acc_budget(entry.config, TRITON_UNALIGNED_MAX_ACCS_PER_THREAD)
-        for entry in tuning.gemm.tiles
-    ):
-        raise ValueError(
-            f"{arch or 'nvidia'}: gemm WaveSchedule must include at least one triton fallback "
-            f"tile with <= {TRITON_UNALIGNED_MAX_ACCS_PER_THREAD} accumulators/thread"
-        )
-
-
-def target_supports_pdl(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` supports hardware PDL overlap for decode ``dp4a`` GEMV."""
-    return target.supports_pdl
 
 
 def triton_tile_options(target: AcceleratorTarget, group_size_m: int) -> tuple[bool, bool]:
@@ -151,28 +152,9 @@ def triton_tile_options(target: AcceleratorTarget, group_size_m: int) -> tuple[b
     return specialize_m, explicit_bias_fma
 
 
-def multi_gemm_explicit_bias_fma(target: AcceleratorTarget) -> bool:
-    """Return deterministic ``explicit_bias_fma`` for NVIDIA multi-projection GEMM."""
-    return not target.supports_tma
-
-
-def supports_swiglu_variant(target: AcceleratorTarget, variant: str) -> bool:
-    """Return whether ``variant`` supports fused 16-bit Gluon SwiGLU on ``target``."""
-    return variant == "gluon_async_copy" or (target.supports_tma and variant == "gluon_tma")
-
-
-def supports_residual_variant(target: AcceleratorTarget, variant: str) -> bool:
-    """Return whether ``variant`` supports fused 16-bit residual epilogue on ``target``."""
-    if target.supports_tma:
-        return variant in ("triton", "gluon_tma")
-    return variant == "gluon_async_copy"
-
-
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset({"dp4a_gemv_max_rows"})
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
-for _arch_name, _arch_tuning in ARCH_TUNINGS.items():
-    validate_tuning(_arch_tuning, arch=_arch_name)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
@@ -188,11 +170,7 @@ __all__ = [
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "NvidiaArchTuning",
-    "multi_gemm_explicit_bias_fma",
     "resolve_arch_tuning",
-    "supports_residual_variant",
-    "supports_swiglu_variant",
-    "target_supports_pdl",
     "triton_tile_options",
     "triton_tile_within_acc_budget",
     "validate_tuning",

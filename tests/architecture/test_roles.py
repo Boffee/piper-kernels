@@ -90,6 +90,7 @@ ROLE_SPECS: dict[str, RoleSpec] = {
     "backend": RoleSpec(
         forbid_torch="runtime",
         forbid_triton="runtime",
+        forbid_arch_predicates=False,
         forbid_type_ignore=True,
         require_public_all=True,
         class_suffixes=("Backend",),
@@ -641,7 +642,7 @@ def _check_spec_import_and_ast_flags(
         issues.extend(f"L{ln}: references device_context" for ln in device_context_lines(tree))
     if spec.forbid_arch_predicates:
         issues.extend(
-            f"L{ln}: hardware arch predicate {attr!r} belongs in tuning.py"
+            f"L{ln}: hardware arch predicate {attr!r} belongs in vendor tuning.py or backend.py"
             for ln, attr in shared_arch_predicate_hits(source, filename)
         )
     if spec.forbid_type_ignore and any(
@@ -973,10 +974,18 @@ def test_l0_jit_modules_are_pure_gpu_compute() -> None:
             "Callable",
         ),
         (
+            "planning",
+            "ops/_moe_router",
+            None,
+            'def plan(t): return t.supports_pdl\n__all__ = ["plan"]\n',
+            set(),
+            "hardware arch predicate",
+        ),
+        (
             "backend",
             "ops/_moe",
             "_nvidia",
-            "# pyright: ignore\nimport torch\nimport triton\ndef run(t): return t.supports_tma\n",
+            "# pyright: ignore\nimport torch\nimport triton\n",
             {"piper_kernels.ops._moe.dispatch", "piper_kernels.ops._moe._amd.tuning"},
             "_amd.tuning",
         ),
@@ -1123,7 +1132,9 @@ def test_role_spec_engine_accepts_valid_modules() -> None:
     assert (
         _check_role_source(
             "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import torch\n"
-            "class NvidiaBackend: pass\ndef make_backend(arch=None): return NvidiaBackend()\n"
+            "class NvidiaBackend:\n"
+            "    def use_pdl(self, t): return t.supports_pdl or t.supports_tma\n"
+            "def make_backend(arch=None): return NvidiaBackend()\n"
             'BACKEND = make_backend()\n__all__ = ["BACKEND", "NvidiaBackend", "make_backend"]\n',
             "backend",
             feature_rel="ops/_moe",

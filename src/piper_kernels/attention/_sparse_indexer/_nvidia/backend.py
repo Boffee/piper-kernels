@@ -19,7 +19,7 @@ from ..contracts import (
     SparseIndexerScoreInputs,
     SparseIndexerScorePlan,
 )
-from .tuning import NvidiaArchTuning, resolve_arch_tuning, target_supports_pdl
+from .tuning import NvidiaArchTuning, resolve_arch_tuning
 
 # Hardware warp budget (48 warps/SM) and 16-warp single-tile ceiling (32w spills on sm120).
 _NVIDIA_RADIX_POLICY = RadixVendorPolicy(
@@ -133,7 +133,7 @@ class NvidiaSparseIndexerBackend:
             inputs,
             _NVIDIA_RADIX_POLICY,
             eff_cus=max(32, resolve_compute_unit_count(target, num_sms)),
-            use_pdl=target_supports_pdl(target),
+            use_pdl=target.supports_pdl,
         )
 
 

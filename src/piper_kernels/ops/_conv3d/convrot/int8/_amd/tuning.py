@@ -6,7 +6,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import (
+    SUPPORTED_AMD_ARCHITECTURES,
+    AcceleratorTarget,
+    resolve_max_shared_mem_bytes,
+    resolve_warp_size,
+)
 from piper_kernels._tuning import (
     BlockConfig,
     BlockSpec,
@@ -37,13 +42,8 @@ class AmdArchTuning:
     convolution: WaveSchedule[TileConfig]
 
 
-def _amd_target(arch: str | None) -> AcceleratorTarget:
-    return AcceleratorTarget("hip", arch or "gfx1201")
-
-
 def _check_amd_preparation(cfg: BlockConfig, arch: str | None) -> None:
-    target = _amd_target(arch)
-    warp_size = target.warp_size or 32
+    warp_size = resolve_warp_size(AcceleratorTarget("hip", arch))
     elems_per_lane = (cfg.block_size * _PREP_MAX_GROUP_SIZE) // (warp_size * cfg.num_warps)
     if elems_per_lane > PREP_MAX_ELEMENTS_PER_LANE:
         raise ValueError(
@@ -54,9 +54,9 @@ def _check_amd_preparation(cfg: BlockConfig, arch: str | None) -> None:
 
 
 def _check_amd_convolution(cfg: TileConfig, arch: str | None) -> None:
-    target = _amd_target(arch)
-    warp_size = target.warp_size or 32
-    max_lds = target.max_shared_mem_bytes or 65_536
+    target = AcceleratorTarget("hip", arch)
+    warp_size = resolve_warp_size(target)
+    max_lds = resolve_max_shared_mem_bytes(target)
     accum_vgprs = (cfg.block_m * cfg.block_n) // (warp_size * cfg.num_warps)
     if accum_vgprs > CONV_MAX_ACCUM_VGPRS_PER_LANE:
         raise ValueError(

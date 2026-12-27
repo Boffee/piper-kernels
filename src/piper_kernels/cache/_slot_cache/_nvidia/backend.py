@@ -5,7 +5,7 @@ from __future__ import annotations
 from piper_kernels._triton.targets import AcceleratorTarget
 
 from .._planning import SlotCachePlannerBase
-from .tuning import NvidiaArchTuning, resolve_arch_tuning, target_supports_pdl
+from .tuning import NvidiaArchTuning, resolve_arch_tuning
 
 
 class NvidiaSlotCacheBackend(SlotCachePlannerBase[NvidiaArchTuning]):
@@ -22,7 +22,7 @@ class NvidiaSlotCacheBackend(SlotCachePlannerBase[NvidiaArchTuning]):
         return resolved if self._arch is None else self._arch
 
     def _target_use_pdl(self, target: AcceleratorTarget) -> bool:
-        return target_supports_pdl(target)
+        return target.supports_pdl
 
 
 def make_backend(arch: NvidiaArchTuning | None = None) -> NvidiaSlotCacheBackend:
