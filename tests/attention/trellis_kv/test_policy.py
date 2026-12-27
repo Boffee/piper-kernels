@@ -148,13 +148,17 @@ def test_trellis_kv_nvidia_split_k_invariants(target: AcceleratorTarget, head_di
     assert p_sat.eff_split_k == 1
 
 
-@pytest.mark.parametrize("target", [_GFX1200, _GFX1201])
+@pytest.mark.parametrize(
+    ("target", "num_wgps"),
+    [(_GFX1200, 14), (_GFX1200, 16), (_GFX1201, 24), (_GFX1201, 28), (_GFX1201, 32)],
+)
 @pytest.mark.parametrize("head_dim", [128, 256])
-def test_trellis_kv_amd_split_k_invariants(target: AcceleratorTarget, head_dim: int) -> None:
+def test_trellis_kv_amd_split_k_invariants(
+    target: AcceleratorTarget, num_wgps: int, head_dim: int
+) -> None:
     be = _trellis_kv_amd_backend.BACKEND
-    num_wgps = 28 if target.architecture == "gfx1200" else 32
 
-    # 128K decode (2048 pages, 32:2 GQA) scales Split-KV cleanly across WGPs up to workspace cap.
+    # 128K decode (2048 pages, 32:2 GQA) scales Split-KV proportionally with consumer RDNA4 WGPs.
     p_128k = be.plan(
         target,
         _cs.make_attention_inputs(
@@ -162,10 +166,10 @@ def test_trellis_kv_amd_split_k_invariants(target: AcceleratorTarget, head_dim: 
         ),
         num_wgps=num_wgps,
     )
-    assert p_128k.eff_split_k >= 128
+    assert p_128k.eff_split_k >= 3 * num_wgps
     assert p_128k.eff_split_k <= _trellis_kv_amd_tuning.AMD_DECODE_MAX_SPLITS
 
-    # Prefill M1 keeps >= 4 K-tiles/split (256 tokens/split) on uncalibrated schedules.
+    # Prefill M1 keeps bounded Split-K across consumer RDNA4 WGP counts.
     p_pre = be.plan(
         target,
         _cs.make_attention_inputs(
@@ -175,14 +179,14 @@ def test_trellis_kv_amd_split_k_invariants(target: AcceleratorTarget, head_dim: 
     )
     assert p_pre.frozen_pass is not None
     assert p_pre.frozen_pass.block_m >= 64
-    assert 1 <= p_pre.eff_split_k <= 32
+    assert 1 <= p_pre.eff_split_k <= _trellis_kv_amd_tuning.AMD_PREFILL_MAX_SPLITS
 
-    # Single-page decode stays bounded; saturated prefill uses split_k=1.
+    # Wave-aligned saturated prefill uses split_k=1; encoder scales with WGP count and LLC.
     p_sat = be.plan(
         target,
         _cs.make_attention_inputs(
             AttentionInputs,
-            batch=64,
+            batch=2 * num_wgps,
             seq_q=64,
             q_heads=16,
             kv_heads=2,
@@ -192,6 +196,11 @@ def test_trellis_kv_amd_split_k_invariants(target: AcceleratorTarget, head_dim: 
         num_wgps=num_wgps,
     )
     assert p_sat.eff_split_k == 1
+
+    enc = be.plan_encoder_for_target(
+        target, bpw=4, head_dim=head_dim, total_tokens=16384, fuse_kv=True, num_wgps=num_wgps
+    )
+    assert 1 <= enc.grid_ctas <= num_wgps * 8
 
 
 @pytest.mark.parametrize("target", [_SM80, _SM86, _SM89, _SM120, _SM121])

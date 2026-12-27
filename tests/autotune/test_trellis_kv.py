@@ -230,7 +230,7 @@ def test_trellis_kv_amd_encoder_stage_distinguishes_all_candidates(
 ) -> None:
     """Verify AMD encoder BlockConfig search space distinguishes every (block_size, num_warps)."""
     cpu = torch.device("cpu")
-    for target, num_wgps in ((_GFX1200, 28), (_GFX1201, 32)):
+    for target, num_wgps in ((_GFX1200, 16), (_GFX1201, 32)):
         enc_plans: list[tuple[int, int]] = []
 
         def _capture_amd_freeze(

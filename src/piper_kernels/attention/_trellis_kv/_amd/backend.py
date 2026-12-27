@@ -49,12 +49,12 @@ from .tuning import (
     AmdArchTuning,
     resolve_arch_tuning,
     target_encoder_l2_budget_bytes,
+    target_lds_bytes,
 )
 
 if TYPE_CHECKING:
     import torch
 
-_AMD_WGP_LDS_BYTES = 65_536
 # Uncalibrated RDNA4 occupancy targets (32 SIMD wave slots/WGP; unused once k_ref calibrated).
 _FROZEN_FALLBACK_WARPS_PER_WGP = 24
 _TAIL_FALLBACK_WARPS_PER_WGP = 16
@@ -135,6 +135,7 @@ class AmdBackend:
         return self._plan_encoder(
             arch,
             wgps,
+            lds_cap_bytes=target_lds_bytes(target),
             l2_budget_bytes=l2_budget_bytes,
             bpw=bpw,
             head_dim=head_dim,
@@ -168,6 +169,7 @@ class AmdBackend:
         arch: AmdArchTuning,
         num_wgps: int,
         *,
+        lds_cap_bytes: int,
         l2_budget_bytes: int,
         bpw: int,
         head_dim: int,
@@ -183,9 +185,7 @@ class AmdBackend:
         bp_itemsize = 2 if bpw == 2 else 4
         bp_step_stride = cap * (2 if bpw > 4 else 1)
         lds_bytes = (1 << l_bits) * 4 + (0 if use_readlane else (2 * cap * 16))
-        ctas_per_wgp = max(
-            1, min(_AMD_WGP_LDS_BYTES // lds_bytes, arch.encoder.block_size // threads)
-        )
+        ctas_per_wgp = max(1, min(lds_cap_bytes // lds_bytes, arch.encoder.block_size // threads))
         bp_bytes_per_grp = head_dim * bp_step_stride * bp_itemsize
         max_slots_by_l2 = max(wgps, l2_budget_bytes // max(1, bp_bytes_per_grp))
         num_groups = cdiv(total_tokens, 8)

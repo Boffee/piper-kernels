@@ -144,6 +144,11 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     SCHEMA.validate(tuning, arch=arch)
 
 
+def target_lds_bytes(target: AcceleratorTarget) -> int:
+    """Return usable per-WGP LDS capacity in bytes for ``target``."""
+    return target.max_shared_mem_bytes or 65_536
+
+
 def target_encoder_l2_budget_bytes(target: AcceleratorTarget, llc_bytes: int = 0) -> int:
     """Derive AMD Viterbi backpointer scratch budget from Infinity Cache capacity."""
     eff_llc = resolve_last_level_cache_bytes(target, llc_bytes)
@@ -167,5 +172,6 @@ __all__ = [
     "AmdArchTuning",
     "resolve_arch_tuning",
     "target_encoder_l2_budget_bytes",
+    "target_lds_bytes",
     "validate_tuning",
 ]
