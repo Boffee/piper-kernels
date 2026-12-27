@@ -10,6 +10,7 @@ from _accelerators import rdna4_available
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import (
     SparseIndexerKeyCache,
     TrellisKVPagePool,
@@ -17,6 +18,10 @@ from piper_kernels.attention import (
     sparse_indexer_topk,
     trellis_attention,
     update_sparse_indexer_keys_,
+)
+from piper_kernels.attention._trellis_kv._amd.tuning import resolve_arch_tuning as resolve_amd_arch
+from piper_kernels.attention._trellis_kv._nvidia.tuning import (
+    resolve_arch_tuning as resolve_nvidia_arch,
 )
 from piper_kernels.attention._trellis_kv.reference import (
     decode_trellis_kv_pool,
@@ -602,35 +607,34 @@ def test_trellis_fused_small_live_tail_dispatch_and_tail_only(head_dim: int) -> 
     np_t = _i32([2, 1], dev)
     empty_pool = TrellisKVPagePool.empty(0, 2, head_dim, device=dev)
     o_w = _make_convrot_weight(16, head_dim, dev)
-    is_amd = rdna4_available()
+    target = AcceleratorTarget.from_device(dev)
+    arch_cfg = resolve_amd_arch(target) if rdna4_available() else resolve_nvidia_arch(target)
+    assert arch_cfg is not None
+    fused_cap = arch_cfg.fused_tail_max_cap.limit
+
+    caps = tuple(dict.fromkeys(c for c in (16, fused_cap, fused_cap + 64) if c > 0))
 
     with torch.inference_mode():
-        for seq_q, cap, expect_fused in (
-            (1, 16, True),
-            (1, 64, is_amd),
-            (1, 192, is_amd),
-            (4, 16, True),
-            (4, 192, is_amd),
-            (1, 256, False),
-            (4, 256, False),
-        ):
-            q = torch.randn((2, seq_q, 16, head_dim), dtype=_BF16, device=dev)
-            tk, tv = _rand_tail(2, cap, 2, head_dim, dev, scale=1.0)
-            tl = _i32([min(7, cap), min(13, cap)], dev)
-            for prep_w in (None, o_w):
-                with capture_triton_launches() as launches:
-                    trellis_attention(
-                        q,
-                        pool,
-                        pt,
-                        np_t,
-                        tail_key=tk,
-                        tail_value=tv,
-                        tail_len=tl,
-                        is_causal=True,
-                        prepare_for=prep_w,
-                    )
-                assert ("trellis_kv_live_tail_attn_kernel" not in launches) == expect_fused
+        for seq_q in (1, 4):
+            for cap in caps:
+                expect_fused = cap <= fused_cap
+                q = torch.randn((2, seq_q, 16, head_dim), dtype=_BF16, device=dev)
+                tk, tv = _rand_tail(2, cap, 2, head_dim, dev, scale=1.0)
+                tl = _i32([min(7, cap), min(13, cap)], dev)
+                for prep_w in (None, o_w):
+                    with capture_triton_launches() as launches:
+                        trellis_attention(
+                            q,
+                            pool,
+                            pt,
+                            np_t,
+                            tail_key=tk,
+                            tail_value=tv,
+                            tail_len=tl,
+                            is_causal=True,
+                            prepare_for=prep_w,
+                        )
+                    assert ("trellis_kv_live_tail_attn_kernel" not in launches) == expect_fused
 
         q1 = torch.randn((2, 1, 16, head_dim), dtype=_BF16, device=dev) * 0.5
         tk16, tv16 = _rand_tail(2, 16, 2, head_dim, dev)

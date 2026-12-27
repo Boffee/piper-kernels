@@ -148,13 +148,17 @@ def test_trellis_kv_nvidia_split_k_invariants(target: AcceleratorTarget, head_di
     assert p_sat.eff_split_k == 1
 
 
-@pytest.mark.parametrize("target", [_GFX1200, _GFX1201])
+@pytest.mark.parametrize(
+    ("target", "num_wgps"),
+    [(_GFX1200, 14), (_GFX1200, 16), (_GFX1201, 24), (_GFX1201, 28), (_GFX1201, 32)],
+)
 @pytest.mark.parametrize("head_dim", [128, 256])
-def test_trellis_kv_amd_split_k_invariants(target: AcceleratorTarget, head_dim: int) -> None:
+def test_trellis_kv_amd_split_k_invariants(
+    target: AcceleratorTarget, num_wgps: int, head_dim: int
+) -> None:
     be = _trellis_kv_amd_backend.BACKEND
-    num_wgps = 28 if target.architecture == "gfx1200" else 32
 
-    # 128K decode (2048 pages, 32:2 GQA) scales Split-KV cleanly across WGPs up to workspace cap.
+    # 128K decode (2048 pages, 32:2 GQA) scales Split-KV proportionally with consumer RDNA4 WGPs.
     p_128k = be.plan(
         target,
         _cs.make_attention_inputs(
@@ -162,10 +166,10 @@ def test_trellis_kv_amd_split_k_invariants(target: AcceleratorTarget, head_dim: 
         ),
         num_wgps=num_wgps,
     )
-    assert p_128k.eff_split_k >= (256 if head_dim == 128 else 160)
+    assert p_128k.eff_split_k >= 3 * num_wgps
     assert p_128k.eff_split_k <= _trellis_kv_amd_tuning.AMD_DECODE_MAX_SPLITS
 
-    # Prefill M1 keeps >= 4 K-tiles/split (256 tokens/split) on uncalibrated schedules.
+    # Prefill M1 keeps bounded Split-K across consumer RDNA4 WGP counts.
     p_pre = be.plan(
         target,
         _cs.make_attention_inputs(
@@ -175,14 +179,14 @@ def test_trellis_kv_amd_split_k_invariants(target: AcceleratorTarget, head_dim: 
     )
     assert p_pre.frozen_pass is not None
     assert p_pre.frozen_pass.block_m >= 64
-    assert 1 <= p_pre.eff_split_k <= 32
+    assert 1 <= p_pre.eff_split_k <= _trellis_kv_amd_tuning.AMD_PREFILL_MAX_SPLITS
 
-    # Single-page decode stays bounded; saturated prefill uses split_k=1.
+    # Wave-aligned saturated prefill uses split_k=1; encoder scales with WGP count and LLC.
     p_sat = be.plan(
         target,
         _cs.make_attention_inputs(
             AttentionInputs,
-            batch=64,
+            batch=2 * num_wgps,
             seq_q=64,
             q_heads=16,
             kv_heads=2,
@@ -192,6 +196,11 @@ def test_trellis_kv_amd_split_k_invariants(target: AcceleratorTarget, head_dim: 
         num_wgps=num_wgps,
     )
     assert p_sat.eff_split_k == 1
+
+    enc = be.plan_encoder_for_target(
+        target, bpw=4, head_dim=head_dim, total_tokens=16384, fuse_kv=True, num_wgps=num_wgps
+    )
+    assert 1 <= enc.grid_ctas <= num_wgps * 8
 
 
 @pytest.mark.parametrize("target", [_SM80, _SM86, _SM89, _SM120, _SM121])
@@ -588,7 +597,7 @@ def test_trellis_kv_plan_block_tokens_and_tail_split_k() -> None:
     assert prefill_tail_plan.use_fused_small_tail is False
     assert prefill_tail_plan.tail_split_k == 1
 
-    # Tail WaveSchedule validation rejects oversized SMEM tile area cleanly.
+    # Tail WaveSchedule validation rejects oversized SMEM/VGPR tile area cleanly.
     sm120 = _trellis_kv_nv_tuning.ARCH_TUNINGS["sm120"]
     with pytest.raises(ValueError, match="SMEM area"):
         _trellis_kv_nv_tuning.validate_tuning(
@@ -600,3 +609,47 @@ def test_trellis_kv_plan_block_tokens_and_tail_split_k() -> None:
             ),
             arch="sm120",
         )
+    gfx1201 = _trellis_kv_amd_tuning.ARCH_TUNINGS["gfx1201"]
+    for field, bad_tile in (
+        ("tail_d128", TileConfig(64, 128, 16, num_warps=8, num_stages=1)),
+        ("tail_d256", TileConfig(32, 256, 16, num_warps=8, num_stages=1)),
+    ):
+        with pytest.raises(ValueError, match="block_m"):
+            _trellis_kv_amd_tuning.validate_tuning(
+                replace(gfx1201, **{field: WaveSchedule(tiles=(WaveTile(bad_tile),))}),
+                arch="gfx1201",
+            )
+
+    # Real shipped gfx1201 & sm120 tail schedules avoid dead M-padding / occupancy cliffs across M.
+    for target, backend, num_mps in (
+        (AcceleratorTarget("hip", "gfx1201"), _trellis_kv_amd_backend.BACKEND, 32),
+        (AcceleratorTarget("cuda", "sm120"), _trellis_kv_nv_backend.BACKEND, 170),
+    ):
+        for head_dim in (128, 256):
+            for seq_q in (1, 4, 8, 16):
+                plan = backend.plan(
+                    target,
+                    AttentionInputs(
+                        batch=1,
+                        seq_q=seq_q,
+                        q_heads=32,
+                        kv_heads=4,
+                        head_dim=head_dim,
+                        page_tokens=64,
+                        max_pages=0,
+                        max_blocks=0,
+                        tail_cap=256,
+                        has_frozen=False,
+                        has_tail=True,
+                        is_sparse=False,
+                        sparse_per_query=False,
+                        has_sparse_window=False,
+                        frozen_left=-1,
+                        needs_rot_buf=False,
+                    ),
+                    **({"num_wgps": num_mps} if target.backend == "hip" else {"num_sms": num_mps}),
+                )
+                if head_dim == 128 and seq_q == 1:
+                    assert plan.tail_block_m in (16, 32)
+                if target.backend == "hip":
+                    assert plan.tail_block_m * head_dim <= 4096

@@ -689,7 +689,10 @@ def trellis_kv_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + 
 
                 if w_grp > 1:
                     # Fuse cross-wave argmin LDS write with Pass 0 global BP visibility barrier.
-                    st_min = ws_addr + gl.where(lane < 8, warp_id * 32 + lane * 4, 256)
+                    # Stage in unused phase 1 (+64..+323) so fast waves never clobber Wave 0's
+                    # phase-0 cost reads above (WAR race) and stay disjoint from j_pin (+0..+35).
+                    min_base = ws_addr + (phase_bytes + 64)
+                    st_min = min_base + gl.where(lane < 8, warp_id * 32 + lane * 4, 256)
                     gl.inline_asm(
                         "ds_store_b32 $0, $1 offset:0;",
                         ("v", "v"),
@@ -701,7 +704,7 @@ def trellis_kv_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + 
                     best = gl.inline_asm_elementwise(
                         "ds_load_b32 $0, $1 offset:0;\n\ts_wait_dscnt 0x0;",
                         "=v,v",
-                        [ws_addr + sub * 4],
+                        [min_base + sub * 4],
                         dtype=gl.uint32,
                         is_pure=False,
                         pack=1,
@@ -710,7 +713,7 @@ def trellis_kv_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + 
                         cand = gl.inline_asm_elementwise(
                             f"ds_load_b32 $0, $1 offset:{w_i * 32};\n\ts_wait_dscnt 0x0;",
                             "=v,v",
-                            [ws_addr + sub * 4],
+                            [min_base + sub * 4],
                             dtype=gl.uint32,
                             is_pure=False,
                             pack=1,

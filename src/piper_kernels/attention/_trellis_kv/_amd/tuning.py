@@ -62,12 +62,6 @@ def _check_frozen_tile(head_dim: int, cfg: TileConfig, _arch: str | None) -> Non
         raise ValueError(f"Invalid AMD prefill_m1 tile for d={head_dim}: {cfg}")
 
 
-def _check_tail_tile(head_dim: int, cfg: TileConfig, _arch: str | None) -> None:
-    max_area = 2048 if head_dim == 128 else 1024
-    if cfg.block_m * cfg.block_k > max_area:
-        raise ValueError(f"AMD tail tile exceeds LDS/VGPR area {max_area} for d={head_dim}: {cfg}")
-
-
 def _check_reduce_cfg(cfg: BlockConfig, _arch: str | None) -> None:
     if cfg.block_size != 4 * cfg.num_warps:
         raise ValueError(f"AMD reduce requires block_size == 4 * num_warps, got {cfg}")
@@ -88,14 +82,15 @@ def _frozen_spec(head_dim: int) -> WaveScheduleSpec:
 
 
 def _tail_spec(head_dim: int) -> WaveScheduleSpec:
+    # RDNA4 VGPR budget caps the live-tail FP32 accumulator at 16 KB (block_m * head_dim <= 4096):
+    # bm=64 (d=128) and bm=32 (d=256) hit a 32 KB accumulator occupancy cliff and/or spill.
     return WaveScheduleSpec(
         tile=TileSpec(
-            block_m_values=(16, 32, 64),
+            block_m_values=(16, 32) if head_dim == 128 else (16,),
             block_n_values=(head_dim,),
-            block_k_values=(16, 32, 64) if head_dim == 128 else (16, 32),
+            block_k_values=(16, 32, 64) if head_dim == 128 else (16,),
             num_warps_values=(2, 4, 8),
             num_stages_values=(1,),
-            extra_check=lambda cfg, arch, d=head_dim: _check_tail_tile(d, cfg, arch),
         )
     )
 
@@ -149,6 +144,11 @@ def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     SCHEMA.validate(tuning, arch=arch)
 
 
+def target_lds_bytes(target: AcceleratorTarget) -> int:
+    """Return usable per-WGP LDS capacity in bytes for ``target``."""
+    return target.max_shared_mem_bytes or 65_536
+
+
 def target_encoder_l2_budget_bytes(target: AcceleratorTarget, llc_bytes: int = 0) -> int:
     """Derive AMD Viterbi backpointer scratch budget from Infinity Cache capacity."""
     eff_llc = resolve_last_level_cache_bytes(target, llc_bytes)
@@ -172,5 +172,6 @@ __all__ = [
     "AmdArchTuning",
     "resolve_arch_tuning",
     "target_encoder_l2_budget_bytes",
+    "target_lds_bytes",
     "validate_tuning",
 ]
