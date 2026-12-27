@@ -19,20 +19,9 @@ def _validate_entry_metadata(arch: str, entry: Mapping[str, Any], location: Path
 
 
 def read_raw_tuning_tables(source: Path) -> dict[str, dict[str, Any]]:
-    """Read raw per-arch JSON entries from ``tuning.json`` or a ``tuning/`` directory."""
-    if source.is_dir():
-        tables: dict[str, dict[str, Any]] = {}
-        for path in sorted(source.glob("*.json")):
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise ValueError(f"Expected JSON object in {path}, got {type(raw).__name__}")
-            _validate_entry_metadata(path.stem, raw, path)
-            tables[path.stem] = raw
-        if not tables:
-            raise ValueError(f"No *.json tuning files found in {source}")
-        return tables
+    """Read raw per-arch JSON entries from a ``tuning.json`` file."""
     if not source.is_file():
-        raise FileNotFoundError(f"Tuning data path not found: {source}")
+        raise FileNotFoundError(f"Tuning data file not found: {source}")
     raw_root = json.loads(source.read_text(encoding="utf-8"))
     if not isinstance(raw_root, dict) or not raw_root:
         raise ValueError(f"Expected non-empty JSON object in {source}")

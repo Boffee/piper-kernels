@@ -7,6 +7,22 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning`, `piper_kernels.attention`, `scripts/autotune`, `tests/architecture`:
+  completed post-V2 tuning framework and hygiene cleanup. Removed dead `Refine` secondary-pass
+  machinery (`Refine`, `expand_refine_space`, `_run_refine_pass`, `AxisValues`), renamed
+  `expand_coarse_space` to `expand_space`, removed dead `coarse_anchor_only` / `--exhaustive-coarse`
+  anchor-screening and `build_stage_patch` wrapper boilerplate, removed dead report-only /
+  `is_writable` branches by making `tuning`, `patch_field`, `build_patch`, and `validate_candidate`
+  required on `StageDefinition`, and consolidated on single-file `tuning.json` + `tuning.py`
+  (deleting directory-backed `tuning/<arch>.json` / `tuning/__init__.py` branches across `_tuning.io`,
+  `scripts/autotune`, and `tests/architecture`, plus empty `_EXPECTED_SUBSET_ARCHS`). Exported L0
+  `splitk_tile_cost` and `WAVE_COST_SCALE` from `piper_kernels._tuning` (sharing
+  `_splitk_tile_geometry` with `select_splitk_tile` and enforcing non-splittable tile guards) so
+  `attention/_trellis_kv/_planning.py` drops duplicated fixed-point roofline math and private
+  `WaveSchedule._scaled_*` accesses, refreshed `trellis_kv` `sm120` provenance (72/72 `FRESH`),
+  cleaned stale `_tuning.py` / `tuning/` docstrings across 7 feature modules, and added offline
+  `gfx1201` zero-spill compile coverage (including reachable `n_pad=8192` per-query and shared
+  variants) for `trellis_kv_sparse_block_union_kernel`.
 - `piper_kernels._tuning`, `piper_kernels.attention`, `scripts/autotune`: completed the V2
   closed-vocabulary tuning migration by moving the final legacy feature (`attention/_trellis_kv`,
   NVIDIA SM80–SM121 + AMD RDNA4 `gfx1200`/`gfx1201`) onto `TuningSchema` (`WaveSchedule`

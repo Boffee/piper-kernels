@@ -6,6 +6,7 @@ from .configs import (
     ALLOWED_TRAIT_NAMES,
     CLOSED_TUNING_TYPES,
     MAX_WAVE_SCHEDULE_TILES,
+    WAVE_COST_SCALE,
     BlockConfig,
     DispatchThreshold,
     LeafConfig,
@@ -32,6 +33,7 @@ from .schedule import (
     select_paired_tiles,
     select_splitk_tile,
     select_tile,
+    splitk_tile_cost,
 )
 from .schema import (
     BlockSpec,
@@ -50,6 +52,7 @@ __all__ = [
     "ALLOWED_TRAIT_NAMES",
     "CLOSED_TUNING_TYPES",
     "MAX_WAVE_SCHEDULE_TILES",
+    "WAVE_COST_SCALE",
     "BlockConfig",
     "BlockSpec",
     "DispatchThreshold",
@@ -82,4 +85,5 @@ __all__ = [
     "select_splitk_tile",
     "select_tile",
     "serialize_tuning_value",
+    "splitk_tile_cost",
 ]

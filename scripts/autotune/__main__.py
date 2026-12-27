@@ -17,7 +17,6 @@ import sys
 import time
 from collections.abc import Sequence
 from contextlib import nullcontext
-from dataclasses import MISSING
 from pathlib import Path
 from typing import Any
 
@@ -101,11 +100,8 @@ def _print_list() -> None:
 
 
 def _default_arch_for_stage(defn: StageDefinition[Any, Any]) -> str:
-    if defn.tuning is not None:
-        arch_tunings: Any = getattr(defn.tuning, "ARCH_TUNINGS", None)
-        if arch_tunings:
-            return str(next(iter(arch_tunings)))
-    return "default"
+    arch_tunings: Any = getattr(defn.tuning, "ARCH_TUNINGS", None)
+    return str(next(iter(arch_tunings))) if arch_tunings else "default"
 
 
 def _resolve_describe_pairs(
@@ -120,7 +116,7 @@ def _resolve_describe_pairs(
     pairs: list[tuple[StageDefinition[Any, Any], AcceleratorTarget]] = []
     for s in matched:
         if arch is not None:
-            arch_tunings: Any = getattr(s.tuning, "ARCH_TUNINGS", None) if s.tuning else None
+            arch_tunings: Any = getattr(s.tuning, "ARCH_TUNINGS", None)
             if arch_tunings and arch not in arch_tunings:
                 continue
             pairs.append((s, AcceleratorTarget(backend=s.backends[0], architecture=arch)))
@@ -227,11 +223,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="CPU workers for parallel Triton pre-compile (default: auto, 1 to disable).",
     )
     parser.add_argument(
-        "--exhaustive-coarse",
-        action="store_true",
-        help="Benchmark all workload runners during coarse screening instead of anchor-only.",
-    )
-    parser.add_argument(
         "--persist-cache",
         action="store_true",
         help="Keep compiled kernels in persistent TRITON_CACHE_DIR instead of a tmpfs/temp dir.",
@@ -255,26 +246,19 @@ def _emit_stage_result(
 ) -> dict[str, Any]:
     """Print, optionally persist, and serialize one tuned stage report."""
     sys.stdout.write(format_report(report) + "\n")
-    patch: object = MISSING
     parity_rejected = [r for r in report.results if r.prod_rejected == "parity"]
-    can_write = write and defn.is_writable and not parity_rejected
     if write and parity_rejected:
         shapes = ", ".join(str(r.shape) for r in parity_rejected)
         sys.stdout.write(
             f"[REFUSED WRITE] {defn.stage_id}: prod failed parity on {shapes}; "
             "fix the kernel or harness parity check before persisting tuning patches.\n"
         )
-    if defn.build_patch is not None:
-        patch = defn.build_patch(report)
-        sys.stdout.write(f"\n{defn.patch_field or 'patch'}:\n")
-        sys.stdout.write(f"    {json.dumps(to_json_data(patch))}\n")
-        if can_write:
-            dest, changed = write_stage_patch(defn, target, patch, provenance=provenance)
-            sys.stdout.write(
-                f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{defn.patch_field}\n"
-            )
-    elif write and not parity_rejected:
-        sys.stdout.write(f"[SKIP WRITE] {defn.stage_id} emits a report only.\n")
+    patch = defn.build_patch(report)
+    sys.stdout.write(f"\n{defn.patch_field}:\n")
+    sys.stdout.write(f"    {json.dumps(to_json_data(patch))}\n")
+    if write and not parity_rejected:
+        dest, changed = write_stage_patch(defn, target, patch, provenance=provenance)
+        sys.stdout.write(f"[{'UPDATED' if changed else 'UNCHANGED'}] {dest}::{defn.patch_field}\n")
     sys.stdout.write("\n")
     if write and parity_rejected:
         raise SystemExit(1)
@@ -303,7 +287,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     workers = default_compile_workers() if args.workers is None else max(1, args.workers)
     opts = TournamentConfig(
         require_zero_spill=args.require_zero_spill,
-        coarse_anchor_only=not args.exhaustive_coarse,
         compile_workers=workers,
         cuda_graph=args.cuda_graph,
     )
@@ -333,7 +316,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         sys.stdout.write(
             f"Autotuning {[s.stage_id for s in stages]} on {gpu_name} "
             f"({target.backend}:{target.architecture}, zero_spill={opts.require_zero_spill}, "
-            f"cuda_graph={cg_tag}, workers={workers}, anchor_coarse={opts.coarse_anchor_only}, "
+            f"cuda_graph={cg_tag}, workers={workers}, "
             f"cache={cache_tag}:{cache_dir}, write={args.write})\n\n"
         )
         for defn in stages:

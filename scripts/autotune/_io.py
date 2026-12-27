@@ -17,7 +17,6 @@ import triton
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning import (
     CLOSED_TUNING_TYPES,
-    read_raw_tuning_tables,
     serialize_tuning_value,
 )
 
@@ -37,7 +36,6 @@ class TournamentConfig:
     coarse_margin: float = 1.15
     stability_pct: float = 0.02
     require_zero_spill: bool = False
-    coarse_anchor_only: bool = True
     compile_workers: int | None = None
     cuda_graph: bool | None = None
 
@@ -148,29 +146,6 @@ def format_tuning_json(data: Mapping[str, Any]) -> str:
     return _format_json_node(dict(data), indent=0) + "\n"
 
 
-def _patch_arch_entry(
-    entry: dict[str, Any],
-    *,
-    arch: str,
-    stage_key: str,
-    patch: object,
-    provenance: Mapping[str, Any] | None,
-    provenance_key: str | None,
-    location: Path,
-) -> None:
-    if not isinstance(patch, CLOSED_TUNING_TYPES):
-        raise TypeError(
-            f"Patch value at {arch}.{stage_key} must be a closed L0 tuning type, "
-            f"got {type(patch).__name__}"
-        )
-    entry[stage_key] = serialize_tuning_value(patch)
-    if provenance is not None:
-        prov_obj = entry.setdefault("provenance", {})
-        if not isinstance(prov_obj, dict):
-            raise ValueError(f"Expected object at {arch}.provenance in {location}")
-        prov_obj[provenance_key or stage_key] = dict(provenance)
-
-
 def prepare_tuning_patch(
     source: Path,
     arch: str,
@@ -181,37 +156,22 @@ def prepare_tuning_patch(
     provenance_key: str | None = None,
 ) -> tuple[Path, bool, str, dict[str, dict[str, Any]]]:
     """Prepare patched JSON text and full in-memory raw tables without writing to disk."""
-    if source.is_dir():
-        raw_tables = read_raw_tuning_tables(source)
-        target_file = source / f"{arch}.json"
-        original = target_file.read_text(encoding="utf-8") if target_file.is_file() else ""
-        entry: dict[str, Any] = json.loads(original) if original else {}
-        _patch_arch_entry(
-            entry,
-            arch=arch,
-            stage_key=stage_key,
-            patch=patch,
-            provenance=provenance,
-            provenance_key=provenance_key,
-            location=target_file,
+    if not isinstance(patch, CLOSED_TUNING_TYPES):
+        raise TypeError(
+            f"Patch value at {arch}.{stage_key} must be a closed L0 tuning type, "
+            f"got {type(patch).__name__}"
         )
-        updated = format_tuning_json(entry)
-        raw_tables[arch] = json.loads(updated)
-        return target_file, updated != original, updated, raw_tables
-
     original = source.read_text(encoding="utf-8")
     root: dict[str, Any] = json.loads(original)
     if arch not in root or not isinstance(root[arch], dict):
         raise KeyError(f"Architecture {arch!r} not found in {source}")
-    _patch_arch_entry(
-        root[arch],
-        arch=arch,
-        stage_key=stage_key,
-        patch=patch,
-        provenance=provenance,
-        provenance_key=provenance_key,
-        location=source,
-    )
+    entry = root[arch]
+    entry[stage_key] = serialize_tuning_value(patch)
+    if provenance is not None:
+        prov_obj = entry.setdefault("provenance", {})
+        if not isinstance(prov_obj, dict):
+            raise ValueError(f"Expected object at {arch}.provenance in {source}")
+        prov_obj[provenance_key or stage_key] = dict(provenance)
     updated = format_tuning_json(root)
     return source, updated != original, updated, json.loads(updated)
 
@@ -247,7 +207,7 @@ _SOURCE_HASH_EXCLUDED_ROOT_FILES: frozenset[str] = frozenset(
 )
 
 
-def compute_source_hash(tuning_mod: ModuleType | None) -> str | None:
+def compute_source_hash(tuning_mod: ModuleType) -> str | None:
     """Compute a short deterministic SHA-256 digest of kernel-relevant operator sources.
 
     Excludes opposite-vendor subtrees (``_amd/`` for NVIDIA stages and ``_nvidia/``
@@ -255,8 +215,6 @@ def compute_source_hash(tuning_mod: ModuleType | None) -> str | None:
     (``__init__.py``, ``ops.py``, ``reference.py``, ``validation.py``) so unrelated
     vendor or host edits do not falsely mark tuning provenance stale.
     """
-    if tuning_mod is None:
-        return None
     mod_file = getattr(tuning_mod, "__file__", None)
     if not mod_file:
         return None
@@ -265,13 +223,6 @@ def compute_source_hash(tuning_mod: ModuleType | None) -> str | None:
     if tuning_path.parent.name in ("_nvidia", "_amd"):
         vendor = tuning_path.parent.name
         feature_dir = tuning_path.parents[1]
-    elif (
-        tuning_path.parent.name == "tuning"
-        and len(tuning_path.parents) > 2
-        and tuning_path.parents[1].name in ("_nvidia", "_amd")
-    ):
-        vendor = tuning_path.parents[1].name
-        feature_dir = tuning_path.parents[2]
     else:
         feature_dir = tuning_path.parent
     opposite_vendor = "_amd" if vendor == "_nvidia" else ("_nvidia" if vendor == "_amd" else None)

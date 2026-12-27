@@ -383,6 +383,116 @@ def plan_split_k(
     return best_s
 
 
+def _splitk_tile_geometry(
+    tile: TileConfig | WarpTileConfig,
+    *,
+    eff_rows: int,
+    eff_cols: int,
+    eff_k: int,
+    eff_batch: int,
+    k_ref: int | None,
+) -> tuple[int, int, int]:
+    """Return ``(base_ctas, total_k_tiles, ref_k_tiles)`` shared by Split-K planners."""
+    base_ctas = (
+        eff_batch
+        * ((eff_rows + tile.block_m - 1) // tile.block_m)
+        * ((eff_cols + tile.block_n - 1) // tile.block_n)
+    )
+    if tile.block_k > 0:
+        total_k_tiles = (eff_k + tile.block_k - 1) // tile.block_k
+        ref_k_tiles = (k_ref + tile.block_k - 1) // tile.block_k if k_ref is not None else 1
+    else:
+        total_k_tiles = eff_k if k_ref is not None else 1
+        ref_k_tiles = k_ref if k_ref is not None else 1
+    return base_ctas, total_k_tiles, ref_k_tiles
+
+
+def splitk_tile_cost[TileT: (TileConfig, WarpTileConfig)](
+    schedule: WaveSchedule[TileT],
+    tile: TileT,
+    *,
+    rows: int,
+    cols: int,
+    k: int,
+    split_k: int,
+    num_multiprocessors: int,
+    batch: int = 1,
+    target_warps_per_mp: int = 0,
+    uncalibrated_k_ref: int | None = None,
+) -> tuple[int, int]:
+    """Return exact integer rational ``(num, den)`` Split-K cost for one ``(tile, split_k)``.
+
+    Matches :func:`select_splitk_tile`'s 2-term calibrated roofline when ``schedule.k_ref`` is
+    set, or its legacy 1-term model otherwise. Pass ``uncalibrated_k_ref`` to normalize
+    uncalibrated costs against a fixed reference reduction depth (enabling cross-``k`` or
+    auxiliary-kernel cost comparisons).
+    """
+    if (
+        split_k <= 0
+        or target_warps_per_mp < 0
+        or (uncalibrated_k_ref is not None and uncalibrated_k_ref <= 0)
+    ):
+        raise ValueError(
+            "split_k and uncalibrated_k_ref must be positive and target_warps_per_mp non-negative, "
+            f"got {(split_k, target_warps_per_mp, uncalibrated_k_ref)!r}"
+        )
+    matched_entry: WaveTile[TileT] | None = None
+    matched_cost = 0
+    for entry, cost_scaled in zip(schedule.tiles, schedule._scaled_costs, strict=True):
+        if entry.config == tile:
+            matched_entry = entry
+            matched_cost = cost_scaled
+            break
+    if matched_entry is None:
+        raise ValueError(f"Tile {tile!r} not found in WaveSchedule")
+
+    k_ref = schedule.k_ref
+    if split_k > 1 and (
+        tile.block_k <= 0
+        or (
+            k_ref is not None
+            and (schedule._scaled_split_fixed is None or matched_entry._scaled_split_slope is None)
+        )
+    ):
+        raise ValueError(f"split_k={split_k} is not supported for non-splittable tile {tile!r}")
+
+    eff_k_ref = k_ref if k_ref is not None else uncalibrated_k_ref
+    base_ctas, total_k_tiles, ref_k_tiles = _splitk_tile_geometry(
+        tile,
+        eff_rows=max(1, rows),
+        eff_cols=max(1, cols),
+        eff_k=max(1, k),
+        eff_batch=max(1, batch),
+        k_ref=eff_k_ref,
+    )
+    num_mps = max(1, num_multiprocessors)
+    if k_ref is not None:
+        sf_scaled = 0 if schedule._scaled_split_fixed is None else schedule._scaled_split_fixed
+        return _calibrated_splitk_cost_rat(
+            matched_entry,
+            base_ctas=base_ctas,
+            total_k_tiles=total_k_tiles,
+            ref_k_tiles=ref_k_tiles,
+            split_k=split_k,
+            num_mps=num_mps,
+            cost_scaled=matched_cost,
+            split_fixed_scaled=sf_scaled,
+        )
+    tile_target_waves = (
+        max(1, target_warps_per_mp // max(1, tile.num_warps)) if target_warps_per_mp > 0 else 1
+    )
+    num = _splitk_wave_cost_num(
+        base_ctas=base_ctas,
+        total_k_tiles=total_k_tiles,
+        split_k=split_k,
+        num_mps=num_mps,
+        target_waves=tile_target_waves,
+        cost_scaled=matched_cost,
+        cta_scaled=matched_entry._scaled_cta_cost,
+    )
+    return num, total_k_tiles if uncalibrated_k_ref is None else ref_k_tiles
+
+
 def select_splitk_tile[TileT: (TileConfig, WarpTileConfig)](
     schedule: WaveSchedule[TileT],
     *,
@@ -424,22 +534,18 @@ def select_splitk_tile[TileT: (TileConfig, WarpTileConfig)](
         cfg = entry.config
         if predicate is not None and not predicate(cfg):
             continue
-        base_ctas = (
-            eff_batch
-            * ((eff_rows + cfg.block_m - 1) // cfg.block_m)
-            * ((eff_cols + cfg.block_n - 1) // cfg.block_n)
-        )
         tile_max_splits = max_splits if isinstance(max_splits, int) else max_splits(cfg)
         if tile_max_splits <= 0:
             raise ValueError(f"max_splits must be positive for {cfg!r}, got {tile_max_splits!r}")
-        if cfg.block_k > 0:
-            total_k_tiles = (eff_k + cfg.block_k - 1) // cfg.block_k
-            tile_limit = min(tile_max_splits, total_k_tiles)
-            ref_k_tiles = (k_ref + cfg.block_k - 1) // cfg.block_k if k_ref is not None else 1
-        else:
-            total_k_tiles = eff_k if k_ref is not None else 1
-            tile_limit = 1
-            ref_k_tiles = k_ref if k_ref is not None else 1
+        base_ctas, total_k_tiles, ref_k_tiles = _splitk_tile_geometry(
+            cfg,
+            eff_rows=eff_rows,
+            eff_cols=eff_cols,
+            eff_k=eff_k,
+            eff_batch=eff_batch,
+            k_ref=k_ref,
+        )
+        tile_limit = min(tile_max_splits, total_k_tiles) if cfg.block_k > 0 else 1
         if k_ref is not None:
             split_k, time_num, time_den = _best_calibrated_split_k(
                 entry,
@@ -492,4 +598,5 @@ __all__ = [
     "select_paired_tiles",
     "select_splitk_tile",
     "select_tile",
+    "splitk_tile_cost",
 ]

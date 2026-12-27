@@ -1,6 +1,6 @@
 """Pure NVIDIA CUDA Gluon GPU compute kernels for Trellis V=1 L=11 KV attention.
 
-All modules in this package are pure GPU compute/ISA primitives with zero imports from ``tuning/``.
+All modules in this package are pure GPU compute/ISA primitives with zero ``tuning.py`` imports.
 """
 
 from __future__ import annotations

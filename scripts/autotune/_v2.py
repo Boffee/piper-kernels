@@ -586,7 +586,6 @@ def register_fixed_stage[CfgT: (BlockConfig, TileConfig, WarpTileConfig)](
                 cfg, arch=target.architecture, label=f"{stage_id}"
             ),
             prepare=prepare,
-            coarse_anchor_only=False,
             use_cuda_graph=use_cuda_graph,
             cold_l2=cold_l2,
             max_spill_bytes=max_spill_bytes,
@@ -634,7 +633,6 @@ def register_trait_stage[CfgT: (BlockConfig, TileConfig, WarpTileConfig)](
             ),
             validate_candidate=_validate,
             prepare=prepare,
-            coarse_anchor_only=False,
             use_cuda_graph=use_cuda_graph,
             cold_l2=cold_l2,
             max_spill_bytes=max_spill_bytes,
@@ -704,7 +702,6 @@ def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: Wa
                 cfg, arch=target.architecture, label=stage_id
             ),
             prepare=prepare,
-            coarse_anchor_only=False,
             use_cuda_graph=use_cuda_graph,
             cold_l2=cold_l2,
             max_spill_bytes=max_spill_bytes,
@@ -777,7 +774,6 @@ def register_threshold_stage(  # noqa: PLR0913
             ),
             validate_candidate=_validate,
             prepare=prepare,
-            coarse_anchor_only=False,
             use_cuda_graph=use_cuda_graph,
             cold_l2=cold_l2,
             max_spill_bytes=max_spill_bytes,

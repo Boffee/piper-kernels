@@ -3,7 +3,6 @@
 - ``ops.py``: public ``vocab_topk`` / ``top_k_top_p_sample`` / ``speculative_verify`` APIs
 - ``validation.py``: compile-safe scalar/tensor metadata, shape, dtype, and device checks
 - ``contracts.py``: Triton-free ABI constants, plan dataclasses, and backend protocol
-- ``_tuning.py``: shared pipeline/fallback tuning schemas, invariants, and chunking math
 - ``_nvidia/`` & ``_amd/``: per-GPU declarative ``tuning.json`` tables and 1-shot planners
 - ``dispatch.py``: shared host scratch allocation, vendor routing, and ``device_context`` launches
 - ``reference.py``: exact FP32 PyTorch + Philox4x32-10 reference implementations

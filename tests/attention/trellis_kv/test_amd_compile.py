@@ -374,15 +374,42 @@ _AUX_CASES = [
     pytest.param("quant_s64", (1, 2, False), id="qs64-g1-nw2-dyn"),
     pytest.param("quant_s64", (8, 4, False), id="qs64-g8-nw4-dyn"),
     pytest.param("quant_s64", (16, 8, True), id="qs64-g16-nw8-static"),
+    pytest.param("bitonic_union", (False, 8, 1024, 4), id="bitonic-shared-gq8-n1024-nw4"),
+    pytest.param("bitonic_union", (False, 32, 4096, 8), id="bitonic-shared-gq32-n4096-nw8"),
+    pytest.param("bitonic_union", (False, 32, 8192, 8), id="bitonic-shared-gq32-n8192-nw8"),
+    pytest.param("bitonic_union", (True, 2, 8192, 8), id="bitonic-pq-gq2-n8192-nw8"),
 ]
 
 
 @pytest.mark.parametrize(("kind", "spec"), _AUX_CASES)
 def test_trellis_kv_amd_aux_kernels_zero_spills(kind: str, spec: tuple[Any, ...]) -> None:
-    """Verify prefill M1 union and ConvRot quantizers compile spill-free."""
+    """Verify prefill M1 union, shared bitonic union, and ConvRot quantizers compile spill-free."""
+    if kind == "bitonic_union":
+        spq, g_q, n_pad, nw = spec
+        src: ASTSource | GluonASTSource = ASTSource(
+            _trellis_triton.trellis_kv_sparse_block_union_kernel,
+            _cs.UNION_SIG,
+            constexprs={
+                "g_q": g_q,
+                "n_pad": n_pad,
+                "sparse_per_head": True,
+                "sparse_per_query": spq,
+                "num_kv_heads": 4,
+                "has_q_offsets": True,
+                "has_win_left": True,
+                "has_win_right": True,
+                "blks_per_page": 16,
+                "has_frozen_page_cap": True,
+                "block_tokens": 4,
+                "has_num_blocks": True,
+            },
+            attrs=_cs.UNION_ATTRS,
+        )
+        _compile_clean(src, "gfx1201", num_warps=nw)
+        return
     if kind == "prefill_m1":
         head_dim, block_m, bpw, gqa, sph, bt, nw = spec
-        src: ASTSource | GluonASTSource = GluonASTSource(
+        src = GluonASTSource(
             _amd_k.trellis_kv_prefill_m1_amd_kernel,
             _cs.DECODE_SIG,
             constexprs=_cs.decode_constexprs(
@@ -750,10 +777,17 @@ def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
         for p in _AUX_CASES
         if p.values[0] == "prefill_m1"
     }
+    covered_bitonic = {
+        (p.values[1][2], p.values[1][3]) for p in _AUX_CASES if p.values[0] == "bitonic_union"
+    }
     covered_float_reduce = {(p.values[4], p.values[5]) for p in _TRELLIS_REDUCE_AMD_CASES}
     covered_convrot_reduce = {(p.values[4], p.values[5]) for p in _TRELLIS_CONVROT_REDUCE_AMD_CASES}
     for arch_name in ("gfx1200", "gfx1201"):
         arch_tuning = _amd_t.ARCH_TUNINGS[arch_name]
+        assert (
+            arch_tuning.sparse_union.block_size,
+            arch_tuning.sparse_union.num_warps,
+        ) in covered_bitonic
         expected_tail = set(_cs.unique_wave_tiles(arch_tuning.tail_d128, arch_tuning.tail_d256))
         assert expected_tail <= covered_tail
         for head_dim, sched in ((128, arch_tuning.frozen_d128), (256, arch_tuning.frozen_d256)):

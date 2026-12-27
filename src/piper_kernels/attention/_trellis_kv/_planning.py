@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from piper_kernels._tuning import (
+    WAVE_COST_SCALE,
     BlockConfig,
     DispatchThreshold,
     TileConfig,
     WaveSchedule,
-    WaveTile,
     plan_split_k,
     select_splitk_tile,
+    splitk_tile_cost,
 )
 
 from .contracts import (
@@ -31,8 +32,6 @@ from .contracts import (
 if TYPE_CHECKING:
     import torch
 
-# Fixed-point scale matching WaveSchedule._scaled_costs (1_000_000 = 1.0 wave).
-_COST_SCALE = 1_000_000
 _DECODE_M0_BM = 16
 _MIN_MODE1_BM = 64
 _UNION_MAX_GROUP_Q_HASH = 32
@@ -46,8 +45,6 @@ _HASH_UNION_ENTRY_DIV = 12
 _BITONIC_UNION_ENTRY_DIV = 4
 _UNION_LAUNCH_FIXED_TOKENS = 256
 _FALLBACK_LAUNCH_FIXED_TOKENS = 128
-# Matches piper_kernels._tuning.schedule._SPLIT_K_OVERHEAD_SCALED (0.002 * WAVE_COST_SCALE).
-_UNCALIB_SPLIT_OVERHEAD_SCALED = 2_000
 _TAIL_MAX_SPLITS = 16
 _MIN_REDUCE_BLOCK_S = 4
 
@@ -319,48 +316,6 @@ def _select_from_schedule(
     return chosen, eff_sk
 
 
-def _entry_cost_rational(
-    schedule: WaveSchedule[TileConfig],
-    entry: WaveTile[TileConfig],
-    cost_scaled: int,
-    *,
-    base_ctas: int,
-    k_tokens: int,
-    split_k: int,
-    num_mps: int,
-    target_warps_per_mp: int,
-) -> tuple[int, int]:
-    """Return exact integer rational ``(num, den)`` cost of running ``(entry, split_k)``."""
-    cfg = entry.config
-    total_k_tiles = max(1, cdiv(k_tokens, cfg.block_k))
-    k_num = cdiv(total_k_tiles, split_k)
-    sm_waves = cdiv(base_ctas * split_k, num_mps)
-    cta_scaled = entry._scaled_cta_cost
-    if schedule.k_ref is not None:
-        work = sm_waves * cost_scaled
-        body = work if cta_scaled is None else max(cta_scaled, work)
-        ref_k_tiles = max(1, cdiv(schedule.k_ref, cfg.block_k))
-        if split_k == 1:
-            return body * k_num, ref_k_tiles
-        sf_scaled = 0 if schedule._scaled_split_fixed is None else schedule._scaled_split_fixed
-        ss_scaled = 0 if entry._scaled_split_slope is None else entry._scaled_split_slope
-        return (
-            body * k_num * num_mps
-            + (sf_scaled * num_mps + ss_scaled * split_k * base_ctas) * ref_k_tiles,
-            ref_k_tiles * num_mps,
-        )
-    # Uncalibrated fallback mirrors plan_split_k's Little's-Law model (eff_waves + split overhead).
-    target_waves = max(1, target_warps_per_mp // max(1, cfg.num_warps))
-    extra_waves = max(0, sm_waves - target_waves)
-    split_overhead = 0 if split_k == 1 else (_UNCALIB_SPLIT_OVERHEAD_SCALED * extra_waves + 1)
-    ref_k_tiles = max(1, cdiv(_BUILDER_REF_TOKENS, cfg.block_k))
-    if cta_scaled is None:
-        eff_waves = max(target_waves, sm_waves)
-        return eff_waves * (k_num * cost_scaled + split_overhead * total_k_tiles), ref_k_tiles
-    body = max(cta_scaled, sm_waves * cost_scaled)
-    return body * k_num + sm_waves * split_overhead * total_k_tiles, ref_k_tiles
-
-
 def _candidate_union_spec(
     *,
     bm: int,
@@ -415,7 +370,7 @@ def _add_union_builder_cost(
     builder_waves = cdiv(u_batch, num_mps)
     entry_tok = entries // (_HASH_UNION_ENTRY_DIV if use_hash else _BITONIC_UNION_ENTRY_DIV)
     launch_tok = _UNION_LAUNCH_FIXED_TOKENS + (_FALLBACK_LAUNCH_FIXED_TOKENS if needs_fb else 0)
-    b_num = builder_waves * (launch_tok + entry_tok) * _COST_SCALE
+    b_num = builder_waves * (launch_tok + entry_tok) * WAVE_COST_SCALE
     b_den = (k_ref or _BUILDER_REF_TOKENS) * max(1, head_dim // 128)
     return attn_cost[0] * b_den + b_num * attn_cost[1], attn_cost[1] * b_den
 
@@ -435,10 +390,6 @@ def _select_frozen_with_optional_union(  # noqa: PLR0913
     uncalibrated_prefill_min_k_per_split: int,
 ) -> tuple[tuple[int, int, int, bool] | None, TileConfig, int, TileConfig | None]:
     """Jointly pick sparse-union grouping (or non-union), frozen tile, split_k, and fallback."""
-    entry_by_cfg = {
-        e.config: (e, cost)
-        for e, cost in zip(frozen_schedule.tiles, frozen_schedule._scaled_costs, strict=True)
-    }
 
     def _max_splits_for(union: tuple[int, int, int, bool] | None) -> Callable[[TileConfig], int]:
         def _fn(cfg: TileConfig) -> int:
@@ -478,16 +429,17 @@ def _select_frozen_with_optional_union(  # noqa: PLR0913
     if not base.wants_union:
         return None, best_cfg, best_sk, None
 
-    nu_entry, nu_cost_scaled = entry_by_cfg[best_cfg]
-    best_cost = _entry_cost_rational(
+    best_cost = splitk_tile_cost(
         frozen_schedule,
-        nu_entry,
-        nu_cost_scaled,
-        base_ctas=nu_batch * cdiv(nu_rows, best_cfg.block_m),
-        k_tokens=nu_k,
+        best_cfg,
+        rows=nu_rows,
+        cols=inp.head_dim,
+        k=nu_k,
         split_k=best_sk,
-        num_mps=num_mps,
+        num_multiprocessors=num_mps,
+        batch=nu_batch,
         target_warps_per_mp=target_warps_per_mp,
+        uncalibrated_k_ref=_BUILDER_REF_TOKENS,
     )
     best_union: tuple[int, int, int, bool] | None = None
     best_fb: TileConfig | None = None
@@ -541,17 +493,18 @@ def _select_frozen_with_optional_union(  # noqa: PLR0913
             if inp.sparse_per_query
             else 0
         )
-        u_entry, u_cost_scaled = entry_by_cfg[u_cfg]
         u_cost = _add_union_builder_cost(
-            _entry_cost_rational(
+            splitk_tile_cost(
                 frozen_schedule,
-                u_entry,
-                u_cost_scaled,
-                base_ctas=u_batch,
-                k_tokens=u_k + overflow_tok,
+                u_cfg,
+                rows=bm,
+                cols=inp.head_dim,
+                k=u_k + overflow_tok,
                 split_k=u_sk,
-                num_mps=num_mps,
+                num_multiprocessors=num_mps,
+                batch=u_batch,
                 target_warps_per_mp=target_warps_per_mp,
+                uncalibrated_k_ref=_BUILDER_REF_TOKENS,
             ),
             u_batch=u_batch,
             num_mps=num_mps,

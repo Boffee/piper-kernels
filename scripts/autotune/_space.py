@@ -3,12 +3,12 @@
 Every autotune stage describes its candidate space as a tuple of ``CandidateFamily`` and
 ``FixedCandidate`` specs rather than ad-hoc Python loops:
 
-- ``CandidateFamily`` declares one config dataclass's knob bounds (fixed scalars, coarse tuples,
-  coupled tuple axes, dynamic ``(target, shape) -> Sequence`` axes, and ``Refine`` secondary axes),
-  optional ``derive`` formulas, an optional ``when`` ``Guard``, and heuristic ``where`` ``Guard``s.
-- Physical/ABI legality is NOT duplicated in plugins: ``expand_coarse_space`` and
-  ``expand_refine_space`` filter candidates through the op's own ``validate_tuning`` /
-  ``validate_candidate`` callback (catching only ``ValueError`` so real code bugs crash loudly).
+- ``CandidateFamily`` declares one config dataclass's knob bounds (fixed scalars, tuples,
+  coupled tuple axes, and dynamic ``(target, shape) -> Sequence`` axes), optional ``derive``
+  formulas, an optional ``when`` ``Guard``, and heuristic ``where`` ``Guard``s.
+- Physical/ABI legality is NOT duplicated in plugins: ``expand_space`` filters candidates
+  through the op's own ``validate_tuning`` / ``validate_candidate`` callback (catching only
+  ``ValueError`` so real code bugs crash loudly).
 """
 
 from __future__ import annotations
@@ -23,13 +23,11 @@ from typing import Any, cast
 from piper_kernels._triton.targets import AcceleratorTarget
 
 type AxisKey = str | tuple[str, ...]
-type AxisValues = tuple[Any, ...] | Callable[[AcceleratorTarget, Any], Sequence[Any]]
 type DeriveFn = Callable[[AcceleratorTarget, Any, Mapping[str, Any]], Any]
 type CandidateValidator[ShapeT, CfgT] = Callable[[AcceleratorTarget, ShapeT, CfgT], None]
 
 _EMPTY_DERIVE: Mapping[str, DeriveFn] = MappingProxyType({})
 _EMPTY_AXES: Mapping[AxisKey, tuple[Any, ...]] = MappingProxyType({})
-_EMPTY_REFINE: Mapping[AxisKey, tuple[Any, tuple[Any, ...]]] = MappingProxyType({})
 
 
 def _axis_label(key: AxisKey) -> str:
@@ -60,10 +58,6 @@ def _assign_axis_value(target: dict[str, Any], key: AxisKey, value: object) -> N
             target[name] = item
 
 
-def _extract_axis_value(cfg: object, key: AxisKey) -> object:
-    return getattr(cfg, key) if isinstance(key, str) else tuple(getattr(cfg, n) for n in key)
-
-
 @dataclass(frozen=True, slots=True)
 class Guard[PredT]:
     """Named search-space predicate paired with a mandatory human-readable rationale."""
@@ -76,30 +70,6 @@ class Guard[PredT]:
             raise ValueError("Guard.reason must be a non-empty explanation")
         if not callable(self.predicate):
             raise ValueError(f"Guard.predicate must be callable, got {self.predicate!r}")
-
-
-@dataclass(frozen=True, slots=True)
-class Refine:
-    """Secondary knob axis swept only on coarse tournament finalists."""
-
-    values: AxisValues
-    coarse: Any = MISSING
-
-    def __post_init__(self) -> None:
-        if isinstance(self.values, (list, set)):
-            raise ValueError("Refine.values must be an immutable tuple or callable, not list/set")
-        if not isinstance(self.values, tuple) and not callable(self.values):
-            raise ValueError(f"Refine.values must be tuple or callable, got {self.values!r}")
-        if isinstance(self.values, tuple):
-            _validate_axis_values("values", self.values, label="Refine")
-            if (
-                self.coarse is not MISSING
-                and not callable(self.coarse)
-                and self.coarse not in self.values
-            ):
-                raise ValueError(
-                    f"Refine coarse seed {self.coarse!r} is not in values {self.values!r}"
-                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,15 +118,10 @@ def _validate_axis_entry(
         raise ValueError(
             f"{label}: axis {_axis_label(key)!r} must use tuple (not list/set) for immutability"
         )
-    if isinstance(spec, Refine):
-        if isinstance(spec.values, tuple):
-            _validate_axis_values(key, spec.values, label=label)
-    elif isinstance(spec, tuple):
+    if isinstance(spec, tuple):
         _validate_axis_values(key, spec, label=label)
     elif isinstance(key, tuple) and not callable(spec):
-        raise ValueError(
-            f"{label}: coupled axis {_axis_label(key)!r} must be tuple, callable, or Refine"
-        )
+        raise ValueError(f"{label}: coupled axis {_axis_label(key)!r} must be tuple or callable")
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,10 +175,6 @@ class CandidateFamily[CfgT]:
     def label(self) -> str:
         return self.name or self.cfg_cls.__name__
 
-    @property
-    def has_refine(self) -> bool:
-        return any(isinstance(spec, Refine) for spec in self.axes.values())
-
 
 type SpaceEntry[CfgT] = CandidateFamily[CfgT] | FixedCandidate[CfgT]
 
@@ -228,7 +189,6 @@ class FamilyExpansion[CfgT]:
     legal_count: int = 0
     candidates: tuple[CfgT, ...] = ()
     resolved_axes: Mapping[AxisKey, tuple[Any, ...]] = field(default=_EMPTY_AXES)
-    resolved_refine: Mapping[AxisKey, tuple[Any, tuple[Any, ...]]] = field(default=_EMPTY_REFINE)
 
 
 def _resolve_spec_values(
@@ -241,35 +201,13 @@ def _resolve_spec_values(
     return spec if isinstance(spec, tuple) else (spec,)
 
 
-def _resolve_refine(
-    key: AxisKey, spec: Refine, target: AcceleratorTarget, shape: object, *, label: str
-) -> tuple[Any, tuple[Any, ...]]:
-    vals = _resolve_spec_values(key, spec.values, target, shape, label=label)
-    if spec.coarse is MISSING:
-        seed = vals[len(vals) // 2]
-    elif callable(spec.coarse):
-        seed = spec.coarse(target, shape, vals)
-    else:
-        seed = spec.coarse
-    if seed not in vals:
-        raise ValueError(
-            f"{label}: Refine coarse seed {seed!r} for {_axis_label(key)!r} "
-            f"not in resolved values {vals!r} at shape={shape!r}"
-        )
-    return seed, vals
-
-
 def _resolve_family_axes(
     fam: CandidateFamily[Any], target: AcceleratorTarget, shape: object
-) -> tuple[dict[AxisKey, tuple[Any, ...]], dict[AxisKey, tuple[Any, tuple[Any, ...]]]]:
-    resolved_axes: dict[AxisKey, tuple[Any, ...]] = {}
-    resolved_refine: dict[AxisKey, tuple[Any, tuple[Any, ...]]] = {}
-    for key, spec in fam.axes.items():
-        if isinstance(spec, Refine):
-            resolved_refine[key] = _resolve_refine(key, spec, target, shape, label=fam.label)
-        else:
-            resolved_axes[key] = _resolve_spec_values(key, spec, target, shape, label=fam.label)
-    return resolved_axes, resolved_refine
+) -> dict[AxisKey, tuple[Any, ...]]:
+    return {
+        key: _resolve_spec_values(key, spec, target, shape, label=fam.label)
+        for key, spec in fam.axes.items()
+    }
 
 
 def _is_legal[ShapeT, CfgT](
@@ -303,7 +241,7 @@ def _eval_family_fields[ShapeT, CfgT](
     return cfg, True, all(g.predicate(target, shape, cfg) for g in fam.where)
 
 
-def _expand_fixed_coarse[ShapeT, CfgT](
+def _expand_fixed[ShapeT, CfgT](
     entry: FixedCandidate[CfgT],
     target: AcceleratorTarget,
     shape: ShapeT,
@@ -319,7 +257,7 @@ def _expand_fixed_coarse[ShapeT, CfgT](
     )
 
 
-def _expand_family_coarse[ShapeT, CfgT](
+def _expand_family[ShapeT, CfgT](
     fam: CandidateFamily[CfgT],
     target: AcceleratorTarget,
     shape: ShapeT,
@@ -328,9 +266,9 @@ def _expand_family_coarse[ShapeT, CfgT](
 ) -> FamilyExpansion[CfgT]:
     if fam.when is not None and not fam.when.predicate(target, shape):
         return FamilyExpansion(label=fam.label, active=False)
-    resolved_axes, resolved_refine = _resolve_family_axes(fam, target, shape)
+    resolved_axes = _resolve_family_axes(fam, target, shape)
     keys = tuple(fam.axes.keys())
-    domains = [(resolved_refine[k][0],) if k in resolved_refine else resolved_axes[k] for k in keys]
+    domains = [resolved_axes[k] for k in keys]
     raw_count = legal_count = 0
     kept: list[CfgT] = []
     for combo in itertools.product(*domains):
@@ -351,92 +289,25 @@ def _expand_family_coarse[ShapeT, CfgT](
         legal_count=legal_count,
         candidates=tuple(dict.fromkeys(kept)),
         resolved_axes=MappingProxyType(resolved_axes),
-        resolved_refine=MappingProxyType(resolved_refine),
     )
 
 
-def expand_coarse_space[ShapeT, CfgT](
+def expand_space[ShapeT, CfgT](
     space: Sequence[SpaceEntry[CfgT]],
     target: AcceleratorTarget,
     shape: ShapeT,
     *,
     validator: CandidateValidator[ShapeT, CfgT] | None = None,
 ) -> tuple[list[CfgT], list[FamilyExpansion[CfgT]]]:
-    """Expand coarse candidates and per-family stats across ``space`` for ``(target, shape)``."""
+    """Expand candidates and per-family stats across ``space`` for ``(target, shape)``."""
     expansions = [
-        _expand_fixed_coarse(entry, target, shape, validator=validator)
+        _expand_fixed(entry, target, shape, validator=validator)
         if isinstance(entry, FixedCandidate)
-        else _expand_family_coarse(entry, target, shape, validator=validator)
+        else _expand_family(entry, target, shape, validator=validator)
         for entry in space
     ]
     cands = list(dict.fromkeys(c for exp in expansions for c in exp.candidates))
     return cands, expansions
-
-
-def _match_finalist_base(
-    fin: object, non_refine: Mapping[AxisKey, tuple[Any, ...]]
-) -> dict[str, Any] | None:
-    base_fields: dict[str, Any] = {}
-    for key, domain in non_refine.items():
-        val = _extract_axis_value(fin, key)
-        if val not in domain:
-            return None
-        _assign_axis_value(base_fields, key, val)
-    return base_fields
-
-
-def _expand_family_refine[ShapeT, CfgT](
-    fam: CandidateFamily[CfgT],
-    target: AcceleratorTarget,
-    shape: ShapeT,
-    finalists: Sequence[CfgT],
-    *,
-    validator: CandidateValidator[ShapeT, CfgT] | None,
-) -> list[CfgT]:
-    if not fam.has_refine or (fam.when is not None and not fam.when.predicate(target, shape)):
-        return []
-    matching = [fin for fin in finalists if isinstance(fin, fam.cfg_cls)]
-    if not matching:
-        return []
-    resolved_axes, resolved_refine = _resolve_family_axes(fam, target, shape)
-    refine_keys = tuple(resolved_refine.keys())
-    refine_domains = [resolved_refine[k][1] for k in refine_keys]
-    out: list[CfgT] = []
-    for fin in matching:
-        base_fields = _match_finalist_base(fin, resolved_axes)
-        if base_fields is None:
-            continue
-        for combo in itertools.product(*refine_domains):
-            vals_dict = dict(base_fields)
-            for key, val in zip(refine_keys, combo, strict=True):
-                _assign_axis_value(vals_dict, key, val)
-            cfg, _, is_kept = _eval_family_fields(
-                fam, vals_dict, target, shape, validator=validator
-            )
-            if is_kept:
-                out.append(cfg)
-    return list(dict.fromkeys(out))
-
-
-def expand_refine_space[ShapeT, CfgT](
-    space: Sequence[SpaceEntry[CfgT]],
-    target: AcceleratorTarget,
-    shape: ShapeT,
-    finalists: Sequence[CfgT],
-    *,
-    validator: CandidateValidator[ShapeT, CfgT] | None = None,
-) -> list[CfgT]:
-    """Expand secondary ``Refine`` axes on ``finalists`` across all active families."""
-    if not finalists:
-        return []
-    return list(
-        dict.fromkeys(
-            cand
-            for entry in space
-            if isinstance(entry, CandidateFamily)
-            for cand in _expand_family_refine(entry, target, shape, finalists, validator=validator)
-        )
-    )
 
 
 def _format_variants[T](counts: Counter[T], fmt: Callable[[T], str]) -> str:
@@ -451,16 +322,12 @@ def _describe_axes(
     lines = ["    axes:"]
     for key, spec in entry.axes.items():
         klabel = _axis_label(key)
-        if isinstance(spec, Refine):
-            counts = Counter(e.resolved_refine[key] for e in active)
-            text = _format_variants(counts, lambda p: f"Refine({p[1]!r}, coarse={p[0]!r})")
-        else:
-            counts = Counter(e.resolved_axes[key] for e in active)
-            is_fixed = not isinstance(spec, tuple) and not callable(spec)
-            text = _format_variants(
-                counts,
-                lambda v, fx=is_fixed: f"{v[0]!r} (fixed)" if fx and len(v) == 1 else repr(v),
-            )
+        counts = Counter(e.resolved_axes[key] for e in active)
+        is_fixed = not isinstance(spec, tuple) and not callable(spec)
+        text = _format_variants(
+            counts,
+            lambda v, fx=is_fixed: f"{v[0]!r} (fixed)" if fx and len(v) == 1 else repr(v),
+        )
         lines.append(f"      {klabel}: {text}")
     return lines
 
@@ -492,7 +359,7 @@ def _describe_entry(
             max(len(e.candidates) for e in active),
         )
         lines.append(
-            f"    coarse/shape: raw {raw_lo}..{raw_hi} -> legal {leg_lo}..{leg_hi} "
+            f"    candidates/shape: raw {raw_lo}..{raw_hi} -> legal {leg_lo}..{leg_hi} "
             f"-> kept {kept_lo}..{kept_hi}"
         )
     return lines
@@ -511,24 +378,21 @@ def format_space_description[ShapeT, CfgT](
     """Evaluate ``space`` on CPU across ``shapes`` and format a human-readable spec sheet."""
     per_entry: list[list[FamilyExpansion[CfgT]]] = [[] for _ in space]
     uncovered: list[tuple[ShapeT, CfgT]] = []
-    total_coarse = total_refined = 0
+    total_candidates = 0
 
     for shape in shapes:
-        core, exps = expand_coarse_space(space, target, shape, validator=validator)
+        cands, exps = expand_space(space, target, shape, validator=validator)
         for idx, exp in enumerate(exps):
             per_entry[idx].append(exp)
-        refined = expand_refine_space(space, target, shape, core, validator=validator)
-        full_set = set(core) | set(refined)
-        total_coarse += len(core)
-        total_refined += len(full_set)
+        total_candidates += len(cands)
         if prod_by_shape is not None and shape in prod_by_shape:
             prod = prod_by_shape[shape]
-            if prod not in full_set:
+            if prod not in cands:
                 uncovered.append((shape, prod))
 
     lines = [
         f"=== {stage_id} ({target.backend}:{target.architecture}{dest_label}, "
-        f"{len(shapes)} shapes, {total_coarse} coarse / {total_refined} total candidates) ==="
+        f"{len(shapes)} shapes, {total_candidates} candidates) ==="
     ]
     for idx, (entry, exps) in enumerate(zip(space, per_entry, strict=True), start=1):
         lines.extend(_describe_entry(idx, entry, exps, len(shapes)))
@@ -546,16 +410,13 @@ def format_space_description[ShapeT, CfgT](
 
 __all__ = [
     "AxisKey",
-    "AxisValues",
     "CandidateFamily",
     "CandidateValidator",
     "DeriveFn",
     "FamilyExpansion",
     "FixedCandidate",
     "Guard",
-    "Refine",
     "SpaceEntry",
-    "expand_coarse_space",
-    "expand_refine_space",
+    "expand_space",
     "format_space_description",
 ]

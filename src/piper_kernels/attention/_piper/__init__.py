@@ -9,7 +9,6 @@ Module map:
 - ``contracts.py``: Pure-CPU (runtime ``torch``-free) plans, stage vocabulary, and protocols.
 - ``dispatch.py``: Host orchestration, quantized-operand dispatch, and lazy vendor backend doors.
 - ``reference.py``: Portable K64+V64 quantized, exact sparse, and coarse references.
-- ``_tuning.py``: Shared Triton-free min/max score and paired-K128 rule validators.
 - ``_budget.py``, ``_coarse.py``, ``_prepared.py``, ``_routing.py``, ``_launch.py``:
   Acyclic internal budget, pooling, operand storage, routing, and shared Triton launchers.
 - ``kernels/``: Pure shared Triton route, score, summary, and preparation kernels.
