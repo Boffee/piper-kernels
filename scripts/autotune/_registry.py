@@ -29,8 +29,7 @@ from ._space import (
     CandidateValidator,
     FixedCandidate,
     SpaceEntry,
-    expand_coarse_space,
-    expand_refine_space,
+    expand_space,
     format_space_description,
 )
 
@@ -74,24 +73,17 @@ class StageDefinition[ShapeT, CfgT]:
     shapes: Sequence[ShapeT] | Callable[[AcceleratorTarget], Sequence[ShapeT]]
     space: tuple[SpaceEntry[Any], ...]
     prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[ShapeT, CfgT]]
+    tuning: ModuleType
+    patch_field: str
+    build_patch: PatchBuilder
+    validate_candidate: Callable[[AcceleratorTarget, ShapeT, CfgT], None]
     prod_cfg: Callable[[Any, ShapeT], CfgT | ParityBaseline[CfgT]] | None = None
     spill_key: Callable[[ShapeT, CfgT], Hashable] | None = None
-    tuning: ModuleType | None = None
-    patch_field: str | None = None
-    build_patch: PatchBuilder | None = None
-    validate_candidate: Callable[[AcceleratorTarget, ShapeT, CfgT], None] | None = None
-    coarse_anchor_only: bool = True
     use_cuda_graph: bool = False
     cold_l2: bool = True
     max_spill_bytes: int = 0
 
-    def _validate_field_bindings(self) -> None:
-        if self.patch_field is not None and self.tuning is None:
-            raise ValueError(f"stage {self.stage_id!r}: 'patch_field' requires 'tuning' to be set")
-
-    def _validate_writable_tuning(self) -> None:
-        assert self.tuning is not None
-        assert self.patch_field is not None
+    def _validate_tuning_binding(self) -> None:
         schema = getattr(self.tuning, "SCHEMA", None)
         if not isinstance(schema, TuningSchema):
             raise TypeError(f"{self.tuning.__name__} must export SCHEMA: TuningSchema")
@@ -105,17 +97,18 @@ class StageDefinition[ShapeT, CfgT]:
                     f"{self.tuning.__name__}.ARCH_TUNINGS[{arch_name!r}] "
                     f"has no attribute {self.patch_field!r}"
                 )
-        if self.build_patch is None:
+        if not callable(self.build_patch):
             raise ValueError(
-                f"stage {self.stage_id!r}: writable stage requires explicit build_patch"
+                f"stage {self.stage_id!r}: build_patch must be callable, got {self.build_patch!r}"
             )
-        if self.validate_candidate is None:
-            raise ValueError(f"stage {self.stage_id!r}: writable stage requires validate_candidate")
+        if not callable(self.validate_candidate):
+            raise ValueError(
+                f"stage {self.stage_id!r}: validate_candidate must be callable, "
+                f"got {self.validate_candidate!r}"
+            )
 
     def __post_init__(self) -> None:
-        self._validate_field_bindings()
-        if self.is_writable:
-            self._validate_writable_tuning()
+        self._validate_tuning_binding()
         if self.max_spill_bytes < 0:
             raise ValueError(
                 f"stage {self.stage_id!r}: max_spill_bytes must be >= 0, got {self.max_spill_bytes}"
@@ -141,16 +134,8 @@ class StageDefinition[ShapeT, CfgT]:
         return self.stage_id.partition(".")[2]
 
     @property
-    def is_writable(self) -> bool:
-        return self.tuning is not None and self.patch_field is not None
-
-    @property
     def dest_label(self) -> str:
-        return f" -> {self.patch_field}" if self.patch_field is not None else " (report)"
-
-    @property
-    def has_refine(self) -> bool:
-        return any(isinstance(entry, CandidateFamily) and entry.has_refine for entry in self.space)
+        return f" -> {self.patch_field}"
 
 
 def compress_crossover_threshold[ShapeT, CfgT](
@@ -215,24 +200,12 @@ def apply_stage_patch[ArchT](base_table: ArchT, field_name: str, patch: object) 
     return replace(base_table, **{field_name: patch})  # type: ignore[type-var]
 
 
-def build_stage_patch(
-    defn: StageDefinition[Any, Any],
-    report: StageReport[Any, Any],
-) -> object:
-    """Convert ``report`` into the structured V2 patch payload for ``defn``."""
-    if defn.build_patch is not None:
-        return defn.build_patch(report)
-    raise ValueError(f"Stage {defn.stage_id!r} has no build_patch")
-
-
 def validate_stage_patch(
     defn: StageDefinition[Any, Any],
     target: AcceleratorTarget,
     patch: object,
 ) -> str:
     """Validate ``patch`` against ``defn.tuning.validate_tuning`` and return the resolved arch."""
-    if defn.tuning is None or defn.patch_field is None:
-        raise ValueError(f"Stage {defn.stage_id!r} is report-only (no tuning module bound)")
     mod: Any = defn.tuning
     arch_name = resolve_tuning_arch(defn.tuning, target)
     candidate = apply_stage_patch(mod.ARCH_TUNINGS[arch_name], defn.patch_field, patch)
@@ -248,9 +221,7 @@ def write_stage_patch(
     provenance: Mapping[str, Any] | None = None,
     dest_override: Path | None = None,
 ) -> tuple[Path, bool]:
-    """Validate ``patch`` and update ``tuning.json`` (or ``tuning/<arch>.json``) in place."""
-    if defn.tuning is None or defn.patch_field is None:
-        raise ValueError(f"Stage {defn.stage_id!r} is report-only (no tuning module bound)")
+    """Validate ``patch`` and update ``tuning.json`` in place."""
     arch_name = resolve_tuning_arch(defn.tuning, target)
     mod: Any = defn.tuning
     dest: Path = mod.TUNING_DATA_PATH if dest_override is None else dest_override
@@ -306,19 +277,15 @@ def _memoize_validation[KeyT](
 
 def make_candidate_validator[ShapeT, CfgT](
     defn: StageDefinition[ShapeT, CfgT],
-) -> CandidateValidator[ShapeT, CfgT] | None:
-    """Return a single-candidate legality validator backed by ``validate_tuning``."""
-    if defn.validate_candidate is not None:
-        raw_validator = defn.validate_candidate
-        seen_cand: dict[tuple[AcceleratorTarget, ShapeT, CfgT], str | None] = {}
+) -> CandidateValidator[ShapeT, CfgT]:
+    """Return a memoized single-candidate legality validator for ``defn``."""
+    raw_validator = defn.validate_candidate
+    seen_cand: dict[tuple[AcceleratorTarget, ShapeT, CfgT], str | None] = {}
 
-        def _cached_validate(tgt: AcceleratorTarget, shape: ShapeT, cfg: CfgT) -> None:
-            _memoize_validation(
-                lambda: raw_validator(tgt, shape, cfg), seen_cand, (tgt, shape, cfg)
-            )
+    def _cached_validate(tgt: AcceleratorTarget, shape: ShapeT, cfg: CfgT) -> None:
+        _memoize_validation(lambda: raw_validator(tgt, shape, cfg), seen_cand, (tgt, shape, cfg))
 
-        return _cached_validate
-    return None
+    return _cached_validate
 
 
 def _validate_shape_space(
@@ -327,45 +294,31 @@ def _validate_shape_space(
     base_table: object,
     shape: object,
     arch_name: str,
-    validator: CandidateValidator[Any, Any] | None,
-) -> tuple[list[Any], int]:
-    core, exps = expand_coarse_space(defn.space, target, shape, validator=validator)
-    if not core:
+    validator: CandidateValidator[Any, Any],
+) -> list[Any]:
+    cands, exps = expand_space(defn.space, target, shape, validator=validator)
+    if not cands:
         raise ValueError(f"{defn.stage_id} ({arch_name}) shape={shape}: search space empty")
-    full_set = set(core)
     for entry, exp in zip(defn.space, exps, strict=True):
         if exp.active and not exp.candidates:
             raise ValueError(
                 f"{defn.stage_id} ({arch_name}) shape={shape}: active family {entry.label!r} "
                 f"produced 0 legal kept candidates (raw={exp.raw_count}, legal={exp.legal_count})"
             )
-        if isinstance(entry, CandidateFamily) and entry.has_refine and exp.active:
-            fam_refined = expand_refine_space(
-                (entry,), target, shape, exp.candidates, validator=validator
-            )
-            if not fam_refined:
-                raise ValueError(
-                    f"{defn.stage_id} ({arch_name}) shape={shape}: active refine family "
-                    f"{entry.label!r} produced 0 legal refined candidates"
-                )
-            full_set.update(fam_refined)
     if defn.prod_cfg is not None:
         prod = defn.prod_cfg(base_table, shape)
         if not isinstance(prod, ParityBaseline):
-            if validator is not None:
-                validator(target, shape, prod)
-            if defn.is_writable and prod not in full_set:
+            validator(target, shape, prod)
+            if prod not in cands:
                 raise ValueError(
                     f"{defn.stage_id} ({arch_name}) shape={shape}: production config {prod!r} "
                     "is outside the declared search space"
                 )
-    return core, len(full_set)
+    return cands
 
 
 def validate_stage_space(defn: StageDefinition[Any, Any]) -> None:
     """Exhaustively validate ``defn``'s pure-CPU search space across every supported GPU arch."""
-    if defn.tuning is None:
-        return
     mod: Any = defn.tuning
     backend = defn.backends[0]
     for arch_name, base_table in mod.ARCH_TUNINGS.items():
@@ -376,38 +329,32 @@ def validate_stage_space(defn: StageDefinition[Any, Any]) -> None:
         validator = make_candidate_validator(defn)
         sample_results: list[ShapeResult[Any, Any]] = []
         for shape in shapes:
-            core, total_count = _validate_shape_space(
-                defn, target, base_table, shape, arch_name, validator
+            cands = _validate_shape_space(defn, target, base_table, shape, arch_name, validator)
+            sample_results.append(ShapeResult(shape, cands[0], 1.0, 0, None, None, len(cands)))
+        fake_report = StageReport(defn.stage_id, tuple(sample_results), 0.0, 0.0, 0.0)
+        validate_stage_patch(defn, target, defn.build_patch(fake_report))
+        if defn.prod_cfg is not None:
+            prod_results = tuple(
+                ShapeResult(s, prod, 1.0, 0, prod, 1.0, 1)
+                for s in shapes
+                for prod in (defn.prod_cfg(base_table, s),)
+                if not isinstance(prod, ParityBaseline)
             )
-            sample_results.append(ShapeResult(shape, core[0], 1.0, 0, None, None, total_count))
-        if defn.is_writable:
-            assert defn.patch_field is not None
-            fake_report = StageReport(defn.stage_id, tuple(sample_results), 0.0, 0.0, 0.0)
-            validate_stage_patch(defn, target, build_stage_patch(defn, fake_report))
-            if defn.prod_cfg is not None:
-                prod_results = tuple(
-                    ShapeResult(s, prod, 1.0, 0, prod, 1.0, 1)
-                    for s in shapes
-                    for prod in (defn.prod_cfg(base_table, s),)
-                    if not isinstance(prod, ParityBaseline)
+            if not prod_results:
+                raise ValueError(
+                    f"{defn.stage_id} ({arch_name}): prod_cfg returned ParityBaseline "
+                    "for all shapes"
                 )
-                if not prod_results:
+            prod_patch = defn.build_patch(StageReport(defn.stage_id, prod_results, 0.0, 0.0, 0.0))
+            validate_stage_patch(defn, target, prod_patch)
+            rebuilt = apply_stage_patch(base_table, defn.patch_field, prod_patch)
+            for res in prod_results:
+                matched = defn.prod_cfg(rebuilt, res.shape)
+                if matched != res.winner:
                     raise ValueError(
-                        f"{defn.stage_id} ({arch_name}): prod_cfg returned ParityBaseline "
-                        "for all shapes"
+                        f"{defn.stage_id} ({arch_name}) shape={res.shape!r}: build_patch "
+                        f"round-trip mismatch (matched {matched!r}, expected {res.winner!r})"
                     )
-                prod_patch = build_stage_patch(
-                    defn, StageReport(defn.stage_id, prod_results, 0.0, 0.0, 0.0)
-                )
-                validate_stage_patch(defn, target, prod_patch)
-                rebuilt = apply_stage_patch(base_table, defn.patch_field, prod_patch)
-                for res in prod_results:
-                    matched = defn.prod_cfg(rebuilt, res.shape)
-                    if matched != res.winner:
-                        raise ValueError(
-                            f"{defn.stage_id} ({arch_name}) shape={res.shape!r}: build_patch "
-                            f"round-trip mismatch (matched {matched!r}, expected {res.winner!r})"
-                        )
 
 
 def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTarget) -> str:
@@ -415,7 +362,7 @@ def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTar
     shapes = defn.resolve_shapes(target)
     validator = make_candidate_validator(defn)
     prod_by_shape: dict[Any, Any] | None = None
-    if defn.prod_cfg is not None and defn.tuning is not None:
+    if defn.prod_cfg is not None:
         mod: Any = defn.tuning
         arch_tuning = mod.resolve_arch_tuning(target)
         prod_by_shape = {
@@ -423,11 +370,10 @@ def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTar
             for s in shapes
             if not isinstance((prod := defn.prod_cfg(arch_tuning, s)), ParityBaseline)
         }
-    dest_label = f" -> {defn.patch_field}" if defn.patch_field is not None else " (report-only)"
     return format_space_description(
         stage_id=defn.stage_id,
         target=target,
-        dest_label=dest_label,
+        dest_label=defn.dest_label,
         shapes=shapes,
         space=defn.space,
         validator=validator,
@@ -453,25 +399,16 @@ def _iter_vendor_tuning_modules() -> list[tuple[str, str, Any]]:
 
 def stage_coverage_summary() -> list[tuple[str, str, str]]:
     """Return ``(module_label, stage_name, status)`` across all modern ``tuning.py`` modules."""
-    registered: dict[tuple[str, str], str] = {}
-    for s in discover_plugins():
-        if s.tuning is not None:
-            key = (s.tuning.__name__, s.patch_field or s.stage_name)
-            status = "writable" if s.is_writable else "report-only"
-            if registered.get(key) != "writable":
-                registered[key] = status
-
+    registered = {(s.tuning.__name__, s.patch_field) for s in discover_plugins()}
     return [
-        (label, f.name, registered.get((mod_name, f.name), "manual-only"))
+        (label, f.name, "writable" if (mod_name, f.name) in registered else "manual-only")
         for label, mod_name, sample in _iter_vendor_tuning_modules()
         for f in fields(sample)
     ]
 
 
 def _collect_patch_stage_leaves(defn: StageDefinition[Any, Any]) -> set[str]:
-    """Return the set of leaf field names owned by a writable V2 ``patch_field`` stage."""
-    assert defn.tuning is not None
-    assert defn.patch_field is not None
+    """Return the set of leaf field names owned by a V2 ``patch_field`` stage."""
     arch_tunings: Any = getattr(defn.tuning, "ARCH_TUNINGS", None)
     if not isinstance(arch_tunings, Mapping) or not arch_tunings:
         return set()
@@ -489,8 +426,6 @@ def leaf_coverage_summary() -> list[tuple[str, str, str, str]]:
     """
     tuned_leaves: dict[tuple[str, str], set[str]] = {}
     for s in discover_plugins():
-        if s.tuning is None or not s.is_writable or s.patch_field is None:
-            continue
         bucket = tuned_leaves.setdefault((s.tuning.__name__, s.patch_field), set())
         bucket.update(_collect_patch_stage_leaves(s))
 
@@ -507,12 +442,6 @@ def leaf_coverage_summary() -> list[tuple[str, str, str, str]]:
 
 
 def _read_raw_arch_entry(source: Path, arch: str) -> dict[str, Any] | None:
-    if source.is_dir():
-        target_file = source / f"{arch}.json"
-        if not target_file.is_file():
-            return None
-        loaded = json.loads(target_file.read_text(encoding="utf-8"))
-        return loaded if isinstance(loaded, dict) else None
     if not source.is_file():
         return None
     root = json.loads(source.read_text(encoding="utf-8"))
@@ -532,8 +461,6 @@ def stage_provenance_status(
     cur_triton = triton.__version__
     out: list[dict[str, Any]] = []
     for defn in matched:
-        if defn.tuning is None:
-            continue
         mod: Any = defn.tuning
         arch_tunings: Any = getattr(mod, "ARCH_TUNINGS", None)
         if not isinstance(arch_tunings, Mapping) or arch not in arch_tunings:
@@ -542,7 +469,7 @@ def stage_provenance_status(
         raw = _read_raw_arch_entry(dest, arch) or {}
         raw_prov = raw.get("provenance")
         prov: dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
-        stage_prov = prov.get(defn.patch_field or defn.stage_name)
+        stage_prov = prov.get(defn.patch_field)
         cur_hash = compute_source_hash(defn.tuning)
 
         if isinstance(stage_prov, dict) and stage_prov.get("source") == "autotuned":
@@ -668,7 +595,6 @@ __all__ = [
     "StageDefinition",
     "StageHarness",
     "apply_stage_patch",
-    "build_stage_patch",
     "compress_crossover_threshold",
     "describe_stage_space",
     "discover_plugins",

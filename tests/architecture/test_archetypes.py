@@ -57,7 +57,7 @@ FOUR_ROLE_EXTRA_PRIVATE_FILES: dict[str, frozenset[str]] = {
     "attention/_trellis_kv": frozenset({"_overlap.py", "_pool.py"}),
     "ops/_hyper_connections": frozenset({"_hc_int8_dispatch.py"}),
 }
-_FOUR_ROLE_VENDOR_DIRS: frozenset[str] = frozenset({"kernels", "launch", "tuning"})
+_FOUR_ROLE_VENDOR_DIRS: frozenset[str] = frozenset({"kernels", "launch"})
 _FOUR_ROLE_VENDOR_FILES: frozenset[str] = frozenset(
     {"__init__.py", "backend.py", "launch.py", "tuning.json", "tuning.py"}
 )
@@ -244,16 +244,11 @@ def _check_four_role_dir(directory: Path, feat_rel: str, feat_path: Path) -> lis
             issues.append(f"unexpected {parts[0]} subdirectories {bad_dirs}")
         if bad_files := sorted(files - _FOUR_ROLE_VENDOR_FILES):
             issues.append(f"unexpected {parts[0]} files {bad_files}")
-        issues.extend(
-            f"{parts[0]}: define either {role}.py or {role}/, not both"
-            for role in ("tuning", "launch")
-            if (directory / f"{role}.py").exists() and (directory / role).exists()
-        )
+        if (directory / "launch.py").exists() and (directory / "launch").exists():
+            issues.append(f"{parts[0]}: define either launch.py or launch/, not both")
         return issues
     is_leaf = (len(parts) == 1 and parts[0] == "kernels") or (
-        len(parts) == 2
-        and parts[0] in ("_amd", "_nvidia")
-        and parts[1] in ("kernels", "launch", "tuning")
+        len(parts) == 2 and parts[0] in ("_amd", "_nvidia") and parts[1] in ("kernels", "launch")
     )
     return (
         _check_four_role_leaf_dir(subdirs, files)
@@ -298,7 +293,7 @@ def _check_non_feature_archetype_dir(
         )
     if "__init__.py" not in files:
         issues.append(f"{archetype}: missing __init__.py")
-    if "tuning.py" in files or "tuning.json" in files or "tuning" in subdirs:
+    if "tuning.py" in files or "tuning.json" in files:
         issues.append(f"{archetype}: tuned package must be registered in FOUR_ROLE_FEATURES")
     if archetype in _EXACT_ARCHETYPE_FILES:
         expected = _EXACT_ARCHETYPE_FILES[archetype]
@@ -375,13 +370,15 @@ def test_archetype_layout_detectors_catch_regressions(tmp_path: Path) -> None:
     (bad_feat / "_generic" / "__init__.py").write_text("", encoding="utf-8")
     (bad_feat / "_nvidia" / "tuning").mkdir(parents=True)
     (bad_feat / "_nvidia" / "tuning" / "__init__.py").write_text("", encoding="utf-8")
-    (bad_feat / "_nvidia" / "tuning.py").write_text("", encoding="utf-8")
+    (bad_feat / "_nvidia" / "launch").mkdir(parents=True)
+    (bad_feat / "_nvidia" / "launch" / "__init__.py").write_text("", encoding="utf-8")
+    (bad_feat / "_nvidia" / "launch.py").write_text("", encoding="utf-8")
     (bad_feat / "triton.py").write_text("", encoding="utf-8")
     (bad_feat / "_random.py").write_text("", encoding="utf-8")
     assert len(_check_four_role_dir(bad_feat, "ops/_bad", bad_feat)) >= 2
-    assert any(
-        "not both" in m for m in _check_four_role_dir(bad_feat / "_nvidia", "ops/_bad", bad_feat)
-    )
+    nv_issues = _check_four_role_dir(bad_feat / "_nvidia", "ops/_bad", bad_feat)
+    assert any("unexpected _nvidia subdirectories" in m for m in nv_issues)
+    assert any("not both" in m for m in nv_issues)
     unregistered_tuned = tmp_path / "rogue_vendor"
     unregistered_tuned.mkdir()
     (unregistered_tuned / "__init__.py").write_text("", encoding="utf-8")

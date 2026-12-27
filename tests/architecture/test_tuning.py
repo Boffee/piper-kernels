@@ -15,9 +15,6 @@ import pytest
 from ._helpers import SRC_ROOT, assert_exact_allowlist
 from .test_archetypes import four_role_vendor_tuning_modules
 
-# Vendor tuning modules intentionally supporting a strict subset of canonical GPUs.
-_EXPECTED_SUBSET_ARCHS: dict[str, frozenset[str]] = {}
-
 # Explicit CI allowlist of permitted DispatchThreshold stages with 1-line asymptotic rationale.
 _ALLOWED_DISPATCH_THRESHOLDS: dict[tuple[str, str], str] = {
     (
@@ -316,17 +313,16 @@ def _side_a_tuning_violations(
     mod_file = getattr(mod, "__file__", None)
     assert isinstance(mod_file, str)
     mod_path = Path(mod_file)
-    py_files = (
-        sorted(mod_path.parent.rglob("*.py")) if mod_path.name == "__init__.py" else [mod_path]
+    assert mod_path.name == "tuning.py", (
+        f"{mod_name}: expected single-file tuning.py, got {mod_path}"
     )
-    for py_path in py_files:
-        tree = ast.parse(py_path.read_text(encoding="utf-8"))
-        for node in tree.body:
-            if isinstance(node, ast.ClassDef) and not node.name.endswith("ArchTuning"):
-                issues.append(
-                    f"{mod_name}({py_path.name}):L{node.lineno}: custom tuning class "
-                    f"{node.name!r} forbidden (use closed L0 types from piper_kernels._tuning)"
-                )
+    tree = ast.parse(mod_path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and not node.name.endswith("ArchTuning"):
+            issues.append(
+                f"{mod_name}({mod_path.name}):L{node.lineno}: custom tuning class "
+                f"{node.name!r} forbidden (use closed L0 types from piper_kernels._tuning)"
+            )
 
     schema = getattr(mod, "SCHEMA", None)
     if not isinstance(schema, v2.TuningSchema):
@@ -479,7 +475,7 @@ _SIDE_B_SKIP_FILES: frozenset[str] = frozenset(
         "validation.py",
     }
 )
-_SIDE_B_SKIP_DIRS: frozenset[str] = frozenset({"__pycache__", "kernels", "tuning"})
+_SIDE_B_SKIP_DIRS: frozenset[str] = frozenset({"__pycache__", "kernels"})
 
 
 def _side_b_feature_violations(feature_rel: Path) -> list[str]:
@@ -520,7 +516,10 @@ def test_all_tuning_tables_satisfy_invariants(monkeypatch: pytest.MonkeyPatch) -
             validator = getattr(mod, "validate_tuning", None)
             resolve_arch = getattr(mod, "resolve_arch_tuning", None)
             assert isinstance(data_path, Path), f"{mod_name}: bad TUNING_DATA_PATH"
-            assert data_path.exists(), f"{mod_name}: missing {data_path}"
+            assert data_path.is_file(), f"{mod_name}: missing single-file {data_path}"
+            assert data_path.name == "tuning.json", (
+                f"{mod_name}: expected tuning.json, got {data_path}"
+            )
             assert isinstance(arch_tunings, typing.Mapping), f"{mod_name}: bad ARCH_TUNINGS"
             assert arch_tunings, f"{mod_name}: empty ARCH_TUNINGS"
             assert callable(validator), f"{mod_name}: missing validate_tuning"
@@ -530,15 +529,11 @@ def test_all_tuning_tables_satisfy_invariants(monkeypatch: pytest.MonkeyPatch) -
             is_nv = "._nvidia." in mod_name
             backend = "cuda" if is_nv else "hip"
             allowed_archs = supported_nv if is_nv else supported_amd
-            expected_archs = _EXPECTED_SUBSET_ARCHS.get(mod_name, allowed_archs)
-            assert set(arch_tunings) == expected_archs, (
-                f"{mod_name}: arch keys {sorted(arch_tunings)} != expected {sorted(expected_archs)}"
-            )
-            omitted = tuple(
-                target_cls(backend, arch) for arch in sorted(allowed_archs - expected_archs)
+            assert set(arch_tunings) == allowed_archs, (
+                f"{mod_name}: arch keys {sorted(arch_tunings)} != expected {sorted(allowed_archs)}"
             )
             other_vendor = target_cls("hip", "gfx1201") if is_nv else target_cls("cuda", "sm120")
-            for unsupported in (*unlisted, other_vendor, *omitted):
+            for unsupported in (*unlisted, other_vendor):
                 assert resolve_arch(unsupported) is None, (
                     f"{mod_name}: expected None for {unsupported}"
                 )

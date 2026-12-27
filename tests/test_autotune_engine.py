@@ -27,6 +27,7 @@ from triton.runtime.jit import JITFunction
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning import (
     BlockConfig,
+    BlockSpec,
     DispatchThreshold,
     ThresholdSpec,
     TileConfig,
@@ -108,6 +109,31 @@ def _default_prepare(
     return engine.StageHarness(runners=lambda _s: lambda _c: torch.zeros(1))
 
 
+@dataclass(frozen=True, slots=True)
+class _DummyArchTuning:
+    stage: BlockConfig
+
+
+_DUMMY_ARCH = _DummyArchTuning(BlockConfig(16, 2))
+_DUMMY_ARCHS = {"sm120": _DUMMY_ARCH, "gfx1201": _DUMMY_ARCH}
+_DUMMY_TUNING: Any = ModuleType("_dummy_tuning")
+_DUMMY_TUNING.SCHEMA = TuningSchema(
+    arch_type=_DummyArchTuning,
+    supported_archs=("sm120", "gfx1201"),
+    stages={"stage": BlockSpec(block_size_values=(16,), num_warps_values=(2,))},
+)
+_DUMMY_TUNING.ARCH_TUNINGS = _DUMMY_ARCHS
+_DUMMY_TUNING.resolve_arch_tuning = lambda target: _DUMMY_ARCHS.get(target.architecture)
+
+
+def _noop_validate(_t: AcceleratorTarget, _s: Any, _c: Any) -> None:
+    return None
+
+
+def _first_winner(rep: engine.StageReport[Any, Any]) -> Any:
+    return rep.results[0].winner
+
+
 def _make_stage(
     stage_id: str,
     *,
@@ -115,6 +141,10 @@ def _make_stage(
     shapes: Any = (1,),
     space: Sequence[Any] = (engine.FixedCandidate(1, reason="test"),),
     prepare: Any = _default_prepare,
+    tuning: ModuleType = _DUMMY_TUNING,
+    patch_field: str = "stage",
+    build_patch: Any = _first_winner,
+    validate_candidate: Any = _noop_validate,
     **kw: Any,
 ) -> engine.StageDefinition[Any, Any]:
     return engine.StageDefinition(
@@ -124,6 +154,10 @@ def _make_stage(
         shapes=shapes,
         space=tuple(space),
         prepare=prepare,
+        tuning=tuning,
+        patch_field=patch_field,
+        build_patch=build_patch,
+        validate_candidate=validate_candidate,
         **kw,
     )
 
@@ -145,15 +179,13 @@ def _make_results[S, C](pairs: Sequence[tuple[S, C]]) -> tuple[engine.ShapeResul
 def _make_multi_runner_bench(
     num_runners: int,
     latencies: Callable[[int, _SampleCfg], float],
-    *,
-    bad_output: tuple[int, _SampleCfg] | None = None,
 ) -> tuple[list[tuple[int, _SampleCfg]], list[Callable[[_SampleCfg], torch.Tensor]], Any]:
     calls: list[tuple[int, _SampleCfg]] = []
 
     def _make_runner(idx: int) -> Callable[[_SampleCfg], torch.Tensor]:
         def _run(cfg: _SampleCfg) -> torch.Tensor:
             calls.append((idx, cfg))
-            return torch.full((4,), 9.0 if bad_output == (idx, cfg) else 1.0, dtype=torch.float32)
+            return torch.ones(4, dtype=torch.float32)
 
         return _run
 
@@ -597,7 +629,7 @@ def test_unaligned_spills_widens_strides_strips_attrs_and_applies_variants(
 
 
 # ---------------------------------------------------------------------------
-# Tournament engine: rejections, anchor/refine screening, budgets, and precompile
+# Tournament engine: rejections, multi-runner screening, budgets, and precompile
 # ---------------------------------------------------------------------------
 
 
@@ -627,7 +659,7 @@ def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
     harness = engine.StageHarness(
         runners=lambda _s: [_inplace, _second], spills=lambda _s, c: 8 if c == c_spilling else 0
     )
-    opts = engine.TournamentConfig(require_zero_spill=True, coarse_anchor_only=False)
+    opts = engine.TournamentConfig(require_zero_spill=True)
     report = engine.tune_stage(defn, harness, _SM120, opts, bench_fn=_const_bench)
     assert report.results[0].winner == c_prod
     assert dict(report.results[0].rejected) == {"parity": 2, "spill": 1, "unsupported": 1}
@@ -721,85 +753,33 @@ def test_max_spill_bytes_benchmarking_context_and_provenance_status(
     assert statuses[0]["status"] in ("FRESH", "STALE", "MANUAL", "INHERITED")
 
 
-def test_anchor_coarse_no_anchor_and_refine_all_runners_screening(
+def test_multi_runner_coarse_screening_and_ephemeral_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify anchor coarse parity in fine, coarse_anchor_only=False, Refine all-runners, cache."""
+    """Verify multi-runner geomean screening, precompile pool no-op, and ephemeral cache."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
 
-    def _run_screen(
-        stage_id: str,
-        target: AcceleratorTarget,
-        num_runners: int,
-        latencies: Callable[[int, _SampleCfg], float],
-        *,
-        top_k: int = 1,
-        bad_output: tuple[int, _SampleCfg] | None = None,
-        **stage_kw: Any,
-    ) -> tuple[engine.ShapeResult[Any, _SampleCfg], list[tuple[int, _SampleCfg]]]:
-        calls, runners, bench = _make_multi_runner_bench(
-            num_runners, latencies, bad_output=bad_output
-        )
-        defn = _make_stage(stage_id, backends=(target.backend,), **stage_kw)
-        opts = engine.TournamentConfig(coarse_anchor_only=True, top_k=top_k)
-        rep = engine.tune_stage(
-            defn, engine.StageHarness(runners=lambda _s: runners), target, opts, bench_fn=bench
-        )
-        return rep.results[0], calls
-
-    # 1. Anchor-first coarse cuts runner calls yet enforces full multi-runner parity in fine.
-    c_prod, c_bad = _SampleCfg(16, 2), _SampleCfg(32, 2)
-    c_fast, c_slow = _SampleCfg(64, 4), _SampleCfg(128, 8)
-    lat1 = {c_prod: 10.0, c_bad: 2.0, c_fast: 5.0, c_slow: 20.0}
-    s1_kw = {"shapes": ((128, 16),), "prod_cfg": lambda _a, _s: c_prod}
-    res1, calls1 = _run_screen(
-        "synthetic.anchor",
-        _SM120,
-        3,
-        lambda _i, c: lat1[c],
-        top_k=2,
-        bad_output=(0, c_bad),
-        space=_sample_space(((16, 2), (32, 2), (64, 4), (128, 8))),
-        **s1_kw,
-    )
-    assert (res1.winner, dict(res1.rejected)) == (c_fast, {"parity": 1})
-    assert [idx for idx, cfg in calls1 if cfg == c_slow] == [1, 1]
-
-    # 2. StageDefinition(coarse_anchor_only=False) prevents anchor-tie drops across regimes.
+    # 1. Coarse screening scores all runners via geomean (preventing single-runner tie drops).
     cfg_a, cfg_b = _SampleCfg(16, 2), _SampleCfg(32, 4)
-    times2 = {(0, cfg_a): 1.0, (0, cfg_b): 4.0, (1, cfg_a): 2.0, (1, cfg_b): 1.9}
-    s2_kw = {"shapes": (0,), "space": _sample_space(((16, 2), (32, 4)))}
-    res2, calls2 = _run_screen(
-        "synthetic.no_anchor",
+    times = {(0, cfg_a): 1.0, (0, cfg_b): 4.0, (1, cfg_a): 2.0, (1, cfg_b): 1.9}
+    calls, runners, bench = _make_multi_runner_bench(2, lambda i, c: times[(i, c)])
+    defn = _make_stage(
+        "synthetic.multi_runner",
+        backends=("hip",),
+        shapes=(0,),
+        space=_sample_space(((16, 2), (32, 4))),
+    )
+    rep = engine.tune_stage(
+        defn,
+        engine.StageHarness(runners=lambda _s: runners),
         _GFX1201,
-        2,
-        lambda i, c: times2[(i, c)],
-        coarse_anchor_only=False,
-        **s2_kw,
+        engine.TournamentConfig(top_k=1),
+        bench_fn=bench,
     )
-    assert res2.winner == cfg_a
-    assert {0, 1}.issubset({idx for idx, _ in calls2})
+    assert rep.results[0].winner == cfg_a
+    assert {0, 1}.issubset({idx for idx, _ in calls})
 
-    # 3. Anchor-only coarse still screens Refine seeds + neighbors across ALL runners.
-    c_king, c_global, c_slow3 = _SampleCfg(32, 2), _SampleCfg(32, 4), _SampleCfg(64, 2)
-    base_lat = {_SampleCfg(16, 2): 20.0, _SampleCfg(16, 4): 18.0, c_king: 10.0, c_slow3: 50.0}
-    refine_fam = engine.CandidateFamily(
-        _SampleCfg, axes={"bm": (16, 32, 64), "warps": engine.Refine((2, 4), coarse=2)}
-    )
-    res3, calls3 = _run_screen(
-        "synthetic.refine_all_runners",
-        _SM120,
-        3,
-        lambda i, c: (12.0 if i == 1 else 2.0) if c == c_global else base_lat[c],
-        space=(refine_fam,),
-        coarse_anchor_only=True,
-        **s1_kw,
-    )
-    assert res3.winner == c_global
-    assert {idx for idx, cfg in calls3 if cfg == c_slow3} == {1}
-    assert {idx for idx, cfg in calls3 if cfg == c_global} == {0, 1, 2}
-
-    # 4. PrecompilePool(max_workers=1) no-op & ephemeral_triton_cache env/knob isolation.
+    # 2. PrecompilePool(max_workers=1) no-op & ephemeral_triton_cache env/knob isolation.
     with engine.PrecompilePool(max_workers=1) as pool:
         assert pool.precompile([lambda: None]) == 0
 
@@ -967,10 +947,10 @@ def test_prod_rejection_records_reason_warns_in_report_and_blocks_write_on_parit
 # ---------------------------------------------------------------------------
 
 
-def test_declarative_search_space_schema_refine_legality_and_stage_guards() -> None:
-    """Verify schema checks, Refine legality, StageDefinition guards, and lossy roundtrip."""
+def test_declarative_search_space_schema_legality_and_stage_guards() -> None:
+    """Verify schema checks, legality filtering, StageDefinition guards, and lossy roundtrip."""
 
-    # 1. Fail-fast schema validation on CandidateFamily, Refine, Guard, FixedCandidate.
+    # 1. Fail-fast schema validation on CandidateFamily, Guard, FixedCandidate.
     def _bad_fam(match: str, axes: dict[Any, Any], **kw: Any) -> None:
         _expect_error(match, lambda: engine.CandidateFamily(_SampleCfg, axes=axes, **kw))
 
@@ -980,34 +960,33 @@ def test_declarative_search_space_schema_refine_legality_and_stage_guards() -> N
     _bad_fam("both axes and derive", {"bm": 16, "warps": 2}, derive={"warps": lambda _t, _s, _f: 2})
     _bad_fam("immutability", {"bm": [16, 32], "warps": 2})
     _bad_fam("2-tuples", {("bm", "warps"): ((16, 2, 3),)})
-    _expect_error("not in values", lambda: engine.Refine((4, 6, 8), coarse=10))
     _expect_error("non-empty", lambda: engine.Guard("   ", lambda _t, _s: True))
     _expect_error("non-empty", lambda: engine.FixedCandidate(None, reason=""))
 
-    # 2. Coupled axes + Refine + ValueError-only legality filter + non-ValueError bug crash.
+    # 2. Coupled axes + ValueError-only legality filter + non-ValueError bug crash.
     guard = engine.Guard("not (bm=32 and pdl=True)", lambda _t, _s, c: not (c.bm == 32 and c.pdl))
-    axes = {"bm": (16, 32), "warps": engine.Refine((1, 2, 4, 8), coarse=4), "pdl": (False, True)}
+    axes = {"bm": (16, 32), "warps": (4, 8), "pdl": (False, True)}
     space = (engine.CandidateFamily(_SampleCfg, axes=axes, where=(guard,)),)
 
     def _legality(_t: AcceleratorTarget, _s: int, cfg: _SampleCfg) -> None:
         if cfg.bm == 16 and cfg.warps > 4:
             raise ValueError("bm=16 does not support >4 warps")
 
-    core, exps = engine.expand_coarse_space(space, _SM120, 128, validator=_legality)
-    assert core == [_SampleCfg(16, 4, False), _SampleCfg(16, 4, True), _SampleCfg(32, 4, False)]
-    assert (exps[0].raw_count, exps[0].legal_count, len(exps[0].candidates)) == (4, 4, 3)
-
-    refined = engine.expand_refine_space(
-        space, _SM120, 128, [_SampleCfg(16, 2, False)], validator=_legality
-    )
-    assert refined == [_SampleCfg(16, 1, False), _SampleCfg(16, 2, False), _SampleCfg(16, 4, False)]
+    cands, exps = engine.expand_space(space, _SM120, 128, validator=_legality)
+    assert cands == [
+        _SampleCfg(16, 4, False),
+        _SampleCfg(16, 4, True),
+        _SampleCfg(32, 4, False),
+        _SampleCfg(32, 8, False),
+    ]
+    assert (exps[0].raw_count, exps[0].legal_count, len(exps[0].candidates)) == (8, 6, 4)
 
     def _buggy(_t: AcceleratorTarget, _s: int, _c: _SampleCfg) -> None:
         raise TypeError("unexpected internal bug")
 
     _expect_error(
         "unexpected internal bug",
-        lambda: engine.expand_coarse_space(space, _SM120, 128, validator=_buggy),
+        lambda: engine.expand_space(space, _SM120, 128, validator=_buggy),
         TypeError,
     )
 
@@ -1021,7 +1000,9 @@ def test_declarative_search_space_schema_refine_legality_and_stage_guards() -> N
     dead_stage = _make_stage(
         "synthetic.dead_family",
         tuning=nv_t,
-        patch_field=None,
+        patch_field="frozen_d128",
+        build_patch=lambda _r: WaveSchedule(tiles=()),
+        validate_candidate=_noop_validate,
         shapes=((16, 128),),
         space=(
             engine.FixedCandidate(
@@ -1038,8 +1019,8 @@ def test_declarative_search_space_schema_refine_legality_and_stage_guards() -> N
         shapes=("reduce",),
         space=(drift_fam,),
         prod_cfg=lambda arch, _s: arch.reduce,
-        build_patch=lambda rep: rep.results[0].winner,
-        validate_candidate=lambda _t, _s, _c: None,
+        build_patch=_first_winner,
+        validate_candidate=_noop_validate,
     )
     lossy_reduce = engine.replace(
         nv_stages.REDUCE,
@@ -1052,16 +1033,18 @@ def test_declarative_search_space_schema_refine_legality_and_stage_guards() -> N
     ):
         _expect_error(match, lambda s=stg: engine.validate_stage_space(s))
 
-    # 4. StageDefinition constructor guards for patch_field / build_patch / validate_candidate.
-    noop_val, empty_p = (lambda _t, _s, _c: None), (lambda _r: BlockConfig(16, 2))
-    prep_kw = {"tuning": nv_t, "patch_field": "reduce"}
+    # 4. StageDefinition constructor guards for tuning / patch_field / build_patch / validator.
+    def _bad_stage(match: str, exc: type[BaseException] = ValueError, **kw: Any) -> None:
+        _expect_error(match, lambda: _make_stage("test.guard", **kw), exc)
 
-    def _bad_stage(match: str, **kw: Any) -> None:
-        _expect_error(match, lambda: _make_stage("test.guard", **kw))
-
-    _bad_stage("requires 'tuning'", tuning=None, patch_field="reduce")
-    _bad_stage("build_patch", **prep_kw, validate_candidate=noop_val)
-    _bad_stage("validate_candidate", **prep_kw, build_patch=empty_p)
+    _bad_stage("must export SCHEMA", TypeError, tuning=ModuleType("_no_schema"))
+    _bad_stage("build_patch must be callable", tuning=nv_t, patch_field="reduce", build_patch=None)
+    _bad_stage(
+        "validate_candidate must be callable",
+        tuning=nv_t,
+        patch_field="reduce",
+        validate_candidate=None,
+    )
 
 
 _REGISTERED_AUTOTUNE_OPS: tuple[str, ...] = tuple(
@@ -1077,34 +1060,29 @@ def test_registered_autotune_search_spaces_are_valid_on_cpu(op_name: str) -> Non
 
     by_backend: dict[str, list[str]] = {}
     for defn in op_stages:
-        assert defn.is_writable, f"Registered autotune stage {defn.stage_id!r} must be writable"
         engine.validate_stage_space(defn)
         for backend in defn.backends:
             by_backend.setdefault(backend, []).append(defn.stage_id)
-        if defn.tuning is not None:
-            feature_pkg = defn.tuning.__name__.rsplit(".", 2)[0]
-            contracts_mod = importlib.import_module(f"{feature_pkg}.contracts")
-            allowed = contracts_mod.SHARED_STAGES | getattr(
-                defn.tuning, "VENDOR_STAGES", frozenset()
+        feature_pkg = defn.tuning.__name__.rsplit(".", 2)[0]
+        contracts_mod = importlib.import_module(f"{feature_pkg}.contracts")
+        allowed = contracts_mod.SHARED_STAGES | getattr(defn.tuning, "VENDOR_STAGES", frozenset())
+        assert defn.patch_field in allowed, (
+            f"{defn.stage_id!r} ({defn.patch_field!r}) not in {sorted(allowed)}"
+        )
+        archs = tuple(defn.tuning.ARCH_TUNINGS)
+        for arch in (archs[0],) if len(archs) == 1 else (archs[0], archs[-1]):
+            tgt = AcceleratorTarget(defn.backends[0], arch)
+            desc = engine.describe_stage_space(defn, tgt)
+            assert f"=== {defn.stage_id} " in desc
+            assert "outside: shape=" not in desc
+            assert "Production coverage: " in desc
+            cov_line = next(
+                line.strip() for line in desc.splitlines() if "Production coverage:" in line
             )
-            stage_key = defn.patch_field or defn.stage_name
-            assert stage_key in allowed, (
-                f"{defn.stage_id!r} ({stage_key!r}) not in {sorted(allowed)}"
-            )
-            archs = tuple(defn.tuning.ARCH_TUNINGS)
-            for arch in (archs[0],) if len(archs) == 1 else (archs[0], archs[-1]):
-                tgt = AcceleratorTarget(defn.backends[0], arch)
-                desc = engine.describe_stage_space(defn, tgt)
-                assert f"=== {defn.stage_id} " in desc
-                assert "outside: shape=" not in desc
-                assert "Production coverage: " in desc
-                cov_line = next(
-                    line.strip() for line in desc.splitlines() if "Production coverage:" in line
-                )
-                frac = cov_line.split("Production coverage:", 1)[1].strip().split(" ", 1)[0]
-                lhs, rhs = frac.split("/")
-                assert int(lhs) == int(rhs), cov_line
-                assert int(rhs) >= 1, cov_line
+            frac = cov_line.split("Production coverage:", 1)[1].strip().split(" ", 1)[0]
+            lhs, rhs = frac.split("/")
+            assert int(lhs) == int(rhs), cov_line
+            assert int(rhs) >= 1, cov_line
 
     for backend, expected_ids in sorted(by_backend.items()):
         probe = _SM120 if backend == "cuda" else _GFX1201
@@ -1332,7 +1310,7 @@ def test_compute_source_hash_scopes_vendor_and_excludes_host_files(tmp_path: Pat
         "kernels/shared.py",
         "_nvidia/tuning.py",
         "_nvidia/kernels/attn.py",
-        "_amd/tuning/__init__.py",
+        "_amd/tuning.py",
         "_amd/kernels/attn.py",
     )
     for rel in (*host_files, *kernel_files):
@@ -1342,7 +1320,7 @@ def test_compute_source_hash_scopes_vendor_and_excludes_host_files(tmp_path: Pat
 
     nv_mod, amd_mod = ModuleType("demo._nvidia.tuning"), ModuleType("demo._amd.tuning")
     nv_mod.__file__ = str(feat / "_nvidia" / "tuning.py")
-    amd_mod.__file__ = str(feat / "_amd" / "tuning" / "__init__.py")
+    amd_mod.__file__ = str(feat / "_amd" / "tuning.py")
 
     nv0, amd0 = engine.compute_source_hash(nv_mod), engine.compute_source_hash(amd_mod)
     assert nv0 is not None
@@ -1679,7 +1657,7 @@ def test_absent_wave_schedule_tile_still_enforces_parity_without_prod_reporting(
     assert isinstance(raw_prod, engine.ParityBaseline)
     assert raw_prod.cfg in {t.config for t in sm120_arch.minmax_score.tiles}
 
-    cands = engine.expand_coarse_space(
+    cands = engine.expand_space(
         stage.space,
         _SM120,
         absent_shape,

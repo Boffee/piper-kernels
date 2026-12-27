@@ -70,6 +70,10 @@ def test_harness_prod_cfg_override_and_nv_gemv_sm_baseline(
         ),
         prod_cfg=lambda _arch, _s: c_cpu_default,
         prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: _runner),
+        tuning=nv_linear_stages.nv_tuning,
+        patch_field="gemm",
+        build_patch=lambda rep: rep.results[0].winner,
+        validate_candidate=lambda _t, _s, _c: None,
     )
     harness = engine.StageHarness(
         runners=lambda _s: _runner,
@@ -239,8 +243,7 @@ def test_amd_trellis_v2_stages_roundtrip(
             engine.ShapeResult(sh, base.gemv.entries[sh], 1.0, 0, base.gemv.entries[sh], 1.0, 1)
             for sh in gv_shapes
         )
-        gv_patch = engine.build_stage_patch(
-            amd_linear_stages.GEMV,
+        gv_patch = amd_linear_stages.GEMV.build_patch(
             engine.StageReport(amd_linear_stages.GEMV.stage_id, gv_results, 0.0, 0.0, 0.0),
         )
         engine.validate_stage_patch(amd_linear_stages.GEMV, target, gv_patch)
@@ -253,8 +256,7 @@ def test_amd_trellis_v2_stages_roundtrip(
             engine.ShapeResult(sh, base.gemv_lds, 1.0, 0, base.gemv_lds, 1.0, 1)
             for sh in lds_shapes
         )
-        lds_patch = engine.build_stage_patch(
-            amd_linear_stages.GEMV_LDS,
+        lds_patch = amd_linear_stages.GEMV_LDS.build_patch(
             engine.StageReport(amd_linear_stages.GEMV_LDS.stage_id, lds_results, 0.0, 0.0, 0.0),
         )
         engine.validate_stage_patch(amd_linear_stages.GEMV_LDS, target, lds_patch)
@@ -266,8 +268,7 @@ def test_amd_trellis_v2_stages_roundtrip(
             engine.ShapeResult(sh, e.config, 1.0, 0, e.config, 1.0, 1)
             for sh, e in zip(gm_shapes, base.gemm.tiles, strict=True)
         )
-        gm_patch = engine.build_stage_patch(
-            amd_linear_stages.GEMM,
+        gm_patch = amd_linear_stages.GEMM.build_patch(
             engine.StageReport(amd_linear_stages.GEMM.stage_id, gm_results, 0.0, 0.0, 0.0),
         )
         engine.validate_stage_patch(amd_linear_stages.GEMM, target, gm_patch)
@@ -408,8 +409,7 @@ def test_amd_convrot_int8_gemm_wave_schedule_roundtrip(
         engine.ShapeResult((e.config.block_m, e.config.block_n), e.config, 1.0, 0, e.config, 1.0, 1)
         for e in base.gemm.tiles
     )
-    patch = engine.build_stage_patch(
-        amd_int8_stages.GEMM,
+    patch = amd_int8_stages.GEMM.build_patch(
         engine.StageReport(amd_int8_stages.GEMM.stage_id, results, 0.0, 0.0, 0.0),
     )
     engine.validate_stage_patch(amd_int8_stages.GEMM, gfx1201, patch)
@@ -478,8 +478,7 @@ def test_nvidia_convrot_int8_gemm_tile_palette_roundtrip() -> None:
             engine.ShapeResult(sh, prod_cfg(base, sh), ms, 0, prod_cfg(base, sh), ms, 1)
             for sh, ms in zip(shapes, sample_ms, strict=True)
         )
-        patch = engine.build_stage_patch(
-            nv_int8_stages.GEMM,
+        patch = nv_int8_stages.GEMM.build_patch(
             engine.StageReport(nv_int8_stages.GEMM.stage_id, results, 0.0, 0.0, 0.0),
         )
         engine.validate_stage_patch(nv_int8_stages.GEMM, target, patch)
@@ -601,8 +600,7 @@ def test_nvidia_int8_gemv_spill_probe_and_multi_gemm_gemv_isolation(
     assert multi_launches == [4, 8, 16, 4, 16]
 
     # 3. Threshold patch roundtrip validates against DispatchThreshold.
-    patch = engine.build_stage_patch(
-        nv_int8_stages.DP4A_GEMV_MAX_ROWS,
+    patch = nv_int8_stages.DP4A_GEMV_MAX_ROWS.build_patch(
         engine.StageReport(
             nv_int8_stages.DP4A_GEMV_MAX_ROWS.stage_id,
             (
@@ -633,8 +631,7 @@ def test_nvidia_trellis_v2_stages_roundtrip() -> None:
             engine.ShapeResult(sh, base.gemv.entries[sh], 1.0, 0, base.gemv.entries[sh], 1.0, 1)
             for sh in gv_shapes
         )
-        gv_patch = engine.build_stage_patch(
-            nv_linear_stages.GEMV,
+        gv_patch = nv_linear_stages.GEMV.build_patch(
             engine.StageReport(nv_linear_stages.GEMV.stage_id, gv_results, 0.0, 0.0, 0.0),
         )
         engine.validate_stage_patch(nv_linear_stages.GEMV, target, gv_patch)
@@ -647,8 +644,7 @@ def test_nvidia_trellis_v2_stages_roundtrip() -> None:
             engine.ShapeResult(sh, e.config, 1.0, 0, e.config, 1.0, 1)
             for sh, e in zip(gm_shapes, base.gemm.tiles, strict=True)
         )
-        gm_patch = engine.build_stage_patch(
-            nv_linear_stages.GEMM,
+        gm_patch = nv_linear_stages.GEMM.build_patch(
             engine.StageReport(nv_linear_stages.GEMM.stage_id, gm_results, 0.0, 0.0, 0.0),
         )
         engine.validate_stage_patch(nv_linear_stages.GEMM, target, gm_patch)
@@ -661,8 +657,7 @@ def test_nvidia_trellis_v2_stages_roundtrip() -> None:
             engine.ShapeResult(pt, pt <= 6, 1.0, 0, pt <= 6, 1.0, 2)
             for pt in nv_linear_stages.GEMV_MAX_ROWS.resolve_shapes(target)
         )
-        gv_thr = engine.build_stage_patch(
-            nv_linear_stages.GEMV_MAX_ROWS,
+        gv_thr = nv_linear_stages.GEMV_MAX_ROWS.build_patch(
             engine.StageReport(nv_linear_stages.GEMV_MAX_ROWS.stage_id, gv_thr_res, 0.0, 0.0, 0.0),
         )
         engine.validate_stage_patch(nv_linear_stages.GEMV_MAX_ROWS, target, gv_thr)
@@ -672,8 +667,7 @@ def test_nvidia_trellis_v2_stages_roundtrip() -> None:
             engine.ShapeResult(pt, pt <= 512, 1.0, 0, pt <= 512, 1.0, 2)
             for pt in nv_linear_stages.GEMM_MAX_ROWS.resolve_shapes(target)
         )
-        gm_thr = engine.build_stage_patch(
-            nv_linear_stages.GEMM_MAX_ROWS,
+        gm_thr = nv_linear_stages.GEMM_MAX_ROWS.build_patch(
             engine.StageReport(nv_linear_stages.GEMM_MAX_ROWS.stage_id, gm_thr_res, 0.0, 0.0, 0.0),
         )
         engine.validate_stage_patch(nv_linear_stages.GEMM_MAX_ROWS, target, gm_thr)

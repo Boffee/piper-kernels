@@ -16,11 +16,10 @@ def all_stage_candidates(
     target: AcceleratorTarget,
     shape: Any,
 ) -> list[Any]:
-    """Return deduplicated coarse + refine candidates for ``(defn, target, shape)``."""
+    """Return deduplicated candidates for ``(defn, target, shape)``."""
     validator = engine.make_candidate_validator(defn)
-    coarse, _ = engine.expand_coarse_space(defn.space, target, shape, validator=validator)
-    refined = engine.expand_refine_space(defn.space, target, shape, coarse, validator=validator)
-    return list(dict.fromkeys([*coarse, *refined]))
+    cands, _ = engine.expand_space(defn.space, target, shape, validator=validator)
+    return cands
 
 
 def assert_stage_distinguishes_all_candidates(
@@ -94,7 +93,7 @@ def assert_stage_roundtrip[ShapeT, CfgT](
         if not isinstance(winner, engine.ParityBaseline)
     )
     report = engine.StageReport(defn.stage_id, results, 0.0, 0.0, 0.0)
-    patch = engine.build_stage_patch(defn, report)
+    patch = defn.build_patch(report)
     engine.validate_stage_patch(defn, target, patch)
     rebuilt = engine.apply_stage_patch(base, defn.patch_field, patch)
     for res in results:

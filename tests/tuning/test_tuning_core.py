@@ -12,6 +12,7 @@ import torch
 from torch._dynamo.testing import CompileCounterWithBackend
 
 from piper_kernels._tuning import (
+    WAVE_COST_SCALE,
     BlockConfig,
     BlockSpec,
     DispatchThreshold,
@@ -36,6 +37,7 @@ from piper_kernels._tuning import (
     select_splitk_tile,
     select_tile,
     serialize_tuning_value,
+    splitk_tile_cost,
 )
 
 
@@ -261,6 +263,8 @@ def test_schema_json_inherits_serialization_and_provenance_wave_cost_wall(tmp_pa
 
     loaded = schema.load(path)
     raw = read_raw_tuning_tables(path)
+    with pytest.raises(FileNotFoundError, match="Tuning data file not found"):
+        read_raw_tuning_tables(tmp_path)
 
     # Leaf replacement clears inherited maxnreg=168 while preserving unoverridden entries.
     assert loaded["sm80"].prep.maxnreg == 168
@@ -773,6 +777,232 @@ def test_two_term_select_tile_and_select_splitk_tile_physics() -> None:
     assert select_splitk_tile(
         sk_sched, rows=512, cols=4096, k=4096, num_multiprocessors=32, max_splits=8, pow2=True
     ) == (t_big, 1)
+
+
+def test_splitk_tile_cost_matches_select_splitk_tile_and_compiles() -> None:
+    """Verify splitk_tile_cost matches select_splitk_tile (1- & 2-term) and compiles 1-frame."""
+    t_small = TileConfig(16, 128, 32, num_warps=2, num_stages=2)
+    t_big = TileConfig(64, 128, 64, num_warps=4, num_stages=2)
+    sched_2t = WaveSchedule(
+        tiles=(
+            WaveTile(t_small, wave_cost=1.0, cta_cost=2.5, split_slope=0.10),
+            WaveTile(t_big, wave_cost=1.9, cta_cost=3.2, split_slope=0.14),
+        ),
+        k_ref=8192,
+        split_fixed=0.30,
+    )
+    sched_1t = WaveSchedule(
+        tiles=(WaveTile(t_small, wave_cost=1.0), WaveTile(t_big, wave_cost=2.1))
+    )
+
+    # At a fixed shape, the (tile, split_k) minimizing splitk_tile_cost matches select_splitk_tile.
+    for sched in (sched_2t, sched_1t):
+        for rows, k, batch in ((16, 2048, 8), (64, 8192, 4), (128, 4096, 16)):
+            picked_tile, picked_sk = select_splitk_tile(
+                sched,
+                rows=rows,
+                cols=128,
+                k=k,
+                batch=batch,
+                num_multiprocessors=32,
+                target_warps_per_mp=16,
+                max_splits=8,
+                pow2=True,
+            )
+            picked_cost = splitk_tile_cost(
+                sched,
+                picked_tile,
+                rows=rows,
+                cols=128,
+                k=k,
+                split_k=picked_sk,
+                batch=batch,
+                num_multiprocessors=32,
+                target_warps_per_mp=16,
+            )
+            for entry in sched.tiles:
+                for sk in (1, 2, 4, 8):
+                    cand_cost = splitk_tile_cost(
+                        sched,
+                        entry.config,
+                        rows=rows,
+                        cols=128,
+                        k=k,
+                        split_k=sk,
+                        batch=batch,
+                        num_multiprocessors=32,
+                        target_warps_per_mp=16,
+                    )
+                    assert picked_cost[0] * cand_cost[1] <= cand_cost[0] * picked_cost[1]
+
+    # Exact calibrated cost at K=k_ref, split_k=1, 1 wave -> cta_cost * WAVE_COST_SCALE.
+    num, den = splitk_tile_cost(
+        sched_2t, t_small, rows=16, cols=128, k=8192, split_k=1, num_multiprocessors=32
+    )
+    assert num * 2 == 5 * WAVE_COST_SCALE * den
+
+    # Uncalibrated fixed reference depth scales linearly with k.
+    c_2k = splitk_tile_cost(
+        sched_1t,
+        t_small,
+        rows=16,
+        cols=128,
+        k=2048,
+        split_k=1,
+        num_multiprocessors=32,
+        target_warps_per_mp=16,
+        uncalibrated_k_ref=8192,
+    )
+    c_4k = splitk_tile_cost(
+        sched_1t,
+        t_small,
+        rows=16,
+        cols=128,
+        k=4096,
+        split_k=1,
+        num_multiprocessors=32,
+        target_warps_per_mp=16,
+        uncalibrated_k_ref=8192,
+    )
+    assert c_4k[0] * c_2k[1] == 2 * c_2k[0] * c_4k[1]
+
+    # Uncalibrated schedule with measured cta_cost honors cta_cost and matches select_splitk_tile.
+    sched_cta = WaveSchedule(
+        tiles=(
+            WaveTile(t_small, wave_cost=1.0, cta_cost=2.5),
+            WaveTile(t_big, wave_cost=1.9, cta_cost=3.2),
+        )
+    )
+    cta_tile, cta_sk = select_splitk_tile(
+        sched_cta,
+        rows=16,
+        cols=128,
+        k=4096,
+        batch=4,
+        num_multiprocessors=32,
+        target_warps_per_mp=16,
+        max_splits=8,
+        pow2=True,
+    )
+    cta_cost = splitk_tile_cost(
+        sched_cta,
+        cta_tile,
+        rows=16,
+        cols=128,
+        k=4096,
+        split_k=cta_sk,
+        batch=4,
+        num_multiprocessors=32,
+        target_warps_per_mp=16,
+    )
+    for entry in sched_cta.tiles:
+        for sk in (1, 2, 4, 8):
+            other = splitk_tile_cost(
+                sched_cta,
+                entry.config,
+                rows=16,
+                cols=128,
+                k=4096,
+                split_k=sk,
+                batch=4,
+                num_multiprocessors=32,
+                target_warps_per_mp=16,
+            )
+            assert cta_cost[0] * other[1] <= other[0] * cta_cost[1]
+
+    # block_k=0 tile scales linearly with k when uncalibrated_k_ref is set, and rejects split_k>1.
+    t_no_k = TileConfig(16, 128, 0, num_warps=4, num_stages=2)
+    sched_no_k = WaveSchedule(tiles=(WaveTile(t_no_k, wave_cost=1.0),))
+    nk_2k = splitk_tile_cost(
+        sched_no_k,
+        t_no_k,
+        rows=16,
+        cols=128,
+        k=2048,
+        split_k=1,
+        num_multiprocessors=32,
+        uncalibrated_k_ref=8192,
+    )
+    nk_4k = splitk_tile_cost(
+        sched_no_k,
+        t_no_k,
+        rows=16,
+        cols=128,
+        k=4096,
+        split_k=1,
+        num_multiprocessors=32,
+        uncalibrated_k_ref=8192,
+    )
+    assert nk_4k[0] * nk_2k[1] == 2 * nk_2k[0] * nk_4k[1]
+    assert splitk_tile_cost(
+        sched_no_k, t_no_k, rows=16, cols=128, k=4096, split_k=1, num_multiprocessors=32
+    ) == (WAVE_COST_SCALE, 1)
+    with pytest.raises(ValueError, match="non-splittable"):
+        splitk_tile_cost(
+            sched_no_k, t_no_k, rows=16, cols=128, k=4096, split_k=2, num_multiprocessors=32
+        )
+
+    # Calibrated tile omitting split_slope supports split_k=1 and rejects split_k>1.
+    sched_no_slope = WaveSchedule(
+        tiles=(WaveTile(t_small, wave_cost=1.0, cta_cost=2.5),),
+        k_ref=8192,
+        split_fixed=0.30,
+    )
+    assert splitk_tile_cost(
+        sched_no_slope, t_small, rows=16, cols=128, k=8192, split_k=1, num_multiprocessors=32
+    ) == (2_500_000 * 256, 256)
+    with pytest.raises(ValueError, match="non-splittable"):
+        splitk_tile_cost(
+            sched_no_slope, t_small, rows=16, cols=128, k=8192, split_k=2, num_multiprocessors=32
+        )
+
+    # Invalid arguments and missing tiles fail loudly.
+    with pytest.raises(ValueError, match="not found in WaveSchedule"):
+        splitk_tile_cost(
+            sched_2t,
+            TileConfig(32, 128, 32, 4, 2),
+            rows=16,
+            cols=128,
+            k=2048,
+            split_k=1,
+            num_multiprocessors=32,
+        )
+    for bad_kw in ({"split_k": 0}, {"target_warps_per_mp": -1}, {"uncalibrated_k_ref": 0}):
+        with pytest.raises(ValueError, match="positive"):
+            splitk_tile_cost(
+                sched_2t,
+                t_small,
+                rows=16,
+                cols=128,
+                k=2048,
+                num_multiprocessors=32,
+                **({"split_k": 1} | bad_kw),  # type: ignore[arg-type]
+            )
+
+    def _fn(x: torch.Tensor) -> torch.Tensor:
+        k = int(x.shape[1])
+        n1, d1 = splitk_tile_cost(
+            sched_2t, t_small, rows=16, cols=128, k=k, split_k=2, num_multiprocessors=32
+        )
+        n2, d2 = splitk_tile_cost(
+            sched_1t,
+            t_big,
+            rows=64,
+            cols=128,
+            k=k,
+            split_k=1,
+            num_multiprocessors=32,
+            target_warps_per_mp=16,
+            uncalibrated_k_ref=8192,
+        )
+        return x + (1 if n1 * d2 < n2 * d1 else 2)
+
+    torch.compiler.reset()
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(_fn, backend=counter, fullgraph=True, dynamic=True)
+    out = compiled(torch.zeros((2, 4096)))
+    assert out.shape == (2, 4096)
+    assert counter.frame_count == 1
 
 
 def test_large_split_k_quotient_jump_matches_bruteforce_and_scales_to_512() -> None:

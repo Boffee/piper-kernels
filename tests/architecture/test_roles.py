@@ -187,7 +187,6 @@ _KERNEL_WEIGHT_EXT = frozenset(
 
 ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
     "tuning": RoleImportRule(
-        own_vendor_subtrees=("tuning",),
         contracts_mode="data_only",
         parent_vendor=("_isa",),
         vendor_scope="same_if_vendor",
@@ -644,7 +643,7 @@ def _check_spec_import_and_ast_flags(
         issues.extend(f"L{ln}: references device_context" for ln in device_context_lines(tree))
     if spec.forbid_arch_predicates:
         issues.extend(
-            f"L{ln}: hardware arch predicate {attr!r} belongs in tuning/"
+            f"L{ln}: hardware arch predicate {attr!r} belongs in tuning.py"
             for ln, attr in shared_arch_predicate_hits(source, filename)
         )
     if spec.forbid_type_ignore and any(
@@ -735,8 +734,8 @@ def _classify_four_role_file(rel: Path) -> tuple[str | None, str | None, bool]:
         v = parts[0]
         if len(parts) == 2 and rel.stem in ("tuning", "backend", "launch"):
             res: tuple[str | None, str | None, bool] = (rel.stem, v, True)
-        elif len(parts) >= 3 and parts[1] in ("tuning", "launch"):
-            res = (parts[1], v, rel.name == "__init__.py")
+        elif len(parts) >= 3 and parts[1] == "launch":
+            res = ("launch", v, rel.name == "__init__.py")
         elif len(parts) >= 3 and parts[1] == "kernels":
             res = ("vendor_kernels", v, rel.name == "__init__.py")
         else:
@@ -762,11 +761,9 @@ def _audit_four_role_feature(feature_rel: str) -> list[str]:
         if not vdir.is_dir():
             issues.append(f"missing {vendor}/")
             continue
-        for req in ("__init__.py", "backend.py", "tuning.json"):
+        for req in ("__init__.py", "backend.py", "tuning.json", "tuning.py"):
             if not (vdir / req).is_file():
                 issues.append(f"{vendor}: missing {req}")
-        if not ((vdir / "tuning.py").is_file() or (vdir / "tuning" / "__init__.py").is_file()):
-            issues.append(f"{vendor}: missing tuning.py or tuning/__init__.py")
         if (vdir / "__init__.py").is_file():
             issues.extend(
                 f"{vendor}/__init__.py: {m}"

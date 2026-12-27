@@ -3,7 +3,7 @@
 Splits the autotuner into small focused core modules while exposing one import surface
 for plugins and tests:
 - ``_io.py``: tournament config/report dataclasses and JSON persistence
-- ``_space.py``: declarative ``CandidateFamily`` / ``Refine`` / ``Guard`` DSL
+- ``_space.py``: declarative ``CandidateFamily`` / ``Guard`` DSL
 - ``_precompile.py``: pure-CPU multi-process Triton/Gluon pre-compilation
 - ``_registry.py``: Model C ``StageDefinition``, CPU validation, and plugin discovery
 - ``engine.py`` (this file): GPU spill probing, coarse-to-fine tournament, and reporting
@@ -60,7 +60,6 @@ from ._registry import (
     StageDefinition,
     StageHarness,
     apply_stage_patch,
-    build_stage_patch,
     compress_crossover_threshold,
     describe_stage_space,
     discover_plugins,
@@ -79,13 +78,10 @@ from ._registry import (
 )
 from ._space import (
     CandidateFamily,
-    CandidateValidator,
     FixedCandidate,
     Guard,
-    Refine,
     SpaceEntry,
-    expand_coarse_space,
-    expand_refine_space,
+    expand_space,
 )
 
 _EMPTY_COUNTS: Mapping[str, int] = MappingProxyType({})
@@ -681,20 +677,6 @@ def _reject[CfgT](state: _ScreenState[CfgT], cand: CfgT, reason: str) -> None:
     state.reasons[cand] = reason
 
 
-def _run_guarded[CfgT, T](
-    state: _ScreenState[CfgT], cand: CfgT, action: Callable[[], T]
-) -> tuple[bool, T | None]:
-    """Run ``action`` and record expected ``OutOfResources`` / ``UnsupportedCandidateError``."""
-    try:
-        return True, action()
-    except OutOfResources:
-        _reject(state, cand, "oom")
-        return False, None
-    except UnsupportedCandidateError:
-        _reject(state, cand, "unsupported")
-        return False, None
-
-
 def _normalize_runners[CfgT](
     raw: CandidateRunner[CfgT] | Sequence[CandidateRunner[CfgT]],
 ) -> tuple[CandidateRunner[CfgT], ...]:
@@ -736,78 +718,50 @@ def _screen[ShapeT, CfgT](
     for cand in candidates:
         if cand in state.coarse:
             continue
-
-        def _eval(c: CfgT = cand) -> None:
+        try:
             if harness.spills is None:
                 sp = None
             elif defn.spill_key is not None:
-                memo_key = defn.spill_key(shape, c)
+                memo_key = defn.spill_key(shape, cand)
                 if memo_key not in ctx.spill_memo:
-                    ctx.spill_memo[memo_key] = harness.spills(shape, c)
+                    ctx.spill_memo[memo_key] = harness.spills(shape, cand)
                 sp = ctx.spill_memo[memo_key]
             else:
-                sp = harness.spills(shape, c)
-            state.spills[c] = sp
+                sp = harness.spills(shape, cand)
+            state.spills[cand] = sp
             if opts.require_zero_spill and sp is not None and sp > defn.max_spill_bytes:
-                _reject(state, c, "spill")
-                return
-            if not _verify_candidate(runners, refs, c, check_fn):
-                _reject(state, c, "parity")
-                return
-            state.coarse[c] = _score(
+                _reject(state, cand, "spill")
+                continue
+            if not _verify_candidate(runners, refs, cand, check_fn):
+                _reject(state, cand, "parity")
+                continue
+            state.coarse[cand] = _score(
                 runners,
-                c,
+                cand,
                 warmup_ms=opts.coarse_warmup_ms,
                 rep_ms=opts.coarse_rep_ms,
                 use_cuda_graph=ctx.use_cuda_graph,
                 cold_l2=ctx.cold_l2,
                 bench_fn=ctx.bench_fn,
             )
-
-        _run_guarded(state, cand, _eval)
+        except OutOfResources:
+            _reject(state, cand, "oom")
+        except UnsupportedCandidateError:
+            _reject(state, cand, "unsupported")
 
 
 def _select_finalists[CfgT](
     ranked: Sequence[tuple[float, CfgT]],
-    runners: Sequence[CandidateRunner[CfgT]],
-    refs: Sequence[torch.Tensor | None],
     *,
     prod: CfgT | None,
-    anchor_idx: int | None,
-    check_fn: Callable[[torch.Tensor, torch.Tensor], bool],
     state: _ScreenState[CfgT],
     opts: TournamentConfig,
 ) -> list[CfgT]:
-    """Select top-k finalists within ``coarse_margin``, verifying full multi-runner parity."""
-    non_anchor = (
-        [(runners[i], refs[i]) for i in range(len(runners)) if i != anchor_idx]
-        if anchor_idx is not None
-        else []
-    )
-    other_runners = [r for r, _ in non_anchor]
-    other_refs = [ref for _, ref in non_anchor]
-
+    """Select top-k finalists within ``coarse_margin``, always retaining a valid ``prod``."""
     finalists: list[CfgT] = []
-    best_valid: float | None = None
-    for ms, cand in ranked:
-        if best_valid is not None and ms > best_valid * opts.coarse_margin:
-            break
-        if non_anchor and cand != prod:
-            ran, ok = _run_guarded(
-                state,
-                cand,
-                lambda c=cand: _verify_candidate(other_runners, other_refs, c, check_fn),
-            )
-            if not ran:
-                continue
-            if not ok:
-                _reject(state, cand, "parity")
-                continue
-        if best_valid is None:
-            best_valid = ms
-        finalists.append(cand)
-        if len(finalists) >= opts.top_k:
-            break
+    if ranked:
+        cutoff = ranked[0][0] * opts.coarse_margin
+        finalists = [cand for ms, cand in ranked if ms <= cutoff][: opts.top_k]
     if prod is not None and state.coarse.get(prod) is not None and prod not in finalists:
         finalists.append(prod)
     return finalists
@@ -817,67 +771,12 @@ def _select_finalists[CfgT](
 class _TuneContext[ShapeT, CfgT]:
     defn: StageDefinition[ShapeT, CfgT]
     harness: StageHarness[ShapeT, CfgT]
-    target: AcceleratorTarget
     report_name: str
-    validator: CandidateValidator[ShapeT, CfgT] | None
     spill_memo: dict[Hashable, int | None]
-    pool: PrecompilePool | None
     opts: TournamentConfig
     bench_fn: Callable[[Callable[[], object], int, int], float] | None
     use_cuda_graph: bool = False
     cold_l2: bool = True
-
-
-def _run_refine_pass[ShapeT, CfgT](
-    ctx: _TuneContext[ShapeT, CfgT],
-    shape: ShapeT,
-    runners: Sequence[CandidateRunner[CfgT]],
-    refs: Sequence[torch.Tensor | None],
-    *,
-    prod: CfgT | None,
-    anchor_idx: int | None,
-    state: _ScreenState[CfgT],
-) -> tuple[_ScreenState[CfgT], int | None, float]:
-    """Expand and screen ``Refine`` neighbors around coarse seeds across all runners."""
-    defn, harness, opts = ctx.defn, ctx.harness, ctx.opts
-    valid = sorted(
-        ((ms, c) for c, ms in state.coarse.items() if ms is not None),
-        key=lambda x: x[0],
-    )
-    seeds = [c for _, c in valid[: opts.top_k]]
-    if prod is not None and state.coarse.get(prod) is not None and prod not in seeds:
-        seeds.append(prod)
-    refined = expand_refine_space(
-        defn.space,
-        ctx.target,
-        shape,
-        seeds,
-        validator=ctx.validator,
-    )
-    unseen = [c for c in refined if c not in state.coarse]
-    pre_dt = 0.0
-    if ctx.pool is not None and unseen:
-        tp = time.perf_counter()
-        ctx.pool.precompile(
-            _iter_candidate_probes(
-                defn, harness, shape, runners, unseen, set(ctx.spill_memo.keys())
-            ),
-            skip_errors=(OutOfResources, UnsupportedCandidateError),
-        )
-        pre_dt = time.perf_counter() - tp
-    if anchor_idx is None:
-        _screen(ctx, shape, runners, refs, refined, state)
-        return state, None, pre_dt
-    # Score coarse seeds + refined neighbors apples-to-apples across ALL runners so
-    # single-anchor bias cannot eliminate multi-workload winners during Refine.
-    refine_state: _ScreenState[CfgT] = _ScreenState(
-        spills=state.spills, rejected=state.rejected, reasons=state.reasons
-    )
-    refine_pool = list(dict.fromkeys([*seeds, *refined]))
-    _screen(ctx, shape, runners, refs, refine_pool, refine_state)
-    if any(ms is not None for ms in refine_state.coarse.values()):
-        return refine_state, None, pre_dt
-    return state, anchor_idx, pre_dt
 
 
 def _calibrate_winner[ShapeT, CfgT](
@@ -912,11 +811,10 @@ def _tune_one_shape[ShapeT, CfgT](
     shape: ShapeT,
     prod: CfgT | None,
     ref_cfg: CfgT | None,
-    core: Sequence[CfgT],
-) -> tuple[ShapeResult[ShapeT, CfgT], float, float, float, float]:
-    """Run prep, coarse/refine screening, and fine scoring for a single shape."""
+    cands: Sequence[CfgT],
+) -> tuple[ShapeResult[ShapeT, CfgT], float, float, float]:
+    """Run prep, coarse screening, and fine scoring for a single shape."""
     defn, harness, opts = ctx.defn, ctx.harness, ctx.opts
-    pre_s = 0.0
 
     t0 = time.perf_counter()
     runners = _normalize_runners(harness.runners(shape))
@@ -931,40 +829,15 @@ def _tune_one_shape[ShapeT, CfgT](
 
     t1 = time.perf_counter()
     state: _ScreenState[CfgT] = _ScreenState()
-    anchor_idx = (
-        len(runners) // 2
-        if (defn.coarse_anchor_only and opts.coarse_anchor_only and len(runners) > 1)
-        else None
-    )
-    coarse_runners = (runners[anchor_idx],) if anchor_idx is not None else runners
-    coarse_refs = (refs[anchor_idx],) if anchor_idx is not None else refs
-    _screen(ctx, shape, coarse_runners, coarse_refs, core, state)
-
-    rank_state = state
-    finalist_anchor_idx = anchor_idx
-    if defn.has_refine:
-        rank_state, finalist_anchor_idx, pre_dt = _run_refine_pass(
-            ctx, shape, runners, refs, prod=prod, anchor_idx=anchor_idx, state=state
-        )
-        pre_s += pre_dt
-        t1 += pre_dt
+    _screen(ctx, shape, runners, refs, cands, state)
     coarse_s = time.perf_counter() - t1
 
     t2 = time.perf_counter()
     ranked = sorted(
-        ((ms, c) for c, ms in rank_state.coarse.items() if ms is not None),
+        ((ms, c) for c, ms in state.coarse.items() if ms is not None),
         key=lambda x: x[0],
     )
-    finalists = _select_finalists(
-        ranked,
-        runners,
-        refs,
-        prod=prod,
-        anchor_idx=finalist_anchor_idx,
-        check_fn=harness.check or default_allclose,
-        state=rank_state,
-        opts=opts,
-    )
+    finalists = _select_finalists(ranked, prod=prod, state=state, opts=opts)
     if not finalists:
         raise RuntimeError(
             f"No valid candidate passed for {ctx.report_name} shape={shape} "
@@ -995,7 +868,7 @@ def _tune_one_shape[ShapeT, CfgT](
 
     prod_rejected: str | None = None
     if prod is not None and prod_ms is None:
-        prod_reason = rank_state.reasons.get(prod) or state.reasons.get(prod)
+        prod_reason = state.reasons.get(prod)
         if prod_reason == "spill":
             prod_spills = state.spills.get(prod)
             prod_rejected = (
@@ -1006,7 +879,6 @@ def _tune_one_shape[ShapeT, CfgT](
         elif prod_reason is not None:
             prod_rejected = prod_reason
 
-    evaluated = len(set(state.coarse) | set(rank_state.coarse))
     result = ShapeResult(
         shape=shape,
         winner=best_cfg,
@@ -1014,12 +886,12 @@ def _tune_one_shape[ShapeT, CfgT](
         winner_spills=state.spills.get(best_cfg),
         prod_cfg=prod,
         prod_ms=prod_ms,
-        evaluated=evaluated,
+        evaluated=len(state.coarse),
         rejected=MappingProxyType(dict(state.rejected)) if state.rejected else _EMPTY_COUNTS,
         prod_rejected=prod_rejected,
         calibration=calibration,
     )
-    return result, pre_s, prep_s, coarse_s, fine_s
+    return result, prep_s, coarse_s, fine_s
 
 
 def tune_stage[ShapeT, CfgT](
@@ -1035,14 +907,14 @@ def tune_stage[ShapeT, CfgT](
     opts = TournamentConfig() if config is None else config
     precompile_s = prep_s = coarse_s = fine_s = 0.0
     tuning_mod: Any = defn.tuning
-    arch_tuning: Any = tuning_mod.resolve_arch_tuning(target) if tuning_mod is not None else None
+    arch_tuning: Any = tuning_mod.resolve_arch_tuning(target)
     report_name = f"{defn.stage_id} ({target.backend}:{target.architecture})"
     validator = make_candidate_validator(defn)
 
     shape_plans: list[tuple[ShapeT, CfgT | None, CfgT | None, list[CfgT]]] = []
     for shape in defn.resolve_shapes(target):
-        core, _ = expand_coarse_space(defn.space, target, shape, validator=validator)
-        if not core:
+        cands, _ = expand_space(defn.space, target, shape, validator=validator)
+        if not cands:
             raise RuntimeError(
                 f"Search space produced 0 legal candidates for {report_name} shape={shape}"
             )
@@ -1057,9 +929,9 @@ def tune_stage[ShapeT, CfgT](
         else:
             prod = raw_prod
             ref_cfg = raw_prod
-        if prod is not None and prod not in core:
-            core.append(prod)
-        shape_plans.append((shape, prod, ref_cfg, core))
+        if prod is not None and prod not in cands:
+            cands.append(prod)
+        shape_plans.append((shape, prod, ref_cfg, cands))
 
     workers = default_compile_workers() if opts.compile_workers is None else opts.compile_workers
     use_precompile = bench_fn is None and workers > 1
@@ -1078,11 +950,11 @@ def tune_stage[ShapeT, CfgT](
             seen_spills: set[Hashable] = set()
             seen_hashes: set[str] = set()
             jobs: list[CompileJob] = []
-            for shape, _prod, _ref_cfg, core in shape_plans:
+            for shape, _prod, _ref_cfg, cands in shape_plans:
                 runners = _normalize_runners(harness.runners(shape))
                 jobs.extend(
                     active_pool.capture(
-                        _iter_candidate_probes(defn, harness, shape, runners, core, seen_spills),
+                        _iter_candidate_probes(defn, harness, shape, runners, cands, seen_spills),
                         skip_errors=(OutOfResources, UnsupportedCandidateError),
                         seen_hashes=seen_hashes,
                     )
@@ -1099,22 +971,16 @@ def tune_stage[ShapeT, CfgT](
         ctx = _TuneContext(
             defn=defn,
             harness=harness,
-            target=target,
             report_name=report_name,
-            validator=validator,
             spill_memo={},
-            pool=active_pool,
             opts=opts,
             bench_fn=bench_fn,
             use_cuda_graph=effective_cuda_graph,
             cold_l2=defn.cold_l2,
         )
-        for shape, prod, ref_cfg, core in shape_plans:
-            res, pre_dt, prep_dt, coarse_dt, fine_dt = _tune_one_shape(
-                ctx, shape, prod, ref_cfg, core
-            )
+        for shape, prod, ref_cfg, cands in shape_plans:
+            res, prep_dt, coarse_dt, fine_dt = _tune_one_shape(ctx, shape, prod, ref_cfg, cands)
             results.append(res)
-            precompile_s += pre_dt
             prep_s += prep_dt
             coarse_s += coarse_dt
             fine_s += fine_dt
@@ -1189,7 +1055,6 @@ __all__ = [
     "ParityBaseline",
     "PatchBuilder",
     "PrecompilePool",
-    "Refine",
     "ShapeResult",
     "SpaceEntry",
     "StageDefinition",
@@ -1202,7 +1067,6 @@ __all__ = [
     "apply_stage_patch",
     "bench_cudagraph_cold_ms",
     "build_shaped_workload_harness",
-    "build_stage_patch",
     "build_workload_stage_harness",
     "compiled_spills",
     "compress_crossover_threshold",
@@ -1213,8 +1077,7 @@ __all__ = [
     "describe_stage_space",
     "discover_plugins",
     "ephemeral_triton_cache",
-    "expand_coarse_space",
-    "expand_refine_space",
+    "expand_space",
     "format_dataclass_literal",
     "format_report",
     "is_benchmarking",
