@@ -214,7 +214,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     clear_hist = seq_q > q_chunk_size
     use_pdl = radix_plan.use_pdl and not clear_hist
     pdl_opts: dict[str, object] = {"launch_pdl": True} if use_pdl else {}
-    lds_opts = lds_only_fence_options(target.is_amd_hip)
+    lds_opts = lds_only_fence_options(radix_plan.lds_only_fences)
 
     # Fused INT8 decode score + inline Q quant (+ optional post-loop Pass-0 hist when parallel).
     use_fused_score = (

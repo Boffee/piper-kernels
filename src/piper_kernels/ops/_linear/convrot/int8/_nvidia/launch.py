@@ -98,7 +98,7 @@ def _compute_tma_k_schedule(k: int) -> tuple[int, int, int]:
 
 def launch_triton_gemm(operands: GemmOperands, plan: LinearExecutionPlan) -> None:
     """Launch the shared Triton INT8 GEMM kernel under NVIDIA execution options."""
-    launch_int8_gemm(operands, plan)
+    launch_int8_gemm(operands, plan, accelerator_backend="cuda")
 
 
 def launch_triton_residual_gemm(operands: ResidualOperands, spec: NvidiaGemmLaunch) -> None:

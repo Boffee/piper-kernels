@@ -170,6 +170,7 @@ class RadixVendorPolicy:
     cand_topk_mult: int
     fused_score_hist_max_h: int
     fuse_hist_in_score: bool
+    lds_only_fences: bool = False
 
 
 def build_radix_plan(
@@ -260,6 +261,7 @@ def build_radix_plan(
         fused_score_hist_stages=score_hist_cfg.num_stages,
         fuse_hist_in_score=fuse_hist_in_score,
         use_pdl=use_pdl,
+        lds_only_fences=policy.lds_only_fences,
     )
 
 

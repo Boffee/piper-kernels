@@ -7,8 +7,6 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._triton.targets import AcceleratorTarget
-
 DEFAULT_QUERY_CHUNK_ROWS = 8192
 DEFAULT_QUERY_CHUNK_WORKSPACE_BYTES = 256 * 1024 * 1024
 
@@ -17,11 +15,10 @@ def select_workspace_query_chunk_rows(
     attention_shape: tuple[int, int, int, int],
     *,
     alignment: int,
-    device: torch.device | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
     allocates_attention_buffer: bool = True,
     has_projected_auxiliary: bool = False,
-    overlap_streams: bool | None = None,
+    overlap_streams: bool = False,
     balance: bool = False,
     max_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
     workspace_bytes: int = DEFAULT_QUERY_CHUNK_WORKSPACE_BYTES,
@@ -46,13 +43,8 @@ def select_workspace_query_chunk_rows(
     # A single-chunk sequence never allocates ping-pong buffers.
     if sequence_length <= max_chunk_rows and sequence_length * single_slot_bytes <= workspace_bytes:
         return max_chunk_rows
-    use_overlap = (
-        (False if device is None else AcceleratorTarget.from_device(device).is_nvidia_cuda)
-        if overlap_streams is None
-        else overlap_streams
-    )
     bytes_per_row = (batch + 1) * width
-    slots = 2 if use_overlap else 1
+    slots = 2 if overlap_streams else 1
     if allocates_attention_buffer:
         bytes_per_row += slots * batch * width * dtype_bytes
     if has_projected_auxiliary:
@@ -140,7 +132,7 @@ def run_chunked_attention_output(  # noqa: PLR0912, PLR0913, PLR0915
     output_dtype: torch.dtype = torch.bfloat16,
     out: torch.Tensor | None = None,
     reuse_output_for_attention: bool = False,
-    overlap_streams: bool | None = None,
+    overlap_streams: bool = False,
 ) -> torch.Tensor:
     """Run validated row windows through attention and its output projection.
 
@@ -151,12 +143,11 @@ def run_chunked_attention_output(  # noqa: PLR0912, PLR0913, PLR0915
     an auxiliary producer fills bounded ping-pong buffers; its consumer must enqueue
     all reads on the attention stream before returning.
 
-    Chunk projectors fill the final output rows. By default, multiple chunks overlap
-    attention and projection on side streams on NVIDIA CUDA (`overlap_streams=None`),
-    while AMD HIP, CPU, single-chunk inputs, and `overlap_streams=False` run
-    sequentially on the current stream with single-slot attention and auxiliary
-    buffers. Pass `overlap_streams=True` to force side-stream overlap for multi-chunk
-    runs. Include every tensor retained by the chunk projector in projector_tensors.
+    Chunk projectors fill the final output rows. When ``overlap_streams=True`` and
+    multiple chunks are required, attention and projection overlap on side streams;
+    otherwise, runs execute sequentially on the current stream with single-slot
+    attention and auxiliary buffers. Include every tensor retained by the chunk
+    projector in projector_tensors.
 
     With reuse_output_for_attention, a sufficiently wide final output supplies
     each attention window's temporary storage. For each batch element, the chunk
@@ -171,11 +162,7 @@ def run_chunked_attention_output(  # noqa: PLR0912, PLR0913, PLR0915
         for start in range(0, sequence_length, query_chunk_rows)
     ]
     chunk_count = len(chunk_ranges)
-    use_stream_overlap = chunk_count > 1 and (
-        AcceleratorTarget.from_device(device).is_nvidia_cuda
-        if overlap_streams is None
-        else overlap_streams
-    )
+    use_stream_overlap = chunk_count > 1 and overlap_streams
     pipeline_auxiliary = (
         use_stream_overlap
         and project_auxiliary_chunk is not None

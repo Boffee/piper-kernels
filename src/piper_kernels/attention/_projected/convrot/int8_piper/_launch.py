@@ -212,7 +212,7 @@ def launch_triton_value(
                 head_dim=head_dim,
                 aligned_projection=aligned_projection,
                 mask_block_lengths=has_block_lengths,
-                packed_amd=plan.accel_backend == "hip",
+                packed_amd=plan.packed_value_layout,
                 block_m=plan.block_m,
                 block_n=block_n,
                 block_k=plan.block_k,
