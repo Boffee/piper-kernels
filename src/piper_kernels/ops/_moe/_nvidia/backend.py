@@ -33,6 +33,7 @@ from ..contracts import (
 )
 from .kernels import FUSED_DOWN_ROWS_PER_WARP, FUSED_DOWN_WARPS_K, FUSED_UP_SWIGLU_WARPS
 from .launch import (
+    CUDA_MAX_GRID_X,
     NvidiaTrellisDownFusedLaunch,
     NvidiaTrellisGemvLaunch,
     NvidiaTrellisGluonLaunch,
@@ -213,12 +214,12 @@ class NvidiaMoEBackend:
     def __init__(self, arch: NvidiaArchTuning | None = None) -> None:
         self._arch = arch
 
-    @property
-    def is_amd_hip(self) -> bool:
-        return False
-
     def _resolve_arch(self, target: AcceleratorTarget) -> NvidiaArchTuning | None:
         return self._arch if self._arch is not None else resolve_arch_tuning(target)
+
+    def max_grid_x(self, num_warps: int) -> int:
+        del num_warps
+        return CUDA_MAX_GRID_X
 
     def use_pdl(self, target: AcceleratorTarget) -> bool:
         return False if self._resolve_arch(target) is None else target_supports_pdl(target)

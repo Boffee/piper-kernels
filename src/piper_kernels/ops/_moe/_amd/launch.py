@@ -56,6 +56,16 @@ from .kernels import (
 _MODE_SHORT, _MODE_LDS, _MODE_GENERAL = 0, 1, 2
 
 
+_HIP_MAX_WORKITEMS_X = 0xFFFF_FFFF
+# Conservative wave64 bound covers both wave32 (RDNA) and wave64 (CDNA) HIP targets.
+_HIP_MAX_WARP_SIZE = 64
+
+
+def hip_max_grid_x(num_warps: int) -> int:
+    """Return the safe HIP ``gridDim.x`` block cap for ``num_warps`` warps/CTA."""
+    return _HIP_MAX_WORKITEMS_X // (num_warps * _HIP_MAX_WARP_SIZE)
+
+
 @dataclass(frozen=True, slots=True)
 class AmdTrellisGemvLaunch:
     """Resolved AMD RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV launch spec."""
@@ -444,8 +454,7 @@ def launch_trellis_proj(operands: TrellisProjLaunchOperands, *, spec: AmdTrellis
     grid = moe_2d_tile_grid(
         operands.out_features,
         grid_tiles,
-        num_warps=1,
-        is_amd_hip=True,
+        max_grid_x=hip_max_grid_x(1),
         split_k=operands.split_k,
     )
     const = _gemv_1w_const(
@@ -547,7 +556,9 @@ def launch_trellis_gluon(operands: TrellisGluonOperands, *, spec: AmdTrellisGluo
     _slots, out_f, bpr = w.block_scales.shape
     meta = resolve_trellis_3d_slot_meta(w.qdata, w.block_scales, w.row_offsets)
     grid = moe_2d_tile_grid(
-        triton.cdiv(out_f, spec.block_n), b.max_tiles, num_warps=spec.num_warps, is_amd_hip=True
+        triton.cdiv(out_f, spec.block_n),
+        b.max_tiles,
+        max_grid_x=hip_max_grid_x(spec.num_warps),
     )
     const, opts = _gluon_opts(
         spec, operands.accumulator_seed, operands.gather_free, has_row_offsets=meta.has_row_offsets
@@ -738,6 +749,7 @@ __all__ = [
     "compile_trellis_gemv",
     "compile_trellis_gluon",
     "compile_trellis_up_swiglu",
+    "hip_max_grid_x",
     "launch_trellis_down_fused",
     "launch_trellis_gluon",
     "launch_trellis_proj",

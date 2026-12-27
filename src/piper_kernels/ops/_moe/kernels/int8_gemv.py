@@ -12,6 +12,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.primitives import arrive_last_cta, gdc_launch_dependents, gdc_wait
+from piper_kernels._triton.warp32 import dot4_i8_s32
 
 from ._tile_helpers import (
     _gluon_reduce_splitk_rows,
@@ -20,18 +21,6 @@ from ._tile_helpers import (
     _load_tile_lane_i32,
     _weighted_mul_f32,
 )
-
-
-@gluon.jit
-def _dot4_s8(a, b, acc, is_amd_hip: gl.constexpr):
-    """Accumulate packed 4xINT8 signed dot product into INT32 via ``v_dot4_i32_i8`` or ``dp4a``."""
-    asm: gl.constexpr = (
-        "v_dot4_i32_i8 $0, $1, $2, $3" if is_amd_hip else "dp4a.s32.s32 $0, $1, $2, $3;"
-    )
-    constraints: gl.constexpr = "=v,v,v,v" if is_amd_hip else "=r,r,r,r"
-    return gl.inline_asm_elementwise(
-        asm=asm, constraints=constraints, args=[a, b, acc], dtype=gl.int32, is_pure=True, pack=1
-    )
 
 
 @gluon.jit
@@ -53,24 +42,30 @@ def _dot4_vec_multi(
     out_layout: gl.constexpr,
     warps_n: gl.constexpr,
     vec_u32: gl.constexpr,
-    is_amd_hip: gl.constexpr,
+    accelerator_backend: gl.constexpr,
 ):
     """Accumulate ``vec_u32`` packed 4xINT8 words/lane into a 1-reg/lane INT32 accumulator."""
     if vec_u32 == 1:
-        return _dot4_s8(
+        return dot4_i8_s32(
             gl.convert_layout(w_u32, out_layout),
             gl.convert_layout(x_u32, out_layout),
             acc,
-            is_amd_hip,
+            accelerator_backend,
         )
     elif vec_u32 == 2:
         w0, w1 = gl.split(gl.reshape(w_u32, (warps_n, 32, 2)))
         x0, x1 = gl.split(gl.reshape(x_u32, (warps_n, 32, 2)))
-        acc = _dot4_s8(
-            gl.convert_layout(w0, out_layout), gl.convert_layout(x0, out_layout), acc, is_amd_hip
+        acc = dot4_i8_s32(
+            gl.convert_layout(w0, out_layout),
+            gl.convert_layout(x0, out_layout),
+            acc,
+            accelerator_backend,
         )
-        return _dot4_s8(
-            gl.convert_layout(w1, out_layout), gl.convert_layout(x1, out_layout), acc, is_amd_hip
+        return dot4_i8_s32(
+            gl.convert_layout(w1, out_layout),
+            gl.convert_layout(x1, out_layout),
+            acc,
+            accelerator_backend,
         )
     else:
         w_e, w_o = gl.split(gl.reshape(w_u32, (warps_n, 32, 2, 2)))
@@ -79,17 +74,29 @@ def _dot4_vec_multi(
         w1, w3 = gl.split(w_o)
         x0, x2 = gl.split(x_e)
         x1, x3 = gl.split(x_o)
-        acc = _dot4_s8(
-            gl.convert_layout(w0, out_layout), gl.convert_layout(x0, out_layout), acc, is_amd_hip
+        acc = dot4_i8_s32(
+            gl.convert_layout(w0, out_layout),
+            gl.convert_layout(x0, out_layout),
+            acc,
+            accelerator_backend,
         )
-        acc = _dot4_s8(
-            gl.convert_layout(w1, out_layout), gl.convert_layout(x1, out_layout), acc, is_amd_hip
+        acc = dot4_i8_s32(
+            gl.convert_layout(w1, out_layout),
+            gl.convert_layout(x1, out_layout),
+            acc,
+            accelerator_backend,
         )
-        acc = _dot4_s8(
-            gl.convert_layout(w2, out_layout), gl.convert_layout(x2, out_layout), acc, is_amd_hip
+        acc = dot4_i8_s32(
+            gl.convert_layout(w2, out_layout),
+            gl.convert_layout(x2, out_layout),
+            acc,
+            accelerator_backend,
         )
-        return _dot4_s8(
-            gl.convert_layout(w3, out_layout), gl.convert_layout(x3, out_layout), acc, is_amd_hip
+        return dot4_i8_s32(
+            gl.convert_layout(w3, out_layout),
+            gl.convert_layout(x3, out_layout),
+            acc,
+            accelerator_backend,
         )
 
 
@@ -108,14 +115,14 @@ def _load_u32_vec(ptr, kb, z_w, k64, masked: gl.constexpr, evict_first: gl.const
 def _accum_lane(
     w0, xq_u32_ptr, m_i, v_i, acc, z_w, kb, k64,
     acc_layout: gl.constexpr, warps_n: gl.constexpr, vec_u32: gl.constexpr,
-    masked: gl.constexpr, is_amd_hip: gl.constexpr,
+    masked: gl.constexpr, accelerator_backend: gl.constexpr,
 ):  # fmt: skip
     """Load one active input vector and accumulate against already-loaded weight slice ``w0``."""
     if v_i:
         x_i = _load_u32_vec(
             xq_u32_ptr + m_i.to(gl.int64) * k64 + z_w + kb, kb, z_w, k64, masked, False
         )
-        return _dot4_vec_multi(w0, x_i, acc, acc_layout, warps_n, vec_u32, is_amd_hip)
+        return _dot4_vec_multi(w0, x_i, acc, acc_layout, warps_n, vec_u32, accelerator_backend)
     return acc
 
 
@@ -126,11 +133,12 @@ def _gemv_k_step(
     v1, v2, v3, v4, v5, v6, v7,
     a0, a1, a2, a3, a4, a5, a6, a7,
     acc_layout: gl.constexpr, warps_n: gl.constexpr, vec_u32: gl.constexpr,
-    block_m: gl.constexpr, masked: gl.constexpr, is_amd_hip: gl.constexpr,
+    block_m: gl.constexpr, masked: gl.constexpr,
+    accelerator_backend: gl.constexpr, batch_x_loads: gl.constexpr,
 ):  # fmt: skip
     """Accumulate one warp32/wave32 K-slice of active inputs and weights."""
-    if is_amd_hip and block_m == 4:
-        # Batch x0..x3 + w0 loads on RDNA4 to overlap global_load_b128 latency before v_dot4.
+    if batch_x_loads and block_m == 4:
+        # Batch x0..x3 + w0 loads to overlap global_load_b128 latency before v_dot4.
         x0 = _load_u32_vec(
             xq_u32_ptr + m0.to(gl.int64) * k64 + z_w + kb, kb, z_w, k64, masked, False
         )
@@ -153,13 +161,15 @@ def _gemv_k_step(
                         False,
                     )
         w0 = _load_u32_vec(wq_u32_ptr + w_row_base + kb, kb, z_w, k64, masked, True)
-        a0 = _dot4_vec_multi(w0, x0, a0, acc_layout, warps_n, vec_u32, is_amd_hip)
+        a0 = _dot4_vec_multi(w0, x0, a0, acc_layout, warps_n, vec_u32, accelerator_backend)
         if v1:
-            a1 = _dot4_vec_multi(w0, x1, a1, acc_layout, warps_n, vec_u32, is_amd_hip)
+            a1 = _dot4_vec_multi(w0, x1, a1, acc_layout, warps_n, vec_u32, accelerator_backend)
             if v2:
-                a2 = _dot4_vec_multi(w0, x2, a2, acc_layout, warps_n, vec_u32, is_amd_hip)
+                a2 = _dot4_vec_multi(w0, x2, a2, acc_layout, warps_n, vec_u32, accelerator_backend)
                 if v3:
-                    a3 = _dot4_vec_multi(w0, x3, a3, acc_layout, warps_n, vec_u32, is_amd_hip)
+                    a3 = _dot4_vec_multi(
+                        w0, x3, a3, acc_layout, warps_n, vec_u32, accelerator_backend
+                    )
         return a0, a1, a2, a3, a4, a5, a6, a7
 
     # Load weights once and stream active inputs one at a time to stay spill-free up to block_m=8.
@@ -168,7 +178,7 @@ def _gemv_k_step(
         w0, xq_u32_ptr, z_w, kb, k64,
         m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
         a0, a1, a2, a3, a4, a5, a6, a7,
-        acc_layout, warps_n, vec_u32, block_m, masked, is_amd_hip,
+        acc_layout, warps_n, vec_u32, block_m, masked, accelerator_backend,
     )  # fmt: skip
 
 
@@ -178,43 +188,44 @@ def _gemv_accum_w_lanes(
     m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
     a0, a1, a2, a3, a4, a5, a6, a7,
     acc_layout: gl.constexpr, warps_n: gl.constexpr, vec_u32: gl.constexpr,
-    block_m: gl.constexpr, masked: gl.constexpr, is_amd_hip: gl.constexpr,
+    block_m: gl.constexpr, masked: gl.constexpr, accelerator_backend: gl.constexpr,
 ):  # fmt: skip
     """Stream active inputs one at a time against already-loaded ``w0`` to stay spill-free."""
     a0 = _accum_lane(
-        w0, xq_u32_ptr, m0, True, a0, z_w, kb, k64, acc_layout, warps_n, vec_u32, masked, is_amd_hip
-    )
+        w0, xq_u32_ptr, m0, True, a0, z_w, kb, k64,
+        acc_layout, warps_n, vec_u32, masked, accelerator_backend,
+    )  # fmt: skip
     if block_m >= 4:  # noqa: SIM102 - constexpr outer guard
         if v1:
             a1 = _accum_lane(
                 w0, xq_u32_ptr, m1, True, a1, z_w, kb, k64,
-                acc_layout, warps_n, vec_u32, masked, is_amd_hip,
+                acc_layout, warps_n, vec_u32, masked, accelerator_backend,
             )  # fmt: skip
             a2 = _accum_lane(
                 w0, xq_u32_ptr, m2, v2, a2, z_w, kb, k64,
-                acc_layout, warps_n, vec_u32, masked, is_amd_hip,
+                acc_layout, warps_n, vec_u32, masked, accelerator_backend,
             )  # fmt: skip
             a3 = _accum_lane(
                 w0, xq_u32_ptr, m3, v3, a3, z_w, kb, k64,
-                acc_layout, warps_n, vec_u32, masked, is_amd_hip,
+                acc_layout, warps_n, vec_u32, masked, accelerator_backend,
             )  # fmt: skip
             if block_m >= 8:  # noqa: SIM102 - constexpr outer guard
                 if v4:
                     a4 = _accum_lane(
                         w0, xq_u32_ptr, m4, True, a4, z_w, kb, k64,
-                        acc_layout, warps_n, vec_u32, masked, is_amd_hip,
+                        acc_layout, warps_n, vec_u32, masked, accelerator_backend,
                     )  # fmt: skip
                     a5 = _accum_lane(
                         w0, xq_u32_ptr, m5, v5, a5, z_w, kb, k64,
-                        acc_layout, warps_n, vec_u32, masked, is_amd_hip,
+                        acc_layout, warps_n, vec_u32, masked, accelerator_backend,
                     )  # fmt: skip
                     a6 = _accum_lane(
                         w0, xq_u32_ptr, m6, v6, a6, z_w, kb, k64,
-                        acc_layout, warps_n, vec_u32, masked, is_amd_hip,
+                        acc_layout, warps_n, vec_u32, masked, accelerator_backend,
                     )  # fmt: skip
                     a7 = _accum_lane(
                         w0, xq_u32_ptr, m7, v7, a7, z_w, kb, k64,
-                        acc_layout, warps_n, vec_u32, masked, is_amd_hip,
+                        acc_layout, warps_n, vec_u32, masked, accelerator_backend,
                     )  # fmt: skip
     return a0, a1, a2, a3, a4, a5, a6, a7
 
@@ -223,13 +234,13 @@ def _gemv_accum_w_lanes(
 def _down_fused_accum_w(
     w0, w1, xq_u32_ptr, x_row_base, z_w, kb, k64, a0, a1,
     acc_layout: gl.constexpr, warps_n: gl.constexpr, rows_per_warp: gl.constexpr,
-    vec_u32: gl.constexpr, masked: gl.constexpr, is_amd_hip: gl.constexpr,
+    vec_u32: gl.constexpr, masked: gl.constexpr, accelerator_backend: gl.constexpr,
 ):  # fmt: skip
     """Load one K-slice of input and accumulate INT8 dot products against ``(w0, w1)``."""
     xv = _load_u32_vec(xq_u32_ptr + x_row_base + z_w + kb, kb, z_w, k64, masked, False)
-    a0 = _dot4_vec_multi(w0, xv, a0, acc_layout, warps_n, vec_u32, is_amd_hip)
+    a0 = _dot4_vec_multi(w0, xv, a0, acc_layout, warps_n, vec_u32, accelerator_backend)
     if rows_per_warp == 2:
-        a1 = _dot4_vec_multi(w1, xv, a1, acc_layout, warps_n, vec_u32, is_amd_hip)
+        a1 = _dot4_vec_multi(w1, xv, a1, acc_layout, warps_n, vec_u32, accelerator_backend)
     return a0, a1
 
 
@@ -249,7 +260,7 @@ def _load_down_scales(w_scale_ptr, slot_scale_base, n0_acc, n1_acc, rows_per_war
 def _down_fused_k_step(
     xq_u32_ptr, wq_u32_ptr, x_row_base, w0_base, w1_base, z_w, kb, k64, a0, a1,
     acc_layout: gl.constexpr, warps_n: gl.constexpr, rows_per_warp: gl.constexpr,
-    vec_u32: gl.constexpr, masked: gl.constexpr, is_amd_hip: gl.constexpr,
+    vec_u32: gl.constexpr, masked: gl.constexpr, accelerator_backend: gl.constexpr,
 ):  # fmt: skip
     """Load one K-slice of input and 1-2 down_proj rows and accumulate INT8 dot products."""
     w0 = _load_u32_vec(wq_u32_ptr + w0_base + kb, kb, z_w, k64, masked, True)
@@ -260,7 +271,7 @@ def _down_fused_k_step(
     )
     return _down_fused_accum_w(
         w0, w1, xq_u32_ptr, x_row_base, z_w, kb, k64, a0, a1,
-        acc_layout, warps_n, rows_per_warp, vec_u32, masked, is_amd_hip,
+        acc_layout, warps_n, rows_per_warp, vec_u32, masked, accelerator_backend,
     )  # fmt: skip
 
 
@@ -370,12 +381,14 @@ def moe_int8_gemv_kernel(
     num_experts, num_slots, num_pairs, top_k, grid_tiles, split_k,
     block_m: gl.constexpr, warps_n: gl.constexpr, vec_u32: gl.constexpr,
     batched: gl.constexpr, has_slot_map: gl.constexpr, per_expert_input: gl.constexpr,
-    is_splitk: gl.constexpr, is_amd_hip: gl.constexpr,
+    is_splitk: gl.constexpr, accelerator_backend: gl.constexpr,
+    batch_x_loads: gl.constexpr = False,
     pdl_wait: gl.constexpr = False, pdl_launch_dependents: gl.constexpr = False,
 ):  # fmt: skip
     """Zero-SMEM multi-warp-N warp32/wave32 ConvRot INT8 MoE GEMV (NVIDIA SM80+ & AMD RDNA4)."""
     gl.static_assert((block_m == 1) | (block_m == 4) | (block_m == 8))
     gl.static_assert((vec_u32 == 1) | (vec_u32 == 2) | (vec_u32 == 4))
+    gl.static_assert((accelerator_backend == "cuda") | (accelerator_backend == "hip"))
 
     wait_before_bucket: gl.constexpr = pdl_wait and batched and (not per_expert_input)
     wait_before_x: gl.constexpr = pdl_wait and (not wait_before_bucket)
@@ -474,7 +487,7 @@ def moe_int8_gemv_kernel(
                 w_pre, xq_u32_ptr, z_w, kb0, k64,
                 m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
                 a0, a1, a2, a3, a4, a5, a6, a7,
-                acc_layout, warps_n, vec_u32, block_m, False, is_amd_hip,
+                acc_layout, warps_n, vec_u32, block_m, False, accelerator_backend,
             )  # fmt: skip
             loop_start = it_start + 1
         else:
@@ -488,7 +501,7 @@ def moe_int8_gemv_kernel(
             xq_u32_ptr, wq_u32_ptr, w_row_base, z_w, kb, k64,
             m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
             a0, a1, a2, a3, a4, a5, a6, a7,
-            acc_layout, warps_n, vec_u32, block_m, False, is_amd_hip,
+            acc_layout, warps_n, vec_u32, block_m, False, accelerator_backend, batch_x_loads,
         )  # fmt: skip
     if (it_start <= n_full) & (it_end > n_full):
         kb = (n_full.to(gl.int64) * step_u32 + k_offs)[None, :]
@@ -496,7 +509,7 @@ def moe_int8_gemv_kernel(
             xq_u32_ptr, wq_u32_ptr, w_row_base, z_w, kb, k64,
             m0, m1, m2, m3, m4, m5, m6, m7, v1, v2, v3, v4, v5, v6, v7,
             a0, a1, a2, a3, a4, a5, a6, a7,
-            acc_layout, warps_n, vec_u32, block_m, True, is_amd_hip,
+            acc_layout, warps_n, vec_u32, block_m, True, accelerator_backend, batch_x_loads,
         )  # fmt: skip
 
     fuse_splitk: gl.constexpr = (not per_expert_input) and is_splitk
@@ -532,8 +545,9 @@ def moe_int8_gemv_kernel(
     )  # fmt: skip
     if fuse_splitk:
         tile_id = pid_tile.to(gl.int64) * n_tiles + pid_n
-        accel_backend: gl.constexpr = "hip" if is_amd_hip else "cuda"
-        if arrive_last_cta(done_cnt_ptr + tile_id, split_k, accel_backend, reset_on_last=True):
+        if arrive_last_cta(
+            done_cnt_ptr + tile_id, split_k, accelerator_backend, reset_on_last=True
+        ):
             ws_last = gl.load(w_scale_ptr + slot * w_scale_slot_stride + n_idx_acc).to(gl.float32)
             gdc_launch_dependents(pdl_launch_dependents)
             split_stride = num_pairs.to(gl.int64) * out64
@@ -571,12 +585,13 @@ def moe_int8_down_fused_kernel(
     out_features, out_row_stride, k_vec, w_slot_stride_vec, w_scale_slot_stride,
     num_experts, num_slots, top_k,
     warps_n: gl.constexpr, rows_per_warp: gl.constexpr, vec_u32: gl.constexpr,
-    has_slot_map: gl.constexpr, accumulate: gl.constexpr, is_amd_hip: gl.constexpr,
+    has_slot_map: gl.constexpr, accumulate: gl.constexpr, accelerator_backend: gl.constexpr,
     pdl_wait: gl.constexpr = False,
 ):  # fmt: skip
     """Fused M=1 zero-SMEM Gluon ConvRot INT8 ``down_proj`` + weighted reduce."""
     gl.static_assert((rows_per_warp == 1) | (rows_per_warp == 2))
     gl.static_assert((vec_u32 == 1) | (vec_u32 == 2) | (vec_u32 == 4))
+    gl.static_assert((accelerator_backend == "cuda") | (accelerator_backend == "hip"))
 
     pid_n = gl.program_id(0)
     row_idx = gl.program_id(1).to(gl.int64)
@@ -667,7 +682,7 @@ def moe_int8_down_fused_kernel(
             if pdl_wait and use_pre:
                 a0, a1 = _down_fused_accum_w(
                     w0_pre, w1_pre, xq_u32_ptr, x_row_base, z_w, k_offs[None, :], k64, a0, a1,
-                    acc_layout, warps_n, rows_per_warp, vec_u32, False, is_amd_hip,
+                    acc_layout, warps_n, rows_per_warp, vec_u32, False, accelerator_backend,
                 )  # fmt: skip
                 it_first = 1
             else:
@@ -676,20 +691,24 @@ def moe_int8_down_fused_kernel(
                 kb = (it.to(gl.int64) * step_u32 + k_offs)[None, :]
                 a0, a1 = _down_fused_k_step(
                     xq_u32_ptr, wq_u32_ptr, x_row_base, w0_base, w1_base, z_w,
-                    kb, k64, a0, a1, acc_layout, warps_n, rows_per_warp, vec_u32, False, is_amd_hip,
+                    kb, k64, a0, a1, acc_layout, warps_n, rows_per_warp, vec_u32, False,
+                    accelerator_backend,
                 )  # fmt: skip
             if n_full * 32 < k_vec:
                 kb = (n_full.to(gl.int64) * step_u32 + k_offs)[None, :]
                 a0, a1 = _down_fused_k_step(
                     xq_u32_ptr, wq_u32_ptr, x_row_base, w0_base, w1_base, z_w,
-                    kb, k64, a0, a1, acc_layout, warps_n, rows_per_warp, vec_u32, True, is_amd_hip,
+                    kb, k64, a0, a1, acc_layout, warps_n, rows_per_warp, vec_u32, True,
+                    accelerator_backend,
                 )  # fmt: skip
             t0 = t0 + _weighted_mul_f32(
-                (gl.sum(a0, axis=1).to(gl.float32) * in_scale) * ws0, router_w, is_amd_hip
+                (gl.sum(a0, axis=1).to(gl.float32) * in_scale) * ws0, router_w, accelerator_backend
             )
             if rows_per_warp == 2:
                 t1 = t1 + _weighted_mul_f32(
-                    (gl.sum(a1, axis=1).to(gl.float32) * in_scale) * ws1, router_w, is_amd_hip
+                    (gl.sum(a1, axis=1).to(gl.float32) * in_scale) * ws1,
+                    router_w,
+                    accelerator_backend,
                 )
 
     out_row_ptr = output_ptr + row_idx * out_row_stride.to(gl.int64)

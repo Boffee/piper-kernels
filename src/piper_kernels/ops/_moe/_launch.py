@@ -346,7 +346,7 @@ def _int8_gemv_const(
     slot_map: bool,
     per_expert: bool,
     is_splitk: bool,
-    is_amd_hip: bool,
+    accelerator_backend: str,
     pdl_wait: bool = False,
     pdl_launch_dependents: bool = False,
 ) -> dict[str, object]:
@@ -358,7 +358,8 @@ def _int8_gemv_const(
         "has_slot_map": False if batched else slot_map,
         "per_expert_input": per_expert,
         "is_splitk": is_splitk,
-        "is_amd_hip": is_amd_hip,
+        "accelerator_backend": accelerator_backend,
+        "batch_x_loads": sched.batch_x_loads,
         "pdl_wait": pdl_wait,
         "pdl_launch_dependents": pdl_launch_dependents,
     }
@@ -369,7 +370,7 @@ def _int8_down_fused_const(
     vec_u32: int,
     slot_map: bool,
     acc: bool,
-    is_amd_hip: bool,
+    accelerator_backend: str,
     pdl_wait: bool = False,
 ) -> dict[str, object]:
     return {
@@ -378,7 +379,7 @@ def _int8_down_fused_const(
         "vec_u32": vec_u32,
         "has_slot_map": slot_map,
         "accumulate": acc,
-        "is_amd_hip": is_amd_hip,
+        "accelerator_backend": accelerator_backend,
         "pdl_wait": pdl_wait,
     }
 
@@ -463,14 +464,14 @@ def launch_activate(
     num_pairs: int,
     activation: Activation,
     target: AcceleratorTarget,
+    max_grid_x: int,
     block_size: int = ACTIVATE_BLOCK_SIZE,
 ) -> None:
     """Launch unquantized MoE activation kernel over compacted prefill rows."""
     grid = moe_2d_tile_grid(
         triton.cdiv(intermediate_size, block_size),
         num_pairs,
-        num_warps=ACTIVATE_NUM_WARPS,
-        is_amd_hip=target.is_amd_hip,
+        max_grid_x=max_grid_x,
     )
     const = activate_constexprs(activation, target.backend, block_size)
     with device_context(mid.device):
@@ -499,13 +500,13 @@ def launch_weighted_reduce(  # noqa: PLR0913 - launches weighted expert output r
     is_int8: bool,
     has_slot_map: bool,
     accumulate: bool,
-    is_amd_hip: bool,
+    max_grid_x: int,
     num_warps: int = 4,
     use_compact_map: bool = False,
     use_pdl: bool = False,
 ) -> None:
     """Launch deterministic router-weighted MoE ``down_proj`` reduction kernel."""
-    const, opts, nw = weighted_reduce_opts(
+    const, opts, _nw = weighted_reduce_opts(
         top_k,
         split_k,
         is_int8,
@@ -517,7 +518,7 @@ def launch_weighted_reduce(  # noqa: PLR0913 - launches weighted expert output r
     )
     n_tiles = triton.cdiv(hidden_size, WEIGHTED_REDUCE_BLOCK_N)
     grid = (
-        moe_2d_tile_grid(n_tiles, out_chunk.shape[0], num_warps=nw, is_amd_hip=is_amd_hip)
+        moe_2d_tile_grid(n_tiles, out_chunk.shape[0], max_grid_x=max_grid_x)
         if use_compact_map
         else (n_tiles, out_chunk.shape[0])
     )
@@ -677,7 +678,8 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
     batched: bool,
     per_expert_input: bool,
     is_splitk: bool,
-    is_amd_hip: bool,
+    target: AcceleratorTarget,
+    max_grid_x: int,
     schedule: Int8GemvTilePlan,
     pdl_wait: bool = False,
     pdl_launch_dependents: bool = False,
@@ -698,8 +700,7 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
     grid = moe_2d_tile_grid(
         n_tiles,
         grid_tiles,
-        num_warps=schedule.warps_n,
-        is_amd_hip=is_amd_hip,
+        max_grid_x=max_grid_x,
         split_k=split_k,
     )
     const = _int8_gemv_const(
@@ -709,7 +710,7 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
         routing.has_slot_map,
         per_expert_input,
         is_splitk,
-        is_amd_hip,
+        target.backend,
         pdl_wait,
         pdl_launch_dependents,
     )
@@ -747,7 +748,7 @@ def launch_int8_down_fused(  # noqa: PLR0913 - launches fused INT8 down_proj + r
     in_features: int,
     num_slots: int,
     accumulate: bool,
-    is_amd_hip: bool,
+    target: AcceleratorTarget,
     schedule: Int8GemvTilePlan,
     pdl_wait: bool = False,
 ) -> None:
@@ -757,7 +758,7 @@ def launch_int8_down_fused(  # noqa: PLR0913 - launches fused INT8 down_proj + r
     x_u32, vec_u32, k_vec, w_stride = _prepare_gemv_u32_args(x_q, w_q, in_features)
     grid = (triton.cdiv(out_features, schedule.warps_n * schedule.rows_per_warp), output.shape[0])
     const = _int8_down_fused_const(
-        schedule, vec_u32, routing.has_slot_map, accumulate, is_amd_hip, pdl_wait
+        schedule, vec_u32, routing.has_slot_map, accumulate, target.backend, pdl_wait
     )
     pdl_opts: dict[str, object] = {"launch_pdl": True} if pdl_wait else {}
     with device_context(x_q.device):
@@ -791,7 +792,7 @@ def compile_int8_gemv(
         has_slot_map,
         per_expert_input,
         is_splitk,
-        target.backend == "hip",
+        target.backend,
         pdl_wait=pdl_wait,
         pdl_launch_dependents=use_pdl,
     )
@@ -833,7 +834,7 @@ def compile_int8_down_fused(
         resolve_int8_vec_u32(in_features),
         has_slot_map,
         accumulate,
-        target.backend == "hip",
+        target.backend,
         pdl_wait=use_pdl,
     )
     return compile_gluon(

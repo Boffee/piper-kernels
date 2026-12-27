@@ -40,9 +40,10 @@ def _gluon_resolve_slot(
 
 
 @gluon.jit
-def _weighted_mul_f32(val, weight, is_amd_hip: gl.constexpr = False):
+def _weighted_mul_f32(val, weight, accelerator_backend: gl.constexpr = "cuda"):
     """Multiply by router weight; unfused ``mul.rn.f32`` on CUDA matches ``weighted_reduce``."""
-    if is_amd_hip:
+    gl.static_assert((accelerator_backend == "cuda") | (accelerator_backend == "hip"))
+    if accelerator_backend == "hip":
         return val * weight
     return gl.inline_asm_elementwise(
         asm="mul.rn.f32 $0, $1, $2;",

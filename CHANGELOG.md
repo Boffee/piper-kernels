@@ -7,6 +7,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops._moe`, `piper_kernels.ops._linear.convrot.int8` (internal cleanup): removed
+  leaky `is_amd_hip` plumbing across MoE contracts, planning, launch, and autotune harnesses
+  (replacing `MoEBackend.is_amd_hip` with `MoEBackend.max_grid_x(num_warps)`, moving vendor grid
+  caps into `_nvidia`/`_amd`, lifting `lds_only_fences`/`use_iterative_ilp` and
+  `Int8GemvTilePlan.batch_x_loads` onto explicit backend-owned plan fields), aligned the shared
+  MoE Gluon INT8 GEMV kernels to repo-standard `accelerator_backend` (`"cuda" | "hip"`) with
+  compile-time `gl.static_assert` guards and L0 `dot4_i8_s32` (deleting duplicated inline ASM),
+  and replaced ConvRot INT8 linear's `is_amd_hip` streaming heuristic and redundant seed guards
+  with `resolve_compute_unit_count` and direct `gfx1201_int8_accumulator_seed` calls (zero
+  compiled PTX/AMDGCN instruction or register diffs; refreshed affected `tuning.json` hashes).
 - `scripts/autotune`: closed remaining `compute_source_hash` gaps (adding `source_hash_files` and
   tracking locally-defined `__init__.py` GPU launch/compiler options & constants, non-host
   `_triton/` launch/compiler helpers, same-vendor GPU toolboxes, and multi-hop device constants

@@ -60,13 +60,11 @@ def _try_launch_splitk(
     resolved_target = target if target is not None else AcceleratorTarget.from_device(dev)
     m_tiles = triton.cdiv(m, plan.gemm_block_m)
     n_tiles = triton.cdiv(n, plan.gemm_block_n) * (2 if paired else 1)
-    accumulator_seed = 0
-    if resolved_target.is_amd_hip:
-        k_tiles = triton.cdiv(k, plan.gemm_block_k)
-        split_reduction = min(k, triton.cdiv(k_tiles, split_k) * plan.gemm_block_k)
-        accumulator_seed = gfx1201_int8_accumulator_seed(
-            resolved_target, split_reduction, m_tiles * n_tiles * split_k
-        )
+    k_tiles = triton.cdiv(k, plan.gemm_block_k)
+    split_reduction = min(k, triton.cdiv(k_tiles, split_k) * plan.gemm_block_k)
+    accumulator_seed = gfx1201_int8_accumulator_seed(
+        resolved_target, split_reduction, m_tiles * n_tiles * split_k
+    )
     out_cols = n * (2 if paired else 1)
     partial = torch.empty((split_k, m, out_cols), device=dev, dtype=torch.int32)
     done_cnt = acquire_last_cta_counters(dev, m_tiles * n_tiles)
@@ -134,9 +132,7 @@ def launch_int8_gemm(
     grid = (output_tiles,) if group_m else (row_block_count, num_n_tiles)
     kernel = kernels.int8_gemm_kernel if specialize_m else kernels.int8_dynamic_m_gemm_kernel
     accumulator_seed = (
-        gfx1201_int8_accumulator_seed(target, k, output_tiles)
-        if target is not None and target.is_amd_hip
-        else 0
+        0 if target is None else gfx1201_int8_accumulator_seed(target, k, output_tiles)
     )
     resolved_aligned_m = (
         (specialize_m and m % plan.gemm_block_m == 0) if aligned_m is None else aligned_m
