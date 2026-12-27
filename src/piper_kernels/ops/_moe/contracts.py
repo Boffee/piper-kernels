@@ -12,7 +12,6 @@ from piper_kernels._input_activations import (
     validate_activation_op_args,
 )
 from piper_kernels._triton.targets import AcceleratorTarget, resolve_last_level_cache_bytes
-from piper_kernels.ops._linear._splitk import select_split_k
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 if TYPE_CHECKING:
@@ -203,28 +202,6 @@ def select_prefill_block_m(
     """Choose sparse or dense M-tile height from expected pairs per active expert."""
     avg_m = cdiv(chunk_rows * top_k, max(1, effective_active_slots(num_slots, active_slots_hint)))
     return sparse_m if avg_m <= sparse_m else dense_m
-
-
-def select_decode_split_k(
-    num_sms: int,
-    active_tiles: int,
-    out_features: int,
-    blocks_per_row: int,
-    weight_bytes: int,
-) -> int:
-    """Select Split-K count for ConvRot INT8 and Trellis MoE decode projections."""
-    return select_split_k(
-        num_sms,
-        output_tiles=active_tiles * out_features,
-        k_tiles=blocks_per_row,
-        weight_bytes=weight_bytes,
-        min_weight_bytes=1024 * 1024,
-        max_split_k=8,
-        cta_multiplier=4,
-        min_k_tiles=2,
-        min_tiles_per_split=2,
-        round_up=False,
-    )
 
 
 def select_weighted_reduce_vec_k(top_k: int) -> int:
@@ -1004,7 +981,6 @@ __all__ = [
     "resolve_quantized_moe_regime",
     "resolve_trellis_scratch_bytes",
     "select_bucket_num_warps",
-    "select_decode_split_k",
     "select_int8_activate_schedule",
     "select_moe_execution_regime",
     "select_prefill_block_m",

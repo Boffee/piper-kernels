@@ -19,6 +19,7 @@ from piper_kernels.weights._convrot.int8._packing import (
 )
 
 from .._launch import try_launch_int8_multi
+from .._planning import select_int8_split_k
 from ..contracts import (
     GemmOperands,
     LinearExecutionPlan,
@@ -26,7 +27,6 @@ from ..contracts import (
     MultiGemmPlan,
     ResidualOperands,
     SwigluOperands,
-    select_int8_split_k,
 )
 from . import launch
 from .launch import NvidiaGemmLaunch
@@ -110,6 +110,7 @@ def _tile_to_plan(
     cfg: TileConfig,
     *,
     allow_dp4a_gemv: bool = False,
+    gemm_split_k: int = 1,
 ) -> LinearExecutionPlan:
     fused_chunks = fused_preparation_chunks(in_features)
     fused_num_warps = 4 if fused_chunks is None else fused_preparation_warps(fused_chunks[1])
@@ -133,6 +134,7 @@ def _tile_to_plan(
         triton_specialize_m=specialize_m,
         triton_explicit_bias_fma=explicit_bias_fma,
         allow_dp4a_gemv=allow_dp4a_gemv,
+        gemm_split_k=gemm_split_k,
     )
 
 
@@ -142,6 +144,7 @@ def _replace_triton_tile(
     cfg: TileConfig,
     *,
     specialize_m: bool | None = None,
+    gemm_split_k: int = 1,
 ) -> LinearExecutionPlan:
     default_specialize_m, default_bias_fma = triton_tile_options(target, cfg.group_size_m)
     resolved_specialize_m = default_specialize_m if specialize_m is None else specialize_m
@@ -158,6 +161,7 @@ def _replace_triton_tile(
         triton_specialize_m=resolved_specialize_m,
         triton_explicit_bias_fma=explicit_bias_fma,
         allow_dp4a_gemv=False,
+        gemm_split_k=gemm_split_k,
     )
 
 
@@ -193,6 +197,7 @@ class NvidiaBackend:
         rows: int,
         cols: int,
         device: torch.device,
+        in_features: int | None = None,
         max_accs_per_thread: int = TRITON_UNALIGNED_MAX_ACCS_PER_THREAD,
         specialize_m: bool | None = None,
     ) -> LinearExecutionPlan:
@@ -204,7 +209,23 @@ class NvidiaBackend:
             num_multiprocessors=sms,
             predicate=lambda t: triton_tile_within_acc_budget(t, max_accs_per_thread),
         )
-        return _replace_triton_tile(target, plan, cfg, specialize_m=specialize_m)
+        split_k = (
+            1
+            if in_features is None
+            else select_int8_split_k(
+                sms,
+                rows=rows,
+                out_features=cols,
+                in_features=in_features,
+                block_m=cfg.block_m,
+                block_n=cfg.block_n,
+                block_k=cfg.block_k,
+                group_m=cfg.group_size_m,
+            )
+        )
+        return _replace_triton_tile(
+            target, plan, cfg, specialize_m=specialize_m, gemm_split_k=split_k
+        )
 
     def select_execution_plan(
         self,
@@ -223,13 +244,29 @@ class NvidiaBackend:
         cfg = _select_gemm_tile(
             target, arch, rows=rows, out_features=out_features, num_sms=num_sms, swiglu=swiglu
         )
+        variant = cfg.variant or "triton"
+        split_k = 1
+        if rows and out_features and variant == "triton":
+            sms = resolve_multiprocessor_count(target, num_sms or 0)
+            split_k = select_int8_split_k(
+                sms,
+                rows=rows,
+                out_features=out_features,
+                in_features=in_features,
+                block_m=cfg.block_m,
+                block_n=cfg.block_n,
+                block_k=cfg.block_k,
+                group_m=cfg.group_size_m,
+            )
         allow_gemv = (
             arch.dp4a_gemv_max_rows.limit > 0
             and rows is not None
             and 0 < rows <= arch.dp4a_gemv_max_rows.limit
             and bool(out_features)
         )
-        return _tile_to_plan(target, in_features, cfg, allow_dp4a_gemv=allow_gemv)
+        return _tile_to_plan(
+            target, in_features, cfg, allow_dp4a_gemv=allow_gemv, gemm_split_k=split_k
+        )
 
     def supports_swiglu_epilogue(
         self,
@@ -277,21 +314,7 @@ class NvidiaBackend:
             resolved, device_multiprocessor_count(operands.input_qdata.device)
         )
         dp4a_ctas = (total_n + launch.GEMV_WARPS_N - 1) // launch.GEMV_WARPS_N
-        if (
-            dp4a_ctas < _DP4A_MIN_CTAS_PER_SM * sms
-            and select_int8_split_k(
-                sms,
-                rows=m,
-                out_features=n,
-                in_features=k,
-                block_m=plan.gemm_block_m,
-                block_n=plan.gemm_block_n,
-                block_k=plan.gemm_block_k,
-                paired=operands.paired,
-                group_m=plan.gemm_group_m,
-            )
-            > 1
-        ):
+        if dp4a_ctas < _DP4A_MIN_CTAS_PER_SM * sms and plan.gemm_split_k > 1:
             return None
         return resolved
 
@@ -339,6 +362,7 @@ class NvidiaBackend:
                 rows=operands.input_qdata.shape[0],
                 cols=total_n,
                 device=operands.input_qdata.device,
+                in_features=operands.input_qdata.shape[1],
             )
         launch.launch_triton_gemm(operands, plan)
 

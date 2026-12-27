@@ -12,47 +12,30 @@ import torch
 import triton
 
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
-from piper_kernels._triton.targets import device_multiprocessor_count
 
 from . import kernels
 from .contracts import (
-    INT8_SPLITK_MAX_ROWS,
     MAX_INT8_MULTI_GEMV_ROWS,
     GemmOperands,
     LinearExecutionPlan,
     MultiGemmOperands,
     MultiGemmPlan,
-    select_int8_split_k,
 )
 
 
-def _try_launch_splitk(
+def _launch_splitk(
     operands: GemmOperands,
     plan: LinearExecutionPlan,
     *,
     accelerator_backend: Literal["cuda", "hip"],
     compiler_options: Mapping[str, Any] | None,
     accumulator_seed_fn: Callable[[int, int], int] | None,
-) -> bool:
-    """Resolve Split-K and run single-launch INT32 accumulation + last-CTA reduction."""
+) -> None:
+    """Run single-launch INT32 Split-K accumulation + last-CTA reduction."""
+    split_k = plan.gemm_split_k
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
-    if not (0 < m <= INT8_SPLITK_MAX_ROWS and plan.gemm_group_m == 0 and n > 0 and k > 0):
-        return False
     paired = operands.paired
-    split_k = select_int8_split_k(
-        device_multiprocessor_count(operands.input_qdata.device),
-        rows=m,
-        out_features=n,
-        in_features=k,
-        block_m=plan.gemm_block_m,
-        block_n=plan.gemm_block_n,
-        block_k=plan.gemm_block_k,
-        paired=paired,
-        group_m=plan.gemm_group_m,
-    )
-    if split_k <= 1:
-        return False
     dev = operands.input_qdata.device
     m_tiles = triton.cdiv(m, plan.gemm_block_m)
     n_tiles = triton.cdiv(n, plan.gemm_block_n) * (2 if paired else 1)
@@ -97,7 +80,6 @@ def _try_launch_splitk(
             num_stages=plan.gemm_num_stages,
             num_warps=plan.gemm_num_warps,
         )
-    return True
 
 
 def launch_int8_gemm(
@@ -110,14 +92,15 @@ def launch_int8_gemm(
     compiler_options: Mapping[str, Any] | None = None,
     accumulator_seed_fn: Callable[[int, int], int] | None = None,
 ) -> None:
-    """Launch the shared INT8 arithmetic (or Split-K when beneficial) for a validated plan."""
-    if _try_launch_splitk(
-        operands,
-        plan,
-        accelerator_backend=accelerator_backend,
-        compiler_options=compiler_options,
-        accumulator_seed_fn=accumulator_seed_fn,
-    ):
+    """Launch the shared INT8 GEMM (or Split-K when ``plan.gemm_split_k > 1``)."""
+    if plan.gemm_split_k > 1:
+        _launch_splitk(
+            operands,
+            plan,
+            accelerator_backend=accelerator_backend,
+            compiler_options=compiler_options,
+            accumulator_seed_fn=accumulator_seed_fn,
+        )
         return
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]

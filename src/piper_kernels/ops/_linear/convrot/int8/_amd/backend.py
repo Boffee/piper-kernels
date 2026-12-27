@@ -17,6 +17,7 @@ from piper_kernels.weights._convrot.int8._packing import (
 )
 
 from .._launch import try_launch_int8_multi
+from .._planning import select_int8_split_k
 from ..contracts import (
     GemmOperands,
     LinearExecutionPlan,
@@ -154,10 +155,21 @@ class AmdBackend:
                 arch.gemm.tiles,
                 key=lambda e: (e.config.block_m * e.config.block_n, e.wave_cost or 0.0),
             ).config
+            gemm_split_k = 1
         else:
             del swiglu
             num_mps = resolve_multiprocessor_count(target, num_sms or 0)
             cfg = select_tile(arch.gemm, rows=rows, cols=out_features, num_multiprocessors=num_mps)
+            gemm_split_k = select_int8_split_k(
+                num_mps,
+                rows=rows,
+                out_features=out_features,
+                in_features=in_features,
+                block_m=cfg.block_m,
+                block_n=cfg.block_n,
+                block_k=cfg.block_k,
+                group_m=cfg.group_size_m,
+            )
         return LinearExecutionPlan(
             fuse_rotation_quantization=fused_chunks is not None,
             fused_num_warps=fused_num_warps,
@@ -169,6 +181,7 @@ class AmdBackend:
             gemm_num_warps=cfg.num_warps,
             gemm_num_stages=cfg.num_stages,
             gemm_group_m=cfg.group_size_m,
+            gemm_split_k=gemm_split_k,
         )
 
     def supports_swiglu_epilogue(

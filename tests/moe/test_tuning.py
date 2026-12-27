@@ -18,6 +18,7 @@ from piper_kernels._tuning import (
     WaveTile,
 )
 from piper_kernels.ops._moe import contracts as moe_contracts
+from piper_kernels.ops._moe import dispatch as moe_dispatch
 from piper_kernels.ops._moe._amd import backend as amd_backend
 from piper_kernels.ops._moe._amd import tuning as amd_tuning
 from piper_kernels.ops._moe._nvidia import backend as nv_backend
@@ -259,3 +260,16 @@ def test_vendor_backends_respect_capabilities_and_make_backend_overrides() -> No
         prod_nv_up.decode_plan.launch_fused_up.keywords["spec"].maxnreg
         == sm120_arch.trellis_up_swiglu.maxnreg
     )
+
+
+def test_select_decode_split_k_uses_unified_plan_split_k() -> None:
+    """Verify MoE decode Split-K guards and wave-cost sizing via L0 plan_split_k."""
+    assert moe_dispatch.select_decode_split_k(0, 8, 8, 32, 16 * 1024 * 1024) == 1
+    assert moe_dispatch.select_decode_split_k(32, 8, 8, 1, 16 * 1024 * 1024) == 1
+    assert moe_dispatch.select_decode_split_k(32, 8, 8, 32, 512 * 1024) == 1
+    assert moe_dispatch.select_decode_split_k(32, 8, 16, 32, 16 * 1024 * 1024) == 1
+    assert moe_dispatch.select_decode_split_k(32, 8, 8, 32, 16 * 1024 * 1024) == 2
+    assert moe_dispatch.select_decode_split_k(32, 4, 8, 32, 8 * 1024 * 1024) == 4
+    assert moe_dispatch.select_decode_split_k(170, 1, 64, 64, 8 * 1024 * 1024) == 8
+    # Mixtral-8x7B SM120 down_proj (512 base CTAs > 680 // 2): stay unsplit so fused_down runs.
+    assert moe_dispatch.select_decode_split_k(170, 1, 512, 112, 112 * 1024 * 1024) == 1

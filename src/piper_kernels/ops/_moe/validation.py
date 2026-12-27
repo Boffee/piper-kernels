@@ -11,8 +11,8 @@ from piper_kernels._input_activations import (
     PreparedActivation,
     parse_activation,
 )
+from piper_kernels._triton.targets import INT8_MAX_REDUCTION_WIDTH
 from piper_kernels._validation import require_strided, tensors_may_overlap
-from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH
 from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor

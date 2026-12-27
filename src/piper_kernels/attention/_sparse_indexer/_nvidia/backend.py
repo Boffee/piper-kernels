@@ -76,13 +76,7 @@ class NvidiaSparseIndexerBackend:
         # Single-D-tile INT8 K-reuse (q_subs > 1): load one [BLOCK_D, BLOCK_K] int8 K tile
         # once and sweep q_subs consecutive BLOCK_Q sub-tiles while keeping >= 2 CTAs/SM.
         eff_sms = resolve_compute_unit_count(target, num_sms)
-        if (
-            is_int8
-            and single_h_chunk
-            and k_blocks > 64
-            and d_idx <= 128
-            and block_q * block_h == 64
-        ):
+        if is_int8 and single_h_chunk and d_idx <= 128 and block_q * block_h == 64:
             q_subs = resolve_int8_q_subs(
                 batch=inputs.batch,
                 q_chunk=q_chunk,

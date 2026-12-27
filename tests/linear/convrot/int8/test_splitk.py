@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 
 import pytest
 import torch
@@ -16,95 +17,105 @@ from torch.nn import functional as F  # noqa: N812
 
 import piper_kernels.ops  # noqa: F401 - register ConvRot custom ops
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import TileConfig, WaveSchedule, WaveTile
 from piper_kernels.ops import GraphWorkspace
+from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
+from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning_mod
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend_mod
-from piper_kernels.ops._linear.convrot.int8.contracts import select_int8_split_k
+from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning_mod
+from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _TUNED_SPLITK_AVAILABLE = exact_gfx1201_available() or exact_sm120_available() or sm8x_available()
 
 
+def _amd_single_tile_backend(bm: int, bn: int, bk: int) -> amd_backend_mod.AmdBackend:
+    base = amd_tuning_mod.ARCH_TUNINGS["gfx1201"]
+    return amd_backend_mod.make_backend(
+        replace(base, gemm=WaveSchedule(tiles=(WaveTile(TileConfig(bm, bn, bk, 4, 2)),)))
+    )
+
+
+def _nvidia_single_tile_backend(bm: int, bn: int, bk: int) -> nvidia_backend_mod.NvidiaBackend:
+    base = nvidia_tuning_mod.ARCH_TUNINGS["sm120"]
+    return nvidia_backend_mod.make_backend(
+        replace(
+            base,
+            gemm=WaveSchedule(tiles=(WaveTile(TileConfig(bm, bn, bk, 4, 3, variant="triton")),)),
+        )
+    )
+
+
 def test_select_int8_splitk_contracts() -> None:
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    amd_32x128 = _amd_single_tile_backend(32, 128, 64)
+    amd_16x128 = _amd_single_tile_backend(16, 128, 64)
+    amd_16x64 = _amd_single_tile_backend(16, 64, 256)
+    nv_32x64 = _nvidia_single_tile_backend(32, 64, 128)
+
     # Batches above 16 rows must stay on the single unsplit GEMM.
     assert (
-        select_int8_split_k(
-            32,
-            rows=17,
-            out_features=512,
-            in_features=16384,
-            block_m=32,
-            block_n=128,
-            block_k=64,
-        )
+        amd_32x128.select_execution_plan(
+            gfx1201, in_features=16384, rows=17, out_features=512, num_sms=32
+        ).gemm_split_k
         == 1
     )
     assert (
-        select_int8_split_k(
-            32,
-            rows=32,
-            out_features=2048,
-            in_features=4096,
-            block_m=32,
-            block_n=128,
-            block_k=64,
-        )
+        amd_32x128.select_execution_plan(
+            gfx1201, in_features=4096, rows=32, out_features=2048, num_sms=32
+        ).gemm_split_k
         == 1
     )
-    # Nearly-full waves (> num_sms // 2 output tiles) must not split into two waves.
+    # Nearly-full waves (> num_sms // 2 output tiles) must never spill into multiple waves.
     assert (
-        select_int8_split_k(
-            32,
-            rows=1,
-            out_features=3840,
-            in_features=16384,
-            block_m=16,
-            block_n=128,
-            block_k=64,
-        )
+        amd_16x128.select_execution_plan(
+            gfx1201, in_features=16384, rows=1, out_features=3840, num_sms=32
+        ).gemm_split_k
         == 1
     )
-    # Uneven K partition on 170-SM SM120 selects 15 splits for 97 K-tiles (zero empty splits).
     assert (
-        select_int8_split_k(
-            170,
-            rows=1,
-            out_features=704,
-            in_features=12416,
-            block_m=32,
-            block_n=64,
-            block_k=128,
-        )
-        == 15
+        amd_16x128.select_execution_plan(
+            gfx1201, in_features=16384, rows=1, out_features=3072, num_sms=32
+        ).gemm_split_k
+        == 1
+    )
+    assert (
+        nvidia_backend_mod.BACKEND.select_execution_plan(
+            sm120, in_features=4096, rows=8, out_features=4096, num_sms=170
+        ).gemm_split_k
+        == 1
+    )
+    # Uneven K partition on 170-SM SM120 selects 14 splits for 97 K-tiles (minimum splits
+    # achieving ceil(97 / s) == 7 K-tiles/CTA within 1 wave, zero empty splits).
+    assert (
+        nv_32x64.select_execution_plan(
+            sm120, in_features=12416, rows=1, out_features=704, num_sms=170
+        ).gemm_split_k
+        == 14
     )
     # Paired projections double column output tiles when sizing Split-K.
+    meta_w = torch.empty((512, 16384), device="meta", dtype=torch.int8)
     assert (
-        select_int8_split_k(
-            32,
-            rows=1,
-            out_features=512,
-            in_features=16384,
-            block_m=16,
-            block_n=64,
-            block_k=256,
-            paired=True,
-        )
+        int8_dispatch.LinearBackend(amd_16x64)
+        .default_execution_plan(meta_w, target=gfx1201, rows=1, paired=True)
+        .gemm_split_k
         == 2
     )
     # Extreme K depth exceeding the signed INT32 per-slice bound disables Split-K.
     assert (
-        select_int8_split_k(
-            170,
-            rows=1,
-            out_features=2,
-            in_features=4_194_304,
-            block_m=32,
-            block_n=64,
-            block_k=128,
-        )
+        nv_32x64.select_execution_plan(
+            sm120, in_features=4_194_304, rows=1, out_features=2, num_sms=170
+        ).gemm_split_k
         == 1
     )
+    # Contradictory Split-K plans (grouped swizzle or non-Triton kernel) must be rejected.
+    with pytest.raises(ValueError, match="Split-K"):
+        LinearExecutionPlan(True, 8, 4, 4, 32, 64, 128, gemm_group_m=8, gemm_split_k=2)
+    with pytest.raises(ValueError, match="Split-K"):
+        LinearExecutionPlan(True, 8, 4, 4, 128, 256, 128, gemm_kernel="gluon_tma", gemm_split_k=2)
 
 
 @pytest.mark.parametrize(
@@ -145,17 +156,7 @@ def test_vendor_plan_splitk_selection_boundaries(
         plan = amd_backend_mod.BACKEND.select_execution_plan(
             target, in_features=in_features, rows=rows, out_features=out_features, num_sms=num_sms
         )
-    split_k = select_int8_split_k(
-        num_sms,
-        rows=rows,
-        out_features=out_features,
-        in_features=in_features,
-        block_m=plan.gemm_block_m,
-        block_n=plan.gemm_block_n,
-        block_k=plan.gemm_block_k,
-        group_m=plan.gemm_group_m,
-    )
-    assert (split_k > 1) is expect_splitk
+    assert (plan.gemm_split_k > 1) is expect_splitk
 
 
 @pytest.mark.gpu

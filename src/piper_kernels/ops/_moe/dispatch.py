@@ -16,6 +16,7 @@ from piper_kernels._triton.targets import (
     device_last_level_cache_bytes,
     device_multiprocessor_count,
 )
+from piper_kernels._tuning import plan_split_k
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
@@ -49,12 +50,39 @@ from .contracts import (
     prefill_bytes_per_pair,
     resolve_int8_vec_u32,
     resolve_trellis_scratch_bytes,
-    select_decode_split_k,
     select_prefill_chunk_rows,
     select_unquantized_prefill_plan,
 )
 
 _SUPPORTED_LOGICAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_DECODE_SPLITK_MIN_WEIGHT_BYTES = 1024 * 1024
+_DECODE_SPLITK_MAX_SPLITS = 8
+_DECODE_SPLITK_TARGET_WAVES = 4
+_DECODE_SPLITK_MIN_K_TILES = 2
+
+
+def select_decode_split_k(
+    num_sms: int,
+    active_tiles: int,
+    out_features: int,
+    blocks_per_row: int,
+    weight_bytes: int,
+) -> int:
+    """Select wave-capped Split-K count for ConvRot INT8 and Trellis MoE decode projections."""
+    base_ctas = active_tiles * out_features
+    max_for_wave = (_DECODE_SPLITK_TARGET_WAVES * num_sms) // base_ctas if base_ctas > 0 else 0
+    if num_sms <= 0 or weight_bytes < _DECODE_SPLITK_MIN_WEIGHT_BYTES or max_for_wave < 2:
+        return 1
+    return plan_split_k(
+        (1, 1, 1),
+        rows=active_tiles,
+        cols=out_features,
+        k=blocks_per_row,
+        num_multiprocessors=num_sms,
+        target_waves=_DECODE_SPLITK_TARGET_WAVES,
+        min_k_per_split=_DECODE_SPLITK_MIN_K_TILES,
+        max_splits=min(_DECODE_SPLITK_MAX_SPLITS, max_for_wave),
+    )
 
 
 def select_backend(target: AcceleratorTarget) -> MoEBackend | None:
@@ -1318,4 +1346,5 @@ __all__ = [
     "resolve_gpu_target",
     "run_moe_ffn",
     "select_backend",
+    "select_decode_split_k",
 ]

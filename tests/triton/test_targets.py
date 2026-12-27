@@ -12,6 +12,7 @@ from piper_kernels._triton.targets import (
     GFX1201_INT8_ACCUMULATOR_SEED,
     GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION,
     GFX1201_MIN_FULL_GRID_TILES,
+    INT8_MAX_REDUCTION_WIDTH,
     SUPPORTED_AMD_ARCHITECTURES,
     SUPPORTED_NVIDIA_ARCHITECTURES,
     WARP_SIZE,
@@ -23,6 +24,7 @@ from piper_kernels._triton.targets import (
     resolve_compute_unit_count,
     resolve_last_level_cache_bytes,
     resolve_max_shared_mem_bytes,
+    resolve_max_warps_per_cu,
     resolve_multiprocessor_count,
     resolve_warp_size,
 )
@@ -318,10 +320,20 @@ def test_default_multiprocessor_count_warp_size_and_resolver() -> None:
     assert resolve_compute_unit_count(gfx1201) == 64
     assert resolve_compute_unit_count(cpu) == 1
     assert WARP_SIZE == 32
+    assert INT8_MAX_REDUCTION_WIDTH == (2**31 - 1) // (128 * 128)
     assert resolve_warp_size(sm120) == 32
     assert resolve_warp_size(gfx1201) == 32
     assert resolve_warp_size(AcceleratorTarget("cuda")) == 32
     assert resolve_warp_size(AcceleratorTarget("hip")) == 32
+    assert AcceleratorTarget("cuda", "sm80").max_warps_per_cu == 64
+    assert sm120.max_warps_per_cu == 48
+    assert gfx1201.max_warps_per_cu == 32
+    assert cpu.max_warps_per_cu is None
+    assert resolve_max_warps_per_cu(AcceleratorTarget("cuda", "sm80")) == 64
+    assert resolve_max_warps_per_cu(sm120) == 48
+    assert resolve_max_warps_per_cu(AcceleratorTarget("cuda")) == 48
+    assert resolve_max_warps_per_cu(gfx1201) == 32
+    assert resolve_max_warps_per_cu(AcceleratorTarget("hip")) == 32
     for unsupported in (
         cpu,
         AcceleratorTarget("cuda", "sm75"),
@@ -332,6 +344,8 @@ def test_default_multiprocessor_count_warp_size_and_resolver() -> None:
             resolve_warp_size(unsupported)
         with pytest.raises(ValueError, match="Unsupported accelerator target"):
             resolve_max_shared_mem_bytes(unsupported)
+        with pytest.raises(ValueError, match="Unsupported accelerator target"):
+            resolve_max_warps_per_cu(unsupported)
     assert resolve_max_shared_mem_bytes(AcceleratorTarget("cuda", "sm80")) == 163_840
     assert resolve_max_shared_mem_bytes(sm120) == 98_304
     assert resolve_max_shared_mem_bytes(AcceleratorTarget("cuda")) == 98_304

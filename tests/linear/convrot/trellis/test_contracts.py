@@ -947,8 +947,8 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
         with pytest.raises(ValueError, match=match):
             nt.validate_tuning(bad_table, arch=arch_name)
 
-    # Hardware-derived LLC scratch budget sizes to 64 MiB on >=64 MiB LLC (sm120, gfx1201)
-    # and 32 MiB on smaller LLC (sm121, gfx1200) below 1024 rows.
+    # Hardware-derived LLC scratch budget sizes to 64 MiB on >=96 MiB LLC (sm120) and 32 MiB on
+    # <=64 MiB LLC (sm121, gfx1200, gfx1201) below 1024 rows to avoid thrashing 64 MiB LLC.
     assert default_w8a8_scratch_budget(512, target=sm120) == 64 * 1024 * 1024
     assert (
         default_w8a8_scratch_budget(512, target=AcceleratorTarget("cuda", "sm121"))
@@ -956,7 +956,7 @@ def test_nvidia_tuning_invariants_and_effective_maxnreg() -> None:
     )
     assert (
         default_w8a8_scratch_budget(512, target=AcceleratorTarget("hip", "gfx1201"))
-        == 64 * 1024 * 1024
+        == 32 * 1024 * 1024
     )
     assert (
         default_w8a8_scratch_budget(512, target=AcceleratorTarget("hip", "gfx1200"))

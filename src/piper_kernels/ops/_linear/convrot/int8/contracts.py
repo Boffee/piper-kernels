@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Protocol
 from piper_kernels._input_activations import Activation
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops._linear._splitk import INT8_MAX_REDUCTION_WIDTH, select_split_k
 
 if TYPE_CHECKING:
     import torch
@@ -18,52 +17,6 @@ SHARED_STAGES: frozenset[str] = frozenset({"gemm", "multi_gemm"})
 MAX_INT8_MULTI_PROJS = 4
 MAX_INT8_MULTI_GEMV_ROWS = 2
 MAX_INT8_MULTI_GEMM_ROWS = 16
-INT8_SPLITK_MAX_ROWS = 16
-_INT8_MAX_SPLIT_K = 16
-_INT8_MIN_SPLITK_WEIGHT_BYTES = 8 * 1024 * 1024
-_INT8_SPLITK_MIN_K_TILES = 8
-_INT8_SPLITK_MIN_TILES_PER_SPLIT = 4
-_INT8_SPLITK_PARTIAL_RATIO_DIVISOR = 64
-
-
-def select_int8_split_k(
-    num_sms: int,
-    *,
-    rows: int,
-    out_features: int,
-    in_features: int,
-    block_m: int,
-    block_n: int,
-    block_k: int,
-    paired: bool = False,
-    group_m: int = 0,
-) -> int:
-    """Select the Split-K factor for an INT8 matmul workload given an SM count."""
-    if (
-        not (0 < rows <= INT8_SPLITK_MAX_ROWS and group_m == 0 and out_features > 0)
-        or in_features <= 0
-        or in_features > INT8_MAX_REDUCTION_WIDTH
-    ):
-        return 1
-    output_tiles = (
-        ((rows + block_m - 1) // block_m)
-        * ((out_features + block_n - 1) // block_n)
-        * (2 if paired else 1)
-    )
-    k_tiles = (in_features + block_k - 1) // block_k
-    max_for_partial = max(1, in_features // (_INT8_SPLITK_PARTIAL_RATIO_DIVISOR * rows))
-    return select_split_k(
-        num_sms,
-        output_tiles=output_tiles,
-        k_tiles=k_tiles,
-        weight_bytes=out_features * in_features * (2 if paired else 1),
-        min_weight_bytes=_INT8_MIN_SPLITK_WEIGHT_BYTES,
-        max_split_k=min(_INT8_MAX_SPLIT_K, max_for_partial),
-        cta_multiplier=1,
-        min_k_tiles=_INT8_SPLITK_MIN_K_TILES,
-        min_tiles_per_split=_INT8_SPLITK_MIN_TILES_PER_SPLIT,
-        round_up=False,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +52,7 @@ class LinearExecutionPlan:
     triton_specialize_m: bool = True
     triton_explicit_bias_fma: bool = False
     allow_dp4a_gemv: bool = False
+    gemm_split_k: int = 1
 
     def __post_init__(self) -> None:
         if not isinstance(self.fuse_rotation_quantization, bool):
@@ -126,6 +80,8 @@ class LinearExecutionPlan:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"ConvRot launch dimension {name} must be a positive integer")
+        if self.gemm_split_k > 1 and (self.gemm_group_m != 0 or self.gemm_kernel != "triton"):
+            raise ValueError("ConvRot Split-K requires gemm_kernel='triton' with gemm_group_m=0")
 
     @property
     def gemm_specialize_m(self) -> bool:
@@ -266,7 +222,6 @@ class Int8LinearBackend(Protocol):
 
 
 __all__ = [
-    "INT8_SPLITK_MAX_ROWS",
     "MAX_INT8_MULTI_GEMM_ROWS",
     "MAX_INT8_MULTI_GEMV_ROWS",
     "MAX_INT8_MULTI_PROJS",
@@ -278,5 +233,4 @@ __all__ = [
     "MultiGemmPlan",
     "ResidualOperands",
     "SwigluOperands",
-    "select_int8_split_k",
 ]

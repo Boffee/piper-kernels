@@ -75,9 +75,9 @@ def resolve_int8_q_subs(
 ) -> int:
     """Choose analytical K-reuse ``q_subs`` keeping ``>= 2`` CTAs per compute unit."""
     q_tiles = q_chunk // block_q
-    if q_tiles < 2 or max_q_subs <= 1:
-        return 1
     k_tiles = (k_blocks + block_k - 1) // block_k
+    if q_tiles < 2 or k_tiles < 2 or max_q_subs <= 1:
+        return 1
     q_subs = min(max_q_subs, floor_power_of_2(q_tiles))
     target_ctas = max(1, eff_cus) * 2
     while q_subs > 1 and max(1, batch) * (q_tiles // q_subs) * k_tiles < target_ctas:
