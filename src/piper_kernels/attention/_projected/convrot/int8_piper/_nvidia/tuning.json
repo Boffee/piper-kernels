@@ -41,7 +41,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "9cc3b308",
-        "src_hash": "79740d5a37ed",
+        "src_hash": "881eb8da2ccf",
         "zero_spill": true
       },
       "key": {
@@ -51,7 +51,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "9cc3b308",
-        "src_hash": "79740d5a37ed",
+        "src_hash": "881eb8da2ccf",
         "zero_spill": true
       },
       "value": {
@@ -61,7 +61,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "9cc3b308",
-        "src_hash": "79740d5a37ed",
+        "src_hash": "881eb8da2ccf",
         "zero_spill": true
       }
     },

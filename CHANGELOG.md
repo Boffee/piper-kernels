@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `scripts/autotune`: closed remaining `compute_source_hash` gaps (adding `source_hash_files` and
+  tracking locally-defined `__init__.py` GPU launch/compiler options & constants, non-host
+  `_triton/` launch/compiler helpers, same-vendor GPU toolboxes, and multi-hop device constants
+  while skipping `TYPE_CHECKING` and unrelated siblings), and updated AMD Trellis linear GEMM
+  calibration to `_GEMM_CALIB_WAVES = 12` with per-shape `out_features = 12 * bn * num_sms`
+  (matching NVIDIA and eliminating 3-CTA/CU tail-wave bias).
 - `scripts/autotune`, AMD RDNA4 (`gfx1200`) tuning tables: switched all 14 AMD `tuning.json`
   files to canonical `gfx1200 -> gfx1201` inheritance (upgrading `gfx1200` on 11 operators from
   stale manual placeholders, including ConvRot INT8 linear's single-tile schedule, to calibrated

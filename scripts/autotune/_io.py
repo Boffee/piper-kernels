@@ -224,6 +224,7 @@ _SOURCE_HASH_EXCLUDED_ROOT_FILES: frozenset[str] = frozenset(
     {"__init__.py", "dispatch.py", "ops.py", "reference.py", "validation.py"}
 )
 _SOURCE_HASH_SKIP_TOP_LEVEL: frozenset[str] = frozenset({"_tuning", "_validation.py"})
+_SOURCE_HASH_SKIP_EXTERNAL: frozenset[str] = frozenset({"_triton/targets.py", "_triton/runtime.py"})
 
 
 def _find_piper_src_root(path: Path) -> Path | None:
@@ -231,6 +232,27 @@ def _find_piper_src_root(path: Path) -> Path | None:
         if parent.name == "piper_kernels":
             return parent.parent
     return None
+
+
+def _is_type_checking_guard(node: ast.If) -> bool:
+    test = node.test
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _iter_runtime_nodes(tree: ast.AST) -> list[ast.AST]:
+    """Return AST nodes excluding ``if TYPE_CHECKING:`` bodies."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.If) and _is_type_checking_guard(node):
+            stack.extend(node.orelse)
+            continue
+        nodes.append(node)
+        stack.extend(ast.iter_child_nodes(node))
+    return nodes
 
 
 def _decorator_attr_name(dec: ast.expr) -> str | None:
@@ -245,12 +267,15 @@ def _decorator_attr_name(dec: ast.expr) -> str | None:
 def _is_kernel_module(tree: ast.AST) -> bool:
     imports_triton_or_gluon = False
     has_jit_decorator = False
-    for node in ast.walk(tree):
+    for node in _iter_runtime_nodes(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
             if node.module.startswith(("triton.language", "triton.experimental.gluon.language")):
                 return True
             if node.module in ("triton", "triton.experimental", "triton.experimental.gluon"):
-                if any(alias.name in ("jit", "autotune", "language") for alias in node.names):
+                if any(
+                    alias.name in ("jit", "autotune", "constexpr_function", "language")
+                    for alias in node.names
+                ):
                     return True
                 if any(alias.name == "gluon" for alias in node.names):
                     imports_triton_or_gluon = True
@@ -260,11 +285,52 @@ def _is_kernel_module(tree: ast.AST) -> bool:
                     return True
                 if alias.name in ("triton", "triton.experimental.gluon"):
                     imports_triton_or_gluon = True
-        elif isinstance(node, ast.FunctionDef) and any(
-            _decorator_attr_name(dec) in ("jit", "autotune") for dec in node.decorator_list
+        elif (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and any(
+                _decorator_attr_name(dec) in ("jit", "autotune", "constexpr_function")
+                for dec in node.decorator_list
+            )
+        ) or (
+            isinstance(node, ast.ClassDef)
+            and any(_decorator_attr_name(dec) == "aggregate" for dec in node.decorator_list)
         ):
             has_jit_decorator = True
     return imports_triton_or_gluon and has_jit_decorator
+
+
+def _top_level_def_stmts(tree: ast.AST) -> dict[str, list[ast.stmt]]:
+    defs: dict[str, list[ast.stmt]] = {}
+    if not isinstance(tree, ast.Module):
+        return defs
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defs.setdefault(stmt.name, []).append(stmt)
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    defs.setdefault(target.id, []).append(stmt)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            defs.setdefault(stmt.target.id, []).append(stmt)
+    return defs
+
+
+def _local_def_referenced_names(tree: ast.AST, syms: frozenset[str]) -> frozenset[str]:
+    """Return loaded identifier names referenced transitively by local definitions in ``syms``."""
+    defs = _top_level_def_stmts(tree)
+    seen_syms: set[str] = set(syms)
+    pending = list(syms)
+    names: set[str] = set()
+    while pending:
+        cur_sym = pending.pop()
+        for stmt in defs.get(cur_sym, ()):
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    names.add(node.id)
+                    if node.id in defs and node.id not in seen_syms:
+                        seen_syms.add(node.id)
+                        pending.append(node.id)
+    return frozenset(names)
 
 
 def _resolve_import_path(
@@ -292,36 +358,59 @@ def _resolve_import_path(
     return None
 
 
+def _step_import_from_reexport(
+    init_file: Path,
+    node: ast.ImportFrom,
+    symbol: str,
+    *,
+    src_root: Path | None,
+) -> tuple[list[tuple[Path, str, bool]], list[tuple[Path, str, bool]]]:
+    exact: list[tuple[Path, str, bool]] = []
+    stars: list[tuple[Path, str, bool]] = []
+    for alias in node.names:
+        if alias.name == "*":
+            if (
+                base := _resolve_import_path(init_file, node.module, node.level, src_root=src_root)
+            ) is not None:
+                stars.append((base, symbol, True))
+            continue
+        if (alias.asname or alias.name) != symbol:
+            continue
+        sub = f"{node.module}.{alias.name}" if node.module else alias.name
+        resolved = _resolve_import_path(init_file, sub, node.level, src_root=src_root)
+        if resolved is not None:
+            exact.append((resolved, alias.name, False))
+        elif (node.module or node.level > 0) and (
+            base := _resolve_import_path(init_file, node.module, node.level, src_root=src_root)
+        ) is not None:
+            exact.append((base, alias.name, False))
+    return exact, stars
+
+
 def _step_init_reexport(
     init_file: Path,
     symbol: str,
     *,
     src_root: Path | None,
     tree_cache: dict[Path, ast.Module],
-) -> tuple[Path, str] | None:
+) -> list[tuple[Path, str, bool]]:
     tree = tree_cache.setdefault(init_file, ast.parse(init_file.read_text(encoding="utf-8")))
+    exact: list[tuple[Path, str, bool]] = []
+    stars: list[tuple[Path, str, bool]] = []
     for node in tree.body:
         if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if (alias.asname or alias.name) != symbol:
-                    continue
-                sub = f"{node.module}.{alias.name}" if node.module else alias.name
-                resolved = _resolve_import_path(init_file, sub, node.level, src_root=src_root)
-                if resolved is not None:
-                    return resolved, alias.name
-                if node.module or node.level > 0:
-                    base = _resolve_import_path(
-                        init_file, node.module, node.level, src_root=src_root
-                    )
-                    if base is not None:
-                        return base, alias.name
+            node_exact, node_stars = _step_import_from_reexport(
+                init_file, node, symbol, src_root=src_root
+            )
+            exact.extend(node_exact)
+            stars.extend(node_stars)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if (alias.asname or alias.name.split(".")[0]) == symbol:
-                    resolved = _resolve_import_path(init_file, alias.name, 0, src_root=src_root)
-                    if resolved is not None:
-                        return resolved, symbol
-    return None
+                if (alias.asname or alias.name.split(".")[0]) == symbol and (
+                    resolved := _resolve_import_path(init_file, alias.name, 0, src_root=src_root)
+                ) is not None:
+                    exact.append((resolved, symbol, False))
+    return exact if exact else stars
 
 
 def _resolve_init_reexport(
@@ -330,20 +419,35 @@ def _resolve_init_reexport(
     *,
     src_root: Path | None,
     tree_cache: dict[Path, ast.Module],
-) -> Path | None:
-    """Chase single- or multi-hop ``__init__.py`` re-exports without pulling barrel siblings."""
-    cur_file, cur_sym = init_file, symbol
-    visited: set[tuple[Path, str]] = set()
-    while (cur_file, cur_sym) not in visited:
-        visited.add((cur_file, cur_sym))
-        step = _step_init_reexport(cur_file, cur_sym, src_root=src_root, tree_cache=tree_cache)
-        if step is None:
-            return None
-        next_file, next_sym = step
-        if next_file.name != "__init__.py":
-            return next_file
-        cur_file, cur_sym = next_file, next_sym
-    return None
+    from_star: bool = False,
+) -> list[tuple[Path, frozenset[str] | None]]:
+    """Chase single- or multi-hop re-exports without pulling barrel siblings.
+
+    Returns ``(file, None)`` for resolved leaf modules, or ``(init_file, {sym})`` when
+    ``sym`` is locally defined in ``init_file`` rather than re-exported.
+    """
+    out: list[tuple[Path, frozenset[str] | None]] = []
+    visited: set[tuple[Path, str, bool]] = {(init_file, symbol, from_star)}
+    stack: list[tuple[Path, str, bool]] = [(init_file, symbol, from_star)]
+    while stack:
+        cur_file, cur_sym, from_star = stack.pop()
+        cur_tree = tree_cache.setdefault(cur_file, ast.parse(cur_file.read_text(encoding="utf-8")))
+        if cur_sym in _top_level_def_stmts(cur_tree):
+            out.append((cur_file, frozenset({cur_sym}) if cur_file.name == "__init__.py" else None))
+            continue
+        steps = _step_init_reexport(cur_file, cur_sym, src_root=src_root, tree_cache=tree_cache)
+        if not steps:
+            if not from_star:
+                out.append(
+                    (cur_file, frozenset({cur_sym}) if cur_file.name == "__init__.py" else None)
+                )
+            continue
+        for next_file, next_sym, next_star in steps:
+            state = (next_file, next_sym, next_star)
+            if state not in visited:
+                visited.add(state)
+                stack.append(state)
+    return out
 
 
 def _seed_source_hash_files(
@@ -371,58 +475,125 @@ def _seed_source_hash_files(
     return seeds
 
 
+def _iter_import_from_paths(
+    path: Path,
+    node: ast.ImportFrom,
+    *,
+    src_root: Path | None,
+    tree_cache: dict[Path, ast.Module],
+    sym_filter: frozenset[str] | None,
+) -> list[tuple[Path, frozenset[str] | None]]:
+    out: list[tuple[Path, frozenset[str] | None]] = []
+    base_mod = (
+        _resolve_import_path(path, node.module, node.level, src_root=src_root)
+        if node.module or node.level > 0
+        else None
+    )
+    for alias in node.names:
+        if alias.name == "*":
+            if base_mod is None:
+                continue
+            if sym_filter is None:
+                out.append((base_mod, None))
+            else:
+                for sym in sorted(sym_filter):
+                    out.extend(
+                        _resolve_init_reexport(
+                            base_mod,
+                            sym,
+                            src_root=src_root,
+                            tree_cache=tree_cache,
+                            from_star=True,
+                        )
+                    )
+            continue
+        if sym_filter is not None and (alias.asname or alias.name) not in sym_filter:
+            continue
+        sub = f"{node.module}.{alias.name}" if node.module else alias.name
+        if (resolved := _resolve_import_path(path, sub, node.level, src_root=src_root)) is not None:
+            out.append((resolved, None))
+        elif base_mod is not None:
+            if base_mod.name == "__init__.py":
+                out.extend(
+                    _resolve_init_reexport(
+                        base_mod, alias.name, src_root=src_root, tree_cache=tree_cache
+                    )
+                )
+            else:
+                out.append((base_mod, None))
+    return out
+
+
 def _iter_imported_paths(
     path: Path,
     tree: ast.AST,
     *,
     src_root: Path | None,
     tree_cache: dict[Path, ast.Module],
-) -> list[Path]:
-    out: list[Path] = []
-    for node in ast.walk(tree):
+    sym_filter: frozenset[str] | None = None,
+) -> list[tuple[Path, frozenset[str] | None]]:
+    out: list[tuple[Path, frozenset[str] | None]] = []
+    for node in _iter_runtime_nodes(tree):
         if isinstance(node, ast.ImportFrom):
-            base_mod = (
-                _resolve_import_path(path, node.module, node.level, src_root=src_root)
-                if node.module or node.level > 0
-                else None
+            out.extend(
+                _iter_import_from_paths(
+                    path, node, src_root=src_root, tree_cache=tree_cache, sym_filter=sym_filter
+                )
             )
-            for alias in node.names:
-                sub = f"{node.module}.{alias.name}" if node.module else alias.name
-                resolved = _resolve_import_path(path, sub, node.level, src_root=src_root)
-                if resolved is not None:
-                    out.append(resolved)
-                elif base_mod is not None:
-                    target = (
-                        _resolve_init_reexport(
-                            base_mod, alias.name, src_root=src_root, tree_cache=tree_cache
-                        )
-                        if base_mod.name == "__init__.py"
-                        else base_mod
-                    )
-                    if target is not None:
-                        out.append(target)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                resolved = _resolve_import_path(path, alias.name, 0, src_root=src_root)
-                if resolved is not None:
-                    out.append(resolved)
+                if (
+                    sym_filter is not None
+                    and (alias.asname or alias.name.split(".")[0]) not in sym_filter
+                ):
+                    continue
+                if (
+                    resolved := _resolve_import_path(path, alias.name, 0, src_root=src_root)
+                ) is not None:
+                    out.append((resolved, None))
     return out
+
+
+def _is_skipped_external_path(
+    rel_parts: tuple[str, ...],
+    *,
+    in_pkg: bool,
+    vendor: str | None,
+    opposite_vendor: str | None,
+) -> bool:
+    if opposite_vendor is not None and opposite_vendor in rel_parts:
+        return True
+    if not in_pkg:
+        return False
+    rel_posix = "/".join(rel_parts)
+    return (
+        rel_parts[0] in _SOURCE_HASH_SKIP_TOP_LEVEL
+        or rel_posix in _SOURCE_HASH_SKIP_EXTERNAL
+        or (vendor == "_nvidia" and rel_posix == "_triton/amd_compiler_workarounds.py")
+    )
 
 
 def _should_hash_module(
     path: Path,
-    tree: ast.AST,
     *,
+    is_kernel: bool,
+    in_pkg: bool,
+    rel_parts: tuple[str, ...],
+    vendor: str | None,
     vendor_dir: Path,
     feature_dir: Path,
+    from_device: bool,
+    has_local_syms: bool,
 ) -> bool:
     if path.is_relative_to(vendor_dir):
-        return path.name != "__init__.py"
+        return path.name != "__init__.py" or has_local_syms
     if path.is_relative_to(feature_dir):
-        return path.name != "__init__.py" and not (
-            path.parent == feature_dir and path.name in _SOURCE_HASH_EXCLUDED_ROOT_FILES
-        )
-    return _is_kernel_module(tree)
+        if path.parent == feature_dir and path.name in _SOURCE_HASH_EXCLUDED_ROOT_FILES:
+            return False
+        return path.name != "__init__.py" or has_local_syms
+    if is_kernel or from_device:
+        return True
+    return in_pkg and (rel_parts[0] == "_triton" or (vendor is not None and vendor in rel_parts))
 
 
 def _collect_source_hash_files(tuning_path: Path) -> tuple[Path, list[Path]]:
@@ -434,28 +605,70 @@ def _collect_source_hash_files(tuning_path: Path) -> tuple[Path, list[Path]]:
     src_root = _find_piper_src_root(tuning_path)
     pkg_root = None if src_root is None else src_root / "piper_kernels"
 
-    stack = _seed_source_hash_files(vendor_dir, feature_dir, is_vendor_dir=vendor is not None)
+    stack: list[tuple[Path, frozenset[str] | None, bool]] = [
+        (p, None, False)
+        for p in _seed_source_hash_files(vendor_dir, feature_dir, is_vendor_dir=vendor is not None)
+    ]
     tree_cache: dict[Path, ast.Module] = {}
-    seen: set[Path] = set()
+    kernel_cache: dict[Path, bool] = {}
+    seen: set[tuple[Path, frozenset[str] | None, bool]] = set()
     kept: set[Path] = set()
     while stack:
-        path = stack.pop()
-        if path in seen or not path.is_file():
+        path, local_syms, from_device = stack.pop()
+        state = (path, local_syms, from_device)
+        if state in seen or not path.is_file():
             continue
         in_pkg = pkg_root is not None and path.is_relative_to(pkg_root)
         rel_parts = (
             path.relative_to(pkg_root).parts if in_pkg and pkg_root is not None else path.parts
         )
-        if opposite_vendor is not None and opposite_vendor in rel_parts:
+        if _is_skipped_external_path(
+            rel_parts, in_pkg=in_pkg, vendor=vendor, opposite_vendor=opposite_vendor
+        ):
             continue
-        seen.add(path)
+        seen.add(state)
         tree = tree_cache.setdefault(path, ast.parse(path.read_text(encoding="utf-8")))
-        if _should_hash_module(path, tree, vendor_dir=vendor_dir, feature_dir=feature_dir):
+        is_kernel = kernel_cache.setdefault(path, _is_kernel_module(tree))
+        if _should_hash_module(
+            path,
+            is_kernel=is_kernel,
+            in_pkg=in_pkg,
+            rel_parts=rel_parts,
+            vendor=vendor,
+            vendor_dir=vendor_dir,
+            feature_dir=feature_dir,
+            from_device=from_device,
+            has_local_syms=local_syms is not None,
+        ):
             kept.add(path)
-        if in_pkg and rel_parts[0] in _SOURCE_HASH_SKIP_TOP_LEVEL:
+        sym_filter = (
+            _local_def_referenced_names(tree, local_syms) if local_syms is not None else None
+        )
+        if local_syms is not None and not sym_filter:
             continue
-        stack.extend(_iter_imported_paths(path, tree, src_root=src_root, tree_cache=tree_cache))
+        is_ext_vendor = (
+            in_pkg
+            and not path.is_relative_to(feature_dir)
+            and vendor is not None
+            and vendor in rel_parts
+        )
+        next_from_device = (
+            is_kernel or is_ext_vendor or (from_device and not path.is_relative_to(feature_dir))
+        )
+        for dep, dep_syms in _iter_imported_paths(
+            path, tree, src_root=src_root, tree_cache=tree_cache, sym_filter=sym_filter
+        ):
+            stack.append((dep, dep_syms, next_from_device))
     return (pkg_root if pkg_root is not None else feature_dir), sorted(kept)
+
+
+def source_hash_files(tuning_mod: ModuleType) -> tuple[Path, ...]:
+    """Return the ordered source files covered by :func:`compute_source_hash`."""
+    mod_file = getattr(tuning_mod, "__file__", None)
+    if not mod_file:
+        return ()
+    _, py_files = _collect_source_hash_files(Path(mod_file).resolve())
+    return tuple(py_files)
 
 
 def compute_source_hash(tuning_mod: ModuleType) -> str | None:
@@ -463,9 +676,11 @@ def compute_source_hash(tuning_mod: ModuleType) -> str | None:
 
     Starts from the vendor subtree (``_nvidia/`` or ``_amd/``) plus shared feature kernels
     (``kernels.py``, ``kernels/**``, ``_launch.py``, ``_planning.py``) and follows static
-    imports transitively to include out-of-tree Triton/Gluon kernel modules while excluding
-    opposite-vendor subtrees and pure-Python host root files (``__init__.py``, ``dispatch.py``,
-    ``ops.py``, ``reference.py``, ``validation.py``).
+    runtime imports transitively to include out-of-tree Triton/Gluon kernels, non-host
+    ``_triton/`` launch/compiler helpers, same-vendor GPU toolboxes (including locally-defined
+    ``__init__.py`` launch/compiler options), and device-imported constants, while excluding
+    opposite-vendor subtrees, host-only modules, and pure-Python host root files
+    (``__init__.py``, ``dispatch.py``, ``ops.py``, ``reference.py``, ``validation.py``).
     """
     mod_file = getattr(tuning_mod, "__file__", None)
     if not mod_file:
@@ -588,6 +803,7 @@ __all__ = [
     "make_provenance",
     "prepare_tuning_patch",
     "report_to_dict",
+    "source_hash_files",
     "to_json_data",
     "write_json_run",
 ]
