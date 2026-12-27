@@ -275,15 +275,8 @@ def test_convrot_int8_piper_autotune_stages_and_distinct_plans(
             assert_stage_distinguishes_all_candidates(stage_defn, target, captured, device=cpu)
 
 
-def test_convrot_int8_piper_value_parity_dense_workloads_and_spill_caps() -> None:
+def test_convrot_int8_piper_value_parity_dense_workloads() -> None:
     """Verify V dequantized parity handles BF16 mean ties and Q/K tune both sparse and dense."""
-    assert nv_sparse_proj_stages.QUERY.max_spill_bytes == 0
-    assert nv_sparse_proj_stages.KEY.max_spill_bytes == 0
-    assert nv_sparse_proj_stages.VALUE.max_spill_bytes == 0
-    assert amd_sparse_proj_stages.QUERY.max_spill_bytes == 0
-    assert amd_sparse_proj_stages.KEY.max_spill_bytes == 0
-    assert amd_sparse_proj_stages.VALUE.max_spill_bytes == 0
-
     for op in ("query", "key"):
         for head_dim in (64, 128):
             specs = sparse_proj_harness.workloads_for_head_dim(op, head_dim, packed_amd=False)

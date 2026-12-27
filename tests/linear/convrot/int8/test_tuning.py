@@ -688,7 +688,10 @@ def test_multi_gemm_tuning_loaded_from_json_and_validated() -> None:
     )
     assert nvidia_backend.BACKEND.multi_gemm_plan(AcceleratorTarget("cuda", "sm75")) is None
 
-    assert amd_tuning.ARCH_TUNINGS["gfx1200"].multi_gemm == TileConfig(16, 64, 256, 4, 2)
+    assert (
+        amd_tuning.ARCH_TUNINGS["gfx1200"].multi_gemm
+        == amd_tuning.ARCH_TUNINGS["gfx1201"].multi_gemm
+    )
     assert amd_tuning.ARCH_TUNINGS["gfx1201"].multi_gemm == TileConfig(32, 32, 256, 8, 3)
 
     sm120_arch = nvidia_tuning.ARCH_TUNINGS["sm120"]

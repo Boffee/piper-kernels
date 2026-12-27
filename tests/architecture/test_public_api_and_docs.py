@@ -921,7 +921,7 @@ def test_autotune_plugins_follow_model_c_hygiene() -> None:
         "_io.py",
         "_precompile.py",
         "_registry.py",
-        "_space.py",
+        "_v2.py",
         "__main__.py",
     }
     offenders = _autotune_subpkg_layout_offenders(autotune_root)

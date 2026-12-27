@@ -1,15 +1,7 @@
 {
-  "gfx1200": {
-    "provenance": {"source": "manual"},
-    "stats": {"block_size": 2048, "num_warps": 4},
-    "compact": {"block_size": 2048, "num_warps": 4},
-    "reduce": {"block_size": 256, "num_warps": 4},
-    "fallback": {"block_size": 1024, "num_warps": 4}
-  },
   "gfx1201": {
-    "inherits": "gfx1200",
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "fallback": {
         "source": "autotuned",
         "gpu": "AMD Radeon RX 9070 XT",
@@ -17,7 +9,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "9cc3b308",
-        "src_hash": "1188ad5242e5",
+        "src_hash": "88721279f6dc",
         "zero_spill": true
       },
       "stats": {
@@ -27,7 +19,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "9cc3b308",
-        "src_hash": "1188ad5242e5",
+        "src_hash": "88721279f6dc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -38,7 +30,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "9cc3b308",
-        "src_hash": "1188ad5242e5",
+        "src_hash": "88721279f6dc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -49,7 +41,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "9cc3b308",
-        "src_hash": "1188ad5242e5",
+        "src_hash": "88721279f6dc",
         "zero_spill": true,
         "cuda_graph": true
       }
@@ -58,5 +50,9 @@
     "stats": {"block_size": 2048, "num_warps": 4},
     "compact": {"block_size": 2048, "num_warps": 4},
     "reduce": {"block_size": 256, "num_warps": 4}
+  },
+  "gfx1200": {
+    "inherits": "gfx1201",
+    "provenance": {"source": "manual"}
   }
 }

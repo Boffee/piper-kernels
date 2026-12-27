@@ -1,52 +1,7 @@
 {
-  "gfx1200": {
-    "provenance": {"source": "manual"},
-    "m1_down": {"block_m": 1, "block_n": 1, "block_k": 1024, "num_warps": 4, "num_stages": 1},
-    "m1_up": {"block_size": 8, "num_warps": 4, "num_stages": 1},
-    "tc_down": {
-      "tiles": [
-        {"config": {"block_m": 16, "block_n": 16, "block_k": 128, "num_warps": 4, "num_stages": 1}},
-        {"config": {"block_m": 32, "block_n": 16, "block_k": 128, "num_warps": 4, "num_stages": 1}}
-      ]
-    },
-    "tc_up": {
-      "tiles": [
-        {"config": {"block_m": 16, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 1}},
-        {"config": {"block_m": 32, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 1}}
-      ]
-    },
-    "tc_max_rows": {"limit": 32},
-    "int8_m1_down": {"block_m": 1, "block_n": 4, "block_k": 2048, "num_warps": 8, "num_stages": 1},
-    "int8_m1_up": {"block_size": 32, "num_warps": 1, "num_stages": 1},
-    "int8_tc_down": {
-      "tiles": [
-        {"config": {"block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 1}},
-        {"config": {"block_m": 32, "block_n": 32, "block_k": 256, "num_warps": 4, "num_stages": 1}}
-      ]
-    },
-    "int8_tc_up": {
-      "tiles": [
-        {"config": {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4, "num_stages": 1}},
-        {"config": {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4, "num_stages": 1}}
-      ]
-    },
-    "int8_tc_max_rows": {"limit": 128},
-    "mhc_proj": {
-      "traits": ["dtype", "block_size"],
-      "entries": {
-        "dtype=bfloat16,block_size=32": {"block_m": 32, "block_n": 1, "block_k": 64, "num_warps": 4, "num_stages": 1},
-        "dtype=bfloat16,block_size=64": {"block_m": 32, "block_n": 1, "block_k": 64, "num_warps": 4, "num_stages": 1},
-        "dtype=bfloat16_fp32w,block_size=32": {"block_m": 32, "block_n": 1, "block_k": 64, "num_warps": 2, "num_stages": 1},
-        "dtype=bfloat16_fp32w,block_size=64": {"block_m": 32, "block_n": 1, "block_k": 32, "num_warps": 4, "num_stages": 1},
-        "dtype=float32,block_size=32": {"block_m": 32, "block_n": 1, "block_k": 32, "num_warps": 4, "num_stages": 1},
-        "dtype=float32,block_size=64": {"block_m": 32, "block_n": 1, "block_k": 32, "num_warps": 4, "num_stages": 1}
-      }
-    }
-  },
   "gfx1201": {
-    "inherits": "gfx1200",
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "m1_down": {
         "source": "autotuned",
         "gpu": "AMD Radeon RX 9070 XT",
@@ -54,7 +9,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -65,7 +20,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -76,7 +31,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -87,7 +42,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -98,7 +53,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -109,7 +64,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -120,7 +75,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -131,7 +86,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -142,7 +97,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -153,7 +108,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -164,7 +119,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "9e4ada7c3515",
+        "src_hash": "617b3436a7e2",
         "zero_spill": true,
         "cuda_graph": true
       }
@@ -223,5 +178,9 @@
     "int8_m1_down": {"block_m": 1, "block_n": 4, "block_k": 2048, "num_warps": 8, "num_stages": 1},
     "int8_m1_up": {"block_size": 32, "num_warps": 1},
     "int8_tc_max_rows": {"limit": 256}
+  },
+  "gfx1200": {
+    "inherits": "gfx1201",
+    "provenance": {"source": "manual"}
   }
 }

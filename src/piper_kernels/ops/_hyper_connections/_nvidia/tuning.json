@@ -53,9 +53,8 @@
     "provenance": {"source": "manual"}
   },
   "sm120": {
-    "inherits": "sm80",
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "m1_down": {
         "source": "autotuned",
         "gpu": "NVIDIA GeForce RTX 5090",
@@ -63,7 +62,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "35864d6c",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -74,7 +73,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "35864d6c",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -85,7 +84,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "e02b2999",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -96,7 +95,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "35864d6c",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -107,7 +106,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "35864d6c",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -118,7 +117,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "35864d6c",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -129,7 +128,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "e02b2999",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -140,7 +139,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "35864d6c",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -151,7 +150,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "35864d6c",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -162,7 +161,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "35864d6c",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -173,7 +172,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "35864d6c",
-        "src_hash": "d2588b433717",
+        "src_hash": "a9839bb6e384",
         "zero_spill": true,
         "cuda_graph": true
       }

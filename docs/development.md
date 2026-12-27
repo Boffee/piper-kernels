@@ -75,11 +75,12 @@ moves included):
   regions on mutation bugs. Keep compile matrices tight (canary subset; don't multiply
   identical-ISA targets like `gfx1200`/`gfx1201` across every flag), mark GPU tests
   `@pytest.mark.gpu`, and keep Triton compiler caches enabled.
-- **Offline autotuning & perf PRs:** the Model C two-phase tuner lives in
+- **Offline autotuning & perf PRs:** the V2 two-phase tuner lives in
   [`scripts/autotune/`](../scripts/autotune/) (`uv run python -m scripts.autotune --help`).
-  Register stages via `register_stage(StageDefinition(...))`, filter physical/ABI legality
-  through `validate_tuning` (`ValueError` only), and prune heuristics with explicit `Guard`
-  entries. For perf PRs, measure before/after on the same workload and hardware via
+  Register stages via the V2 builders in `scripts/autotune/_v2.py` (`register_fixed_stage`,
+  `register_trait_stage`, `register_wave_schedule_stage`, `register_threshold_stage`), driven
+  directly by `TuningSchema` / `StageSpec` legality rules (`ValueError` only). For perf PRs,
+  measure before/after on the same workload and hardware via
   [benchmarks](../benchmarks/README.md), verify nearby shapes and IR/ISA (vector loads,
   VGPRs, spills, LDS), and confirm `reference.py` parity.
 

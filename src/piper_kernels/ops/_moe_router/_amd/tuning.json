@@ -1,23 +1,7 @@
 {
-  "gfx1200": {
-    "provenance": {"source": "manual"},
-    "tc": {
-      "tiles": [
-        {"config": {"block_m": 16, "block_n": 16, "block_k": 128, "num_warps": 4, "num_stages": 1}},
-        {"config": {"block_m": 32, "block_n": 16, "block_k": 128, "num_warps": 4, "num_stages": 1}},
-        {"config": {"block_m": 32, "block_n": 32, "block_k": 64, "num_warps": 4, "num_stages": 1}}
-      ]
-    },
-    "simt": {"block_size": 512, "num_warps": 4},
-    "topk": {"block_size": 1024, "num_warps": 8},
-    "tc_max_rows": {"limit": 64},
-    "simt_max_rows": {"limit": 32},
-    "fused_simt_max_rows": {"limit": 4}
-  },
   "gfx1201": {
-    "inherits": "gfx1200",
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "tc": {
         "source": "autotuned",
         "gpu": "AMD Radeon RX 9070 XT",
@@ -25,7 +9,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "e779c09e",
-        "src_hash": "ffe541ae8ba0",
+        "src_hash": "5128ba41f495",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -102,5 +86,9 @@
     "tc_max_rows": {"limit": 256},
     "simt_max_rows": {"limit": 32},
     "fused_simt_max_rows": {"limit": 4}
+  },
+  "gfx1200": {
+    "inherits": "gfx1201",
+    "provenance": {"source": "manual"}
   }
 }

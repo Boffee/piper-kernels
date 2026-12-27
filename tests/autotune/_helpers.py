@@ -18,7 +18,7 @@ def all_stage_candidates(
 ) -> list[Any]:
     """Return deduplicated candidates for ``(defn, target, shape)``."""
     validator = engine.make_candidate_validator(defn)
-    cands, _ = engine.expand_space(defn.space, target, shape, validator=validator)
+    cands, _ = engine.expand_candidates(defn, target, shape, validator=validator)
     return cands
 
 

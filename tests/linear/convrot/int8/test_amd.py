@@ -203,11 +203,11 @@ def test_rdna4_preparation_matmul_and_seed_policies() -> None:
     large = sel(t1, in_features=5376, rows=4096, out_features=14336)
     assert (large.gemm_block_m, large.gemm_group_m) == (128, 8)
     assert large.gemm_block_n in (128, 256)
-    # Physical WGP scaling: num_sms=32 stays on 64x64 at 256x1024; 16 WGPs promotes to 128x128.
+    # Physical WGP scaling: num_sms=32 stays on 64x64 at 256x1024; 16 WGPs (or gfx1200) promotes.
     assert sel(t1, in_features=5376, rows=256, out_features=1024, num_sms=32) == medium
     half_gpu = sel(t1, in_features=5376, rows=256, out_features=1024, num_sms=16)
     assert (half_gpu.gemm_block_m, half_gpu.gemm_group_m) == (128, 8)
-    assert sel(t0, in_features=5376, rows=32, out_features=5376) == sel(t0, in_features=5376)
+    assert sel(t0, in_features=5376, rows=256, out_features=1024) == half_gpu
 
     seed = gfx1201_int8_accumulator_seed(t1, 4096, 64)
     last_safe = (2**31 - 1 - seed) // (128 * 128)

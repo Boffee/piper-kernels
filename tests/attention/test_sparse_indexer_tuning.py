@@ -270,7 +270,6 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
         # LLC // 16: 4 MiB on gfx1201 (64 MiB IC), 2 MiB on gfx1200 (32 MiB IC).
         bf16_threshold_blocks = 16384 if arch == "gfx1201" else 8192
         int8_threshold_blocks = 32768 if arch == "gfx1201" else 16384
-        expected_fp32_warps = 4 if arch == "gfx1201" else 8
 
         at_threshold = amd_backend.BACKEND.plan_score(
             target,
@@ -282,10 +281,10 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
         assert at_threshold == SparseIndexerScorePlan(
             block_q=16,
             block_h=4,
-            block_k=128 if arch == "gfx1201" else 64,
+            block_k=128,
             block_d=64,
             num_warps=4,
-            num_stages=1 if arch == "gfx1201" else 2,
+            num_stages=1,
             swap_grid=False,
         )
         above_threshold = amd_backend.BACKEND.plan_score(
@@ -313,7 +312,7 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
             SparseIndexerScoreInputs(q_chunk=4, k_blocks=1024, h_idx=4, d_idx=128, is_fp32=True),
             num_sms=num_wgps,
         )
-        assert fp32_plan.num_warps == expected_fp32_warps
+        assert fp32_plan.num_warps == 4
         assert fp32_plan.block_d == 32
 
         int8_plan = amd_backend.BACKEND.plan_score(

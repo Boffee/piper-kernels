@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -27,70 +27,9 @@ from scripts.autotune.trellis_linear import nvidia as nv_linear_stages
 from ._helpers import make_fake_triton_spills
 
 
-@dataclass(frozen=True, slots=True)
-class _SampleCfg:
-    bm: int
-    warps: int
-
-
-def test_harness_prod_cfg_override_and_nv_gemv_sm_baseline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify StageHarness.prod_cfg overrides StageDefinition.prod_cfg and honors live GPU SMs."""
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+def test_nv_gemv_sm_baseline() -> None:
+    """Verify analytical NVIDIA GEMV occupancy scales cleanly with live SM count."""
     sm120 = AcceleratorTarget("cuda", "sm120")
-
-    c_cpu_default = _SampleCfg(bm=16, warps=2)
-    c_live_prod = _SampleCfg(bm=32, warps=4)
-    c_other = _SampleCfg(bm=64, warps=4)
-    seen_order: list[_SampleCfg] = []
-
-    def _runner(cfg: _SampleCfg) -> torch.Tensor:
-        seen_order.append(cfg)
-        return torch.ones(4, dtype=torch.float32)
-
-    latencies = {c_cpu_default: 10.0, c_live_prod: 5.05, c_other: 5.0}
-
-    def _fake_bench(fn: object, _warmup: int, _rep: int) -> float:
-        assert callable(fn)
-        before = len(seen_order)
-        fn()
-        return latencies[seen_order[before]]
-
-    defn = engine.StageDefinition(
-        stage_id="synthetic.live_prod",
-        backends=("cuda",),
-        description="Live prod_cfg override test",
-        shapes=((128, 16),),
-        space=(
-            engine.CandidateFamily(
-                _SampleCfg,
-                axes={("bm", "warps"): ((16, 2), (32, 4), (64, 4))},
-            ),
-        ),
-        prod_cfg=lambda _arch, _s: c_cpu_default,
-        prepare=lambda _d, _t: engine.StageHarness(runners=lambda _s: _runner),
-        tuning=nv_linear_stages.nv_tuning,
-        patch_field="gemm",
-        build_patch=lambda rep: rep.results[0].winner,
-        validate_candidate=lambda _t, _s, _c: None,
-    )
-    harness = engine.StageHarness(
-        runners=lambda _s: _runner,
-        prod_cfg=lambda _s: c_live_prod,
-    )
-    report = engine.tune_stage(
-        defn,
-        harness,
-        sm120,
-        engine.TournamentConfig(stability_pct=0.02),
-        bench_fn=_fake_bench,
-    )
-    # Within 2% stability band of c_live_prod (5.05 vs 5.0), winner stays c_live_prod.
-    assert report.results[0].prod_cfg == c_live_prod
-    assert report.results[0].winner == c_live_prod
-
-    # Analytical NVIDIA GEMV occupancy scales cleanly with live SM count.
     inp_170 = nv_linear_stages.nv_backend.LinearPlanInputs(
         target=sm120, rows=1, out_features=1024, in_features=4096, block_size=256, num_sms=170
     )
