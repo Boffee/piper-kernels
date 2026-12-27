@@ -7,6 +7,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`, `scripts/autotune`: fixed an intermittent multi-wave LDS write-after-read
+  race in the AMD RDNA4 Trellis KV Viterbi encoder (`trellis_kv_encode_amd_kernel`, Pass-0
+  cross-wave argmin now stages `st_min` in unused Phase-1 scratch at `ws_addr + phase_bytes + 64`
+  with zero extra barriers or LDS), capped AMD live-tail `WaveSchedule` tiles at RDNA4's 16 KB
+  FP32-accumulator ceiling (`block_m * head_dim <= 4096`), extended `make_wave_calibrator`
+  (`(24, 48)`/`(32, 64)` rungs with off-grid skipping, `sat = 1.6`, and `s=32` Split-K probing for
+  high-occupancy 1-warp tiles) and AMD encoder parity (`<= 0.1%` 1-ULP tie-break diffs across
+  `rht_num_warps`), and autotuned all 9 `trellis_kv.*` stages for `gfx1201` (RX 9070 XT) with
+  `--require-zero-spill` (9/9 `FRESH` on `gfx1201` while keeping `sm120` 72/72 `FRESH`; `1.035×`
+  overall cold-L2 HIP-Graph geomean across 55 Trellis KV shapes vs. `main`: `tail` `1.150×` up to
+  `3.02×`, `epilogue` `1.081×`, `frozen_tail` `1.063×`, `sparse_pq` `1.032×`, `encoder` `1.001×`,
+  `frozen` `0.992×` up to `1.25×`).
 - `piper_kernels.ops.linear_projections`: replaced the flat `M <= 8` / `total_n <= 512` unquantized
   narrow sibling cutoff with a padded-MAC hardware work budget (`padded_rows * total_n * max(K, 512)`
   capped at `2^22 * chunk_len` for 2–4 siblings with `K <= 8192` and `< 2^21` on CUDA / `<= 2^21` on

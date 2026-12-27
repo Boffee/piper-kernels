@@ -1823,13 +1823,13 @@ def test_two_term_calibrator_edge_cases_and_pareto_dominance() -> None:
         fn()
         _base_ctas, sk, raw_k = last_probe[-1]
         if raw_k is None:
-            return 32.0  # flat T -> steps to (16, 32) -> wave_ms = 32/32 = 1.0
-        b = max(32.0, sk * 1.0) * (((raw_k // 128 + sk - 1) // sk) / 32.0)
+            return 64.0  # flat T -> steps to (32, 64) -> wave_ms = 64/64 = 1.0
+        b = max(64.0, sk * 1.0) * (((raw_k // 128 + sk - 1) // sk) / 32.0)
         # probe_s=(4, 8) -> s_hi * 1.0 < s_lo * 4.0 -> active a=0, b=(4*1+8*4)/(16+64)=0.45.
         return b + {1: 0.0, 4: 1.0, 8: 4.0}[sk]
 
     res_nnls = cal_edge((32, 32), t32, _measure_nnls)
-    assert (res_nnls.wave_ms, res_nnls.cta_ms) == pytest.approx((1.0, 32.0))
+    assert (res_nnls.wave_ms, res_nnls.cta_ms) == pytest.approx((1.0, 64.0))
     assert (res_nnls.split_fixed_ms, res_nnls.split_slope_ms) == pytest.approx((0.0, 0.45))
     res_unsplit = cal_edge((64, 64), t64, _measure_nnls)
     assert res_unsplit.split_fixed_ms is None
@@ -1849,12 +1849,24 @@ def test_two_term_calibrator_edge_cases_and_pareto_dominance() -> None:
     assert res_knee.wave_ms == pytest.approx(exp_slope)
     assert res_knee.cta_ms == pytest.approx(14.2 - (57.35 - 12.0 * exp_slope))
 
-    # All exact residencies {3, 6, 8, 12, 16} CTAs/SM — including occ=12 where T(12)==T(1) and
-    # fast occ=3 where (12, 24) fails the 60 us span floor — must recover exact wave_ms & cta_ms.
-    for occ, cta_ms in ((3, 80.0), (3, 0.012), (6, 80.0), (8, 80.0), (12, 80.0), (16, 80.0)):
-        launch = 0.004 if cta_ms < 1.0 else 5.0
+    # All exact residencies {3, 6, 8, 12, 16, 24, 32} CTAs/SM — including occ=16/24/32 where w=16
+    # is still single-wave and fast occ=3/12 below the 60 us span floor — must recover exact costs.
+    for occ, cta_ms in (
+        (3, 80.0),
+        (3, 0.012),
+        (3, 0.001),
+        (6, 80.0),
+        (8, 80.0),
+        (12, 80.0),
+        (12, 0.012),
+        (16, 80.0),
+        (24, 80.0),
+        (32, 80.0),
+    ):
+        launch = cta_ms / 3.0 if cta_ms < 1.0 else 5.0
         occ_curve = {
-            32 * w: launch + ((w + occ - 1) // occ) * cta_ms for w in (1, 4, 8, 12, 16, 24, 32)
+            32 * w: launch + ((w + occ - 1) // occ) * cta_ms
+            for w in (1, 4, 8, 12, 16, 24, 32, 48, 64)
         }
 
         def _measure_occ(fn: Callable[[], object], _curve: dict[int, float] = occ_curve) -> float:
@@ -1970,6 +1982,11 @@ def test_two_term_calibrator_avoids_short_span_quantization_and_splitk_knee() ->
     assert all(raw_k == 8192 for sk, raw_k in sk_probes if sk > 1)
     assert res_sk.split_fixed_ms == pytest.approx(0.002, rel=1e-6)
     assert res_sk.split_slope_ms == pytest.approx(0.0004, rel=1e-6)
+
+    # 3) High-knee 1-warp tile (cta/wave = 13.0, block_k = 32, k_ref = 8192 -> 256 K-tiles)
+    #    extends Split-K probing to (16, 32) instead of falling back to sub-knee s=8.
+    assert _v2._splitk_probe_splits(8192, 32, cta_ms=700.0, wave_ms=54.0) == (16, 32)
+    assert _v2._splitk_probe_splits(8192, 64, cta_ms=300.0, wave_ms=250.0) == (2, 4, 8, 16)
 
 
 def test_two_term_calibrator_k_depth_cta_and_schedule_split_fixed() -> None:

@@ -264,6 +264,18 @@ def test_trellis_kv_amd_encoder_stage_distinguishes_all_candidates(
             expected_count=9,
         )
 
+    # _amd_encoder_parity permits <=0.1% 1-ULP tie-break diffs and rejects larger/metadata diffs.
+    ref = torch.zeros(2000, dtype=torch.int32)
+    near = ref.clone()
+    near[:2] = 1  # 0.1% exact boundary
+    bad = ref.clone()
+    bad[:3] = 1  # 0.15% > 0.1%
+    assert amd_stages._amd_encoder_parity(ref, ref)
+    assert amd_stages._amd_encoder_parity(ref, near)
+    assert not amd_stages._amd_encoder_parity(ref, bad)
+    assert not amd_stages._amd_encoder_parity(ref, ref.to(torch.int64))
+    assert amd_stages._amd_encoder_parity(ref[:0], ref[:0])
+
 
 def test_trellis_kv_frozen_wave_stages_runners_and_spill_probes(
     monkeypatch: pytest.MonkeyPatch,

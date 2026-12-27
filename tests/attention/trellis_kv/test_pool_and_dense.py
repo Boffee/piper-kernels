@@ -1317,6 +1317,34 @@ def test_trellis_freeze_small_n_mixed_bpw_and_page_tokens(page_tokens: int) -> N
 
 @pytest.mark.gpu
 @REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("bpw", [2, 3, 5])
+def test_trellis_freeze_concurrent_streams_deterministic(bpw: int) -> None:
+    """Verify multi-wave Viterbi encode has no intra-CTA LDS race under concurrent streams."""
+    dev = torch.device("cuda:0")
+    k_raw, v_raw = make_structured_kv(64, 2, 64, 256, device=dev, dtype=_BF16, seed=8900 + bpw)
+    pids = torch.arange(64, dtype=_I32, device=dev)
+
+    with torch.inference_mode():
+        p_ref = TrellisKVPagePool.empty(64, 2, 256, key_bpw=bpw, value_bpw=bpw, device=dev)
+        freeze_trellis_kv_pages_(k_raw, v_raw, p_ref, pids)
+        torch.cuda.synchronize(dev)
+
+        streams = [torch.cuda.Stream(dev) for _ in range(4)]
+        pools = [
+            TrellisKVPagePool.empty(64, 2, 256, key_bpw=bpw, value_bpw=bpw, device=dev)
+            for _ in range(4)
+        ]
+        for _ in range(8):
+            for stream, pool in zip(streams, pools, strict=True):
+                with torch.cuda.stream(stream):
+                    freeze_trellis_kv_pages_(k_raw, v_raw, pool, pids)
+            torch.cuda.synchronize(dev)
+            for pool in pools:
+                _assert_pools_equal(pool, p_ref)
+
+
+@pytest.mark.gpu
+@REQUIRE_TRELLIS_KV_GPU
 def test_trellis_freeze_small_n_cuda_graph_and_compile() -> None:
     """Verify small-N freeze under CUDA graph capture/replay and dynamic torch.compile."""
     dev = torch.device("cuda:0")

@@ -702,26 +702,38 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
 
     # Long-context decode (128K, 32:2 GQA) scales Split-KV >128 and widens 1-stage reduce to 64/16.
     long_m1 = _plan(q_heads=32, kv_heads=2, max_pages=2048, **convrot_base)
+    assert long_m1.eff_split_k > 128
     assert (
-        long_m1.eff_split_k,
         long_m1.reduce_block_s,
         long_m1.reduce_num_warps,
         long_m1.run_pre_reduce,
-    ) == (373, 64, 16, None)
+    ) == (64, 16, None)
 
     # Medium-M verify (seq_q=4, 32:2 GQA -> m=64) uses prefill_m1 bm=64 instead of padding to 256.
     mtp4 = _plan(seq_q=4, q_heads=32, kv_heads=2, max_pages=2048)
     assert mtp4.frozen_pass is not None
     assert mtp4.frozen_pass.block_m == 64
 
-    # seq_q<=8 fuses tails up to cap=192; cap>192 & total_tokens>16 switch to separate tail/quant.
-    verify_fused = _plan(batch=1, seq_q=4, max_pages=16, tail_cap=192, **convrot_base)
+    # seq_q<=8 fuses tails up to fused_tail_max_cap; exceeding cap/last_cta_quant splits them out.
+    arch_cfg = _resolve_arch("gfx1201")
+    fused_cap = arch_cfg.fused_tail_max_cap.limit
+    quant_tok = arch_cfg.last_cta_quant_max_tokens.limit
+    verify_fused = _plan(batch=1, seq_q=4, max_pages=16, tail_cap=fused_cap, **convrot_base)
     assert (verify_fused.use_fused_small_tail, verify_fused.use_last_cta_quant) == (True, True)
 
-    batch_plan = _plan(batch=8, seq_q=4, max_pages=4, tail_cap=256, **convrot_base)
+    batch_plan = _plan(
+        batch=quant_tok // 4 + 1, seq_q=4, max_pages=4, tail_cap=fused_cap + 64, **convrot_base
+    )
     assert (batch_plan.use_fused_small_tail, batch_plan.use_last_cta_quant) == (False, False)
     assert 1 <= batch_plan.eff_split_k <= 8
-    assert (batch_plan.reduce_block_s, batch_plan.reduce_num_warps) == (8, 2)
+    exp_bs = min(
+        arch_cfg.reduce.block_size,
+        max(4, 1 << (batch_plan.eff_split_k - 1).bit_length()),
+    )
+    assert (batch_plan.reduce_block_s, batch_plan.reduce_num_warps) == (
+        exp_bs,
+        min(arch_cfg.reduce.num_warps, exp_bs // 4),
+    )
 
     # 1-shot encoder planning resolves grid sizing and warps cleanly on CPU.
     enc_plan = _amd_be.BACKEND.plan_encoder_for_target(

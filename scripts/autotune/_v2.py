@@ -177,6 +177,9 @@ def _splitk_probe_splits(
     if len(legal) < 2:
         legal = (2, 4)
     sat = tuple(s for s in legal if s * wave_ms >= cta_ms)
+    if len(sat) < 2 and ref_k_tiles >= 4 * 32:
+        legal = (*legal, 32)
+        sat = tuple(s for s in legal if s * wave_ms >= cta_ms)
     return sat if len(sat) >= 2 else legal[-2:]
 
 
@@ -259,13 +262,14 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
     ``make_probe(cfg, base_ctas, split_k, k)`` returns ``(run_fn, num_launches)``; ``k`` is
     ``None`` for roofline probes and an explicit depth (``k_ref`` / ``k_red``) for K-depth and
     Split-K probes. Measures saturated marginal slope ``wave_ms`` across ``(4, 8) -> (12, 24) ->
-    (16, 32)`` waves (exact multiples of ``{1, 2, 3, 4, 6, 8, 12, 16}`` CTAs/SM, requiring an
-    effective timer span ``>= 60 us`` to beat hardware clock ticks), bounds single-wave body
-    latency ``cta_ms`` from both Stage-1 y-intercept stripping and ``w=1`` K-depth difference,
-    and fits ``(split_fixed_ms, split_slope_ms)`` via N-point NNLS over saturated legal splits.
+    (16, 32) -> (24, 48) -> (32, 64)`` waves (exact multiples of ``{1, 2, 3, 4, 6, 8, 12, 16, 24,
+    32}`` CTAs/SM, skipping off-grid rungs once saturated and requiring an effective timer span
+    ``>= 60 us`` to beat hardware clock ticks), bounds single-wave body latency ``cta_ms`` from
+    both Stage-1 y-intercept stripping and ``w=1`` K-depth difference, and fits
+    ``(split_fixed_ms, split_slope_ms)`` via N-point NNLS over saturated legal splits.
     """
     eff_mps = max(1, num_mps)
-    wave_pairs: tuple[tuple[int, int], ...] = ((4, 8), (12, 24), (16, 32))
+    wave_pairs: tuple[tuple[int, int], ...] = ((4, 8), (12, 24), (16, 32), (24, 48), (32, 64))
 
     def _calibrate(
         _shape: object,
@@ -282,9 +286,14 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
         w_lo, w_hi = wave_pairs[0]
         t_lo = t_hi = t_1
         for w_lo, w_hi in wave_pairs:
+            # Once a saturated linear rung is found, only step to exact multiples of its w_lo
+            # when widening the timer span so off-grid rungs never alias ceil(w / occ).
+            if fallback is not None and fallback[4] and w_lo % fallback[0] != 0:
+                continue
             t_lo, n_lo = _time_with_launches(w_lo * eff_mps, 1, None)
             t_hi, n_hi = _time_with_launches(w_hi * eff_mps, 1, None)
-            sat = t_lo >= 1.8 * t_1
+            # 1.6 = 8/5 is the exact 2-wave dual of linear's 1.75 = 7/4 at launch/cta = 2/3.
+            sat = t_lo >= 1.6 * t_1
             linear = t_hi >= 1.75 * t_lo
             # Track best fallback: prefer saturated linear pairs, and within the same tier require
             # non-degrading T(2w)/T(w) so off-grid (16, 32) on occ=3/12 never degrades (12, 24).

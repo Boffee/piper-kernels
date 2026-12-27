@@ -530,9 +530,9 @@ _LOCKFREE_LAUNCH_CASES = [
     (128, 4, 32, 256, False, True, False, 2, 1),
     (128, 2, 16, 256, False, False, False, 2, 1),
     (256, 2, 16, 256, False, False, True, 2, 1),
-    # Large-batch (>16 tokens) parallel quantizer parity on both AMD and NVIDIA:
-    (128, 2, 16, 256, False, True, False, 4, 8),
-    (256, 2, 16, 256, False, True, False, 4, 8),
+    # Large-batch (>64 tokens, above max last_cta_quant_max_tokens) parallel quantizer parity:
+    (128, 2, 16, 256, False, True, False, 9, 8),
+    (256, 2, 16, 256, False, True, False, 9, 8),
 ]
 
 
@@ -542,7 +542,7 @@ _LOCKFREE_LAUNCH_CASES = [
 def test_trellis_unified_convrot_launch_paths_and_parity(spec: tuple[Any, ...]) -> None:
     """Verify ConvRot reduce/quant launch paths and parity across edge shapes & large batches."""
     head_dim, kv_heads, q_heads, gs, use_static, has_frozen, sparse_tail, batch, seq_q = spec
-    large = batch * seq_q > 16
+    large = batch * seq_q > 64
     dev = torch.device("cuda:0")
     torch.manual_seed(9970 + head_dim if large else 9940 + head_dim + q_heads + gs)
     in_f = q_heads * head_dim
@@ -557,8 +557,11 @@ def test_trellis_unified_convrot_launch_paths_and_parity(spec: tuple[Any, ...]) 
             pt_tok=64,
             seed=(9971 + head_dim) if large else (9941 + head_dim + q_heads + gs),
         )
-        np_t = _i32([4, 3, 2, 4] if large else ([3, 2] if has_frozen else [0, 0]), dev)
-        tl_t = _i32([8, 12, 9, 15] if large else [9, 5], dev)
+        np_t = _i32(
+            [4 - (i % 3) for i in range(batch)] if large else ([3, 2] if has_frozen else [0, 0]),
+            dev,
+        )
+        tl_t = _i32([8 + (i % 8) for i in range(batch)] if large else [9, 5], dev)
         q = _bf16((batch, seq_q, q_heads, head_dim), dev, 0.4 if large else 1.0)
         st_sc = torch.tensor(0.05, dtype=_FP32, device=dev) if use_static else None
         _, o_w = _make_convrot_w(256, in_f, gs, dev, static_scale=st_sc)
