@@ -138,7 +138,7 @@ def test_generic_primitives_compile(target, dtype, operation):
             "row_width": "i32",
             "groups_per_row": "i32",
         }
-        constants = {"group_size": 256, "inverse_sqrt_group": 256**-0.5}
+        constants = {"group_size": 256}
     else:
         constants = {
             "block_size": 16384 if operation == "update_wide" else 1024,

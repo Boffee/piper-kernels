@@ -2,19 +2,12 @@
 
 from __future__ import annotations
 
-import contextlib
-
 import torch
+
+from piper_kernels._validation import autocast_disabled
 
 from .contracts import TILE_ROWS as _BLOCK_ROWS
 from .validation import valid_block_rows
-
-
-def _disable_autocast(device: torch.device) -> contextlib.AbstractContextManager[object]:
-    """Disable active autocast for device types that support it so FP32 paths stay FP32."""
-    if torch.amp.is_autocast_available(device.type):
-        return torch.amp.autocast(device_type=device.type, enabled=False)
-    return contextlib.nullcontext()
 
 
 def _mean_pool_head_major_blocks(
@@ -70,7 +63,7 @@ def _coarse_attention_unchecked(
     batch, heads, query_blocks, key_blocks = block_scores.shape
     kv_heads = pooled_value.shape[1]
     head_dim = pooled_value.shape[-1]
-    with _disable_autocast(block_scores.device):
+    with autocast_disabled(block_scores.device):
         probs = torch.softmax(block_scores, dim=-1)
         flat_probs = probs.reshape(batch * kv_heads, (heads // kv_heads) * query_blocks, key_blocks)
         flat_value = pooled_value.reshape(batch * kv_heads, key_blocks, head_dim)

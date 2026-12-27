@@ -417,7 +417,7 @@ def test_backend_launch_schedule_and_fp32_math_are_preserved(operation, head_dim
 
     rows = 129 if operation == "query" else 193
     grid_heads = (3 + plan.heads_per_program - 1) // plan.heads_per_program
-    assert plan.to_execution_plan().iter_row_block_launches(2, rows, 272, 3) == (
+    assert plan.iter_row_block_launches(2, rows, 272, 3) == (
         ((rows // plan.block_m, grid_heads, 2), 0, True, False),
         ((1, grid_heads, 2), rows // plan.block_m, False, False),
     )
@@ -609,14 +609,12 @@ def test_reference_projections_run_on_cpu_with_expected_shapes(seq, d, routing, 
 
 
 def test_resolve_row_block_launches_covers_full_tail_and_partial_ranges():
-    exec_plan = contracts.SparseProjectionPlan(
-        "cuda", "triton", 128, 64, 1, 4, 2
-    ).to_execution_plan()
+    plan = contracts.SparseProjectionPlan("cuda", "triton", 128, 64, 1, 4, 2)
 
     def _launches(rows, *, start_row_block=0, num_row_blocks=None):
         return tuple(
             (grid[0], offset, aligned_rows)
-            for grid, offset, aligned_rows, _ in exec_plan.iter_row_block_launches(
+            for grid, offset, aligned_rows, _ in plan.iter_row_block_launches(
                 1, rows, 128, 1, start_row_block=start_row_block, num_row_blocks=num_row_blocks
             )
         )

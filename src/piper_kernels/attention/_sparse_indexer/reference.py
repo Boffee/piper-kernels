@@ -7,20 +7,14 @@ canonical mathematical oracle for both block-key compression and scoring + deter
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
 from typing import Literal, overload
 
 import torch
 
 from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
+from piper_kernels._validation import autocast_disabled
 
 from ._cache import SparseIndexerKeyCache
-
-
-def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
-    if torch.amp.is_autocast_available(device.type):
-        return torch.amp.autocast(device_type=device.type, enabled=False)
-    return nullcontext()
 
 
 def _apply_split_half_rope_fp32(
@@ -110,7 +104,7 @@ def sparse_indexer_topk_reference(  # noqa: PLR0912, PLR0913, PLR0915
     resolved_scale = (head_dim**-0.5) if scale is None else float(scale)
     eff_right: int | None = 0 if is_causal else window_right
 
-    with _autocast_disabled(dev):
+    with autocast_disabled(dev):
         if query_offset is None:
             q_off = torch.zeros((batch, 1), dtype=torch.int64, device=dev)
         elif isinstance(query_offset, torch.Tensor):
@@ -250,7 +244,7 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
     num_rope_slots = ring_size // block_tokens if block_tokens > 1 else 0
     has_rope = cos is not None and sin is not None
 
-    with _autocast_disabled(dev):
+    with autocast_disabled(dev):
         if isinstance(start_pos, torch.Tensor):
             pos_vec = start_pos.to(torch.int64).clamp_min(0)
         else:

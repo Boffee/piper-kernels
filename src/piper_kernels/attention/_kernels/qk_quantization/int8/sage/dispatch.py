@@ -5,8 +5,8 @@ from __future__ import annotations
 import torch
 import triton
 
+from piper_kernels._triton.grid import select_block_grid
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels._grid import select_block_grid
 
 from .kernels import (
     sage_quantize_key_tile_centered_per_block_kernel,

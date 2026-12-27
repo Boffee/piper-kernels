@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 from torch.nn import functional
 
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot._rotation import rotate_groups
 
 from .contracts import Padding
@@ -18,7 +19,7 @@ def _prepare_input(
     tokens = input.permute(0, 2, 3, 4, 1).to(
         dtype=torch.float32, memory_format=torch.contiguous_format
     )
-    with torch.autocast(device_type=input.device.type, enabled=False):
+    with autocast_disabled(input.device):
         rotated = rotate_groups(tokens, group_size)
     return (rotated / input_scale).round().clamp(-128, 127).to(torch.int8)
 
@@ -90,7 +91,7 @@ def _convolution(
 
     weight = weight_qdata.float().mul(weight_scale.view(-1, 1, 1, 1, 1)).permute(0, 4, 1, 2, 3)
     # The portable INT8 reference accumulates in FP32 even inside caller autocast.
-    with torch.autocast(device_type=activation.device.type, enabled=False):
+    with autocast_disabled(activation.device):
         output = functional.conv3d(
             activation,
             weight,

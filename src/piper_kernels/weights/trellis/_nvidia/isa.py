@@ -248,11 +248,11 @@ def gluon_decode_row_bounds(
         rel_end = gl.where(valid_off, row_next - base_off, 0).to(gl.int64)
         width = gl.where(valid_off, row_next - row_off, 0)
         if block_size == 256:
-            # Every valid bs=256 Trellis rung has width a multiple of 16 bytes (wpb in 4..48,
-            # even), so relative row offsets are 8-byte aligned and blocks have even uint32 pairs.
+            # Every valid bs=256 Trellis rung has width in 32..192 in 16-byte steps (wpb in
+            # 8..48, even), so relative row offsets are 8-byte aligned and blocks have even pairs.
             valid_w = (
                 valid_off
-                & (width >= 16)
+                & (width >= 32)
                 & (width <= max_width)
                 & ((width & 15) == 0)
                 & ((rel_off & 7) == 0)
@@ -276,7 +276,7 @@ def gluon_decode_row_bounds(
     else:
         ub = uniform_bpb.to(gl.int32)
         if block_size == 256:
-            valid_w = (ub >= 16) & (ub <= max_width) & ((ub & 15) == 0)
+            valid_w = (ub >= 32) & (ub <= max_width) & ((ub & 15) == 0)
         else:
             valid_w = (ub >= 4) & (ub <= max_width)
         safe_width = gl.where(valid_w, ub, 0)

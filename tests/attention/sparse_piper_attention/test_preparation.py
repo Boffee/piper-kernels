@@ -5,8 +5,8 @@ import torch
 from _accelerators import rdna4_available, sparse_piper_native_available
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 
+from piper_kernels._triton.grid import select_block_grid
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
-from piper_kernels.attention._kernels._grid import select_block_grid
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import dispatch as qk_quantization
 from piper_kernels.attention._piper import contracts, dispatch
 from piper_kernels.attention._piper._nvidia import backend as nv_backend
@@ -22,9 +22,9 @@ def test_select_block_grid_respects_strides_and_cuda_grid_y_limit():
     assert select_block_grid(sequence_major, 65_536) == ((65_536, 8, 2), 0)
     assert select_block_grid(head_major, 64) == ((64, 8, 2), 0)
     assert select_block_grid(single_head, 64) == ((64, 1, 2), 0)
-    assert select_block_grid(sequence_major, 65_535, heads_per_program=2) == ((4, 65_535, 2), 1)
-    assert select_block_grid(head_major, 64, heads_per_program=2) == ((64, 4, 2), 0)
-    assert select_block_grid(single_head, 64, heads_per_program=2) == ((64, 1, 2), 0)
+    assert select_block_grid(sequence_major, 65_535, cols_per_program=2) == ((4, 65_535, 2), 1)
+    assert select_block_grid(head_major, 64, cols_per_program=2) == ((64, 4, 2), 0)
+    assert select_block_grid(single_head, 64, cols_per_program=2) == ((64, 1, 2), 0)
 
 
 @pytest.fixture

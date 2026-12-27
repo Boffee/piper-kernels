@@ -6,18 +6,12 @@ the canonical mathematical oracle for parity tests across NVIDIA and AMD GPUs.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
 from typing import Literal, overload
 
 import torch
 
 from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
-
-
-def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
-    if torch.amp.is_autocast_available(device.type):
-        return torch.amp.autocast(device_type=device.type, enabled=False)
-    return nullcontext()
+from piper_kernels._validation import autocast_disabled
 
 
 def _apply_norm_rope_fp32(
@@ -245,7 +239,7 @@ def prepare_attention_qkv_reference(  # noqa: PLR0913
     )
     batch, seq_len, _, head_dim = primary.shape
     device = primary.device
-    with _autocast_disabled(device):
+    with autocast_disabled(device):
         if batch == 0 or seq_len == 0:
             q_empty = (
                 torch.empty(

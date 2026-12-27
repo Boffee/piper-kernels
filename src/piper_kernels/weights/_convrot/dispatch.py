@@ -29,7 +29,6 @@ def rotate_input(
             features,
             groups_per_row,
             group_size=group_size,
-            inverse_sqrt_group=group_size**-0.5,
             num_warps=num_warps,
         )
 

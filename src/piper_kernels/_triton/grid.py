@@ -14,6 +14,29 @@ _MAX_WARP32_ROW_CHUNKS = 8
 _MAX_WARP32_ROW_WIDTH = 8192
 
 _FUSED_ROW_MAX_WIDTH = 8192
+# CUDA caps gridDim.y at 65,535; keep larger block counts on gridDim.x.
+_MAX_GRID_DIM_Y = 65_535
+
+
+def select_block_grid(
+    tensor: torch.Tensor,
+    blocks: int,
+    *,
+    cols_per_program: int = 1,
+) -> tuple[tuple[int, int, int], int]:
+    """Order inner grid axes ``(blocks, col_blocks, batch)`` by dim-1 vs. dim-2 stride.
+
+    For a rank >= 3 tensor shaped ``[batch, cols, seq, ...]``, places ``col_blocks`` on
+    ``gridDim.x`` (returning ``cols_inner=1``) when dim 1 has tighter stride than dim 2
+    and ``blocks`` fits within CUDA's 65,535 ``gridDim.y`` limit.
+    """
+    batch, cols = tensor.shape[0], tensor.shape[1]
+    col_blocks = (cols + cols_per_program - 1) // cols_per_program
+    cols_inner = int(
+        col_blocks > 1 and blocks <= _MAX_GRID_DIM_Y and tensor.stride(2) > tensor.stride(1)
+    )
+    grid = (col_blocks, blocks, batch) if cols_inner else (blocks, col_blocks, batch)
+    return grid, cols_inner
 
 
 def supports_warp32_rotation(
@@ -97,6 +120,7 @@ def can_fuse_all_reduce_rows(
 __all__ = [
     "can_fuse_all_reduce_rows",
     "rdna4_wave32_grid_x",
+    "select_block_grid",
     "supports_warp32_rotation",
     "warp32_launch_config",
     "warp32_num_warps",

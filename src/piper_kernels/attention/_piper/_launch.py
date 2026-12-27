@@ -11,8 +11,8 @@ import torch
 import triton
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.grid import select_block_grid
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels._grid import select_block_grid
 from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
     dispatch as qk_quantization,
 )

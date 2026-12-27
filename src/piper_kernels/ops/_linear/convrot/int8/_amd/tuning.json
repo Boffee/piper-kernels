@@ -28,7 +28,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "e779c09e",
-        "src_hash": "595e9f87f086",
+        "src_hash": "c418f1409c46",
         "zero_spill": true,
         "cuda_graph": true
       }

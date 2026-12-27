@@ -226,7 +226,7 @@ def test_production_launches_compile_with_expected_storage_precision(
     plan = backend.plan_projection(accel_target, inputs)
     assert plan.kernel == "triton"
     rows = 129 if operation == "query" else 193
-    launches = plan.to_execution_plan().iter_row_block_launches(2, rows, input_features, heads)
+    launches = plan.iter_row_block_launches(2, rows, input_features, heads)
     assert len(launches) == 2
     variants = (
         dict.fromkeys(
@@ -276,7 +276,7 @@ def test_amd_aligned_value_projection_compiles_without_vgpr_spills(head_dim):
     )
     plan = amd_backend.BACKEND.plan_projection(rdna4, inputs)
     assert plan.kernel == "triton"
-    launches = plan.to_execution_plan().iter_row_block_launches(2, 256, 256, 4)
+    launches = plan.iter_row_block_launches(2, 256, 256, 4)
     assert len(launches) == 1
     assert launches[0][3] is True
     compiled = _compile_triton_projection(

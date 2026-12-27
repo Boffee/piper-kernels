@@ -17,19 +17,16 @@ from piper_kernels._triton.targets import (
     device_multiprocessor_count,
     gfx1201_int8_accumulator_seed,
 )
-from piper_kernels.ops._linear._splitk import (
-    INT8_SPLITK_MAX_ROWS,
-    select_int8_split_k,
-    splitk_accumulator_seed,
-)
 
 from . import kernels
 from .contracts import (
+    INT8_SPLITK_MAX_ROWS,
     MAX_INT8_MULTI_GEMV_ROWS,
     GemmOperands,
     LinearExecutionPlan,
     MultiGemmOperands,
     MultiGemmPlan,
+    select_int8_split_k,
 )
 
 
@@ -61,21 +58,17 @@ def _try_launch_splitk(
         return False
     dev = operands.input_qdata.device
     resolved_target = target if target is not None else AcceleratorTarget.from_device(dev)
-    accumulator_seed = splitk_accumulator_seed(
-        resolved_target,
-        rows=m,
-        out_features=n,
-        in_features=k,
-        block_m=plan.gemm_block_m,
-        block_n=plan.gemm_block_n,
-        block_k=plan.gemm_block_k,
-        paired=paired,
-        split_k=split_k,
-    )
-    out_cols = n * (2 if paired else 1)
-    partial = torch.empty((split_k, m, out_cols), device=dev, dtype=torch.int32)
     m_tiles = triton.cdiv(m, plan.gemm_block_m)
     n_tiles = triton.cdiv(n, plan.gemm_block_n) * (2 if paired else 1)
+    accumulator_seed = 0
+    if resolved_target.is_amd_hip:
+        k_tiles = triton.cdiv(k, plan.gemm_block_k)
+        split_reduction = min(k, triton.cdiv(k_tiles, split_k) * plan.gemm_block_k)
+        accumulator_seed = gfx1201_int8_accumulator_seed(
+            resolved_target, split_reduction, m_tiles * n_tiles * split_k
+        )
+    out_cols = n * (2 if paired else 1)
+    partial = torch.empty((split_k, m, out_cols), device=dev, dtype=torch.int32)
     done_cnt = acquire_last_cta_counters(dev, m_tiles * n_tiles)
     extra_options = {} if compiler_options is None else dict(compiler_options)
     with device_context(dev):

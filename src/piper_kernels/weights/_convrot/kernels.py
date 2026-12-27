@@ -166,7 +166,6 @@ def convrot_rotate_groups_kernel(
     row_width,
     groups_per_row,
     group_size: tl.constexpr,
-    inverse_sqrt_group: tl.constexpr = 1.0,  # noqa: ARG001 - retained for ABI compatibility
 ):
     group_id = tl.program_id(0)
     row = group_id // groups_per_row

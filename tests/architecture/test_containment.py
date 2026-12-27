@@ -139,8 +139,6 @@ _BLESSED_TEST_ROLE_SEAMS: frozenset[str] = frozenset(
 # Layer 0 / layout facades, vendor tuning/backend, and compile seams in test_*compile*.py).
 TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
     "tests/attention/piper_attention/test_triton.py": 1,
-    "tests/attention/sparse_piper_attention/test_preparation.py": 1,
-    "tests/linear/convrot/int8/test_splitk.py": 1,
     "tests/trellis_format/test_compile.py": 1,
     "tests/trellis_format/test_viterbi.py": 1,
 }

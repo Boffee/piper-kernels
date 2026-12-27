@@ -7,6 +7,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels` (internal cleanup & hardening): unified all autocast-disabling sites onto one
+  Triton-free `piper_kernels._validation.autocast_disabled` helper, deleted dead pre-1.0 shims
+  (`inverse_sqrt_group` on `convrot_rotate_groups_kernel` and `ProjectionExecutionPlan`), tightened
+  `bs=256` minimum row width validation in NVIDIA Trellis Gluon decode (`16 → 32` bytes), and moved
+  grid/Split-K helpers to their canonical owners (`TEST_PRIVATE_IMPORT_MAX` reduced from 5 → 3).
 - `piper_kernels.weights.trellis`, `piper_kernels.ops.linear`, `piper_kernels.ops.moe_ffn` (NVIDIA
   SM80+ Gluon W8A8 Trellis GEMM): replaced the 32-lane / 4-weights-per-lane `bs=256, bk=128`
   two-subtile loop in `weights/trellis/_nvidia/gemm_w8a8.py` with a 16-lane half-warp /

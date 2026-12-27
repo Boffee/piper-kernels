@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Sequence
 
 import torch
+
+from piper_kernels._validation import autocast_disabled
 
 
 def reference_merge_attention_lse(
@@ -20,12 +21,7 @@ def reference_merge_attention_lse(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable PyTorch implementation for multi-wave attention LSE merging."""
     ref_lse_shape = ref_shape[:-1]
-    autocast_ctx = (
-        torch.amp.autocast(device_type=ref_device.type, enabled=False)
-        if torch.amp.is_autocast_available(ref_device.type)
-        else contextlib.nullcontext()
-    )
-    with autocast_ctx:
+    with autocast_disabled(ref_device):
         num_waves = len(outputs)
         out_stack = torch.stack([out.to(acc_dtype) for out in outputs], dim=0)
         lse_stack = torch.stack([lse.to(acc_dtype) for lse in lses], dim=0)

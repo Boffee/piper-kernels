@@ -10,12 +10,12 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._tuning import TileConfig
-from piper_kernels.ops._linear._splitk import select_int8_split_k
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8.contracts import (
     GemmOperands,
     Int8LinearBackend,
     LinearExecutionPlan,
+    select_int8_split_k,
 )
 
 from .._v2 import make_wave_calibrator

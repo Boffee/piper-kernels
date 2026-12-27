@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
-
 import torch
 from torch.nn import functional as F  # noqa: N812
 
+from piper_kernels._validation import autocast_disabled
+
 from .validation import Norm, NormGateType
-
-
-def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
-    if torch.amp.is_autocast_available(device.type):
-        return torch.amp.autocast(device_type=device.type, enabled=False)
-    return nullcontext()
 
 
 def _apply_rms_norm_f32(x_f32: torch.Tensor, norm: Norm) -> torch.Tensor:
@@ -60,7 +54,7 @@ def rms_norm_reference(
     has_rms_norm: bool = True,
 ) -> torch.Tensor:
     """Portable FP32-accumulated reference for plain, grouped, gated, and sandwich-norm RMSNorm."""
-    with _autocast_disabled(x.device):
+    with autocast_disabled(x.device):
         if x.numel() == 0:
             return _empty_rms_norm_output(
                 x, weight if has_rms_norm else None, gate if has_rms_norm else None

@@ -14,6 +14,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.grid import rdna4_wave32_grid_x, warp32_row_chunks
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot.int8.dispatch import rotate_quantize_input
 
 from . import kernels
@@ -657,7 +658,7 @@ def moe_router_dispatch(  # noqa: PLR0913 - validated custom_op tensor surface
             convrot_input_scale=convrot_input_scale,
         )
     else:
-        with torch.amp.autocast(device_type=device.type, enabled=False):
+        with autocast_disabled(device):
             logits, x_f32 = _project_logits_blas(x_2d, None, weight)
             if plan.topk is None:
                 shared_logits = (
