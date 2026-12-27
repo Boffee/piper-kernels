@@ -7,6 +7,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops.linear_projections` (ConvRot Trellis): added fused multi-projection W8A8
+  GEMM kernels (`trellis_w8a8_multi_gemm_nvidia_kernel` on NVIDIA SM80+ and
+  `trellis_w8a8_multi_gemm_amd_kernel` on AMD RDNA4) with full Split-K, mixed-bias, and
+  uniform/variable-row support, reusing the calibrated `gemm` `WaveSchedule` and shared
+  split-phase `gemm_w8a8_tile_accumulate` / `gemm_w8a8_tile_epilogue` engines (removing the
+  redundant `gemm_w8a8_tile_matmul` wrapper across linear and MoE callers) with zero register
+  or SGPR spills. Eliminates the `M = 9..32+` Trellis sibling projection cliff (`#842`, e.g.,
+  RTX 5090 CUDA-graphed `Attn QKV (4096, 512, 512) × 2048` drops from `26.4–26.8 µs` to
+  `14.2 µs` — 1.85–1.89× faster, `Shared gate+up (1024, 1024) × 2048` from `16.4 µs` to
+  `10.0 µs` — 1.63× faster, and `GDN qkv+z (4096, 4096) × 2048` from `26.5–26.7 µs` to
+  `19.1–20.0 µs` — 1.33–1.39× faster).
 - `piper_kernels.attention`, `scripts/autotune`: fixed an intermittent multi-wave LDS write-after-read
   race in the AMD RDNA4 Trellis KV Viterbi encoder (`trellis_kv_encode_amd_kernel`, Pass-0
   cross-wave argmin now stages `st_min` in unused Phase-1 scratch at `ws_addr + phase_bytes + 64`

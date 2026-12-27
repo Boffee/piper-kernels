@@ -781,24 +781,71 @@ def test_rdna4_multi_gemv_stays_fused_and_prefers_lds() -> None:
         assert odd_plan.name == "gemv_multi_lds"
 
         disabled_be = amd_backend.make_backend(replace(arch, gemv_max_rows=DispatchThreshold(0)))
-        assert disabled_be.plan_multi(multi_inp) is None
+        disabled_plan = disabled_be.plan_multi(multi_inp)
+        assert disabled_plan is not None
+        assert disabled_plan.name == "gemm_multi"
 
-    # On gfx1201 (gemv_max_rows=6), single-proj M=8, non-LDS multi-proj M=8, and 4B-aligned
-    # bs=256 multi-proj M=8 yield to WMMA GEMM, while 8B-aligned LDS multi-proj M=8 stays fused.
+        fully_disabled_be = amd_backend.make_backend(
+            replace(arch, gemv_max_rows=DispatchThreshold(0), gemm_max_rows=DispatchThreshold(0))
+        )
+        assert fully_disabled_be.plan_multi(multi_inp) is None
+
+    # On gfx1201 (gemv_max_rows=6), 8B-aligned bs=256 multi-proj M=8 stays on LDS multi-GEMV,
+    # while single-proj M=8 uses single GEMM and non-LDS / 4B-aligned bs=256 multi-proj M=8
+    # (plus all M > 8 up to gemm_max_rows) fuse via WMMA multi-GEMM.
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     single_m8 = amd_backend.BACKEND.plan_prepared(_plan_inp(gfx1201, 8, 4096, 4096, num_sms=32))
     assert single_m8 is not None
     assert single_m8.name == "gemm"
     non_lds_multi_m8 = _plan_inp(gfx1201, 8, 4096, 4096, block_size=128, num_sms=32, num_projs=2)
-    assert amd_backend.BACKEND.plan_multi(non_lds_multi_m8) is None
+    non_lds_plan = amd_backend.BACKEND.plan_multi(non_lds_multi_m8)
+    assert non_lds_plan is not None
+    assert non_lds_plan.name == "gemm_multi"
     unaligned_lds_multi_m8 = _plan_inp(
         gfx1201, 8, 4096, 4096, block_size=256, num_sms=32, num_projs=2, bs_len_align=4
     )
-    assert amd_backend.BACKEND.plan_multi(unaligned_lds_multi_m8) is None
+    unaligned_lds_plan = amd_backend.BACKEND.plan_multi(unaligned_lds_multi_m8)
+    assert unaligned_lds_plan is not None
+    assert unaligned_lds_plan.name == "gemm_multi"
     m8_multi_cands = amd_backend.BACKEND.plan_compile_candidates(
         _plan_inp(gfx1201, 8, 4096, 4096, block_size=256, num_sms=32, num_projs=2)
     )
-    assert [cand.name for cand in m8_multi_cands] == ["gemv_multi_lds"]
+    assert [cand.name for cand in m8_multi_cands] == ["gemv_multi_lds", "gemm_multi"]
+
+    # Both NVIDIA and AMD fuse M > gemv_max_rows through gemm_multi (including Split-K) and yield
+    # to scratch fallback above gemm_max_rows or on unaligned pointers.
+    for accel, be, sms, rows_ok, rows_over in (
+        (AcceleratorTarget("cuda", "sm120"), nvidia_backend.BACKEND, 170, 16, 513),
+        (AcceleratorTarget("cuda", "sm80"), nvidia_backend.BACKEND, 108, 16, 257),
+        (AcceleratorTarget("hip", "gfx1201"), amd_backend.BACKEND, 32, 16, 1025),
+        (AcceleratorTarget("hip", "gfx1200"), amd_backend.BACKEND, 16, 16, 513),
+    ):
+        qkv_plan = be.plan_multi(
+            _plan_inp(accel, rows_ok, 5120, 2048, block_size=256, num_sms=sms, num_projs=3)
+        )
+        assert qkv_plan is not None
+        assert qkv_plan.name == "gemm_multi"
+        assert (
+            be.plan_multi(
+                _plan_inp(accel, rows_over, 5120, 2048, block_size=256, num_sms=sms, num_projs=3)
+            )
+            is None
+        )
+        assert (
+            be.plan_multi(
+                _plan_inp(
+                    accel,
+                    rows_ok,
+                    5120,
+                    2048,
+                    block_size=256,
+                    num_sms=sms,
+                    num_projs=3,
+                    x_ptr_align=8,
+                )
+            )
+            is None
+        )
 
     # Odd-N mid-width (N=517, M=4) stays on LDS rpw=1 without wave-tail flip-flops.
     odd_mid = amd_backend.BACKEND.plan_prepared(_plan_inp(gfx1201, 4, 517, 6656, num_sms=32))

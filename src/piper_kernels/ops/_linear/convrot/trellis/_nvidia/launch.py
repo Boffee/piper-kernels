@@ -27,6 +27,7 @@ from .kernels import (
     trellis_dp4a_w8a8_gemv_nvidia_kernel,
     trellis_dp4a_w8a8_multi_gemv_nvidia_kernel,
     trellis_w8a8_gemm_nvidia_kernel,
+    trellis_w8a8_multi_gemm_nvidia_kernel,
 )
 
 
@@ -137,20 +138,59 @@ def _gemv_constexprs(
     return out
 
 
+def _multi_proj_args(slots: TrellisMultiGemvOperands) -> list[object]:
+    return [
+        arg
+        for i in range(MAX_MULTI_GEMV_PROJS)
+        for arg in (
+            slots.bitstreams[i],
+            slots.block_scales[i],
+            slots.scales[i],
+            slots.row_offsets[i],
+            slots.biases[i],
+            slots.outputs[i],
+            slots.ns[i],
+            slots.bs_bytes[i],
+            slots.uniform_bpbs[i],
+        )
+    ]
+
+
+def _multi_proj_overrides(
+    out_ty: str, bias_ty: str, *, has_row_offsets: bool
+) -> dict[str, str | None]:
+    overrides: dict[str, str | None] = {}
+    for i in range(MAX_MULTI_GEMV_PROJS):
+        overrides[f"row_offsets{i}_ptr"] = opt_ptr(has_row_offsets, "*i32")
+        overrides[f"bias{i}_ptr"] = bias_ty
+        overrides[f"out{i}_ptr"] = out_ty
+    return overrides
+
+
 def _gemm_constexprs(
-    spec: NvidiaGemmLaunch, *, block_size: int, has_bias: bool, has_row_offsets: bool
+    spec: NvidiaGemmLaunch,
+    *,
+    block_size: int,
+    has_row_offsets: bool,
+    has_bias: bool = False,
+    num_projs: int = 1,
+    bias_mask: int = 0,
 ) -> dict[str, object]:
-    return {
+    out: dict[str, object] = {
         "block_m": spec.block_m,
         "block_n": spec.block_n,
         "block_k": spec.block_k,
         "warps_m": spec.warps_m,
         "warps_n": spec.warps_n,
         "block_size": block_size,
-        "has_bias": has_bias,
         "is_splitk": spec.split_k > 1,
         "has_row_offsets": has_row_offsets,
     }
+    if num_projs > 1:
+        out["bias_mask"] = bias_mask
+    else:
+        out["has_bias"] = has_bias
+    return out
 
 
 def launch_gemv(
@@ -223,26 +263,11 @@ def launch_gemv_multi(
         has_row_offsets=slots.has_row_offsets,
     )
     launch_opts = gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
-    proj_args = [
-        arg
-        for i in range(MAX_MULTI_GEMV_PROJS)
-        for arg in (
-            slots.bitstreams[i],
-            slots.block_scales[i],
-            slots.scales[i],
-            slots.row_offsets[i],
-            slots.biases[i],
-            slots.outputs[i],
-            slots.ns[i],
-            slots.bs_bytes[i],
-            slots.uniform_bpbs[i],
-        )
-    ]
     with device_context(input_qdata.device):
         trellis_dp4a_w8a8_multi_gemv_nvidia_kernel[(total_tiles,)](
             input_qdata.view(-1).view(torch.uint32),
             input_scale.view(-1),
-            *proj_args,
+            *_multi_proj_args(slots),
             slots.m,
             slots.blocks_per_row,
             **constexprs,
@@ -302,6 +327,50 @@ def launch_gemm(
         )
 
 
+def launch_gemm_multi(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    slots: TrellisMultiGemvOperands,
+    *,
+    spec: NvidiaGemmLaunch,
+) -> None:
+    """Launch SM80+ SMEM W8A8 ``mma_v2`` GEMM across 2..4 aligned siblings."""
+    total_n_tiles = sum(triton.cdiv(n, spec.block_n) for n in slots.ns[: slots.num_projs])
+    tiles = triton.cdiv(slots.m, spec.block_m) * total_n_tiles
+    is_splitk = spec.split_k > 1
+    grid: tuple[int, ...] = (tiles, spec.split_k) if is_splitk else (tiles,)
+    constexprs = _gemm_constexprs(
+        spec,
+        block_size=slots.block_size,
+        num_projs=slots.num_projs,
+        bias_mask=slots.bias_mask,
+        has_row_offsets=slots.has_row_offsets,
+    )
+    dev = input_qdata.device
+
+    with device_context(dev):
+        partial, done_cnt = _alloc_splitk_scratch(
+            dev,
+            is_splitk=is_splitk,
+            split_k=spec.split_k,
+            m=slots.m,
+            n=slots.total_n,
+            num_tiles=tiles,
+        )
+        trellis_w8a8_multi_gemm_nvidia_kernel[grid](
+            input_qdata,
+            input_scale,
+            *_multi_proj_args(slots),
+            partial,
+            done_cnt,
+            slots.m,
+            slots.blocks_per_row,
+            spec.split_k,
+            **constexprs,
+            **gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg),
+        )
+
+
 def compile_spec(
     target: GPUTarget,
     input_dtype: torch.dtype,
@@ -316,42 +385,50 @@ def compile_spec(
     """Compile any resolved NVIDIA SM80+ Trellis linear launch spec offline."""
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
     has_bias = bias_dtype is not None
+    is_multi = num_projs > 1
     is_splitk = spec.split_k > 1
-    if isinstance(spec, NvidiaGemvLaunch) and num_projs > 1:
-        kernel = trellis_dp4a_w8a8_multi_gemv_nvidia_kernel
+    bias_mask = ((1 << num_projs) - 1) if has_bias else 0
+    if isinstance(spec, NvidiaGemvLaunch):
+        kernel = (
+            trellis_dp4a_w8a8_multi_gemv_nvidia_kernel
+            if is_multi
+            else trellis_dp4a_w8a8_gemv_nvidia_kernel
+        )
         constexprs = _gemv_constexprs(
             spec,
             num_projs=num_projs,
             block_size=block_size,
-            bias_mask=((1 << num_projs) - 1) if has_bias else 0,
+            has_bias=has_bias,
+            bias_mask=bias_mask,
             has_row_offsets=has_row_offsets,
         )
-        overrides: dict[str, str | None] = {}
-        for i in range(MAX_MULTI_GEMV_PROJS):
-            overrides[f"row_offsets{i}_ptr"] = opt_ptr(has_row_offsets, "*i32")
-            overrides[f"bias{i}_ptr"] = bias_ty
-            overrides[f"out{i}_ptr"] = out_ty
         options = gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
     else:
-        if isinstance(spec, NvidiaGemvLaunch):
-            kernel = trellis_dp4a_w8a8_gemv_nvidia_kernel
-            constexprs = _gemv_constexprs(
-                spec, block_size=block_size, has_bias=has_bias, has_row_offsets=has_row_offsets
-            )
-            options = gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg, launch_pdl=spec.use_pdl)
-        else:
-            kernel = trellis_w8a8_gemm_nvidia_kernel
-            constexprs = _gemm_constexprs(
-                spec, block_size=block_size, has_bias=has_bias, has_row_offsets=has_row_offsets
-            )
-            options = gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg)
-        overrides = {
+        kernel = (
+            trellis_w8a8_multi_gemm_nvidia_kernel if is_multi else trellis_w8a8_gemm_nvidia_kernel
+        )
+        constexprs = _gemm_constexprs(
+            spec,
+            num_projs=num_projs,
+            block_size=block_size,
+            has_bias=has_bias,
+            bias_mask=bias_mask,
+            has_row_offsets=has_row_offsets,
+        )
+        options = gemm_w8a8_launch_opts(spec.num_warps, spec.maxnreg)
+
+    overrides: dict[str, str | None] = (
+        _multi_proj_overrides(out_ty, bias_ty, has_row_offsets=has_row_offsets)
+        if is_multi
+        else {
             "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
             "bias_ptr": bias_ty,
             "out_ptr": out_ty,
-            "partial_ptr": opt_ptr(is_splitk, "*i32"),
-            "done_cnt_ptr": opt_ptr(is_splitk, "*i32"),
         }
+    )
+    if not (isinstance(spec, NvidiaGemvLaunch) and is_multi):
+        overrides["partial_ptr"] = opt_ptr(is_splitk, "*i32")
+        overrides["done_cnt_ptr"] = opt_ptr(is_splitk, "*i32")
     return compile_gluon_kernel(
         kernel,
         target,
@@ -369,6 +446,7 @@ __all__ = [
     "NvidiaLaunchSpec",
     "compile_spec",
     "launch_gemm",
+    "launch_gemm_multi",
     "launch_gemv",
     "launch_gemv_multi",
 ]

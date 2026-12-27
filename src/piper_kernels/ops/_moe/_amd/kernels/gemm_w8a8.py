@@ -10,7 +10,10 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels.weights.trellis._amd.b64 import load_validated_slot_base
-from piper_kernels.weights.trellis._amd.gemm_w8a8 import gemm_w8a8_tile_matmul
+from piper_kernels.weights.trellis._amd.gemm_w8a8 import (
+    gemm_w8a8_tile_accumulate,
+    gemm_w8a8_tile_epilogue,
+)
 
 from ...kernels._tile_helpers import _gluon_unpack_2d_tile_pid
 
@@ -96,7 +99,6 @@ def moe_trellis_w8a8_gemm_amd_kernel(
     slot_bs_u32_ptr = bs_ptr.to(gl.pointer_type(gl.uint32)) + (slot_base_bytes >> 2)
     blk_end = gl.where(valid_slot, blocks_per_row, 0)
     slot_bscale_ptr = b_scale_ptr + safe_slot * bscale_slot_stride
-    slot_rscale_ptr = r_scale_ptr + safe_slot * rscale_slot_stride
 
     # Narrow M-tile height down to the smallest non-redundant min_bm so partial tail tiles
     # skip unused A loads and WMMAs without replicating 16-column N-tiles across warps.
@@ -105,14 +107,12 @@ def moe_trellis_w8a8_gemm_amd_kernel(
         if (tile_len > (0 if lvl == 0 else (block_m >> (n_levels - lvl)))) & (
             (lvl == n_levels - 1) | (tile_len <= (block_m >> (n_levels - 1 - lvl)))
         ):
-            gemm_w8a8_tile_matmul(
+            sub_bm: gl.constexpr = block_m >> (n_levels - 1 - lvl)
+            sub_wm: gl.constexpr = warps_m if lvl == n_levels - 1 else min(warps_m, sub_bm // 16)
+            acc = gemm_w8a8_tile_accumulate(
                 a_ptr,
-                a_scale_ptr,
                 slot_bs_u32_ptr,
                 slot_bscale_ptr,
-                slot_rscale_ptr,
-                None,
-                out_ptr,
                 slot_roff_ptr,
                 pid_n,
                 m_start,
@@ -123,21 +123,37 @@ def moe_trellis_w8a8_gemm_amd_kernel(
                 blk_end,
                 compact_to_pair_ptr,
                 top_k,
-                block_m=block_m >> (n_levels - 1 - lvl),
+                block_m=sub_bm,
                 block_n=block_n,
                 block_k=block_k,
-                warps_m=(
-                    warps_m
-                    if lvl == n_levels - 1
-                    else min(warps_m, (block_m >> (n_levels - 1 - lvl)) // 16)
-                ),
+                warps_m=sub_wm,
                 num_warps_cfg=num_warps_cfg,
                 block_size=block_size,
-                has_bias=False,
                 accumulator_seed=accumulator_seed,
                 gather_free=gather_free,
                 num_stages=num_stages,
                 evict_b=True,
                 uniform_bpb=uniform_bpb,
                 has_row_offsets=has_row_offsets,
+            )
+            slot_rscale_ptr = r_scale_ptr + safe_slot * rscale_slot_stride
+            gemm_w8a8_tile_epilogue(
+                acc,
+                a_scale_ptr,
+                slot_rscale_ptr,
+                None,
+                out_ptr,
+                compact_to_pair_ptr,
+                pid_n,
+                m_start,
+                tile_len,
+                out_features,
+                top_k,
+                block_m=sub_bm,
+                block_n=block_n,
+                warps_m=sub_wm,
+                num_warps_cfg=num_warps_cfg,
+                has_bias=False,
+                accumulator_seed=accumulator_seed,
+                gather_free=gather_free,
             )

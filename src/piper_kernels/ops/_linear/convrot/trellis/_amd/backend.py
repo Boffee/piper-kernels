@@ -30,6 +30,7 @@ from .launch import (
     AmdLaunchSpec,
     compile_spec,
     launch_gemm,
+    launch_gemm_multi,
     launch_gemv,
     launch_gemv_multi,
     launch_gemv_multi_lds,
@@ -97,8 +98,8 @@ def _gemv_common_valid(
         return None
     blocks_per_row = inp.in_features // inp.block_size
     # Single-projection GEMV yields to WMMA GEMM above gemv_max_rows; multi-projection LDS GEMV
-    # shares x_q in LDS across 2-4 projections (no fused GEMM exists), so keep LDS multi-GEMV
-    # fused up to GEMV_MULTIWARP_MAX_ROWS while non-LDS multi-GEMV yields to WMMA above limit.
+    # keeps x_q in LDS across 2-4 projections up to GEMV_MULTIWARP_MAX_ROWS, while non-LDS
+    # multi-GEMV yields to fused WMMA multi-GEMM above gemv_max_rows.
     max_rows = (
         GEMV_MULTIWARP_MAX_ROWS
         if (
@@ -359,6 +360,15 @@ def _select_gemm_launch(
     )
 
 
+def _gemm_aligned(inp: LinearPlanInputs) -> bool:
+    return (
+        inp.x_ptr_align >= 16
+        and inp.bs_ptr_align >= 4
+        and inp.bs_len_align >= 4
+        and (inp.min_stream_bytes is None or inp.min_stream_bytes >= 4)
+    )
+
+
 class AmdBackend:
     """1-shot planner backend for AMD gfx1200/gfx1201 ConvRot Trellis linear."""
 
@@ -384,12 +394,7 @@ class AmdBackend:
             return KernelPlan("gemv", partial(launch_gemv, spec=spec), spec)
 
         gemm = _select_gemm_launch(arch, inp)
-        if (
-            gemm is not None
-            and inp.x_ptr_align >= 16
-            and inp.bs_ptr_align >= 4
-            and inp.bs_len_align >= 4
-        ):
+        if gemm is not None and _gemm_aligned(inp):
             return KernelPlan("gemm", partial(launch_gemm, spec=gemm), gemm)
 
         return None
@@ -404,6 +409,9 @@ class AmdBackend:
             return KernelPlan("gemv_multi_lds", partial(launch_gemv_multi_lds, spec=spec), spec)
         if isinstance(spec, AmdGemvLaunch):
             return KernelPlan("gemv_multi", partial(launch_gemv_multi, spec=spec), spec)
+        gemm = _select_gemm_launch(arch, inp)
+        if gemm is not None and _gemm_aligned(inp):
+            return KernelPlan("gemm_multi", partial(launch_gemm_multi, spec=gemm), gemm)
         return None
 
     def plan_compile_candidates(self, inp: LinearPlanInputs) -> tuple[CompileCandidate, ...]:
@@ -439,6 +447,9 @@ class AmdBackend:
                 )
                 if isinstance(wave, AmdGemvLaunch):
                     candidates.append(_cand("gemv_multi", wave))
+            gemm = _select_gemm_launch(arch, inp)
+            if gemm is not None:
+                candidates.append(_cand("gemm_multi", gemm))
             return tuple(candidates)
 
         if bounds is not None:

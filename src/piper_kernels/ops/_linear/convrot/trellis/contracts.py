@@ -63,7 +63,7 @@ def w8a8_chunk_rows(budget: int, out_features: int, in_features: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class TrellisMultiGemvOperands:
-    """Validated and 4-slot-padded operands for fused vendor multi-projection W8A8 GEMV."""
+    """Validated and 4-slot-padded operands for fused vendor multi-projection W8A8 GEMV/GEMM."""
 
     num_projs: int
     m: int

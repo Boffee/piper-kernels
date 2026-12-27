@@ -104,9 +104,11 @@ def _prepare_amd_gemm(
     }
     spill_bias = torch.zeros(spill_out, device=dev, dtype=torch.bfloat16)
     use_seed = gfx1201_int8_accumulator_seed(target, 4096, 64) > 0
+    multi_probe = _make_amd_multi_spill_probe(target)
 
     def spills(_shape: tuple[int, int], cfg: WarpTileConfig) -> int:
         probes: list[Callable[[], object]] = []
+        worst_multi = 0
         seeds = (0, GFX1201_INT8_ACCUMULATOR_SEED) if use_seed else (0,)
         for bs, fix in spill_fixtures.items():
             block_k = amd_tuning.gemm_tile_block_k(cfg, bs)
@@ -143,7 +145,8 @@ def _prepare_amd_gemm(
                                     )
                                 )
                             )
-        return all_launched_spills(target, probes)
+                    worst_multi = max(worst_multi, multi_probe(spec, bs, spill_in))
+        return max(all_launched_spills(target, probes), worst_multi)
 
     ring = ColdWeightRing(dev, dtype=torch.uint8)
 
@@ -286,18 +289,16 @@ def _append_layout_probes(
             probes.append(_make_prepared_probe(launch_fn, fix, bs_t, roff, bias, spec))
 
 
-def _make_amd_multi_gemv_spill_probe(
+def _make_amd_multi_spill_probe(
     target: AcceleratorTarget,
-) -> Callable[[amd_launch.AmdGemvLdsLaunch | amd_launch.AmdGemvLaunch, int, int], int]:
-    """Build a memoized 4-projection offline spill probe for AMD multi-LDS and multi-wave GEMV."""
+) -> Callable[[amd_launch.AmdLaunchSpec, int, int], int]:
+    """Build a memoized 4-projection offline spill probe for AMD multi-GEMV and multi-GEMM."""
     assert target.architecture is not None
     gpu_target = GPUTarget("hip", target.architecture, 32)
     captured: set[tuple[object, int, int]] = set()
     memo: dict[tuple[object, int, int], int] = {}
 
-    def _probe(
-        spec: amd_launch.AmdGemvLdsLaunch | amd_launch.AmdGemvLaunch, bs: int, k: int
-    ) -> int:
+    def _probe(spec: amd_launch.AmdLaunchSpec, bs: int, k: int) -> int:
         key = (spec, bs, k)
         capturing = is_capturing()
         if capturing:
@@ -330,7 +331,7 @@ def _make_amd_multi_gemv_spill_probe(
 def _probe_amd_wave_spills(
     target: AcceleratorTarget,
     fixture_fn: Callable[[int, int, int], tuple[PreparedLinearFixture, torch.Tensor]],
-    multi_probe: Callable[[amd_launch.AmdGemvLdsLaunch | amd_launch.AmdGemvLaunch, int, int], int],
+    multi_probe: Callable[[amd_launch.AmdLaunchSpec, int, int], int],
     bs: int,
     cfg: WarpTileConfig,
 ) -> int:
@@ -360,7 +361,7 @@ def _probe_amd_wave_spills(
 def _probe_amd_lds_spills(
     target: AcceleratorTarget,
     fixture_fn: Callable[[int, int, int], tuple[PreparedLinearFixture, torch.Tensor]],
-    multi_probe: Callable[[amd_launch.AmdGemvLdsLaunch | amd_launch.AmdGemvLaunch, int, int], int],
+    multi_probe: Callable[[amd_launch.AmdLaunchSpec, int, int], int],
     cfg: WarpTileConfig,
 ) -> int:
     probes: list[Callable[[], object]] = []
@@ -414,7 +415,7 @@ def _prepare_amd_gemv(
         return fix, torch.zeros(256, device=dev, dtype=torch.bfloat16)
 
     ring = ColdWeightRing(dev, dtype=torch.uint8)
-    multi_probe = _make_amd_multi_gemv_spill_probe(target)
+    multi_probe = _make_amd_multi_spill_probe(target)
 
     def runners(
         key: tuple[TraitValue, ...],
@@ -486,7 +487,7 @@ def _prepare_amd_gemv_lds(
         return fix, torch.zeros(256, device=dev, dtype=torch.bfloat16)
 
     ring = ColdWeightRing(dev, dtype=torch.uint8)
-    multi_probe = _make_amd_multi_gemv_spill_probe(target)
+    multi_probe = _make_amd_multi_spill_probe(target)
 
     def runners(_shape: str) -> list[Callable[[WarpTileConfig], torch.Tensor]]:
         out: list[Callable[[WarpTileConfig], torch.Tensor]] = []
