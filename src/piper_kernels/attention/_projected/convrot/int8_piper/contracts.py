@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
@@ -159,7 +159,6 @@ class SparseOutputOperands:
 class SparseProjectionPlan:
     """Resolved vendor kernel choice and launch geometry for one sparse projection."""
 
-    accel_backend: Literal["cuda", "hip"]
     kernel: str
     block_m: int
     block_k: int
@@ -169,6 +168,7 @@ class SparseProjectionPlan:
     group_m: int = 0
     round_rsqrt_to_nearest: bool = False
     lds_only_fences: bool = False
+    packed_value_layout: bool = False
     waves_per_eu: str | None = None
 
     @property
@@ -213,6 +213,11 @@ class SparseProjectionBackend(Protocol):
     implementation, not query-chunk orchestration. They do not change per-token
     Q/K/V quantization, K64/V64 centering, or 64-row routing summaries.
     """
+
+    @property
+    def overlap_streams(self) -> bool:
+        """Whether multi-chunk attention and output projection should overlap on side streams."""
+        ...
 
     def plan_projection(
         self,

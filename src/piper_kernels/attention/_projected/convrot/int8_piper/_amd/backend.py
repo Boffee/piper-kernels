@@ -140,7 +140,6 @@ class AmdSparseProjectionBackend:
             operands_aligned=inputs.operands_aligned,
         ):
             return SparseProjectionPlan(
-                accel_backend="hip",
                 kernel="gluon",
                 block_m=amd_isa.GLUON_BLOCK_M,
                 block_k=amd_isa.GLUON_BLOCK_K,
@@ -150,11 +149,11 @@ class AmdSparseProjectionBackend:
                 group_m=amd_isa.GLUON_GROUP_M,
                 round_rsqrt_to_nearest=False,
                 lds_only_fences=True,
+                packed_value_layout=True,
                 waves_per_eu=gluon_waves_per_eu(inputs.operation),
             )
         cfg = _stage_table(arch, inputs.operation).select(head_dim=inputs.head_dim)
         return SparseProjectionPlan(
-            accel_backend="hip",
             kernel="triton",
             block_m=cfg.block_m,
             block_k=cfg.block_k,
@@ -164,8 +163,14 @@ class AmdSparseProjectionBackend:
             group_m=cfg.group_size_m,
             round_rsqrt_to_nearest=False,
             lds_only_fences=True,
+            packed_value_layout=True,
             waves_per_eu=None,
         )
+
+    @property
+    def overlap_streams(self) -> bool:
+        """Run multi-chunk attention and output projection sequentially on AMD RDNA4."""
+        return False
 
     def plan_projection(
         self,

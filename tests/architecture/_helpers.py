@@ -92,6 +92,14 @@ SHARED_ARCH_PREDICATE_ATTRS: frozenset[str] = frozenset(
         "supports_tma",
     }
 )
+AMD_ONLY_ARCH_HELPERS: frozenset[str] = frozenset(
+    {
+        "gfx1201_int8_accumulator_seed",
+        "int8_accumulator_seed_for_width",
+    }
+)
+VENDOR_PREDICATE_ATTRS: frozenset[str] = frozenset({"is_amd_hip", "is_nvidia_cuda"})
+_VENDOR_BACKEND_LITERALS: frozenset[str] = frozenset({"cuda", "hip"})
 ALLOWED_VENDOR_ENTRY_MODULES: frozenset[str] = frozenset({"backend", "tuning"})
 
 
@@ -149,7 +157,15 @@ def is_jit_decorator(dec: ast.expr) -> bool:
 
 def is_device_dsl_decorator(dec: ast.expr) -> bool:
     """Return whether ``dec`` marks a Triton/Gluon JIT function or Gluon DSL builtin."""
-    return is_jit_decorator(dec) or (isinstance(dec, ast.Attribute) and dec.attr == "builtin")
+    if is_jit_decorator(dec):
+        return True
+    if isinstance(dec, ast.Attribute) and dec.attr in ("builtin", "constexpr_function"):
+        return True
+    return (
+        isinstance(dec, ast.Call)
+        and isinstance(dec.func, ast.Attribute)
+        and dec.func.attr in ("builtin", "constexpr_function")
+    )
 
 
 def has_jit_decorator(tree: ast.AST) -> bool:
@@ -172,16 +188,90 @@ def device_context_lines(tree: ast.Module) -> list[int]:
     )
 
 
-def shared_arch_predicate_hits(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
-    """Return sorted ``(lineno, attr)`` hits for hardware-architecture predicates."""
-    if not any(attr in source for attr in SHARED_ARCH_PREDICATE_ATTRS):
+def shared_arch_predicate_hits(
+    source: str,
+    filename: str = "<string>",
+    *,
+    names: frozenset[str] = SHARED_ARCH_PREDICATE_ATTRS,
+    include_bare_names: bool = False,
+) -> list[tuple[int, str]]:
+    """Return sorted ``(lineno, name)`` hits for hardware-architecture predicates/helpers."""
+    if not any(name in source for name in names):
         return []
     tree = parse_source_ast(source, filename)
     return sorted(
-        (node.lineno, node.attr)
+        (node.lineno, node.attr if isinstance(node, ast.Attribute) else node.id)
         for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute) and node.attr in SHARED_ARCH_PREDICATE_ATTRS
+        if (isinstance(node, ast.Attribute) and node.attr in names)
+        or (include_bare_names and isinstance(node, ast.Name) and node.id in names)
     )
+
+
+def _is_cuda_backend_compare(node: ast.Compare) -> bool:
+    sides = (node.left, *node.comparators)
+    has_cuda = any(isinstance(s, ast.Constant) and s.value == "cuda" for s in sides)
+    return has_cuda and any(
+        (isinstance(s, ast.Attribute) and s.attr.endswith("backend"))
+        or (isinstance(s, ast.Name) and s.id.endswith("backend"))
+        for s in sides
+    )
+
+
+def _runtime_children(node: ast.AST) -> list[ast.AST]:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return [d for d in (*node.args.defaults, *node.args.kw_defaults) if d is not None] + list(
+            node.body
+        )
+    if isinstance(node, ast.AnnAssign):
+        return [node.target] + ([node.value] if node.value is not None else [])
+    return list(ast.iter_child_nodes(node))
+
+
+def vendor_predicate_hits(
+    source: str, filename: str = "<string>"
+) -> list[tuple[int, str, str, bool]]:
+    """Return sorted ``(lineno, top_fn, predicate, in_if_test)`` host vendor-predicate hits.
+
+    Skips device-DSL functions (``@jit``/``@builtin``/``@constexpr_function``) and type
+    annotations. ``top_fn`` is set only for top-level functions (nested ``def`` clears it),
+    and ``in_if_test`` is ``True`` only directly inside ``ast.If.test``.
+    """
+    if not (
+        any(attr in source for attr in VENDOR_PREDICATE_ATTRS)
+        or any(lit in source for lit in _VENDOR_BACKEND_LITERALS)
+    ):
+        return []
+    tree = parse_source_ast(source, filename)
+    hits: list[tuple[int, str, str, bool]] = []
+
+    def _visit(node: ast.AST, *, top_fn: str, depth: int, in_if_test: bool) -> None:
+        if isinstance(node, ast.TypeAlias):
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(is_device_dsl_decorator(dec) for dec in node.decorator_list):
+                return
+            top_fn, depth, in_if_test = (node.name if depth == 0 else ""), depth + 1, False
+        elif isinstance(node, ast.ClassDef):
+            top_fn, depth, in_if_test = "", depth + 1, False
+        elif isinstance(node, ast.If):
+            _visit(node.test, top_fn=top_fn, depth=depth, in_if_test=True)
+            for stmt in (*node.body, *node.orelse):
+                _visit(stmt, top_fn=top_fn, depth=depth, in_if_test=False)
+            return
+        elif isinstance(node, (ast.Call, ast.IfExp)):
+            in_if_test = False
+        if isinstance(node, ast.Attribute) and node.attr in VENDOR_PREDICATE_ATTRS:
+            hits.append((node.lineno, top_fn, node.attr, in_if_test))
+        elif (isinstance(node, ast.Constant) and node.value == "hip") or (
+            isinstance(node, ast.Compare) and _is_cuda_backend_compare(node)
+        ):
+            hits.append((node.lineno, top_fn, "backend", in_if_test))
+        for child in _runtime_children(node):
+            _visit(child, top_fn=top_fn, depth=depth, in_if_test=in_if_test)
+
+    for stmt in tree.body:
+        _visit(stmt, top_fn="", depth=0, in_if_test=False)
+    return sorted(hits)
 
 
 def all_imports_matching(tree: ast.AST, root_pkg: str) -> list[tuple[int, str]]:

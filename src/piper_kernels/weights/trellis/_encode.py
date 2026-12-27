@@ -5,7 +5,6 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._triton import runtime
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot._quantization import validate_hp_weight
 from piper_kernels.weights._convrot._rotation import rotate_groups
@@ -30,12 +29,7 @@ _INT32_MAX = (1 << 31) - 1
 
 def _require_encoder_device(device: torch.device) -> None:
     """Raise unless ``device`` is an NVIDIA SM80+ CUDA GPU with Triton 3.9+ Gluon support."""
-    target = AcceleratorTarget.from_device(device)
-    if not (
-        target.is_nvidia_cuda
-        and runtime.supports_device(device)
-        and supports_encoder_device(device)
-    ):
+    if not (supports_encoder_device(device) and runtime.supports_device(device)):
         raise ValueError(
             "trellis encoding requires an NVIDIA CUDA device (SM80+) with Triton 3.9+, "
             f"got {device}"

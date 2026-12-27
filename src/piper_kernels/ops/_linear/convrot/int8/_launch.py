@@ -5,18 +5,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, Literal
 
 import torch
 import triton
 
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
-from piper_kernels._triton.targets import (
-    AcceleratorTarget,
-    device_multiprocessor_count,
-    gfx1201_int8_accumulator_seed,
-)
+from piper_kernels._triton.targets import device_multiprocessor_count
 
 from . import kernels
 from .contracts import (
@@ -34,8 +30,9 @@ def _try_launch_splitk(
     operands: GemmOperands,
     plan: LinearExecutionPlan,
     *,
-    target: AcceleratorTarget | None,
+    accelerator_backend: Literal["cuda", "hip"],
     compiler_options: Mapping[str, Any] | None,
+    accumulator_seed_fn: Callable[[int, int], int] | None,
 ) -> bool:
     """Resolve Split-K and run single-launch INT32 accumulation + last-CTA reduction."""
     m, k = operands.input_qdata.shape
@@ -57,14 +54,13 @@ def _try_launch_splitk(
     if split_k <= 1:
         return False
     dev = operands.input_qdata.device
-    resolved_target = target if target is not None else AcceleratorTarget.from_device(dev)
     m_tiles = triton.cdiv(m, plan.gemm_block_m)
     n_tiles = triton.cdiv(n, plan.gemm_block_n) * (2 if paired else 1)
-    k_tiles = triton.cdiv(k, plan.gemm_block_k)
-    split_reduction = min(k, triton.cdiv(k_tiles, split_k) * plan.gemm_block_k)
-    accumulator_seed = gfx1201_int8_accumulator_seed(
-        resolved_target, split_reduction, m_tiles * n_tiles * split_k
-    )
+    accumulator_seed = 0
+    if accumulator_seed_fn is not None:
+        k_tiles = triton.cdiv(k, plan.gemm_block_k)
+        split_reduction = min(k, triton.cdiv(k_tiles, split_k) * plan.gemm_block_k)
+        accumulator_seed = accumulator_seed_fn(split_reduction, m_tiles * n_tiles * split_k)
     out_cols = n * (2 if paired else 1)
     partial = torch.empty((split_k, m, out_cols), device=dev, dtype=torch.int32)
     done_cnt = acquire_last_cta_counters(dev, m_tiles * n_tiles)
@@ -95,7 +91,7 @@ def _try_launch_splitk(
             second_has_bias=operands.second_bias is not None,
             aligned_nk=n % plan.gemm_block_n == 0 and k % plan.gemm_block_k == 0,
             explicit_bias_fma=plan.gemm_explicit_bias_fma,
-            accelerator_backend=resolved_target.backend,
+            accelerator_backend=accelerator_backend,
             accumulator_seed=accumulator_seed,
             **extra_options,
             num_stages=plan.gemm_num_stages,
@@ -108,17 +104,19 @@ def launch_int8_gemm(
     operands: GemmOperands,
     plan: LinearExecutionPlan,
     *,
+    accelerator_backend: Literal["cuda", "hip"],
     aligned_m: bool | None = None,
     per_tile_tail: bool | None = None,
-    target: AcceleratorTarget | None = None,
     compiler_options: Mapping[str, Any] | None = None,
+    accumulator_seed_fn: Callable[[int, int], int] | None = None,
 ) -> None:
     """Launch the shared INT8 arithmetic (or Split-K when beneficial) for a validated plan."""
     if _try_launch_splitk(
         operands,
         plan,
-        target=target,
+        accelerator_backend=accelerator_backend,
         compiler_options=compiler_options,
+        accumulator_seed_fn=accumulator_seed_fn,
     ):
         return
     m, k = operands.input_qdata.shape
@@ -131,9 +129,7 @@ def launch_int8_gemm(
     output_tiles = row_block_count * num_n_tiles
     grid = (output_tiles,) if group_m else (row_block_count, num_n_tiles)
     kernel = kernels.int8_gemm_kernel if specialize_m else kernels.int8_dynamic_m_gemm_kernel
-    accumulator_seed = (
-        0 if target is None else gfx1201_int8_accumulator_seed(target, k, output_tiles)
-    )
+    accumulator_seed = 0 if accumulator_seed_fn is None else accumulator_seed_fn(k, output_tiles)
     resolved_aligned_m = (
         (specialize_m and m % plan.gemm_block_m == 0) if aligned_m is None else aligned_m
     )

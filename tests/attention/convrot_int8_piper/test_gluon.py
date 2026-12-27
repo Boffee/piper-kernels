@@ -110,7 +110,6 @@ def _outputs(
 
 def _gluon_plan(kernel: str) -> contracts.SparseProjectionPlan:
     return contracts.SparseProjectionPlan(
-        accel_backend="cuda",
         kernel=kernel,
         block_m=128,
         block_k=64,

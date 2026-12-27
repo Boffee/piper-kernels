@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from functools import cache
 from typing import Protocol
 
 import torch
@@ -820,27 +821,18 @@ class LinearBackend:
         return apply_residual_add(projection, residual_add, row_offset)
 
 
-_BACKENDS: dict[str, LinearBackend] = {}
-
-
+@cache
 def _get_nvidia_backend() -> LinearBackend:
-    backend = _BACKENDS.get("cuda")
-    if backend is None:
-        from ._nvidia.backend import BACKEND  # noqa: PLC0415
+    from ._nvidia.backend import BACKEND  # noqa: PLC0415
 
-        backend = LinearBackend(BACKEND)
-        _BACKENDS["cuda"] = backend
-    return backend
+    return LinearBackend(BACKEND)
 
 
+@cache
 def _get_amd_backend() -> LinearBackend:
-    backend = _BACKENDS.get("hip")
-    if backend is None:
-        from ._amd.backend import BACKEND  # noqa: PLC0415
+    from ._amd.backend import BACKEND  # noqa: PLC0415
 
-        backend = LinearBackend(BACKEND)
-        _BACKENDS["hip"] = backend
-    return backend
+    return LinearBackend(BACKEND)
 
 
 def supports_linear_target(target: AcceleratorTarget) -> bool:

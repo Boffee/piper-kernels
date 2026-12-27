@@ -87,7 +87,6 @@ class NvidiaSparseProjectionBackend:
             operands_aligned=inputs.operands_aligned,
         ):
             return SparseProjectionPlan(
-                accel_backend="cuda",
                 kernel="gluon_tma" if target.supports_tma else "gluon_async_copy",
                 block_m=nvidia_isa.GLUON_BLOCK_M,
                 block_k=nvidia_isa.GLUON_BLOCK_K,
@@ -97,11 +96,11 @@ class NvidiaSparseProjectionBackend:
                 group_m=0,
                 round_rsqrt_to_nearest=True,
                 lds_only_fences=False,
+                packed_value_layout=False,
                 waves_per_eu=None,
             )
         cfg = _stage_table(arch, inputs.operation).select(head_dim=inputs.head_dim)
         return SparseProjectionPlan(
-            accel_backend="cuda",
             kernel="triton",
             block_m=cfg.block_m,
             block_k=cfg.block_k,
@@ -111,8 +110,14 @@ class NvidiaSparseProjectionBackend:
             group_m=cfg.group_size_m,
             round_rsqrt_to_nearest=True,
             lds_only_fences=False,
+            packed_value_layout=False,
             waves_per_eu=None,
         )
+
+    @property
+    def overlap_streams(self) -> bool:
+        """Overlap multi-chunk attention and output projection on NVIDIA CUDA side streams."""
+        return True
 
     def plan_projection(
         self,

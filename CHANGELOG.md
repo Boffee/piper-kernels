@@ -7,6 +7,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels` (vendor-boundary wall & CI enforcement): retired remaining leaky vendor checks
+  outside L0 `_triton/`, `_nvidia/`, `_amd/`, and `dispatch.py` backend routers—lifting
+  `lds_only_fences` onto `SparseIndexerRadixPlan`, `overlap_streams` onto `SparseProjectionBackend`
+  (removing `AcceleratorTarget` from `attention/_projected/_pipeline.py`), `packed_value_layout`
+  onto `SparseProjectionPlan`, `accelerator_backend` + `accumulator_seed_fn` onto
+  `ops/_linear/convrot/int8/_launch.py` (moving `gfx1201_int8_accumulator_seed` strictly into
+  `_amd/`), and removing redundant checks in `ops/_moe/dispatch.py`, `weights/trellis/_encode.py`,
+  and `attention/_ring_kv/dispatch.py`. Added permanent CI AST containment rules in
+  `tests/architecture/test_containment.py` enforcing vendor-predicate and AMD-only helper walls
+  (zero kernel changes; refreshed affected previously-`FRESH` `tuning.json` hashes).
 - `piper_kernels._tuning`, `piper_kernels._triton.targets`, and vendor `tuning.py`/`backend.py`
   (behavior-preserving Tier 2 cleanup): removed dead L0 tuning fields (`waves_per_eu`, `warps_k`),
   unused `ALLOWED_TRAIT_NAMES` (`gqa_group_size`, `group_size`, `is_causal`), and dead

@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 
 import triton
 
 from piper_kernels._input_activations import DEFAULT_SWIGLU_ACTIVATION
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
 
 from .._launch import launch_int8_gemm
 from ..contracts import (
@@ -168,10 +169,11 @@ def launch_shared_gemm(operands: GemmOperands, spec: AmdSharedLaunch) -> None:
     launch_int8_gemm(
         operands,
         spec.plan,
+        accelerator_backend="hip",
         aligned_m=spec.aligned_m,
         per_tile_tail=spec.per_tile_tail,
-        target=spec.target,
         compiler_options=gemm_compiler_options(),
+        accumulator_seed_fn=partial(gfx1201_int8_accumulator_seed, spec.target),
     )
 
 

@@ -385,6 +385,32 @@ def test_projection_rejects_invalid_bias_before_backend_selection(operation, inv
 # ---------------------------------------------------------------------------
 
 
+def test_workspace_query_chunk_rows_and_cpu_overlap_rejection() -> None:
+    """Verify explicit overlap_streams controls 2-slot vs 1-slot sizing and rejects CPU."""
+    shape = (1, 16384, 32, 128)
+    one_slot = dispatch.select_workspace_query_chunk_rows(
+        shape, alignment=64, overlap_streams=False, workspace_bytes=16 * 1024 * 1024
+    )
+    two_slot = dispatch.select_workspace_query_chunk_rows(
+        shape, alignment=64, overlap_streams=True, workspace_bytes=16 * 1024 * 1024
+    )
+    assert two_slot < one_slot
+    assert one_slot % 64 == 0
+    assert two_slot % 64 == 0
+
+    with pytest.raises(ValueError, match="stream overlap requires a CUDA or HIP device"):
+        dispatch.output_pipeline.run_chunked_attention_output(
+            (1, 128, 4, 64),
+            torch.device("cpu"),
+            256,
+            64,
+            lambda *_a: None,
+            lambda *_a: None,
+            (),
+            overlap_streams=True,
+        )
+
+
 @pytest.mark.parametrize("operation", ["query", "key", "value"])
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize(
@@ -414,6 +440,8 @@ def test_backend_launch_schedule_and_fp32_math_are_preserved(operation, head_dim
     assert plan.num_warps in (2, 4, 8)
     assert 1 <= plan.num_stages <= 4
     assert plan.round_rsqrt_to_nearest is (not is_amd)
+    assert plan.packed_value_layout is is_amd
+    assert backend.overlap_streams is (not is_amd)
 
     rows = 129 if operation == "query" else 193
     grid_heads = (3 + plan.heads_per_program - 1) // plan.heads_per_program
@@ -609,7 +637,7 @@ def test_reference_projections_run_on_cpu_with_expected_shapes(seq, d, routing, 
 
 
 def test_resolve_row_block_launches_covers_full_tail_and_partial_ranges():
-    plan = contracts.SparseProjectionPlan("cuda", "triton", 128, 64, 1, 4, 2)
+    plan = contracts.SparseProjectionPlan("triton", 128, 64, 1, 4, 2)
 
     def _launches(rows, *, start_row_block=0, num_row_blocks=None):
         return tuple(

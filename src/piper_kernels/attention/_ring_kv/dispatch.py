@@ -324,7 +324,7 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
             epilogue_kwargs = (
                 epilogue.kernel_kwargs
                 if (epilogue is not None and epilogue.kernel_kwargs)
-                else {"accelerator_backend": "hip" if target.is_amd_hip else "cuda"}
+                else {"accelerator_backend": target.backend}
             )
             ring_kv_split_reduce_kernel[(batch * seq_q * q_heads,)](
                 stage_out,

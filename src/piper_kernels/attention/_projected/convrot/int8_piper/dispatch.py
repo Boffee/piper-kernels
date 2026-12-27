@@ -520,7 +520,7 @@ def launch_projected_query_chunk(
     )
 
 
-def run_chunked_projected_query_attention_output(
+def run_chunked_projected_query_attention_output(  # noqa: PLR0913 - chunked pipeline entry
     prepared: PreparedSparseAttentionContext,
     output_features: int,
     query_chunk_rows: int,
@@ -531,6 +531,7 @@ def run_chunked_projected_query_attention_output(
     project_coarse_gate_chunk: CoarseGateChunkProjector | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
     reuse_output_for_attention: bool = False,
+    overlap_streams: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Project, optionally route, attend, and consume one bounded Q window at a time."""
@@ -586,6 +587,7 @@ def run_chunked_projected_query_attention_output(
         auxiliary_pipeline_min_chunks=_MIN_PROJECTED_GATE_PIPELINE_CHUNKS,
         output_dtype=output_dtype,
         reuse_output_for_attention=reuse_output_for_attention,
+        overlap_streams=overlap_streams,
         out=out,
     )
 
@@ -696,13 +698,13 @@ def _run_validated_output_pipeline(
         select_workspace_query_chunk_rows(
             validated_shape,
             alignment=2 * TILE_ROWS if operands.is_dense else TILE_ROWS,
-            device=operands.key.device,
             output_dtype=operands.output_dtype,
             allocates_attention_buffer=(
                 residual_add is not None
                 or operands.weight_qdata.shape[0] < validated.heads * validated.head_dim
             ),
             has_projected_auxiliary=validated.has_projected_gate,
+            overlap_streams=projection_backend.overlap_streams,
             balance=True,
         )
         if operands.query_chunk_rows is None
@@ -740,6 +742,7 @@ def _run_validated_output_pipeline(
         output_dtype=operands.output_dtype,
         out=None if residual_add is None else residual_add.base,
         reuse_output_for_attention=residual_add is None,
+        overlap_streams=projection_backend.overlap_streams,
     )
 
 

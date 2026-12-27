@@ -349,6 +349,7 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
             fused_score_hist_warps=4,
             fused_score_hist_stages=2,
             fuse_hist_in_score=False,
+            lds_only_fences=True,
         )
         assert (
             amd_backend.BACKEND.plan_radix(
@@ -422,6 +423,7 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     p_base = nv_backend.BACKEND.plan_radix(sm120, radix_in, num_sms=170)
     p_alt = alt_nv.plan_radix(sm120, radix_in, num_sms=170)
     assert (p_base.block_n, p_base.hist_warps, p_base.finalize_warps) == (2048, 4, 8)
+    assert not p_base.lds_only_fences
     assert (p_alt.block_n, p_alt.hist_warps, p_alt.finalize_warps) == (1024, 8, 4)
 
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
@@ -449,7 +451,9 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     amd_score_in = SparseIndexerScoreInputs(q_chunk=16, k_blocks=4096, h_idx=4, d_idx=128)
     assert alt_amd.plan_score(gfx1201, amd_score_in).block_k == 128
     amd_fin_in = SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=32768, top_k=512, q_chunk=1)
-    assert amd_backend.BACKEND.plan_radix(gfx1201, amd_fin_in, num_sms=32).finalize_warps == 8
+    amd_fin_plan = amd_backend.BACKEND.plan_radix(gfx1201, amd_fin_in, num_sms=32)
+    assert amd_fin_plan.finalize_warps == 8
+    assert amd_fin_plan.lds_only_fences
     assert alt_amd.plan_radix(gfx1201, amd_fin_in, num_sms=32).finalize_warps == 4
 
 
