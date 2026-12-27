@@ -7,6 +7,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops.moe_ffn`, `scripts/autotune`: autotuned all 11 AMD RDNA4 (`gfx1201`) `moe.*`
+  V2 tuning stages on RX 9070 XT with `--require-zero-spill`, switched `gfx1200` to inherit
+  `gfx1201`'s calibrated RDNA4 schedules, derived the AMD MoE LDS legality cap from
+  `AcceleratorTarget.max_shared_mem_bytes`, and fixed the `bs in (16, 32)` batched Trellis GEMV
+  autotune spill probe (`num_slots=16`) plus Split-K `arrive_last_cta` `global_inv` compile
+  verification (`11/11 FRESH` on `gfx1201`, `11/11 INHERITED` on `gfx1200`, `sm120` preserved at
+  `72/72 FRESH`; `1.018×` overall cold-L2 HIP-Graph geomean across 40 MoE shapes vs. `main`, with
+  `trellis_prefill` `1.055×` up to `1.704×` at `avg_m=768`, `trellis_batched` `1.013×` up to
+  `1.143×`, and `int8_prefill` up to `1.195×`).
 - `piper_kernels.ops.linear_projections` (ConvRot Trellis): added fused multi-projection W8A8
   GEMM kernels (`trellis_w8a8_multi_gemm_nvidia_kernel` on NVIDIA SM80+ and
   `trellis_w8a8_multi_gemm_amd_kernel` on AMD RDNA4) with full Split-K, mixed-bias, and

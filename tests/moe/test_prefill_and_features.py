@@ -688,14 +688,16 @@ def test_gpu_moe_fused_splitk_graph_workspace_replay() -> None:
     """Verify fused MoE up-proj Split-K replays deterministically inside CUDA/HIP Graphs."""
     torch.manual_seed(12501)
     device = torch.device("cuda")
-    w_i8 = _make_int8(2, 16384, 128, seed=12502)
+    w_i8 = _make_int8(4, 16384, 128, seed=12502)
+    # 3 slots, rows=6, top_k=1 -> avg_m=2 <= max_avg_m, duplicate hits 30 >= 24 (batched=True),
+    # and gate_up_out=64 keeps active tiles small enough for up-proj Split-K on 32-WGP & SM80+.
+    w_i8_batched = _make_int8(3, 16384, 64, activation_fn="gelu_tanh", seed=12505)
     w_tr_m1 = make_trellis_weights(2, 36864, 64, up_bs=64, act="gelu_tanh", seed=12503)
     w_tr_batched = make_trellis_weights(4, 36864, 64, up_bs=64, seed=12504)
 
-    # active_slots_hint=4 keeps avg_m=1 so both NVIDIA and AMD exercise batched Split-K GEMV.
     for label, weights, rows, hidden, hint in (
         ("int8_m1", w_i8, 1, 16384, 1),
-        ("int8_batched", w_i8, 4, 16384, 1),
+        ("int8_batched", w_i8_batched, 6, 16384, 3),
         ("trellis_m1", w_tr_m1, 1, 36864, 1),
         ("trellis_batched", w_tr_batched, 4, 36864, 4),
     ):
@@ -707,6 +709,8 @@ def test_gpu_moe_fused_splitk_graph_workspace_replay() -> None:
         assert "moe_splitk_reduce_kernel" not in launches, label
         if label.startswith("int8"):
             assert "moe_int8_gemv_kernel" in launches, (label, launches)
+            if label == "int8_batched":
+                assert "moe_bucket_tokens_kernel" in launches, (label, launches)
         elif sm80_plus_available():
             assert "moe_trellis_dp4a_w8a8_gemv_nvidia_kernel" in launches, (label, launches)
         elif rdna4_available():

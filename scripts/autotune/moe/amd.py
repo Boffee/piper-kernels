@@ -167,7 +167,7 @@ def _amd_trellis_gemv_spills(
         spills.append(
             MoEWorkloadSpec(
                 rows=8,
-                num_slots=4,
+                num_slots=16,
                 hidden_size=2048,
                 intermediate_size=1024,
                 top_k=2,

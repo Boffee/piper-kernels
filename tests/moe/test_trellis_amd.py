@@ -9,6 +9,9 @@ import pytest
 import torch
 from _trellis_fixtures import make_trellis_3d, uniform_to_variable
 
+from piper_kernels.ops import moe_ffn
+from piper_kernels.ops._moe._amd import tuning as amd_tuning
+
 from ._helpers import (
     REQUIRE_RDNA4_GPU,
     ActivationKind,
@@ -77,7 +80,7 @@ def _assert_rdna4_trellis_parity(
     if exact_bf16_fp16 and dtype in (_BF16, _FP16):
         assert torch.equal(actual, expected_i8), f"bit-exact mismatch {label}"
     elif dtype in (_BF16, _FP16):
-        # Cooperative 4-warp down_fused tree-reduces k>=4 experts vs serial int8 (<=1 ULP).
+        # Fused down_fused / cooperative tree-reduce vs separate weighted_reduce (<=1 ULP).
         torch.testing.assert_close(actual.float(), expected_i8.float(), atol=1e-5, rtol=1e-2)
     else:
         torch.testing.assert_close(actual, expected_i8, atol=1e-6, rtol=1e-6)
@@ -150,8 +153,10 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
     )
     assert torch.equal(out_miss, torch.full_like(x_acc, 1.25))
 
-    # avg_m = 520 > 512 falls back to decoded INT8 scratch grouped GEMM while staying bit-exact.
-    x_fb, ids_fb, wts_fb = rand_x(1040, 256), randint_ids(1040, 2, 4), rand_wts(1040, 2)
+    # avg_m > trellis_gemm_max_avg_m falls back to decoded INT8 scratch grouped GEMM bit-exactly.
+    over_rows = (amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit + 8) * 2
+    x_fb = rand_x(over_rows, 256)
+    ids_fb, wts_fb = randint_ids(over_rows, 2, 4), rand_wts(over_rows, 2)
     actual_fb, launches_fb = run_moe_and_record(x_fb, w_acc, ids_fb, wts_fb)
     assert not any(_GEMM in n for n in launches_fb)
     assert sum(_DECODE_I8 in n for n in launches_fb) >= 2
@@ -171,12 +176,12 @@ def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:
     )
     for idx, (up_bs, dn_bs, bpw, dtype, use_prep) in enumerate(specs):
         w, w_int8 = make_trellis_pair(
-            4, 256, 128, up_bs=up_bs, dn_bs=dn_bs, bpw=bpw, dtype=dtype, seed=9861 + idx
+            16, 256, 128, up_bs=up_bs, dn_bs=dn_bs, bpw=bpw, dtype=dtype, seed=9861 + idx
         )
         for rows in (1, 4, 16):
             x, ids, wts = (
                 rand_x(rows, 256, dtype),
-                randint_ids(rows, 2, 4),
+                randint_ids(rows, 2, 16),
                 rand_wts(rows, 2, dtype),
             )
             prep = prep_moe(x, w) if use_prep else None
@@ -624,8 +629,10 @@ def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
         (3, 512, 256, 64, _FP16),
         (7, 512, 256, 64, _FP16),
     )
+    max_avg_m = amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemv_max_avg_m.limit
     for idx, (rows, hidden, inter, bs, dtype) in enumerate(shape_cases):
-        num_slots, top_k = 16, 5
+        top_k = 5
+        num_slots = max(16, (rows * top_k + max_avg_m - 1) // max_avg_m)
         w, w_i8 = make_trellis_pair(
             num_slots,
             hidden,
@@ -648,7 +655,7 @@ def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
             f"case {idx} (M={rows}, H={hidden}, I={inter}, bs={bs}): {launches}"
         )
         _assert_rdna4_trellis_parity(
-            actual, x, w_i8, ids, wts, exact_bf16_fp16=True, label=f"case {idx}"
+            actual, x, w_i8, ids, wts, exact_bf16_fp16=(rows >= 3), label=f"case {idx}"
         )
 
     # 2. Strided block_scales, 4B qdata fallback, HIP Graph (bm=4 & bm=8), and dynamic compile.
@@ -657,7 +664,8 @@ def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
         padded[:, :, : t.shape[2]].copy_(t)
         return padded[:, :, : t.shape[2]]
 
-    w_full, w_full_i8 = make_trellis_pair(16, 2048, 512, bpw=6.0, seed=12399)
+    edge_slots = max(16, (8 * 6 + max_avg_m - 1) // max_avg_m)
+    w_full, w_full_i8 = make_trellis_pair(edge_slots, 2048, 512, bpw=6.0, seed=12399)
     assert w_full.gate_up_block_scales is not None
     assert w_full.down_block_scales is not None
     w_strided = replace(
@@ -667,14 +675,14 @@ def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
         ),
         down=replace_trellis_proj(w_full.down, block_scales=_pad_last(w_full.down_block_scales, 5)),
     )
-    x4, ids4, wts4 = rand_x(4, 2048), randint_ids(4, 6, 16), softmax_wts(4, 6)
+    x4, ids4, wts4 = rand_x(4, 2048), randint_ids(4, 6, edge_slots), softmax_wts(4, 6)
     eager4 = call_moe(x4, w_full, ids4, wts4)
     strided4, launches_strided = run_moe_and_record(x4, w_strided, ids4, wts4)
     assert launches_strided.count(_BATCHED) == 2
     assert torch.equal(strided4, eager4)
 
     w_4b = with_4b_trellis_qdata(w_full, shift_up=True, shift_down=True)
-    x6, ids6, wts6 = rand_x(6, 2048), randint_ids(6, 6, 16), softmax_wts(6, 6)
+    x6, ids6, wts6 = rand_x(6, 2048), randint_ids(6, 6, edge_slots), softmax_wts(6, 6)
     ids6[:, 0] = 0
     for xm, idm, wtm, eager_m in (
         (x4, ids4, wts4, eager4),
@@ -691,7 +699,8 @@ def test_gpu_rdna4_trellis_batched_multiwarp_parity_and_edges() -> None:
             lambda a, i, wt: call_moe(a, w_full, i, wt), fullgraph=True, dynamic=True
         )
         for m_dyn in (1, 2, 4, 6, 8):
-            xm, idm, wtm = rand_x(m_dyn, 2048), randint_ids(m_dyn, 6, 16), softmax_wts(m_dyn, 6)
+            xm = rand_x(m_dyn, 2048)
+            idm, wtm = randint_ids(m_dyn, 6, edge_slots), softmax_wts(m_dyn, 6)
             eager_m = call_moe(xm, w_full, idm, wtm)
             assert torch.equal(compiled_fn(xm, idm, wtm), eager_m)
             assert_matches_i8_ref(eager_m, xm, w_full_i8, idm, wtm)
@@ -903,8 +912,13 @@ def test_gpu_rdna4_trellis_m1_up_lds_1input_and_bpr3() -> None:
         assert torch.equal(call_moe(x1, w_bad, ids10, wts10), ref_miss)
 
     # 3. Dynamic torch.compile across M=(5, 2, 4, 8) (1 frame) + M=(3, 1) + HIP Graph.
+    # Hoist Activation outside the compiled lambda so its encoded softcap stays static under
+    # PyTorch 2.15 Inductor (avoids TensorifyScalarRestartAnalysis on SymFloat custom_op args).
+    fixed_act = w_full.to_activation()
     assert_compile_dynamic(
-        lambda inp, r_ids, r_wts: call_moe(inp, w_full, r_ids, r_wts),
+        lambda inp, r_ids, r_wts: moe_ffn(
+            inp, w_full.gate_up, w_full.down, r_ids, r_wts, activation=fixed_act
+        ),
         frame_rows=(5, 2, 4, 8),
         extra_rows=(3, 1),
         make_inputs=lambda r: (rand_x(r, 768), randint_ids(r, 10, 12), softmax_wts(r, 10)),

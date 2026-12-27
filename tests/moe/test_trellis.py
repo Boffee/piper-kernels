@@ -9,7 +9,6 @@ import pytest
 import torch
 import triton
 from _accelerators import (
-    exact_sm120_available,
     mock_cuda_target,
     rdna4_available,
     sm80_plus_available,
@@ -17,7 +16,11 @@ from _accelerators import (
 from _trellis_fixtures import make_trellis_3d, uniform_to_variable
 from _triton_inspection import record_triton_launches
 
+from piper_kernels._triton.targets import AcceleratorTarget, device_last_level_cache_bytes
 from piper_kernels.ops import moe_ffn
+from piper_kernels.ops._moe import contracts as moe_contracts
+from piper_kernels.ops._moe._amd import tuning as amd_tuning
+from piper_kernels.ops._moe._nvidia import tuning as nv_tuning
 from piper_kernels.weights import ConvRotTrellisTensor
 
 from ._helpers import (
@@ -315,12 +318,21 @@ def test_gpu_trellis_prefill_edge_cases() -> None:
 def test_gpu_trellis_prefill_intra_expert_row_windowing() -> None:
     torch.manual_seed(976)
     # Single expert where gate_up=72 MiB (>64 MiB) and down=36 MiB (>32 MiB) trigger row windowing.
+    device = torch.device("cuda")
+    target = AcceleratorTarget.from_device(device)
     weights = _trellis(1, 4608, 8192, seed=977)
-    scratch_budget = (88 if exact_sm120_available() else 56) * 1024 * 1024
+    scratch_cap = moe_contracts.resolve_trellis_scratch_bytes(
+        target, last_level_cache_bytes=device_last_level_cache_bytes(device)
+    )
+
+    # Target scratch cap (32 MiB / 64 MiB) + ~56 KiB/row prefill activation buffers, well below
+    # the >108 MiB + activations peak of unwindowed weight decoding.
+    def _scratch_budget(rows: int) -> int:
+        return scratch_cap + rows * 56 * 1024
 
     def _run_windowed(rows: int):
         x = rand_x(rows, 4608, scale=1.0)
-        ids = torch.zeros((rows, 1), device="cuda", dtype=torch.int64)
+        ids = torch.zeros((rows, 1), device=device, dtype=torch.int64)
         wts = const_wts(rows, 1, 0.75)
         _ = call_moe(x, weights, ids, wts)  # warm JIT/caches first
         torch.cuda.synchronize()
@@ -337,18 +349,25 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing() -> None:
         assert peak_delta < 16 * 1024 * 1024
         assert_trellis_prefill_matches_oracle(actual, x, weights, ids, wts)
 
-        # avg_m=520 > 512 falls back cleanly to intra-expert row windowing.
-        actual_hi, x_hi, ids_hi, wts_hi, launches_hi, peak_hi = _run_windowed(520)
+        # avg_m > trellis_gemm_max_avg_m falls back cleanly to intra-expert row windowing.
+        arch_cfg = (
+            amd_tuning.resolve_arch_tuning(target)
+            if rdna4_available()
+            else nv_tuning.resolve_arch_tuning(target)
+        )
+        assert arch_cfg is not None
+        over_rows = arch_cfg.trellis_gemm_max_avg_m.limit + 8
+        actual_hi, x_hi, ids_hi, wts_hi, launches_hi, peak_hi = _run_windowed(over_rows)
         dec_hi, grp_hi, gluon_hi = _prefill_launch_counts(launches_hi)
         assert gluon_hi == 0
         assert dec_hi > 2
         assert grp_hi == dec_hi
-        assert peak_hi < scratch_budget
+        assert peak_hi < _scratch_budget(over_rows)
         assert_trellis_prefill_matches_oracle(actual_hi, x_hi, weights, ids_hi, wts_hi)
         return
     assert n_dec > 2
     assert n_grp == n_dec
-    assert peak_delta < scratch_budget
+    assert peak_delta < _scratch_budget(24)
     assert_trellis_prefill_matches_oracle(actual, x, weights, ids, wts)
 
 

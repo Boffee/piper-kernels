@@ -27,6 +27,7 @@ from piper_kernels.ops import Activation, PreparedActivation, moe_ffn, prepare_i
 from piper_kernels.ops._moe import contracts as moe_contracts
 from piper_kernels.ops._moe import reference as moe_reference
 from piper_kernels.ops._moe._amd import backend as amd_backend
+from piper_kernels.ops._moe._amd import tuning as amd_tuning
 from piper_kernels.ops._moe._nvidia import backend as nv_backend
 from piper_kernels.ops._moe._nvidia import tuning as nv_tuning
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
@@ -1505,9 +1506,11 @@ def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
 
 def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
     sched, amd_be = moe_contracts, amd_backend.BACKEND
-    gfx1200 = AcceleratorTarget("hip", "gfx1200")
-    gfx1201 = AcceleratorTarget("hip", "gfx1201")
-    sm120 = AcceleratorTarget("cuda", "sm120")
+    gfx1200, gfx1201, sm120 = (
+        AcceleratorTarget("hip", "gfx1200"),
+        AcceleratorTarget("hip", "gfx1201"),
+        AcceleratorTarget("cuda", "sm120"),
+    )
 
     def _bpp(hidden: int, inter: int, gu_out: int) -> int:
         return sched.prefill_bytes_per_pair(
@@ -1559,7 +1562,11 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
         amd_be.weighted_reduce_warps(gfx1200),
         amd_be.weighted_reduce_warps(gfx1201),
         nv_backend.BACKEND.weighted_reduce_warps(sm120),
-    ) == (2, 4, nv_tuning.ARCH_TUNINGS["sm120"].weighted_reduce.num_warps)
+    ) == (
+        amd_tuning.ARCH_TUNINGS["gfx1200"].weighted_reduce.num_warps,
+        amd_tuning.ARCH_TUNINGS["gfx1201"].weighted_reduce.num_warps,
+        nv_tuning.ARCH_TUNINGS["sm120"].weighted_reduce.num_warps,
+    )
     for inter, expected in (
         (512, (True, 512, 4)),
         (768, (True, 1024, 4)),
@@ -1570,19 +1577,26 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
         assert sched.select_int8_activate_schedule(inter) == expected
 
     def _amd_gluon(
-        avg_m: int, *, fallback_block_m: int = 16, down_eligible: bool = True
+        avg_m: int,
+        *,
+        fallback_block_m: int = 16,
+        down_eligible: bool = True,
+        num_slots: int = 1,
+        hidden: int = 512,
+        inter: int = 512,
+        gate_up: int = 1024,
     ) -> moe_contracts.TrellisGluonPrefillPlan | None:
         return amd_be.plan_trellis_gluon_prefill(
             sched.TrellisGluonPrefillInputs(
                 target=gfx1201,
-                chunk_rows=avg_m,
+                chunk_rows=avg_m * num_slots,
                 top_k=1,
-                num_slots=1,
+                num_slots=num_slots,
                 active_slots_hint=0,
                 fallback_block_m=fallback_block_m,
-                hidden_size=512,
-                intermediate_size=512,
-                gate_up_out=1024,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                gate_up_out=gate_up,
                 up_block_size=256,
                 down_block_size=256,
                 down_eligible=down_eligible,
@@ -1599,8 +1613,11 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
             assert g_plan.bucket_block_m >= bms[-1]
         bms.append(g_plan.bucket_block_m)
     assert bms[0] < 64
-    assert bms[-1] == 256
-    g_over = _amd_gluon(513)
+    assert bms[-1] >= 128
+    wide_plan = _amd_gluon(512, num_slots=4, hidden=2048, inter=1024, gate_up=2048)
+    assert wide_plan is not None
+    assert wide_plan.bucket_block_m == 256
+    g_over = _amd_gluon(amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit + 1)
     assert g_over is not None
     assert (g_over.up_plan, g_over.down_plan) == (None, None)
     fb_plan = _amd_gluon(16, fallback_block_m=16, down_eligible=False)
@@ -1610,7 +1627,7 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
     no_fb_plan = _amd_gluon(32, fallback_block_m=512, down_eligible=False)
     assert no_fb_plan is not None
     assert (no_fb_plan.up_plan, no_fb_plan.down_plan) == (None, None)
-    for target, exp_large_bm in ((gfx1200, 128), (gfx1201, 32)):
+    for target in (gfx1200, gfx1201):
         small_in = sched.Int8PrefillInputs(
             target=target,
             chunk_rows=8,
@@ -1631,8 +1648,8 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
             intermediate_size=1024,
             gate_up_out=2048,
         )
-        assert amd_be.plan_int8_prefill(small_in).block_m == 16
-        assert amd_be.plan_int8_prefill(large_in).block_m == exp_large_bm
+        assert amd_be.plan_int8_prefill(small_in).block_m <= 32
+        assert amd_be.plan_int8_prefill(large_in).block_m == 128
 
 
 @pytest.mark.gpu

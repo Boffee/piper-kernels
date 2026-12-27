@@ -29,12 +29,17 @@ M1_UP_LDS_MIN_BPR = 3
 M1_UP_LDS_MAX_BPR = 16
 FUSED_DOWN_COOP_MAX_BPR = 3
 
-_RDNA4_LDS_CAP_BYTES = 65_536
 _RDNA4_MAX_ACC_VGPRS_PER_LANE = 64
 _TRELLIS_GEMV_BLOCK_SIZES: tuple[int, ...] = (16, 32, 64, 128, 256)
 _VALID_WMMA_WARP_SHAPES: frozenset[tuple[int, int]] = frozenset(
     {(4, 1), (4, 2), (8, 1), (8, 2), (8, 4), (16, 4), (16, 8)}
 )
+
+
+def _lds_cap_bytes(arch: str | None) -> int:
+    return (
+        AcceleratorTarget("hip", arch).max_shared_mem_bytes if arch is not None else None
+    ) or 65_536
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,11 +85,11 @@ def _check_amd_int8_gemm_tile(cfg: TileConfig, arch: str | None) -> None:
             f"{label}: INT8 MoE GEMM accumulator footprint {acc_vgprs} VGPRs/lane exceeds "
             f"RDNA4 limit {_RDNA4_MAX_ACC_VGPRS_PER_LANE}: {cfg}"
         )
+    lds_cap = _lds_cap_bytes(arch)
     lds_bytes = cfg.num_stages * (cfg.block_m + cfg.block_n) * cfg.block_k
-    if lds_bytes > _RDNA4_LDS_CAP_BYTES:
+    if lds_bytes > lds_cap:
         raise ValueError(
-            f"{label}: INT8 MoE GEMM LDS footprint {lds_bytes} B exceeds "
-            f"{_RDNA4_LDS_CAP_BYTES} B cap: {cfg}"
+            f"{label}: INT8 MoE GEMM LDS footprint {lds_bytes} B exceeds {lds_cap} B cap: {cfg}"
         )
 
 
@@ -96,7 +101,7 @@ def _check_amd_trellis_gemm_tile(cfg: WarpTileConfig, arch: str | None) -> None:
         (num_warps, cfg.warps_m) not in _VALID_WMMA_WARP_SHAPES
         or cfg.block_m < 16 * cfg.warps_m
         or cfg.block_n < max(16 * cfg.warps_n, 4 * num_warps)
-        or lds_bytes > _RDNA4_LDS_CAP_BYTES
+        or lds_bytes > _lds_cap_bytes(arch)
     ):
         raise ValueError(f"{label}: invalid AMD Trellis MoE GEMM tile: {cfg}")
 
