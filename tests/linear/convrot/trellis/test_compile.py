@@ -416,6 +416,100 @@ def test_trellis_multi_gemv_compiles_without_spills(
         )
 
 
+_MULTI_GEMM_CASES = (
+    ("sm120-m9-qkv-sk-var", 120, 9, 5120, 2048, 256, 3, _BF16, _BF16, True, True),
+    ("sm120-m16-gdn-unsplit-unif", 120, 16, 8192, 2048, 256, 2, _BF16, None, False, False),
+    ("sm120-m32-p4-bs128-sk-fp32b", 120, 32, 2048, 4096, 128, 4, _FP16, _FP32, True, True),
+    ("sm120-m32-p4-bs256-sk-mr128", 120, 32, 2048, 4096, 256, 4, _BF16, _FP32, True, True),
+    ("sm120-m64-bs64-sk", 120, 64, 1024, 2048, 64, 2, _BF16, _BF16, True, True),
+    ("sm120-m128-bs128-sk", 120, 128, 4096, 4096, 128, 2, _BF16, _FP32, True, True),
+    ("sm120-m128-bs256-sk-mr128", 120, 128, 4096, 4096, 256, 4, _BF16, _FP32, True, True),
+    ("sm120-m256-bs256-unsplit", 120, 256, 16384, 4096, 256, 4, _BF16, _BF16, False, True),
+    ("sm80-m16-qkv-sk-canary", 80, 16, 5120, 2048, 256, 3, _BF16, _BF16, True, True),
+    ("sm80-m256-p4-unsplit-canary", 80, 256, 16384, 4096, 256, 4, _BF16, _FP32, False, True),
+    ("sm86-m32-p2-sk-canary", 86, 32, 2048, 4096, 256, 2, _BF16, None, True, True),
+    ("sm89-m64-p3-bs128-canary", 89, 64, 4096, 4096, 128, 3, _FP16, _FP16, True, False),
+    ("sm121-m16-qkv-sk-canary", 121, 16, 5120, 2048, 256, 3, _BF16, _BF16, True, True),
+    ("gfx1201-m9-qkv-unsplit-var", "gfx1201", 9, 5120, 2048, 256, 3, _BF16, _BF16, False, True),
+    ("gfx1201-m16-p4-bs128-sk-unif", "gfx1201", 16, 2048, 4096, 128, 4, _FP16, _FP32, True, False),
+    ("gfx1201-m32-bs64-sk", "gfx1201", 32, 1024, 2048, 64, 2, _BF16, None, True, True),
+    ("gfx1201-m256-p2-sk", "gfx1201", 256, 512, 4096, 256, 2, _BF16, _FP32, True, True),
+    ("gfx1201-m512-p2-unsplit", "gfx1201", 512, 8192, 4096, 256, 2, _BF16, _BF16, False, True),
+    ("gfx1200-m16-p4-sk-canary", "gfx1200", 16, 2048, 4096, 256, 4, _BF16, _BF16, True, True),
+)
+
+
+@pytest.mark.parametrize(
+    (
+        "target",
+        "rows",
+        "out_features",
+        "input_features",
+        "block_size",
+        "num_projs",
+        "input_dtype",
+        "bias_dtype",
+        "expect_splitk",
+        "has_row_offsets",
+    ),
+    [_target_param(*case[1:], cid=case[0]) for case in _MULTI_GEMM_CASES],
+)
+def test_trellis_multi_gemm_compiles_without_spills(
+    target: GPUTarget,
+    rows: int,
+    out_features: int,
+    input_features: int,
+    block_size: int,
+    num_projs: int,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype | None,
+    expect_splitk: bool,
+    has_row_offsets: bool,
+) -> None:
+    """Verify fused NVIDIA and RDNA4 multi-projection Trellis GEMM compiles zero-spill."""
+    kernels = _compile_zero_spills(
+        target,
+        rows=rows,
+        out_features=out_features,
+        input_features=input_features,
+        block_size=block_size,
+        input_dtype=input_dtype,
+        bias_dtype=bias_dtype,
+        num_sms=170 if target.backend == "cuda" else 32,
+        num_projs=num_projs,
+        has_row_offsets=has_row_offsets,
+        only_fns={
+            "trellis_w8a8_multi_gemm_nvidia_kernel",
+            "trellis_w8a8_multi_gemm_amd_kernel",
+        },
+    )
+    assert "gemm_multi" in kernels
+    if target.backend == "cuda":
+        ptx = kernels["gemm_multi"].asm["ptx"]
+        assert ("atom.global.gpu.acq_rel.add" in ptx) is expect_splitk
+        assert ("atom.global.gpu.relaxed.exch" in ptx) is expect_splitk
+        _assert_instrs(
+            ptx,
+            required=("mma.sync.aligned", "shfl.sync.idx.b32", "dp4a.s32.s32", "cp.async"),
+            forbidden=("dp4a.s32.u32",),
+        )
+    else:
+        amdgcn = assert_amdgcn_clean(
+            kernels["gemm_multi"],
+            max_sgpr_spills=0,
+            check_lds_only_fences=not expect_splitk,
+            context=f"{target.arch} gemm_multi",
+        )
+        if expect_splitk and rocm_fences_only_lds():
+            assert amdgcn.count("global_inv") == 1
+        assert ("global_atomic_add_u32" in amdgcn) is expect_splitk
+        _assert_instrs(
+            amdgcn,
+            required=("v_wmma_i32_16x16x16_iu8", "v_dot4_i32_i8"),
+            forbidden=("v_dot4_u32_u8",),
+        )
+
+
 @pytest.mark.parametrize(
     ("rows", "out_features", "input_features", "block_size", "expected_key"),
     _id_params(

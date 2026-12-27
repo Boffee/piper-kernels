@@ -324,6 +324,7 @@ def _finalize_and_store(
     top_k,
     has_bias: gl.constexpr,
     gather_free: gl.constexpr,
+    has_bias_active=True,
 ):
     if gather_free:
         orig_pair_out = gl.load(compact_to_pair_ptr + rm_out, mask=m_mask, other=-1)
@@ -335,7 +336,7 @@ def _finalize_and_store(
     r_sc = gl.load(r_scale_ptr + rn_out, mask=n_mask, other=0.0)
     row_scaled = acc.to(gl.float32) * a_sc[:, None]
     if has_bias:
-        bias = gl.load(bias_ptr + rn_out, mask=n_mask, other=0.0).to(gl.float32)
+        bias = gl.load(bias_ptr + rn_out, mask=n_mask & has_bias_active, other=0.0).to(gl.float32)
         out = gl.fma(row_scaled, r_sc[None, :], bias[None, :])
     else:
         out = row_scaled * r_sc[None, :]
@@ -343,14 +344,10 @@ def _finalize_and_store(
 
 
 @gluon.jit
-def gemm_w8a8_tile_matmul(
+def gemm_w8a8_tile_accumulate(
     a_ptr,
-    a_scale_ptr,
     bs_u32_ptr,
     b_scale_ptr,
-    r_scale_ptr,
-    bias_ptr,
-    out_ptr,
     row_offsets_ptr,
     compact_to_pair_ptr,
     pid_n,
@@ -368,19 +365,14 @@ def gemm_w8a8_tile_matmul(
     warps_m: gl.constexpr,
     warps_n: gl.constexpr,
     block_size: gl.constexpr,
-    has_bias: gl.constexpr,
-    is_splitk: gl.constexpr = False,
     gather_free: gl.constexpr = False,
-    partial_ptr=None,
-    done_cnt_ptr=None,
-    pid_k=0,
-    split_k=1,
-    tile_id=0,
-    split_stride=0,
     uniform_bpb=0,
     has_row_offsets: gl.constexpr = True,
 ):
-    """Decode uniform or variable-row Trellis v4 blocks into SMEM and run SM80+ ``mma_v2``."""
+    """Decode uniform or variable-row Trellis v4 blocks into SMEM and accumulate ``mma_v2``.
+
+    Caller must ensure ``tile_len > 0``.
+    """
     num_warps_cfg: gl.constexpr = warps_m * warps_n
     sub_tiles: gl.constexpr = block_size // block_k
     gl.static_assert((sub_tiles == 1) | (sub_tiles == 2))
@@ -518,7 +510,44 @@ def gemm_w8a8_tile_matmul(
                 shfl_c,
                 has_row_offsets=has_row_offsets,
             )
+    return acc
 
+
+@gluon.jit
+def gemm_w8a8_tile_epilogue(
+    acc,
+    a_scale_ptr,
+    r_scale_ptr,
+    bias_ptr,
+    out_ptr,
+    compact_to_pair_ptr,
+    pid_n,
+    m_start,
+    tile_len,
+    n,
+    top_k,
+    block_m: gl.constexpr,
+    block_n: gl.constexpr,
+    warps_m: gl.constexpr,
+    warps_n: gl.constexpr,
+    has_bias: gl.constexpr,
+    is_splitk: gl.constexpr = False,
+    gather_free: gl.constexpr = False,
+    partial_ptr=None,
+    done_cnt_ptr=None,
+    pid_k=0,
+    split_k=1,
+    tile_id=0,
+    split_stride=0,
+    has_bias_active=True,
+):
+    """Reduce optional Split-K partials, dequantize, add optional bias, and store tile output."""
+    num_warps_cfg: gl.constexpr = warps_m * warps_n
+    mma_layout: gl.constexpr = gl.NVMMADistributedLayout(
+        version=[2, 0],
+        warps_per_cta=[warps_m, warps_n],
+        instr_shape=[16, 8],
+    )
     offs_m_out = gl.arange(0, block_m, layout=gl.SliceLayout(1, mma_layout))
     rn_out = pid_n * block_n + gl.arange(0, block_n, layout=gl.SliceLayout(0, mma_layout))
     m_mask = offs_m_out < tile_len
@@ -584,6 +613,7 @@ def gemm_w8a8_tile_matmul(
                     top_k,
                     has_bias=has_bias,
                     gather_free=gather_free,
+                    has_bias_active=has_bias_active,
                 )
     else:
         _finalize_and_store(
@@ -602,7 +632,104 @@ def gemm_w8a8_tile_matmul(
             top_k,
             has_bias=has_bias,
             gather_free=gather_free,
+            has_bias_active=has_bias_active,
         )
 
 
-__all__ = ["gemm_w8a8_tile_matmul"]
+@gluon.jit
+def gemm_w8a8_tile_matmul(
+    a_ptr,
+    a_scale_ptr,
+    bs_u32_ptr,
+    b_scale_ptr,
+    r_scale_ptr,
+    bias_ptr,
+    out_ptr,
+    row_offsets_ptr,
+    compact_to_pair_ptr,
+    pid_n,
+    m_start,
+    tile_len,
+    n,
+    blocks_per_row,
+    slot_avail_bytes,
+    b_start,
+    b_end,
+    top_k,
+    block_m: gl.constexpr,
+    block_n: gl.constexpr,
+    block_k: gl.constexpr,
+    warps_m: gl.constexpr,
+    warps_n: gl.constexpr,
+    block_size: gl.constexpr,
+    has_bias: gl.constexpr,
+    is_splitk: gl.constexpr = False,
+    gather_free: gl.constexpr = False,
+    partial_ptr=None,
+    done_cnt_ptr=None,
+    pid_k=0,
+    split_k=1,
+    tile_id=0,
+    split_stride=0,
+    uniform_bpb=0,
+    has_row_offsets: gl.constexpr = True,
+):
+    """Decode uniform or variable-row Trellis v4 blocks into SMEM and run SM80+ ``mma_v2``."""
+    acc = gemm_w8a8_tile_accumulate(
+        a_ptr,
+        bs_u32_ptr,
+        b_scale_ptr,
+        row_offsets_ptr,
+        compact_to_pair_ptr,
+        pid_n,
+        m_start,
+        tile_len,
+        n,
+        blocks_per_row,
+        slot_avail_bytes,
+        b_start,
+        b_end,
+        top_k,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        warps_m=warps_m,
+        warps_n=warps_n,
+        block_size=block_size,
+        gather_free=gather_free,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
+    )
+    gemm_w8a8_tile_epilogue(
+        acc,
+        a_scale_ptr,
+        r_scale_ptr,
+        bias_ptr,
+        out_ptr,
+        compact_to_pair_ptr,
+        pid_n,
+        m_start,
+        tile_len,
+        n,
+        top_k,
+        block_m=block_m,
+        block_n=block_n,
+        warps_m=warps_m,
+        warps_n=warps_n,
+        has_bias=has_bias,
+        is_splitk=is_splitk,
+        gather_free=gather_free,
+        partial_ptr=partial_ptr,
+        done_cnt_ptr=done_cnt_ptr,
+        pid_k=pid_k,
+        split_k=split_k,
+        tile_id=tile_id,
+        split_stride=split_stride,
+    )
+
+
+__all__ = [
+    "gemm_w8a8_tile_accumulate",
+    "gemm_w8a8_tile_epilogue",
+    "gemm_w8a8_tile_matmul",
+]

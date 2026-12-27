@@ -107,9 +107,40 @@ def _prepare_nv_gemm(
         for bs in _GEMM_SPILL_BLOCK_SIZES
     }
     spill_bias = torch.zeros(spill_out, device=dev, dtype=torch.bfloat16)
+    assert target.architecture is not None
+    assert target.architecture.startswith("sm")
+    gpu_target = GPUTarget("cuda", int(target.architecture.removeprefix("sm")), 32)
+    multi_captured: set[tuple[nv_launch.NvidiaGemmLaunch, int]] = set()
+    multi_memo: dict[tuple[nv_launch.NvidiaGemmLaunch, int], int] = {}
+
+    def _multi_gemm_spills(spec: nv_launch.NvidiaGemmLaunch, bs: int) -> int:
+        key = (spec, bs)
+        capturing = is_capturing()
+        if capturing:
+            if key in multi_captured:
+                return 0
+            multi_captured.add(key)
+        elif key in multi_memo:
+            return multi_memo[key]
+        worst = 0
+        for has_roff in (True, False):
+            compiled = nv_launch.compile_spec(
+                gpu_target,
+                torch.bfloat16,
+                torch.float32,
+                spec=spec,
+                block_size=bs,
+                num_projs=4,
+                has_row_offsets=has_roff,
+            )
+            worst = max(worst, 0 if compiled is None else compiled_spills(compiled))
+        if not capturing:
+            multi_memo[key] = worst
+        return worst
 
     def spills(_shape: tuple[int, int], cfg: WarpTileConfig) -> int:
         probes: list[Callable[[], object]] = []
+        worst_multi = 0
         split_ks = (1, 2) if cfg.block_m <= nv_tuning.GEMM_SPLITK_MAX_BLOCK_M else (1,)
         for bs, fix in spill_fixtures.items():
             block_k = min(cfg.block_k, bs)
@@ -141,7 +172,8 @@ def _prepare_nv_gemm(
                                 )
                             )
                         )
-        return all_launched_spills(target, probes)
+                worst_multi = max(worst_multi, _multi_gemm_spills(spec, bs))
+        return max(all_launched_spills(target, probes), worst_multi)
 
     ring = ColdWeightRing(dev, dtype=torch.uint8)
 

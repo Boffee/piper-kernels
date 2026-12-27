@@ -375,7 +375,7 @@ def _prepare_multi_gemv_slots(
     *,
     block_size: int,
 ) -> TrellisMultiGemvOperands | None:
-    """Validate sibling W8A8 operands once and pack 4 padded slots for vendor GEMV."""
+    """Validate sibling W8A8 operands once and pack 4 padded slots for vendor multi-GEMV/GEMM."""
     num_projs = len(bitstreams)
     if not 2 <= num_projs <= MAX_MULTI_GEMV_PROJS or not _is_valid_w8a8_input(
         input_qdata, input_scale
@@ -476,7 +476,7 @@ def _try_launch_fused_multi_w8a8(
     block_size: int,
     target: AcceleratorTarget,
 ) -> bool:
-    """Validate once and launch fused vendor multi-projection W8A8 GEMV across 2..4 siblings."""
+    """Validate once and launch fused vendor multi-proj W8A8 GEMV/GEMM across 2..4 siblings."""
     backend = select_backend(target)
     if backend is None:
         return False

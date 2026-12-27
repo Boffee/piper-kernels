@@ -16,7 +16,7 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.ops import linear, linear_projections, prepare_input
+from piper_kernels.ops import GraphWorkspace, linear, linear_projections, prepare_input
 from piper_kernels.ops._linear.convrot.trellis import reference as trellis_reference
 from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
@@ -40,6 +40,7 @@ _K_LDS = "trellis_int8_dot4_lds_gemv_amd_kernel"
 _K_SPLITK = "trellis_int8_dot4_splitk_gemv_amd_kernel"
 _K_MULTI_LDS = "trellis_int8_dot4_multi_lds_gemv_amd_kernel"
 _K_GEMM = "trellis_w8a8_gemm_amd_kernel"
+_K_MULTI_GEMM = "trellis_w8a8_multi_gemm_amd_kernel"
 
 
 def _spec_params(rows: Iterable[tuple[Any, ...]]) -> list[object]:
@@ -872,3 +873,83 @@ def test_gpu_rdna4_gluon_w8a8_k_stagger_bit_exact() -> None:
         assert torch.equal(actual, F.linear(x, dec, bias)), (
             f"bit-exact mismatch for {(rows, out_f, in_f, bs, uniform_2d)}"
         )
+
+
+@rdna4_mark
+def test_gpu_rdna4_multi_gemm_parity_compile_and_hip_graph() -> None:
+    """Verify RDNA4 fused Trellis multi-GEMM parity, dynamic compile, and Split-K HIP Graph."""
+    arch = amd_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(torch.device("cuda")))
+    assert arch is not None
+    # Covers Split-K, unsplit + accumulator_seed (2048x2 x 4096 @ M=64), uniform/var, odd N,
+    # mixed bias, and gfx1201 non-LDS M=8 -> multi-GEMM (gated by gemv_max_rows on gfx1200).
+    p4_rows = (8, 16) if arch.gemv_max_rows.limit < 8 else (9, 16)
+    for ns, in_f, bs, uniform_2d, bias_flags, rows_list in (
+        ((517, 131, 259), 2048, 256, False, (True, False, True), (9, 16, 33)),
+        ((256, 512, 128, 384), 2048, 128, True, (False, True, False, True), p4_rows),
+        ((256, 256), 8192, 256, False, (True, False), (9, 16, 64)),
+        ((2048, 2048), 4096, 256, False, (True, False), (64,)),
+    ):
+        gs = 256 if bs == 256 else 64
+        pairs = []
+        for i, nf in enumerate(ns):
+            w = make_weight(
+                nf,
+                in_f,
+                block_size=bs,
+                group_size=gs,
+                dtype=_BF16,
+                device="cuda",
+                bytes_per_block=(bs // 2) if uniform_2d else None,
+                row_widths=None if uniform_2d else variable_row_widths(nf, bs),
+                uniform_2d=uniform_2d,
+                seed=1950 + i * 29 + nf,
+            )
+            pairs.append((w, _decode_int8(w)))
+        bs_list: list[torch.Tensor | None] = [
+            (torch.randn(nf, dtype=_BF16, device="cuda") * 0.05 if flag else None)
+            for nf, flag in zip(ns, bias_flags, strict=True)
+        ]
+        projs = [(w, b_i) for (w, _), b_i in zip(pairs, bs_list, strict=True)]
+        for rows in rows_list:
+            x = torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.1
+            outs, launched = record_triton_launches(lambda x=x, ps=projs: linear_projections(x, ps))
+            assert launched.count(_K_MULTI_GEMM) == 1, (ns, rows, launched)
+            assert _K_GEMM not in launched, (ns, rows, launched)
+            for out, (_, dec), b_i in zip(outs, pairs, bs_list, strict=True):
+                assert torch.equal(out, F.linear(x, dec, b_i)), (ns, rows)
+
+    # Dynamic compile across GEMV -> multi-GEMM and Split-K HIP Graph multi-step replay.
+    pairs_g = [_make_var_pair(256, 8192, seed=1990 + i) for i in range(2)]
+    ws_g = [w for w, _ in pairs_g]
+    bs_g: list[torch.Tensor | None] = [torch.randn(256, dtype=_BF16, device="cuda") * 0.05, None]
+    projs_g = list(zip(ws_g, bs_g, strict=True))
+
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(
+        lambda t: linear_projections(t, projs_g), backend=counter, fullgraph=True, dynamic=True
+    )
+    with torch.inference_mode():
+        for rows in (3, 6, 9, 16, 32, 1):
+            x_d = torch.randn(rows, 8192, dtype=_BF16, device="cuda") * 0.1
+            outs_c, launched_c = record_triton_launches(lambda t=x_d: compiled(t))
+            if rows > arch.gemv_max_rows.limit:
+                assert _K_MULTI_GEMM in launched_c, (rows, launched_c)
+            for out_c, (_, dec), b_i in zip(outs_c, pairs_g, bs_g, strict=True):
+                assert torch.equal(out_c, F.linear(x_d, dec, b_i)), rows
+            if rows == 32:
+                assert counter.frame_count == 1
+
+    x_buf = torch.randn(16, 8192, dtype=_BF16, device="cuda") * 0.1
+    _ = linear_projections(x_buf, projs_g)
+    torch.cuda.synchronize()
+    workspace = GraphWorkspace(x_buf.device)
+    graph = torch.cuda.CUDAGraph()
+    with workspace, torch.cuda.graph(graph):
+        cg_outs = linear_projections(x_buf, projs_g)
+    for step in range(4):
+        torch.manual_seed(2010 + step)
+        x_buf.copy_(torch.randn(16, 8192, dtype=_BF16, device="cuda") * 0.1)
+        graph.replay()
+        torch.cuda.synchronize()
+        for cg_out, (_, dec), b_i in zip(cg_outs, pairs_g, bs_g, strict=True):
+            assert torch.equal(cg_out, F.linear(x_buf, dec, b_i)), step

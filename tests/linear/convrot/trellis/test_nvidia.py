@@ -43,6 +43,7 @@ from ._helpers import (
 pytestmark = [pytest.mark.gpu, gpu_mark]
 _BF16, _FP16, _FP32 = torch.bfloat16, torch.float16, torch.float32
 _GEMM_KERNEL = "trellis_w8a8_gemm_nvidia_kernel"
+_MULTI_GEMM_KERNEL = "trellis_w8a8_multi_gemm_nvidia_kernel"
 _GEMV_KERNEL = "trellis_dp4a_w8a8_gemv_nvidia_kernel"
 
 
@@ -992,3 +993,161 @@ def test_gpu_executes_cleanly_on_non_current_device() -> None:
         assert out_u.device == torch.device("cuda:1")
         assert torch.cuda.current_device() == 0
         assert torch.equal(out_u, F.linear(x_u, _decode_int8(uniform_w), bias))
+
+
+@sm80_plus_mark
+def test_gpu_nvidia_multi_gemm_parity_and_chunking() -> None:
+    """Regression for #842: fused Trellis multi-GEMM parity across Split-K, unsplit, and chunks."""
+    # 1. Bit-exact parity across #842 Qwen4 shapes, 2..4 siblings, odd N, mixed bias, uniform/var,
+    #    block sizes 64/128/256, dtypes, Split-K, empty-split, and unsplit tiles.
+    cases = (
+        (
+            "qkv-bs256-var-mixed",
+            (517, 131, 259),
+            2048,
+            256,
+            True,
+            _BF16,
+            (True, False, True),
+            (9, 16, 33),
+        ),
+        ("gdn-bs256-var", (2048, 2048), 2048, 256, True, _BF16, (False, False), (9, 16)),
+        (
+            "p4-bs128-unif-fp16",
+            (256, 512, 128, 384),
+            2048,
+            128,
+            False,
+            _FP16,
+            (False, True, False, True),
+            (12, 32),
+        ),
+        ("p2-bs64-var-fp32", (512, 256), 1024, 64, True, _FP32, (True, True), (12, 24)),
+        ("narrow-splitk-var", (256, 256), 8192, 256, True, _BF16, (True, False), (9, 16, 64)),
+        ("empty-split-bpr5", (256, 256), 1280, 256, True, _BF16, (True, False), (9,)),
+        ("unsplit-odd-mixed", (4097, 4099), 2048, 256, True, _BF16, (True, False), (16,)),
+    )
+    for label, ns, in_f, bs, var, dtype, bias_flags, rows_list in cases:
+        gs = 256 if bs == 256 else 64
+        ws = [
+            make_weight(
+                nf,
+                in_f,
+                block_size=bs,
+                group_size=gs,
+                dtype=dtype,
+                device="cuda",
+                bytes_per_block=None if var else (bs // 2),
+                row_widths=variable_row_widths(nf, bs) if var else None,
+                uniform_2d=not var,
+                seed=1200 + i * 31 + nf,
+            )
+            for i, nf in enumerate(ns)
+        ]
+        biases: list[torch.Tensor | None] = [
+            (torch.randn(nf, dtype=dtype, device="cuda") * 0.05 if flag else None)
+            for nf, flag in zip(ns, bias_flags, strict=True)
+        ]
+        specs = list(zip(ws, biases, strict=True))
+        for rows in rows_list:
+            torch.manual_seed(1250 + rows + in_f)
+            x = torch.randn(rows, in_f, dtype=dtype, device="cuda") * 0.05
+            prep = prepare_input(x, ws[0])
+            outs, launched = record_triton_launches(
+                lambda p=prep, s=specs: linear_projections(p, s)
+            )
+            assert launched.count(_MULTI_GEMM_KERNEL) == 1, (label, rows, launched)
+            assert _GEMM_KERNEL not in launched, (label, rows, launched)
+            for out_a, w_i, b_i in zip(outs, ws, biases, strict=True):
+                assert torch.equal(out_a, linear(prep, w_i, bias=b_i)), (label, rows)
+
+    # 2. 5 siblings split into one 4-proj multi-GEMM + one single GEMM; mixed uniform + variable
+    #    splits cleanly into two multi-GEMM launches by row_offsets kind.
+    ws_five = [_gpu_weight(128, 1024, var=True, seed=1300 + i) for i in range(5)]
+    x16 = torch.randn(16, 1024, dtype=_BF16, device="cuda") * 0.05
+    prep16 = prepare_input(x16, ws_five[0])
+    outs5, launched5 = record_triton_launches(lambda: linear_projections(prep16, ws_five))
+    assert launched5.count(_MULTI_GEMM_KERNEL) == 1, launched5
+    assert launched5.count(_GEMM_KERNEL) == 1, launched5
+    for out_i, w_i in zip(outs5, ws_five, strict=True):
+        assert torch.equal(out_i, linear(prep16, w_i))
+
+    ws_mixed = [
+        make_weight(
+            128,
+            1024,
+            block_size=256,
+            group_size=256,
+            dtype=_BF16,
+            device="cuda",
+            bytes_per_block=128,
+            uniform_2d=True,
+            seed=1310,
+        ),
+        _gpu_weight(192, 1024, var=True, seed=1311),
+        make_weight(
+            128,
+            1024,
+            block_size=256,
+            group_size=256,
+            dtype=_BF16,
+            device="cuda",
+            bytes_per_block=128,
+            uniform_2d=True,
+            seed=1312,
+        ),
+        _gpu_weight(192, 1024, var=True, seed=1313),
+    ]
+    outs_mix, launched_mix = record_triton_launches(lambda: linear_projections(prep16, ws_mixed))
+    assert launched_mix.count(_MULTI_GEMM_KERNEL) == 2, launched_mix
+    for out_i, w_i in zip(outs_mix, ws_mixed, strict=True):
+        assert torch.equal(out_i, linear(prep16, w_i))
+
+
+@sm80_plus_mark
+def test_gpu_nvidia_multi_gemm_compile_and_graph() -> None:
+    """Verify dynamic torch.compile across GEMV->multi-GEMM and Split-K CUDA Graph replay."""
+    # 1. torch.compile(fullgraph=True, dynamic=True) stays 1 frame across GEMV -> multi-GEMM.
+    ws_dyn = [_gpu_weight(256, 2048, var=True, seed=1320 + i) for i in range(3)]
+    norm_dyn = Norm.rms(torch.randn(2048, dtype=_BF16, device="cuda") * 0.5 + 1.0)
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(
+        lambda t: linear_projections(t, ws_dyn, norm=norm_dyn),
+        backend=counter,
+        fullgraph=True,
+        dynamic=True,
+    )
+    with torch.inference_mode():
+        for rows in (3, 8, 9, 16, 32, 64, 1):
+            x_d = torch.randn(rows, 2048, dtype=_BF16, device="cuda") * 0.05
+            outs_c, launched_c = record_triton_launches(lambda t=x_d: compiled(t))
+            expected_k = (
+                "trellis_dp4a_w8a8_multi_gemv_nvidia_kernel" if rows <= 8 else _MULTI_GEMM_KERNEL
+            )
+            assert expected_k in launched_c, (rows, launched_c)
+            ref_prep = prepare_input(x_d, ws_dyn[0], norm=norm_dyn)
+            for out_c, w_i in zip(outs_c, ws_dyn, strict=True):
+                assert torch.equal(out_c, linear(ref_prep, w_i)), rows
+            if rows == 64:
+                assert counter.frame_count == 1
+
+    # 2. CUDA Graph multi-step replay for Split-K multi-GEMM (verifies done_cnt resets cleanly).
+    ws_sk = [_gpu_weight(256, 8192, var=True, seed=1340 + i) for i in range(2)]
+    bs_sk = [torch.randn(256, dtype=_BF16, device="cuda") * 0.05, None]
+    specs_sk = list(zip(ws_sk, bs_sk, strict=True))
+    norm_sk = Norm.rms(torch.randn(8192, dtype=_BF16, device="cuda") * 0.5 + 1.0)
+    x_buf = torch.randn(16, 8192, dtype=_BF16, device="cuda") * 0.05
+    _ = linear_projections(x_buf, specs_sk, norm=norm_sk)
+    torch.cuda.synchronize()
+    workspace = GraphWorkspace(x_buf.device)
+    graph = torch.cuda.CUDAGraph()
+    with workspace, torch.cuda.graph(graph):
+        cg_outs = linear_projections(x_buf, specs_sk, norm=norm_sk)
+    for step in range(4):
+        torch.manual_seed(1360 + step)
+        x_buf.copy_(torch.randn(16, 8192, dtype=_BF16, device="cuda") * 0.05)
+        graph.replay()
+        torch.cuda.synchronize()
+        ref_prep = prepare_input(x_buf, ws_sk[0], norm=norm_sk)
+        for cg_out, w_i, b_i in zip(cg_outs, ws_sk, bs_sk, strict=True):
+            assert torch.equal(cg_out, linear(ref_prep, w_i, bias=b_i)), step

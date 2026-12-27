@@ -22,6 +22,7 @@ from .launch import (
     NvidiaLaunchSpec,
     compile_spec,
     launch_gemm,
+    launch_gemm_multi,
     launch_gemv,
     launch_gemv_multi,
 )
@@ -242,6 +243,15 @@ def _multi_gemv_effective_spec(spec: NvidiaGemvLaunch) -> NvidiaGemvLaunch:
     return _with_maxnreg(spec, None)
 
 
+def _gemm_aligned(inp: LinearPlanInputs) -> bool:
+    return (
+        inp.x_ptr_align >= 16
+        and inp.bs_ptr_align >= 4
+        and inp.bs_len_align >= 4
+        and (inp.min_stream_bytes is None or inp.min_stream_bytes >= 4)
+    )
+
+
 class NvidiaBackend:
     """1-shot planner backend for NVIDIA SM80+ ConvRot Trellis linear."""
 
@@ -262,13 +272,7 @@ class NvidiaBackend:
             return KernelPlan("gemv", partial(launch_gemv, spec=spec), spec)
 
         gemm = _select_gemm_launch(arch, inp)
-        if (
-            gemm is not None
-            and inp.x_ptr_align >= 16
-            and inp.bs_ptr_align >= 4
-            and inp.bs_len_align >= 4
-            and (inp.min_stream_bytes is None or inp.min_stream_bytes >= 4)
-        ):
+        if gemm is not None and _gemm_aligned(inp):
             return KernelPlan("gemm", partial(launch_gemm, spec=gemm), gemm)
 
         return None
@@ -278,10 +282,13 @@ class NvidiaBackend:
         if arch is None:
             return None
         gemv = _select_gemv_launch(arch, inp)
-        if gemv is None or gemv.split_k != 1 or not _gemv_aligned(inp, gemv):
-            return None
-        spec = _multi_gemv_effective_spec(gemv)
-        return KernelPlan("gemv_multi", partial(launch_gemv_multi, spec=spec), spec)
+        if gemv is not None and gemv.split_k == 1 and _gemv_aligned(inp, gemv):
+            spec = _multi_gemv_effective_spec(gemv)
+            return KernelPlan("gemv_multi", partial(launch_gemv_multi, spec=spec), spec)
+        gemm = _select_gemm_launch(arch, inp)
+        if gemm is not None and _gemm_aligned(inp):
+            return KernelPlan("gemm_multi", partial(launch_gemm_multi, spec=gemm), gemm)
+        return None
 
     def plan_compile_candidates(self, inp: LinearPlanInputs) -> tuple[CompileCandidate, ...]:
         arch = self._resolve_arch(inp)
@@ -306,6 +313,9 @@ class NvidiaBackend:
             gemv = _select_gemv_launch(arch, inp)
             if gemv is not None and gemv.split_k == 1:
                 candidates.append(_cand("gemv_multi", _multi_gemv_effective_spec(gemv)))
+            gemm = _select_gemm_launch(arch, inp)
+            if gemm is not None:
+                candidates.append(_cand("gemm_multi", gemm))
             return tuple(candidates)
 
         gemv = _select_gemv_launch(arch, inp)
