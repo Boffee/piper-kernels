@@ -500,6 +500,8 @@ def _run_int8_prefill_chunk(
     dn_gluon: TrellisGluonProjPlan | None = None
     if ctx.weights.gate_up_block_scales is not None:
         w = ctx.weights
+        up_align, up_min_bytes, _ = ctx.backend.trellis_qdata_alignment(w.gate_up_block_size)
+        down_align, down_min_bytes, _ = ctx.backend.trellis_qdata_alignment(w.down_block_size)
         gluon_plan = ctx.backend.plan_trellis_gluon_prefill(
             TrellisGluonPrefillInputs(
                 target=ctx.target,
@@ -515,9 +517,13 @@ def _run_int8_prefill_chunk(
                 down_block_size=w.down_block_size,
                 up_eligible=(
                     input_q_chunk.data_ptr() % 16 == 0
-                    and _is_trellis_qdata_u32_aligned(w.gate_up_qdata)
+                    and _is_trellis_qdata_u32_aligned(
+                        w.gate_up_qdata, min_bytes=up_min_bytes, align_bytes=up_align
+                    )
                 ),
-                down_eligible=_is_trellis_qdata_u32_aligned(w.down_qdata),
+                down_eligible=_is_trellis_qdata_u32_aligned(
+                    w.down_qdata, min_bytes=down_min_bytes, align_bytes=down_align
+                ),
                 num_sms=num_sms,
             )
         )

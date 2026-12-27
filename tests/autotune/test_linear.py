@@ -728,6 +728,7 @@ def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
 
     probed: list[tuple[str, bool, int]] = []
     seen_specs: list[Any] = []
+    multi_maxnregs: list[int | None] = []
 
     def _fake_runner(make_be: Any, _fix: Any, inp: Any, **_kwargs: object) -> Any:
         tile = WarpTileConfig(32, 64, 128, warps_m=2, warps_n=4)
@@ -741,6 +742,12 @@ def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
     monkeypatch.setattr(nv_linear_stages.nv_launch, "launch_gemm", _fake_launch_gemm)
     monkeypatch.setattr(nv_linear_stages, "make_cached_plan_runner", _fake_runner)
     monkeypatch.setattr(
+        nv_linear_stages.nv_launch,
+        "compile_spec",
+        lambda *_a, spec, **_kw: (multi_maxnregs.append(spec.maxnreg), object())[1],
+    )
+    monkeypatch.setattr(nv_linear_stages, "compiled_spills", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(
         engine,
         "triton_spills",
         make_fake_triton_spills(expected_include_amd_sgpr=False, log=probed),
@@ -750,7 +757,7 @@ def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
     harness = nv_linear_stages.GEMM.prepare(torch.device("cpu"), sm120)
     seen_out_features.clear()
     harness.runners((32, 64))
-    assert seen_out_features == [4 * 64 * 170]
+    assert seen_out_features == [12 * 64 * 170]
     assert len(seen_specs) == 1
     assert (seen_specs[0].block_m, seen_specs[0].block_n, seen_specs[0].split_k) == (32, 64, 1)
 
@@ -763,6 +770,7 @@ def test_nvidia_gemm_exact_wave_runner_and_spill_probes(
         (128, 1, None),
         (64, 1, None),
     }
+    assert multi_maxnregs == [None] * 6  # 3 block_sizes x 2 row_offsets_modes
     assert {(has_roff, has_bias) for _, _, _, has_roff, has_bias in launched} == {
         (False, False),
         (False, True),

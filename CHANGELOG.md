@@ -7,6 +7,26 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights.trellis`, `piper_kernels.ops.linear`, `piper_kernels.ops.moe_ffn` (NVIDIA
+  SM80+ Gluon W8A8 Trellis GEMM): replaced the 32-lane / 4-weights-per-lane `bs=256, bk=128`
+  two-subtile loop in `weights/trellis/_nvidia/gemm_w8a8.py` with a 16-lane half-warp /
+  8-weights-per-lane `ld.global.cs.v2.u32` engine (`2` rows/warp, single live `(we, wo)` pair,
+  packed `aux` row metadata with OOB-safe step pinning and native hardware `shf.r.wrap` shift
+  masking, 2-MMA load-latency overlap, and CTA-wide `win64` 2-shuffle vs. 4-shuffle selection with
+  zero host readbacks; unified `bs=256` metadata packing and deleted dead 2-subtile machinery in
+  `isa.py`), enforced 8-byte `bs=256` bitstream alignment on NVIDIA linear GEMM and MoE Gluon
+  prefill (matching decode GEMV), expanded linear/MoE GEMM tuning schemas (`warps_n in {2, 4}`,
+  `maxnreg in {None, 64, 80, 96, 128}`, `(16, 64)` MoE tile shape, `bs=256`-gated `maxnreg` on
+  MoE, multi-GEMM `maxnreg` drop matching multi-GEMV), fixed 3-CTA/SM tail-wave quantization bias
+  in linear/MoE wave runners (`12 = lcm(1, 2, 3, 4)` waves), and re-autotuned `sm120` (72/72
+  `FRESH`, zero spills across `sm80`–`sm121`). On RTX 5090 cold-DRAM CUDA Graphs (`bs=256`,
+  `var4`), dense linear improves up to `1.26×` (`QKV 12288×2048` `M=32/64/128/384/512`:
+  `16.2→12.9 µs`, `23.6→20.5 µs`, `32.8→28.7 µs`, `68.4→59.7 µs`, `87.7→76.3 µs`;
+  `lm_head 131072×2048` `M=32/64/128/384`: `117.5→105.9 µs`, `146.8→122.1 µs`, `204.2→176.8 µs`
+  beating INT8, `609.6→519.2 µs`) and 40-layer Zipf MoE (`E=256, k=8, H=2048, I=512`) improves
+  `1.13–1.18×` across `M=128..512` (`11.56→10.17 ms` at `M=128`, `12.62→11.15 ms` at `M=192`,
+  `13.58→11.84 ms` at `M=256`, `14.16→12.29 ms` at `M=384`, `15.42→13.09 ms` at `M=512`,
+  `0.48–0.62×` of INT8).
 - `piper_kernels.ops.moe_ffn`, `scripts/autotune`: autotuned all 11 AMD RDNA4 (`gfx1201`) `moe.*`
   V2 tuning stages on RX 9070 XT with `--require-zero-spill`, switched `gfx1200` to inherit
   `gfx1201`'s calibrated RDNA4 schedules, derived the AMD MoE LDS legality cap from

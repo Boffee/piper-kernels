@@ -82,6 +82,7 @@ def _check_nv_trellis_gemm_tile(cfg: WarpTileConfig, arch: str | None) -> None:
         (cfg.warps_m, cfg.warps_n) not in _VALID_GEMM_WARP_GRID
         or cfg.block_m < _MMA_ATOM_M * cfg.warps_m
         or cfg.block_n < _MMA_ATOM_N * cfg.warps_n
+        or cfg.block_n < 2 * cfg.num_warps
     ):
         raise ValueError(f"{label}: invalid Trellis MoE GEMM warp grid: {cfg}")
 
@@ -172,7 +173,7 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
                 warps_m_values=(1, 2, 4),
                 warps_n_values=(2, 4),
                 warps_k_values=(1,),
-                maxnreg_values=(None, 128),
+                maxnreg_values=(None, 64, 80, 96, 128),
                 extra_check=_check_nv_trellis_gemm_tile,
             ),
         ),

@@ -1140,6 +1140,7 @@ def test_offline_nvidia_sm12x_trellis_w8a8_decode_fast_paths(
     [
         (80, 32, 64, 256, _BF16, True),
         (80, 1024, 128, 1024, _BF16, False),
+        (89, 128, 256, 2048, _BF16, True),
         (89, 512, 256, 512, _BF16, True),
         (89, 1024, 256, 1024, _BF16, True),
         (89, 1024, 64, 1024, _BF16, False),
@@ -1204,8 +1205,11 @@ def test_offline_nvidia_sm12x_trellis_w8a8_prefill_fast_paths(
 def test_offline_nvidia_sm12x_trellis_exclusions_and_edge_shapes(subcase: str) -> None:
     """Verify SM12x exclusions, gelu_tanh, unaligned NK, and block_p=1024 compile cleanly."""
     if subcase == "exclusions":
+        sm120_arch = nv_backend.BACKEND._resolve_arch(AcceleratorTarget("cuda", "sm120"))
+        assert sm120_arch is not None
+        over_rows = (sm120_arch.trellis_gemm_max_avg_m.limit + 8) * 4
         _assert_trellis_gluon_prefill_excluded(
-            _SM120, ((2080, 64), (2080, 256), (4, 32), (32, 32), (1, 16))
+            _SM120, ((over_rows, 64), (over_rows, 256), (4, 32), (32, 32), (1, 16))
         )
         compiled_ex = _trellis(_SM120, 32, 2, slots=8, bs=32, group_size=16, fns=set(), clean=False)
         _assert_keys(

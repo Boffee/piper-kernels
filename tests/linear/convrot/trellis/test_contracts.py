@@ -628,7 +628,7 @@ def test_sm120_gemm_two_term_k_scaling() -> None:
     """Calibrated sm120 uses 2-term K-scaling; uncalibrated sm89 keeps the 256 KiB legacy guard."""
     sm120 = AcceleratorTarget("cuda", "sm120")
     sm89 = AcceleratorTarget("cuda", "sm89")
-    shallow = plan_nvidia_gemm(sm120, 170, 16, out_features=4096, in_features=512, block_size=256)
+    shallow = plan_nvidia_gemm(sm120, 170, 64, out_features=4096, in_features=512, block_size=256)
     deep = plan_nvidia_gemm(sm120, 170, 48, out_features=256, in_features=2048, block_size=256)
     tiny_sk = plan_nvidia_gemm(
         sm89, 170, 48, out_features=256, in_features=2048, block_size=256, stream_bytes=256 * 1024

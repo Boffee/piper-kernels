@@ -55,16 +55,62 @@ def _ptx_fix8_pair(s0: str, s1: str, mb: str, out: str) -> str:
     )
 
 
-def _ptx_shfl_pair(sh_ae: int, sh_ao: int, odd_pred: str) -> str:
+def _ptx_shfl_pair(sh_ae: int, sh_ao: int, odd_pred: str, shfl_c: int = 31) -> str:
     """Emit PTX routing an even/odd bitstream word pair ``($2, $3)`` into ``(w0, w1)``."""
     return (
         f"shr.u32 ae, $4, {sh_ae};\n"
         f"shr.u32 ao, $4, {sh_ao};\n"
-        "shfl.sync.idx.b32 e, $2, ae, 31, 0xffffffff;\n"
-        "shfl.sync.idx.b32 o, $3, ao, 31, 0xffffffff;\n"
+        f"shfl.sync.idx.b32 e, $2, ae, {shfl_c}, 0xffffffff;\n"
+        f"shfl.sync.idx.b32 o, $3, ao, {shfl_c}, 0xffffffff;\n"
         f"{odd_pred}\n"
         "selp.b32 w0, o, e, p;\n"
         "selp.b32 w1, e, o, p;\n"
+    )
+
+
+def _make_ptx_shfl_decode_8w(shfl_c: int, *, win64: bool) -> str:
+    """Build PTX routing even/odd bitstream pairs via 2 (win64) or 4 shuffles into 8xINT8."""
+    if win64:
+        return (
+            "{\n"
+            ".reg .u32 ae, ao, e, o, w0, w1, lo, hi, rel, d1, d2, d3, odd;\n"
+            ".reg .u32 s0, s1, s2, s3, h0, h1;\n"
+            ".reg .pred p;\n"
+            + _ptx_shfl_pair(5, 10, "and.b32 odd, $4, 0x8000;\nsetp.ne.b32 p, odd, 0;", shfl_c)
+            + "shf.r.wrap.b32 lo, w0, w1, $4;\n"
+            "and.b32 rel, $4, 31;\n"
+            "shr.u32 hi, w1, rel;\n"
+            "shr.u32 d1, $4, 16;\n"
+            "shl.b32 d2, d1, 1;\n"
+            "add.u32 d3, d2, d1;\n"
+            "shf.r.wrap.b32 s1, lo, 0, d1;\n"
+            "shf.r.wrap.b32 s2, lo, hi, d2;\n"
+            "shf.r.wrap.b32 s3, lo, hi, d3;\n"
+            "and.b32 s0, lo, 0x3ffff;\n"
+            "and.b32 s1, s1, 0x3ffff;\n"
+            "and.b32 s2, s2, 0x3ffff;\n"
+            "and.b32 s3, s3, 0x3ffff;\n"
+            + _ptx_fix8_pair("s0", "s1", "$5", "$0")
+            + _ptx_fix8_pair("s2", "s3", "$5", "$1")
+            + "}\n"
+        )
+    return (
+        "{\n"
+        ".reg .u32 ae, ao, e, o, w0, w1, mb, odd;\n"
+        ".reg .u32 s0, s1, h0, h1;\n"
+        ".reg .pred p;\n"
+        + _ptx_shfl_pair(5, 10, "and.b32 odd, $4, 0x8000;\nsetp.ne.b32 p, odd, 0;", shfl_c)
+        + "shf.r.wrap.b32 s0, w0, w1, $4;\n"
+        "shf.r.wrap.b32 s1, s0, 0, $5;\n"
+        "and.b32 s0, s0, 0x3ffff;\n"
+        "and.b32 s1, s1, 0x3ffff;\n"
+        + _ptx_fix8_pair("s0", "s1", "$6", "$0")
+        + "shr.u32 mb, $4, 16;\n"
+        + _ptx_shfl_pair(21, 26, "setp.lt.s32 p, $4, 0;", shfl_c)
+        + "shf.r.wrap.b32 s0, w0, w1, mb;\n"
+        "shf.r.wrap.b32 s1, s0, 0, $5;\n"
+        "and.b32 s0, s0, 0x3ffff;\n"
+        "and.b32 s1, s1, 0x3ffff;\n" + _ptx_fix8_pair("s0", "s1", "$6", "$1") + "}\n"
     )
 
 
@@ -76,48 +122,10 @@ _PTX_PACKED32_2STATES_4W = tl.constexpr(
     "and.b32 s0, s0, 0x3ffff;\n" + _ptx_fix8_pair("s0", "s1", "$5", "$0") + "}\n"
 )
 
-_PTX_SHFL_DECODE_8W_WIN64 = gl.constexpr(
-    "{\n"
-    ".reg .u32 ae, ao, e, o, w0, w1, lo, hi, rel, d1, d2, d3, odd;\n"
-    ".reg .u32 s0, s1, s2, s3, h0, h1;\n"
-    ".reg .pred p;\n"
-    + _ptx_shfl_pair(5, 10, "and.b32 odd, $4, 0x8000;\nsetp.ne.b32 p, odd, 0;")
-    + "shf.r.wrap.b32 lo, w0, w1, $4;\n"
-    "and.b32 rel, $4, 31;\n"
-    "shr.u32 hi, w1, rel;\n"
-    "shr.u32 d1, $4, 16;\n"
-    "shl.b32 d2, d1, 1;\n"
-    "add.u32 d3, d2, d1;\n"
-    "shf.r.wrap.b32 s1, lo, hi, d1;\n"
-    "shf.r.wrap.b32 s2, lo, hi, d2;\n"
-    "shf.r.wrap.b32 s3, lo, hi, d3;\n"
-    "and.b32 s0, lo, 0x3ffff;\n"
-    "and.b32 s1, s1, 0x3ffff;\n"
-    "and.b32 s2, s2, 0x3ffff;\n"
-    "and.b32 s3, s3, 0x3ffff;\n"
-    + _ptx_fix8_pair("s0", "s1", "$5", "$0")
-    + _ptx_fix8_pair("s2", "s3", "$5", "$1")
-    + "}\n"
-)
-
-_PTX_SHFL_DECODE_8W_4SHFL = gl.constexpr(
-    "{\n"
-    ".reg .u32 ae, ao, e, o, w0, w1, mb, odd;\n"
-    ".reg .u32 s0, s1, h0, h1;\n"
-    ".reg .pred p;\n"
-    + _ptx_shfl_pair(5, 10, "and.b32 odd, $4, 0x8000;\nsetp.ne.b32 p, odd, 0;")
-    + "shf.r.wrap.b32 s0, w0, w1, $4;\n"
-    "shf.r.wrap.b32 s1, s0, 0, $5;\n"
-    "and.b32 s0, s0, 0x3ffff;\n"
-    "and.b32 s1, s1, 0x3ffff;\n"
-    + _ptx_fix8_pair("s0", "s1", "$6", "$0")
-    + "shr.u32 mb, $4, 16;\n"
-    + _ptx_shfl_pair(21, 26, "setp.lt.s32 p, $4, 0;")
-    + "shf.r.wrap.b32 s0, w0, w1, mb;\n"
-    "shf.r.wrap.b32 s1, s0, 0, $5;\n"
-    "and.b32 s0, s0, 0x3ffff;\n"
-    "and.b32 s1, s1, 0x3ffff;\n" + _ptx_fix8_pair("s0", "s1", "$6", "$1") + "}\n"
-)
+_PTX_SHFL_DECODE_8W_WIN64 = gl.constexpr(_make_ptx_shfl_decode_8w(31, win64=True))
+_PTX_SHFL_DECODE_8W_4SHFL = gl.constexpr(_make_ptx_shfl_decode_8w(31, win64=False))
+_PTX_SHFL16_DECODE_8W_WIN64 = gl.constexpr(_make_ptx_shfl_decode_8w(0x101F, win64=True))
+_PTX_SHFL16_DECODE_8W_4SHFL = gl.constexpr(_make_ptx_shfl_decode_8w(0x101F, win64=False))
 
 _PTX_FIX8_PAIR_4W = gl.constexpr(_ptx_fix8_pair("s0", "s1", "$3", "$0"))
 
@@ -410,137 +418,122 @@ def gluon_cta_rows_win64(
 
 
 @gluon.jit
-def _pack_bs256_half16(first_step, step_bits, wpb):
-    """Pack 4-weight V=2 pair-shuffle metadata into 16 bits: ``rel0|ae<<5|ao<<10|odd<<15``."""
+def _pack_bs256_half16(first_step, step_bits, wpb, pair_min=0, wrap_lane=0):
+    """Pack 4-weight V=2 pair-shuffle metadata into 16 bits: ``rel0|ae<<5|ao<<10|odd<<15``.
+
+    Supports both whole-block layouts (``pair_min=0, wrap_lane=0``, circular wrap to pair 0 at
+    lane 0) and 16-lane half-warp split subtiles (subtile 1 starts at ``pair_min=step_bits``
+    with wrap pair 0 staged at ``wrap_lane=15``).
+    """
     sb0 = (first_step * step_bits).to(gl.uint32)
     wpb_u = gl.maximum(wpb, 1).to(gl.uint32)
     fw0 = sb0 >> 5
-    fw1 = gl.where(fw0 + 1 < wpb_u, fw0 + 1, gl.zeros_like(fw0))
     rel0 = sb0 & 31
     odd = fw0 & 1
-    ae = gl.where(odd != 0, fw1 >> 1, fw0 >> 1)
-    ao = fw0 >> 1
+    fw0_rel = fw0 - (pair_min << 1)
+    ae_nowrap = gl.where(odd != 0, (fw0_rel + 1) >> 1, fw0_rel >> 1)
+    wraps = (fw0 + 1) >= wpb_u
+    ae = gl.where(wraps & (odd != 0), wrap_lane, ae_nowrap)
+    ao = fw0_rel >> 1
     return rel0 | (ae << 5) | (ao << 10) | (odd << 15)
 
 
 @gluon.jit
-def gluon_pack_bs256_meta_v2_shfl(g_u32, step_bits, wpb, win64: gl.constexpr):
-    """Pack per-row whole-block ``block_size == 256`` pair-shuffle metadata into one ``uint32``.
+def gluon_pack_bs256_meta_v2_shfl(
+    g_u32,
+    step_bits,
+    wpb,
+    win64: gl.constexpr,
+    sub: gl.constexpr = 0,
+    is_whole=True,
+    scalar_rate: gl.constexpr = False,
+):
+    """Pack per-row ``block_size == 256`` pair-shuffle metadata into one ``uint32``.
 
-    When ``win64=True``, bits ``0..15`` hold group A (steps ``4*g..4*g+3``) and bits ``16..19``
-    hold ``step_bits`` (eliminating a live ``step_bits`` register in the inner loop). When
-    ``win64=False``, bits ``0..15`` hold group A (``4*g, 4*g+1``) and bits ``16..31`` hold group B
-    (``4*g+2, 4*g+3``).
+    Shared by 32-lane whole-block GEMV (``sub=0, is_whole=True``) and 16-lane half-warp GEMM
+    subtiles (``sub in {0, 1}``). When ``win64=True``, bits ``0..15`` hold group A and bits
+    ``16..19`` hold ``step_bits``; when ``win64=False``, bits ``0..15`` hold group A and bits
+    ``16..31`` hold group B.
     """
-    g2d = g_u32[None, :].to(gl.uint32)
-    sb = step_bits[:, None].to(gl.uint32)
-    lo = _pack_bs256_half16(g2d * 4, sb, wpb)
+    base_step: gl.constexpr = sub * 64
+    g = g_u32.to(gl.uint32) if scalar_rate else g_u32[None, :].to(gl.uint32)
+    sb = step_bits.to(gl.uint32) if scalar_rate else step_bits[:, None].to(gl.uint32)
+    if (sub == 1) and (not win64):
+        pair_min = gl.where(is_whole, sb * 0, sb)
+        wrap_lane = gl.where(is_whole, 0, 15).to(gl.uint32)
+    else:
+        pair_min = 0
+        wrap_lane = 0
+    lo = _pack_bs256_half16(base_step + g * 4, sb, wpb, pair_min, wrap_lane)
     if win64:
-        return lo | (sb << 16)
-    hi = _pack_bs256_half16(g2d * 4 + 2, sb, wpb)
-    return lo | (hi << 16)
+        packed = lo | (sb << 16)
+    else:
+        hi = _pack_bs256_half16(base_step + g * 4 + 2, sb, wpb, pair_min, wrap_lane)
+        packed = lo | (hi << 16)
+    return packed[None, :] if scalar_rate else packed
 
 
 @gluon.jit
-def ptx_shfl_decode_v2_8w(we, wo, meta, d1, mb_x4, win64: gl.constexpr):
-    """Route even/odd ``bs=256`` bitstream pairs via 2 (``win64``) or 4 shuffles into 8xINT8."""
+def ptx_shfl_decode_v2_8w(
+    we,
+    wo,
+    meta,
+    d1,
+    mb_x4,
+    win64: gl.constexpr,
+    half_warp: gl.constexpr = False,
+    is_pure: gl.constexpr = False,
+):
+    """Route even/odd ``bs=256`` bitstream pairs via 2 (``win64``) or 4 shuffles into 8xINT8.
+
+    When ``half_warp=True``, shuffles use 16-lane segments (``0x101F``). On ``win64=False``,
+    ``shf.r.wrap.b32`` natively masks ``d1 & 31``, so callers may pass packed per-row ``aux``
+    metadata directly as long as ``d1 <= 12`` occupies bits ``0..4`` (bit ``4 == 0``).
+    """
     if win64:
+        asm: gl.constexpr = _PTX_SHFL16_DECODE_8W_WIN64 if half_warp else _PTX_SHFL_DECODE_8W_WIN64
         return gl.inline_asm_elementwise(
-            asm=_PTX_SHFL_DECODE_8W_WIN64,
+            asm=asm,
             constraints="=&r,=&r,r,r,r,r",
             args=[we, wo, meta, mb_x4],
             dtype=(gl.uint32, gl.uint32),
-            is_pure=False,
+            is_pure=is_pure,
             pack=1,
         )
+    asm4: gl.constexpr = _PTX_SHFL16_DECODE_8W_4SHFL if half_warp else _PTX_SHFL_DECODE_8W_4SHFL
     return gl.inline_asm_elementwise(
-        asm=_PTX_SHFL_DECODE_8W_4SHFL,
+        asm=asm4,
         constraints="=&r,=&r,r,r,r,r,r",
         args=[we, wo, meta, d1, mb_x4],
         dtype=(gl.uint32, gl.uint32),
-        is_pure=False,
+        is_pure=is_pure,
         pack=1,
     )
 
 
 @gluon.jit
-def gluon_subtile_meta_v2_shfl(
-    sub: gl.constexpr,
+def gluon_pack_block_meta_v2_shfl(
     g_u32,
     step_bits,
     wpb,
-    block_k: gl.constexpr,
-    block_size: gl.constexpr,
-    whole_block: gl.constexpr = False,
-):
-    """Compute circular guard-free V=2 subtile word offsets and warp-shuffle decode metadata.
-
-    For whole-block tiles (``block_k == block_size`` or ``whole_block=True`` with ``wpb <= 32``),
-    ``wpb <= seg_lanes`` and circular wrap points straight to lane ``0``. For two-subtile blocks
-    (``block_size == 256, block_k == 128``), only the final subtile wraps; because its span is at
-    most ``24 <= 31`` words, lane ``seg_lanes - 1`` is always free to hold ``W[0]``.
-    """
-    seg_lanes: gl.constexpr = block_k // 4
-    base_step: gl.constexpr = (sub * block_k) // 2
-    is_whole_block: gl.constexpr = (block_k == block_size) or whole_block
-    is_last_subtile: gl.constexpr = (sub * block_k + block_k) == block_size
-
-    wpb_u = gl.maximum(wpb, 1).to(gl.uint32)
-    s0 = base_step + g_u32 * 2
-    sb0 = (step_bits * s0).to(gl.uint32)
-    w_min = ((step_bits * base_step) >> 5).to(gl.uint32)
-
-    fw0 = sb0 >> 5
-    rel0 = sb0 & 31
-    d1 = step_bits.to(gl.uint32) + gl.zeros_like(rel0)
-    if is_whole_block:
-        word_off = gl.minimum(g_u32, wpb_u - 1).to(gl.int32)
-        fw0_rel = fw0
-        fw1_rel = gl.where(fw0 + 1 < wpb_u, fw0 + 1, 0)
-    elif is_last_subtile:
-        wrap_lane: gl.constexpr = seg_lanes - 1
-        word_off = gl.where(g_u32 == wrap_lane, 0, gl.minimum(w_min + g_u32, wpb_u - 1)).to(
-            gl.int32
-        )
-        fw0_rel = fw0 - w_min
-        fw1_rel = gl.where(fw0 + 1 < wpb_u, fw0_rel + 1, wrap_lane)
-    else:
-        last_step: gl.constexpr = base_step + block_k // 2 - 1
-        last_sb = step_bits * last_step
-        w_max = gl.minimum(((last_sb + 17) >> 5).to(gl.uint32), wpb_u - 1)
-        word_off = gl.minimum(w_min + g_u32, w_max).to(gl.int32)
-        fw0_rel = fw0 - w_min
-        fw1_rel = fw0_rel + 1
-    return word_off, fw0_rel, fw1_rel, rel0, d1
-
-
-@gluon.jit
-def gluon_pack_subtile_meta_v2_shfl(
-    sub: gl.constexpr,
-    g_u32,
-    step_bits,
-    wpb,
-    block_k: gl.constexpr,
-    block_size: gl.constexpr,
-    whole_block: gl.constexpr = False,
     scalar_rate: gl.constexpr = False,
 ):
-    """Pack per-row or scalar-rate circular V=2 subtile metadata into 26 bits of one ``uint32``.
+    """Pack whole-block circular V=2 metadata (``bs=64/128``) into 26 bits of one ``uint32``.
 
     Layout: ``rel0[0..4] | fw0_rel[5..9] | fw1_rel[10..14] | d1[15..19] | word_off[20..25]``.
     Every shift and lane-index field sits on a 5-bit boundary so ``shf.r.wrap.b32`` and
     ``shfl.sync.idx.b32`` consume shifted fields directly without ``bfe.u32``.
     """
-    word_off, fw0_rel, fw1_rel, rel0, d1 = gluon_subtile_meta_v2_shfl(
-        sub,
-        g_u32.to(gl.uint32) if scalar_rate else g_u32[None, :].to(gl.uint32),
-        step_bits if scalar_rate else step_bits[:, None],
-        wpb,
-        block_k=block_k,
-        block_size=block_size,
-        whole_block=whole_block,
-    )
-    packed = rel0 | (fw0_rel << 5) | (fw1_rel << 10) | (d1 << 15) | (word_off.to(gl.uint32) << 20)
+    g = g_u32.to(gl.uint32) if scalar_rate else g_u32[None, :].to(gl.uint32)
+    sb = step_bits if scalar_rate else step_bits[:, None]
+    wpb_u = gl.maximum(wpb, 1).to(gl.uint32)
+    sb0 = (sb * (g * 2)).to(gl.uint32)
+    fw0 = sb0 >> 5
+    rel0 = sb0 & 31
+    d1 = sb.to(gl.uint32) + gl.zeros_like(rel0)
+    word_off = gl.minimum(g, wpb_u - 1)
+    fw1 = gl.where(fw0 + 1 < wpb_u, fw0 + 1, 0)
+    packed = rel0 | (fw0 << 5) | (fw1 << 10) | (d1 << 15) | (word_off << 20)
     return packed[None, :] if scalar_rate else packed
 
 
@@ -591,11 +584,10 @@ __all__ = [
     "gluon_load_bs_pair_u32",
     "gluon_load_bs_word",
     "gluon_load_x_pair_u32",
+    "gluon_pack_block_meta_v2_shfl",
     "gluon_pack_bs256_meta_v2_shfl",
-    "gluon_pack_subtile_meta_v2_shfl",
     "gluon_prep_mb_dp4a",
     "gluon_resolve_slot_base",
-    "gluon_subtile_meta_v2_shfl",
     "packed32_dp4a_2states_4w_int8",
     "ptx_dp4a_s32",
     "ptx_shfl_decode_v2_4w_packed",

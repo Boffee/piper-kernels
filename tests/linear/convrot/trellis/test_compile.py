@@ -429,6 +429,8 @@ _MULTI_GEMM_CASES = (
     ("sm80-m256-p4-unsplit-canary", 80, 256, 16384, 4096, 256, 4, _BF16, _FP32, False, True),
     ("sm86-m32-p2-sk-canary", 86, 32, 2048, 4096, 256, 2, _BF16, None, True, True),
     ("sm89-m64-p3-bs128-canary", 89, 64, 4096, 4096, 128, 3, _FP16, _FP16, True, False),
+    ("sm89-m64-p4-bs256-sk-unif-canary", 89, 64, 2048, 4096, 256, 4, _BF16, _FP32, True, False),
+    ("sm89-m64-p4-bs64-sk-var-canary", 89, 64, 2048, 4096, 64, 4, _BF16, _FP32, True, True),
     ("sm121-m16-qkv-sk-canary", 121, 16, 5120, 2048, 256, 3, _BF16, _BF16, True, True),
     ("gfx1201-m9-qkv-unsplit-var", "gfx1201", 9, 5120, 2048, 256, 3, _BF16, _BF16, False, True),
     ("gfx1201-m16-p4-bs128-sk-unif", "gfx1201", 16, 2048, 4096, 128, 4, _FP16, _FP32, True, False),
