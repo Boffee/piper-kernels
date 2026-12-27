@@ -314,6 +314,13 @@ def require_strided(tensor: object, *, name: str, allow_neg_conj: bool = False) 
     return tensor
 
 
+def autocast_disabled(device: torch.device) -> contextlib.AbstractContextManager[object]:
+    """Return a context manager disabling PyTorch autocast on ``device`` when supported."""
+    if torch.amp.is_autocast_available(device.type):
+        return torch.amp.autocast(device_type=device.type, enabled=False)
+    return contextlib.nullcontext()
+
+
 def check_tensor_mutability(tensor: torch.Tensor, *, name: str) -> None:
     """Validate that ``tensor`` may be mutated in the current inference-mode context."""
     if tensor.is_inference() and not torch.is_inference_mode_enabled():
@@ -501,6 +508,7 @@ def tensors_may_overlap(
 __all__ = [
     "INT64_MAX",
     "PrevalidationSlot",
+    "autocast_disabled",
     "check_tensor_mutability",
     "decode_compile_float",
     "encode_compile_float",

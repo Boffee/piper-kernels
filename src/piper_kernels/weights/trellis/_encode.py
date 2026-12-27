@@ -6,6 +6,7 @@ import torch
 
 from piper_kernels._triton import runtime
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot._quantization import validate_hp_weight
 from piper_kernels.weights._convrot._rotation import rotate_groups
 
@@ -298,7 +299,7 @@ def encode_hp_trellis(
     )
 
     _require_encoder_device(device)
-    with torch.no_grad(), torch.amp.autocast(device.type, enabled=False):
+    with torch.no_grad(), autocast_disabled(device):
         block_scales = torch.empty((*lead_shape, blocks), dtype=torch.uint8, device=device)
         scale = torch.empty((*lead_shape, 1), dtype=torch.float32, device=device)
         bitstreams_out, bitstreams_flat, starts_flat, row_offsets_out, slot_offsets_out = (

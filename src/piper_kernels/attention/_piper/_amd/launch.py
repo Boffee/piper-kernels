@@ -11,8 +11,8 @@ from piper_kernels._triton.amd_compiler_workarounds import (
     LDS_ONLY_FENCE_ATTRS,
     UNPINNED_WARP_PIPELINE_ATTRS,
 )
+from piper_kernels._triton.grid import select_block_grid
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._kernels._grid import select_block_grid
 
 from .._prepared import validate_attention_launch
 from ..contracts import (
@@ -104,7 +104,7 @@ def launch_operand_preparation(
     with device_context(combined_key.device):
         if query_heads > 0 and query_tiles > 0:
             query_grid, query_heads_inner = select_block_grid(
-                query, query_tiles, heads_per_program=heads_per_program
+                query, query_tiles, cols_per_program=heads_per_program
             )
             piper_prepare_query_amd_kernel[query_grid](
                 query,
@@ -137,7 +137,7 @@ def launch_operand_preparation(
         if kv_heads > 0 and kv_tiles > 0:
             mask_kv_heads = head_dim == 64 and (kv_heads % 2 != 0)
             key_grid, key_heads_inner = select_block_grid(
-                combined_key, kv_tiles, heads_per_program=heads_per_program
+                combined_key, kv_tiles, cols_per_program=heads_per_program
             )
             piper_prepare_key_amd_kernel[key_grid](
                 combined_key,
@@ -168,7 +168,7 @@ def launch_operand_preparation(
                 llvm_fn_attrs=LDS_ONLY_FENCE_ATTRS,
             )
             value_grid, value_heads_inner = select_block_grid(
-                combined_value, kv_tiles, heads_per_program=heads_per_program
+                combined_value, kv_tiles, cols_per_program=heads_per_program
             )
             piper_prepare_value_amd_kernel[value_grid](
                 combined_value,

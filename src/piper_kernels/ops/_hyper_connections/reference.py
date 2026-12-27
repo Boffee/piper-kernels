@@ -7,13 +7,13 @@ one exact mathematical contract.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
 from typing import Literal, overload
 
 import torch
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
@@ -26,12 +26,6 @@ def _weight_as_fp32(weight: torch.Tensor) -> torch.Tensor:
     if isinstance(weight, QuantizedWeight):
         return weight.dequantize().to(torch.float32)
     return weight.to(torch.float32)
-
-
-def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
-    if torch.amp.is_autocast_available(device.type):
-        return torch.amp.autocast(device_type=device.type, enabled=False)
-    return nullcontext()
 
 
 def _apply_optional_rms_norm_f32(
@@ -81,7 +75,7 @@ def hc_prologue_reference(
 ) -> torch.Tensor:
     """Portable FP32 reference for standalone ``hc_prepare`` residual + per-stream RMSNorm."""
     out_shape = residual.shape if residual is not None else x.shape
-    with _autocast_disabled(x.device):
+    with autocast_disabled(x.device):
         if x.numel() == 0 or (residual is not None and residual.numel() == 0):
             if norm is None and residual is not None:
                 return residual
@@ -110,7 +104,7 @@ def hc_gate_mix_reference(
     x: torch.Tensor,
 ) -> torch.Tensor:
     """Portable FP32-accumulated reference for ``(sigmoid(gate) * x).mean(dim=-2)``."""
-    with _autocast_disabled(x.device):
+    with autocast_disabled(x.device):
         num_groups, hidden_dim = x.shape[-2], x.shape[-1]
         gate_view = (
             gate.unflatten(-1, (num_groups, hidden_dim)) if gate.ndim == x.ndim - 1 else gate
@@ -207,7 +201,7 @@ def hc_prepare_reference(  # noqa: PLR0913
             norm, operator="hc_prepare_reference", allowed_names=("rms",), allow_gate=False
         )
     )
-    with _autocast_disabled(x.device):
+    with autocast_disabled(x.device):
         if resolved_norm is not None or residual is not None:
             x_streams = hc_prologue_reference(
                 x,
@@ -261,7 +255,7 @@ def mhc_prepare_reference(
     post_scale: float = 2.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Portable FP32 reference for Manifold-Constrained Hyper-Connections preparation."""
-    with _autocast_disabled(x.device):
+    with autocast_disabled(x.device):
         leading = x.shape[:-2]
         num_streams, hidden_dim = x.shape[-2], x.shape[-1]
         flat_dim = num_streams * hidden_dim
@@ -305,7 +299,7 @@ def stream_combine_reference(
             norm, operator="stream_combine_reference", allowed_names=("rms",), allow_gate=False
         )
     )
-    with _autocast_disabled(streams.device):
+    with autocast_disabled(streams.device):
         if streams.numel() == 0:
             out = streams.new_zeros((*streams.shape[:-2], streams.shape[-1]), dtype=torch.float32)
             if streams.requires_grad:
@@ -418,7 +412,7 @@ def stream_step_reference(
             norm_aux, operator="stream_step_reference", allowed_names=("rms",), allow_gate=False
         )
     )
-    with _autocast_disabled(streams.device):
+    with autocast_disabled(streams.device):
         x_f32 = streams.to(torch.float32)
         br_f32 = branch_out.to(torch.float32)
         hp_f32 = h_post.to(torch.float32)

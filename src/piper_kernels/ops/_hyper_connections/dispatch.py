@@ -21,6 +21,7 @@ from piper_kernels._triton.runtime import (
 )
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._tuning import clamp_pow2_block_size
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from ._hc_int8_dispatch import apply_hc_prologue_standalone, run_hc_prepare_int8
@@ -48,7 +49,6 @@ from .kernels import (
     stream_step_kernel,
     stream_step_norm_kernel,
 )
-from .reference import _autocast_disabled
 from .validation import HcPrologue, StreamStepSpec
 
 _STREAM_NORM_SINGLE_PASS_MAX_DIM = 8192
@@ -260,7 +260,7 @@ def _hc_prepare_blas_prefill(
     leading_shape = x.shape[:-2]
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
     flat_dim = num_streams * hidden_dim
-    with _autocast_disabled(x.device):
+    with autocast_disabled(x.device):
         if x.dtype is torch.float16:
             # Keep FP16 bottleneck & gate outputs in FP32 via out_dtype=float32 and per-row
             # dynamic rescaling so values > 65,504 never overflow before up_proj / sigmoid.

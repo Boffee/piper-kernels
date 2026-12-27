@@ -21,7 +21,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
-from piper_kernels._validation import in_fake_mode
+from piper_kernels._validation import autocast_disabled, in_fake_mode
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from ._planning import row_norm_warps
@@ -40,7 +40,7 @@ from .kernels import (
     hc_reduce_rot_quant_kernel,
     hc_up_mix_int8_tc_kernel,
 )
-from .reference import _autocast_disabled, hc_prologue_reference
+from .reference import hc_prologue_reference
 from .validation import HcPrologue
 
 
@@ -81,7 +81,7 @@ def _compute_external_inject(
     num_streams: int | torch.SymInt,
 ) -> torch.Tensor:
     """Single shared fallback for unfused ``inject_weight`` (quantized, FP32, or strided)."""
-    with _autocast_disabled(x_flat.device):
+    with autocast_disabled(x_flat.device):
         if isinstance(inject_weight, ConvRotInt8Tensor):
             out = F.linear(x_flat, inject_weight, inject_bias)
         elif inject_weight.dtype is torch.float32 and x_flat.dtype is not torch.float32:
@@ -119,7 +119,7 @@ def _hc_prepare_int8_linear_fallback(
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
     flat_dim = num_streams * hidden_dim
     x_flat = x.reshape(*leading_shape, flat_dim)
-    with _autocast_disabled(x.device):
+    with autocast_disabled(x.device):
         if x.dtype is torch.float16:
             down_f32 = ConvRotInt8Tensor.from_quantized(
                 down_weight.qdata,

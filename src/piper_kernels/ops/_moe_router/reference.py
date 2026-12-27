@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import contextlib
 from typing import overload
 
 import torch
 import torch.nn.functional as F  # noqa: N812
 
 from piper_kernels._input_activations import PreparedActivation
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot._prepare import prepare_activation_reference
 
 from .validation import (
@@ -19,12 +19,6 @@ from .validation import (
 )
 
 _RENORM_EPS = 1e-20
-
-
-def _autocast_disabled(device: torch.device) -> contextlib.AbstractContextManager[object]:
-    if device.type in ("cpu", "cuda"):
-        return torch.amp.autocast(device_type=device.type, enabled=False)
-    return contextlib.nullcontext()
 
 
 def _stable_topk(values: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -98,7 +92,7 @@ def moe_router_topk_reference(
         ``int32`` and ``float32``.
     """
     resolved_scoring = validate_moe_router_scoring(scoring)
-    with _autocast_disabled(logits.device):
+    with autocast_disabled(logits.device):
         z = logits.to(torch.float32)
         if bias is not None:
             z = z + bias.to(torch.float32)
@@ -223,7 +217,7 @@ def moe_router_reference(  # noqa: PLR0913
                 ),
             )
         return ids, wts
-    with _autocast_disabled(input.device):
+    with autocast_disabled(input.device):
         x_f32 = input.to(torch.float32)
         logits = F.linear(x_f32, weight.to(torch.float32))
         shared_logits = (

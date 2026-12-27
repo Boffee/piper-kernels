@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 
 import torch
@@ -25,6 +24,7 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     INT64_MAX,
+    autocast_disabled,
     check_tensor_mutability,
     in_fake_mode,
     is_fake_or_compiling,
@@ -225,7 +225,7 @@ def _run_blas_projections(
     weights: Sequence[torch.Tensor],
     biases: Sequence[torch.Tensor | None],
 ) -> list[torch.Tensor]:
-    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+    with autocast_disabled(x.device):
         return [F.linear(x, w, b) for w, b in zip(weights, biases, strict=True)]
 
 
@@ -340,12 +340,6 @@ def dispatch_unquantized_linear_projections(
     return [out for out in results if out is not None]
 
 
-def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
-    if torch.amp.autocast_mode.is_autocast_available(device.type):
-        return torch.amp.autocast(device.type, enabled=False)
-    return nullcontext()
-
-
 def _as_2d_view(
     tensor: torch.Tensor,
     rows: int | torch.SymInt,
@@ -368,7 +362,7 @@ def _apply_input_gate(
     gate_type: NormGateType,
     broadcast_width: int,
 ) -> torch.Tensor:
-    with _autocast_disabled(x.device):
+    with autocast_disabled(x.device):
         calc_dtype = (
             torch.float64
             if x.dtype is torch.float64 or gate.dtype is torch.float64
@@ -420,7 +414,7 @@ def _apply_norm_or_residual_fallback(
                     norm_before_gate=norm_spec.norm_before_gate,
                 )
             )
-            with _autocast_disabled(input.device):
+            with autocast_disabled(input.device):
                 out_unflat = rms_norm_impl(
                     input.unflatten(-1, (g, h)), norm_in, residual=res_in, out=direct_out
                 )
@@ -437,7 +431,7 @@ def _apply_norm_or_residual_fallback(
                     else None
                 )
             )
-            with _autocast_disabled(input.device):
+            with autocast_disabled(input.device):
                 out = rms_norm_impl(
                     input,
                     norm_arg,
@@ -467,7 +461,7 @@ def _apply_norm_or_residual_fallback(
             not isinstance(current.numel(), torch.SymInt) and current.numel() == 0
         ):
             return torch.empty(current.shape, dtype=current.dtype, device=current.device)
-        with _autocast_disabled(current.device):
+        with autocast_disabled(current.device):
             updated = (residual.to(torch.float32) + current.to(torch.float32)).to(residual.dtype)
             residual.copy_(updated)
             current = updated
@@ -631,7 +625,7 @@ def _try_fused_convrot_int8_collective(
         if (norm_spec is None or norm_spec.norm_out is None)
         else _as_2d_view(norm_spec.norm_out, rows, in_features)
     )
-    with _autocast_disabled(input.device):
+    with autocast_disabled(input.device):
         q_2d, s_1d = int8_weight_dispatch.all_reduce_rms_norm_rotate_quantize_input(
             inp_2d,
             group_size,
@@ -767,7 +761,7 @@ def _try_fused_convrot_int8_norm(
         if norm_spec.norm_out is None
         else _as_2d_view(norm_spec.norm_out, rows, in_features, flatten_groups=flatten_groups)
     )
-    with _autocast_disabled(input.device):
+    with autocast_disabled(input.device):
         q_2d, s_1d = int8_weight_dispatch.rms_norm_rotate_quantize_input(
             inp_2d,
             group_size,
@@ -880,7 +874,7 @@ def _prepare_convrot_int8(
     else:
         source = input.resolve_neg().resolve_conj()
 
-    with _autocast_disabled(source.device):
+    with autocast_disabled(source.device):
         qdata, row_scales = int8_ops.prepare_input(
             source,
             group_size,

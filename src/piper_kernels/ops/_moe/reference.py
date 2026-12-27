@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import math
 from collections.abc import Callable
 
@@ -13,6 +12,7 @@ from piper_kernels._input_activations import (
     apply_activation,
     validate_activation_args,
 )
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_ref
 from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
@@ -21,12 +21,6 @@ from piper_kernels.weights.trellis._reference import decode_variable_rows_refere
 def is_gated_activation(activation_fn: str) -> bool:
     """Return whether a MoE activation consumes paired ``[gate, up]`` projections."""
     return activation_fn == "swiglu"
-
-
-def _autocast_disabled(device: torch.device) -> contextlib.AbstractContextManager[object]:
-    if device.type in ("cpu", "cuda"):
-        return torch.amp.autocast(device_type=device.type, enabled=False)
-    return contextlib.nullcontext()
 
 
 def _resolve_slot_tensor(
@@ -283,7 +277,7 @@ def moe_ffn_reference(  # noqa: PLR0913 - mirrors flat custom-op signature
             out.zero_()
         return result
 
-    with _autocast_disabled(input.device):
+    with autocast_disabled(input.device):
         eval_slot = _make_slot_evaluator(
             input.reshape(rows, hidden_size),
             gate_up_qdata,

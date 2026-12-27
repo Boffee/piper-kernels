@@ -440,7 +440,7 @@ def _run_prefill_int8_proj(  # noqa: PLR0913 - executes one INT8/Trellis prefill
             )
 
 
-def _is_trellis_qdata_u32_aligned(
+def _is_trellis_qdata_aligned(
     qdata: torch.Tensor,
     *,
     min_bytes: int = 4,
@@ -517,11 +517,11 @@ def _run_int8_prefill_chunk(
                 down_block_size=w.down_block_size,
                 up_eligible=(
                     input_q_chunk.data_ptr() % 16 == 0
-                    and _is_trellis_qdata_u32_aligned(
+                    and _is_trellis_qdata_aligned(
                         w.gate_up_qdata, min_bytes=up_min_bytes, align_bytes=up_align
                     )
                 ),
-                down_eligible=_is_trellis_qdata_u32_aligned(
+                down_eligible=_is_trellis_qdata_aligned(
                     w.down_qdata, min_bytes=down_min_bytes, align_bytes=down_align
                 ),
                 num_sms=num_sms,
@@ -1091,17 +1091,15 @@ def _dispatch_trellis_moe(
             activation_fn=ctx.activation.name,
             logical_dtype_supported=(out_2d.dtype in _SUPPORTED_LOGICAL_DTYPES),
             up_aligned=(
-                _is_trellis_qdata_u32_aligned(
+                _is_trellis_qdata_aligned(
                     w.gate_up_qdata, min_bytes=up_min_bytes, align_bytes=up_align
                 )
                 and up_x_aligned
             ),
-            down_aligned=_is_trellis_qdata_u32_aligned(
+            down_aligned=_is_trellis_qdata_aligned(
                 w.down_qdata, min_bytes=down_min_bytes, align_bytes=down_align
             ),
-            up_qdata_align8=_is_trellis_qdata_u32_aligned(
-                w.gate_up_qdata, min_bytes=8, align_bytes=8
-            ),
+            up_qdata_align8=_is_trellis_qdata_aligned(w.gate_up_qdata, min_bytes=8, align_bytes=8),
             num_sms=device_multiprocessor_count(input_2d.device),
         )
     )

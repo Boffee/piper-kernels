@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from _accelerators import forbid_device_probes
 
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.attention import SparseIndexerKeyCache, merge_attention_lse
 from piper_kernels.cache import SlotDirectory
 from piper_kernels.ops import (
@@ -111,3 +112,25 @@ def test_merge_attention_lse_cpu_contract() -> None:
     assert merged_lse.shape == lse.shape
     assert torch.isfinite(merged_out).all()
     assert torch.isfinite(merged_lse).all()
+
+
+def test_autocast_disabled_contract() -> None:
+    """Verify autocast_disabled is a no-op on meta and disables active autocast under compile."""
+    with autocast_disabled(torch.device("meta")):
+        meta_out = torch.empty(2, 4, device="meta", dtype=torch.float32) + 1.0
+    assert meta_out.device.type == "meta"
+
+    def _f32_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        with autocast_disabled(a.device):
+            return a @ b
+
+    compiled = torch.compile(_f32_matmul, fullgraph=True, dynamic=True)
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+    for dev in devices:
+        a = torch.randn(4, 8, device=dev, dtype=torch.float32)
+        b = torch.randn(8, 4, device=dev, dtype=torch.float32)
+        with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16):
+            assert _f32_matmul(a, b).dtype is torch.float32
+            assert compiled(a, b).dtype is torch.float32

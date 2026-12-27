@@ -784,14 +784,14 @@ def test_gpu_sm80_plus_trellis_gemm_halfwarp_mixed_bpw_single_block_and_4b_fallb
     assert _MULTI_GEMM_KERNEL not in launched_m4b
     assert all(torch.equal(o, out_4b) for o in outs_m4b)
 
-    # 4. Truncated bs=256 variable-row stream inside _GEMM_KERNEL across both all_win64 (128 B/blk)
-    #    and 4-shuffle doff (192 B/blk): must pin unsafe rows (step_p=0) and zero-output them
-    #    without OOB reads.
+    # 4. Truncated / sub-minimum bs=256 variable-row stream inside _GEMM_KERNEL across invalid
+    #    16 B/blk (< stored_bytes_bounds(256)[0] == 32), all_win64 (128 B/blk), and 4-shuffle
+    #    doff (192 B/blk): must pin unsafe rows (step_p=0) and zero-output them without OOB reads.
     bpr = 256
     in_f = bpr * 256
     q_trunc = torch.zeros(64 * bpr * 32, dtype=torch.uint8, device="cuda")
     x16 = torch.randn(16, in_f, dtype=_BF16, device="cuda") * 0.05
-    for bpb_claim, safe_rows in ((128, 16), (192, 10)):
+    for bpb_claim, safe_rows in ((16, 0), (128, 16), (192, 10)):
         w_trunc = ConvRotTrellisTensor(
             q_trunc,
             torch.ones((64, bpr), dtype=torch.uint8, device="cuda"),

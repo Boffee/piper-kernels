@@ -201,8 +201,8 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
     "planning": RoleImportRule(
         contracts_mode="any",
         external_exact=_CONTRACTS_EXT | {"piper_kernels._tuning"},
-        parent_feature_suffixes=("._splitk", "._budget", ".contracts"),
-        composite_suffixes=("._splitk", "._budget", ".contracts"),
+        parent_feature_suffixes=("._budget", ".contracts"),
+        composite_suffixes=("._budget", ".contracts"),
     ),
     "backend": RoleImportRule(
         own_exact=frozenset({"_planning", "_launch"}),
@@ -223,8 +223,6 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
             }
         ),
         external_vendor_exact_tpls=("piper_kernels._triton.{vendor}.grid",),
-        parent_feature_suffixes=("._splitk",),
-        composite_suffixes=("._splitk",),
     ),
     "launch": RoleImportRule(
         own_exact=frozenset({"_launch", "validation"}),
@@ -244,8 +242,8 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
             "piper_kernels.weights._convrot",
             "piper_kernels.weights.trellis",
         ),
-        parent_feature_suffixes=(".contracts", ".dispatch", "._splitk"),
-        composite_suffixes=(".contracts", ".dispatch", "._splitk"),
+        parent_feature_suffixes=(".contracts", ".dispatch"),
+        composite_suffixes=(".contracts", ".dispatch"),
         allow_composite_root=True,
     ),
     "shared_kernels": RoleImportRule(
@@ -254,7 +252,7 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         parent_shared=frozenset({"_tiles"}),
         external_exact=_KERNEL_WEIGHT_EXT,
         external_prefixes=("piper_kernels.attention._kernels",),
-        external_excluded_suffixes=(".reference", "._grid"),
+        external_excluded_suffixes=(".reference",),
         allow_l0_pure_jit=True,
         composite_suffixes=(".kernels",),
     ),
@@ -267,7 +265,7 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         vendor_scope="same",
         external_exact=_KERNEL_WEIGHT_EXT,
         external_prefixes=("piper_kernels.attention._kernels",),
-        external_excluded_suffixes=(".reference", "._grid"),
+        external_excluded_suffixes=(".reference",),
         external_vendor_prefix_tpls=("piper_kernels.weights.trellis.{vendor}",),
         allow_l0_pure_jit=True,
         composite_suffixes=(".kernels",),
@@ -304,8 +302,8 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
             "piper_kernels.collectives",
         },
         external_prefixes=("piper_kernels.weights._convrot",),
-        parent_feature_suffixes=(".validation", ".contracts", "._splitk"),
-        composite_suffixes=(".validation", ".contracts", "._splitk", ".ops", "._budget"),
+        parent_feature_suffixes=(".validation", ".contracts"),
+        composite_suffixes=(".validation", ".contracts", ".ops", "._budget"),
         allow_composite_root=True,
     ),
 }

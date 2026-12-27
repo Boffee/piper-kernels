@@ -7,7 +7,6 @@ one exact mathematical contract.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
 from typing import Literal
 
 import torch
@@ -15,12 +14,7 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._rms_norm.reference import NormGateType, rms_norm_reference
 from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
-
-
-def _autocast_disabled(device: torch.device) -> AbstractContextManager[object]:
-    if torch.amp.is_autocast_available(device.type):
-        return torch.amp.autocast(device_type=device.type, enabled=False)
-    return nullcontext()
+from piper_kernels._validation import autocast_disabled
 
 
 def _gather_virtual_tokens(
@@ -220,7 +214,7 @@ def causal_conv1d_reference(
         state_indices=state_indices,
     )
 
-    with _autocast_disabled(device):
+    with autocast_disabled(device):
         weight_f32 = weight_2d.to(torch.float32)
         t_offs = torch.arange(seq_len, device=device, dtype=torch.int64)
         acc = torch.zeros((batch, seq_len, channels), dtype=torch.float32, device=device)
@@ -474,7 +468,7 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
         )
 
     gqa_ratio = h_v // h_k
-    with _autocast_disabled(device):
+    with autocast_disabled(device):
         s, valid_slot, safe_slots, num_slots = _read_state_rows(
             batch,
             (h_v, d_k, d_v),
@@ -601,7 +595,7 @@ def softplus_decay_gates_reference(
     allow_neg_eigval: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Portable differentiable FP32 reference for GDN/Mamba decay and update gates."""
-    with _autocast_disabled(a.device):
+    with autocast_disabled(a.device):
         if a.numel() == 0:
             g_out = a.to(torch.float32) * 0.0 + a_log.to(torch.float32) * 0.0
             if dt_bias is not None:

@@ -9,13 +9,13 @@ from functools import partial
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._validation import autocast_disabled
 
 from . import _launch
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
 from ._budget import _UINT16_ROUTE_CAPACITY, _ResolvedRouteLayout
 from ._coarse import (
     _coarse_attention_unchecked,
-    _disable_autocast,
     _mean_pool_head_major_blocks,
 )
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
@@ -587,7 +587,7 @@ def _routing_scores_unchecked(
         batch * kv_heads, (heads // kv_heads) * query_blocks, head_dim
     )
     flat_key_primary = key_primary.reshape(batch * kv_heads, key_blocks, head_dim)
-    with _disable_autocast(query_summary.device):
+    with autocast_disabled(query_summary.device):
         if score_scale is None:
             scores = torch.bmm(flat_query, flat_key_primary.transpose(1, 2))
         else:

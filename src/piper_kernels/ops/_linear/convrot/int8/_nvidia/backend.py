@@ -12,7 +12,6 @@ from piper_kernels._triton.targets import (
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import TileConfig, select_tile
-from piper_kernels.ops._linear._splitk import select_int8_split_k
 from piper_kernels.weights._convrot.int8._packing import (
     fused_preparation_chunks,
     fused_preparation_warps,
@@ -26,6 +25,7 @@ from ..contracts import (
     MultiGemmPlan,
     ResidualOperands,
     SwigluOperands,
+    select_int8_split_k,
 )
 from . import launch
 from .launch import NvidiaGemmLaunch

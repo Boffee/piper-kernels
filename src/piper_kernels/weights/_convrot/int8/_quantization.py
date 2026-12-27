@@ -2,7 +2,7 @@
 
 import torch
 
-from piper_kernels._validation import in_fake_mode
+from piper_kernels._validation import autocast_disabled, in_fake_mode
 from piper_kernels.weights._convrot._quantization import (
     SUPPORTED_LOGICAL_DTYPES,
     dynamic_quantize_rows,
@@ -27,7 +27,7 @@ def quantize_weight(
                 weight.new_empty(weight.shape, dtype=torch.int8),
                 weight.new_empty((weight.shape[0], weight.shape[1], 1), dtype=torch.float32),
             )
-        with torch.amp.autocast(weight.device.type, enabled=False):
+        with autocast_disabled(weight.device):
             qdata, scale = dynamic_quantize_rows(rotate_groups(weight.float(), group_size))
         if is_concrete and not bool(torch.isfinite(scale).all()):
             raise ValueError("ConvRot INT8 quantization produced non-finite scales")

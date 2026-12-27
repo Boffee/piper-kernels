@@ -17,10 +17,10 @@ from torch.nn import functional as F  # noqa: N812
 import piper_kernels.ops  # noqa: F401 - register ConvRot custom ops
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import GraphWorkspace
-from piper_kernels.ops._linear._splitk import select_int8_split_k
 from piper_kernels.ops._linear.convrot.int8 import reference
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend_mod
+from piper_kernels.ops._linear.convrot.int8.contracts import select_int8_split_k
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _TUNED_SPLITK_AVAILABLE = exact_gfx1201_available() or exact_sm120_available() or sm8x_available()

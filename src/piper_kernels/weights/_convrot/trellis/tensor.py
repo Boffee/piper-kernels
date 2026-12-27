@@ -8,7 +8,12 @@ from typing import Any, ClassVar, Self, cast
 import torch
 
 from piper_kernels._triton import runtime
-from piper_kernels._validation import in_fake_mode, is_fake_or_compiling, is_fake_tensor
+from piper_kernels._validation import (
+    autocast_disabled,
+    in_fake_mode,
+    is_fake_or_compiling,
+    is_fake_tensor,
+)
 from piper_kernels.weights._convrot._quantization import (
     SUPPORTED_LOGICAL_DTYPES,
     dequantize_weight,
@@ -556,7 +561,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
                 in_features=in_features,
                 block_scales=self.block_scales,
             )
-        with torch.amp.autocast(values.device.type, enabled=False):
+        with autocast_disabled(values.device):
             result = dequantize_weight(values, self.scale, self.group_size, output_dtype)
         return result.t() if self.transposed else result
 
@@ -1056,7 +1061,7 @@ def _embedding_dispatch(
         block_scales=selected_block_scales,
         row_indices=rows,
     )
-    with torch.amp.autocast(values.device.type, enabled=False):
+    with autocast_disabled(values.device):
         result = dequantize_weight(values, selected_scale, weight.group_size, weight.dtype)
     return result.view(*indices.shape, in_features)
 

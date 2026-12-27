@@ -28,7 +28,6 @@ def launch_triton_query(
     plan: SparseProjectionPlan,
 ) -> None:
     """Launch shared Triton per-token Q quantization and Q64 summaries for a validated window."""
-    execution_plan = plan.to_execution_plan()
     query, query_scale, query_summary = operands.out
     batch, heads, storage_sequence_length, head_dim = query.shape
     if batch == 0 or operands.chunk_rows == 0:
@@ -45,7 +44,7 @@ def launch_triton_query(
             _row_block_offset,
             aligned_rows,
             aligned_projection,
-        ) in execution_plan.iter_row_block_launches(
+        ) in plan.iter_row_block_launches(
             batch, operands.chunk_rows, operands.input_qdata.shape[2], heads
         ):
             int8_piper_project_query_kernel[grid](
@@ -69,24 +68,24 @@ def launch_triton_query(
                 input_features=operands.input_qdata.shape[2],
                 bias_ptr=operands.bias,
                 heads=heads,
-                heads_per_program=execution_plan.heads_per_program,
+                heads_per_program=plan.heads_per_program,
                 head_dim=head_dim,
                 rotary_dim=rotary_dim,
-                round_rsqrt_to_nearest=execution_plan.round_rsqrt_to_nearest,
+                round_rsqrt_to_nearest=plan.round_rsqrt_to_nearest,
                 norm_epsilon=operands.norm_epsilon,
                 softmax_scale=operands.softmax_scale,
                 mean_pool_summary=operands.routing_mode == _MEAN_ROUTING,
                 mask_block_lengths=has_block_lengths,
                 mask_ragged_tail=not aligned_rows,
                 aligned_projection=aligned_projection,
-                block_m=execution_plan.block_m,
-                block_n=head_dim * execution_plan.heads_per_program,
-                block_k=execution_plan.block_k,
-                group_m=execution_plan.group_m,
+                block_m=plan.block_m,
+                block_n=head_dim * plan.heads_per_program,
+                block_k=plan.block_k,
+                group_m=plan.group_m,
                 emit_summaries=operands.emit_summaries,
-                num_warps=execution_plan.num_warps,
-                num_stages=execution_plan.num_stages,
-                **lds_only_fence_options(execution_plan.lds_only_fences),
+                num_warps=plan.num_warps,
+                num_stages=plan.num_stages,
+                **lds_only_fence_options(plan.lds_only_fences),
             )
 
 
@@ -95,7 +94,6 @@ def launch_triton_key(
     plan: SparseProjectionPlan,
 ) -> None:
     """Launch shared Triton K64-centered INT8 key preparation and FP32 routing summaries."""
-    execution_plan = plan.to_execution_plan()
     key, key_scale, key_center, key_center_scale, key_summary, key_aux = operands.out
     batch, heads, storage_sequence_length, head_dim = key.shape
     sequence_length = operands.input_qdata.shape[1]
@@ -106,7 +104,7 @@ def launch_triton_key(
     block_lengths_ptr = operands.block_lengths if has_block_lengths else key_scale
     summary_ptr = key_summary if operands.emit_summaries else key_scale
     aux_ptr = key_aux if operands.emit_summaries else key_scale
-    block_n = head_dim * execution_plan.heads_per_program
+    block_n = head_dim * plan.heads_per_program
 
     with device_context(operands.input_qdata.device):
         for (
@@ -114,7 +112,7 @@ def launch_triton_key(
             row_block_offset,
             aligned_rows,
             aligned_projection,
-        ) in execution_plan.iter_row_block_launches(
+        ) in plan.iter_row_block_launches(
             batch,
             sequence_length,
             operands.input_qdata.shape[2],
@@ -143,7 +141,7 @@ def launch_triton_key(
                 row_block_offset,
                 input_features=operands.input_qdata.shape[2],
                 heads=heads,
-                heads_per_program=execution_plan.heads_per_program,
+                heads_per_program=plan.heads_per_program,
                 head_dim=head_dim,
                 rotary_dim=rotary_dim,
                 norm_epsilon=operands.norm_epsilon,
@@ -151,17 +149,17 @@ def launch_triton_key(
                 mask_block_lengths=has_block_lengths,
                 mask_ragged_tail=not aligned_rows,
                 aligned_projection=aligned_projection,
-                block_m=execution_plan.block_m,
+                block_m=plan.block_m,
                 block_n=block_n,
-                block_k=execution_plan.block_k,
-                round_rsqrt_to_nearest=execution_plan.round_rsqrt_to_nearest,
-                group_m=execution_plan.group_m,
+                block_k=plan.block_k,
+                round_rsqrt_to_nearest=plan.round_rsqrt_to_nearest,
+                group_m=plan.group_m,
                 bias_ptr=operands.bias,
                 emit_summaries=operands.emit_summaries,
-                num_warps=execution_plan.num_warps,
-                num_stages=execution_plan.num_stages,
+                num_warps=plan.num_warps,
+                num_stages=plan.num_stages,
                 enable_fp_fusion=False,
-                **lds_only_fence_options(execution_plan.lds_only_fences),
+                **lds_only_fence_options(plan.lds_only_fences),
             )
 
 
@@ -170,11 +168,10 @@ def launch_triton_value(
     plan: SparseProjectionPlan,
 ) -> None:
     """Launch shared Triton K64 tile-centered INT8 values, multipliers, and BF16 tile means."""
-    execution_plan = plan.to_execution_plan()
     value, value_scale_multiplier, value_mean = operands.out
     batch, heads, storage_tiles, head_dim = value_mean.shape
     storage_sequence_length = storage_tiles * TILE_ROWS
-    block_n = head_dim * execution_plan.heads_per_program
+    block_n = head_dim * plan.heads_per_program
     sequence_length = operands.input_qdata.shape[1]
     if batch == 0 or sequence_length == 0:
         return
@@ -187,7 +184,7 @@ def launch_triton_value(
             row_block_offset,
             _aligned_rows,
             aligned_projection,
-        ) in execution_plan.iter_row_block_launches(
+        ) in plan.iter_row_block_launches(
             batch,
             sequence_length,
             operands.input_qdata.shape[2],
@@ -211,18 +208,18 @@ def launch_triton_value(
                 input_features=operands.input_qdata.shape[2],
                 bias_ptr=operands.bias,
                 heads=heads,
-                heads_per_program=execution_plan.heads_per_program,
+                heads_per_program=plan.heads_per_program,
                 head_dim=head_dim,
                 aligned_projection=aligned_projection,
                 mask_block_lengths=has_block_lengths,
                 packed_amd=plan.accel_backend == "hip",
-                block_m=execution_plan.block_m,
+                block_m=plan.block_m,
                 block_n=block_n,
-                block_k=execution_plan.block_k,
-                group_m=execution_plan.group_m,
-                num_warps=execution_plan.num_warps,
-                num_stages=execution_plan.num_stages,
-                **lds_only_fence_options(execution_plan.lds_only_fences),
+                block_k=plan.block_k,
+                group_m=plan.group_m,
+                num_warps=plan.num_warps,
+                num_stages=plan.num_stages,
+                **lds_only_fence_options(plan.lds_only_fences),
             )
 
 

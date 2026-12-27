@@ -2,6 +2,7 @@
 
 import torch
 
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.ops._linear._common import empty_linear_output
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
 from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
@@ -23,7 +24,7 @@ def linear_w8a8(
     empty = empty_linear_output(input, out_features, in_features, bias)
     if empty is not None:
         return empty
-    with torch.amp.autocast(input.device.type, enabled=False):
+    with autocast_disabled(input.device):
         qdata = decode_variable_rows_reference(bitstreams, block_scales, row_offsets, block_size)
         return int8_reference.linear(input, qdata, scale, group_size, bias)
 

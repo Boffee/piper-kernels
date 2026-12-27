@@ -9,7 +9,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
 from piper_kernels.attention._piper.contracts import MEAN_ROUTING
 
-from .._launch import ProjectionExecutionPlan, ProjectionOperation
+from .._launch import ProjectionOperation, resolve_row_block_launches
 
 if TYPE_CHECKING:
     import torch
@@ -176,17 +176,32 @@ class SparseProjectionPlan:
         """Return whether this plan dispatches to a vendor Gluon kernel."""
         return self.kernel != "triton"
 
-    def to_execution_plan(self) -> ProjectionExecutionPlan:
-        """Convert this plan into shared Triton ``ProjectionExecutionPlan`` geometry."""
-        return ProjectionExecutionPlan(
-            block_m=self.block_m,
-            block_k=self.block_k,
-            heads_per_program=self.heads_per_program,
-            num_warps=self.num_warps,
-            num_stages=self.num_stages,
-            group_m=self.group_m,
-            round_rsqrt_to_nearest=self.round_rsqrt_to_nearest,
-            lds_only_fences=self.lds_only_fences,
+    def iter_row_block_launches(
+        self,
+        batch: int,
+        sequence_rows: int,
+        input_features: int,
+        heads: int,
+        *,
+        start_row_block: int = 0,
+        num_row_blocks: int | None = None,
+    ) -> tuple[tuple[tuple[int, int, int], int, bool, bool], ...]:
+        """Return ``(grid, row_block_offset, aligned_rows, aligned_projection)`` launches."""
+        head_blocks = (heads + self.heads_per_program - 1) // self.heads_per_program
+        aligned_shape = input_features % self.block_k == 0 and heads % self.heads_per_program == 0
+        return tuple(
+            (
+                (row_blocks, head_blocks, batch),
+                row_block_offset,
+                aligned_rows,
+                aligned_rows and aligned_shape,
+            )
+            for row_blocks, row_block_offset, aligned_rows in resolve_row_block_launches(
+                sequence_rows,
+                self.block_m,
+                start_row_block=start_row_block,
+                num_row_blocks=num_row_blocks,
+            )
         )
 
 

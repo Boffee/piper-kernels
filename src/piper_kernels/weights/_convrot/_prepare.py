@@ -7,12 +7,10 @@ initializing GPU drivers.
 
 from __future__ import annotations
 
-import contextlib
-
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._validation import reject_autograd, require_strided
+from piper_kernels._validation import autocast_disabled, reject_autograd, require_strided
 from piper_kernels.weights._convrot._quantization import (
     dynamic_quantize_rows,
     validate_activation_scale,
@@ -21,12 +19,6 @@ from piper_kernels.weights._convrot._rotation import rotate_groups, validate_gro
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight, is_slot_contiguous
-
-
-def _autocast_disabled(device: torch.device) -> contextlib.AbstractContextManager[object]:
-    if device.type in ("cpu", "cuda"):
-        return torch.amp.autocast(device_type=device.type, enabled=False)
-    return contextlib.nullcontext()
 
 
 def validate_convrot_prep_args(
@@ -257,7 +249,7 @@ def prepare_activation_reference(
             scale=torch.empty(leading, dtype=torch.float32, device=input.device),
             input_scale_source=input_scale,
         )
-    with _autocast_disabled(input.device):
+    with autocast_disabled(input.device):
         x_2d = input.reshape(-1, in_features)
         rotated = rotate_groups(x_2d.to(torch.float32), group_size)
         if input_scale is not None:
