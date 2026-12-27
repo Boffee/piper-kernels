@@ -12,7 +12,6 @@ from triton.experimental.gluon import language as gl
 from piper_kernels.weights.trellis._amd.gemm_w8a8 import (
     gemm_w8a8_tile_accumulate,
     gemm_w8a8_tile_epilogue,
-    gemm_w8a8_tile_matmul,
 )
 
 _GROUP_M = gl.constexpr(4)
@@ -86,14 +85,10 @@ def trellis_w8a8_gemm_amd_kernel(
         blk_start = 0
         blk_end = blocks_per_row
         split_stride = 0
-    gemm_w8a8_tile_matmul(
+    acc = gemm_w8a8_tile_accumulate(
         a_ptr,
-        a_scale_ptr,
         bs_ptr.to(gl.pointer_type(gl.uint32)),
         b_scale_ptr,
-        r_scale_ptr,
-        bias_ptr,
-        out_ptr,
         row_offsets_ptr,
         pid_n,
         m_start,
@@ -102,7 +97,7 @@ def trellis_w8a8_gemm_amd_kernel(
         blocks_per_row,
         blk_start,
         blk_end,
-        out_ptr,
+        None,
         1,
         block_m=block_m,
         block_n=block_n,
@@ -110,20 +105,41 @@ def trellis_w8a8_gemm_amd_kernel(
         warps_m=warps_m,
         num_warps_cfg=num_warps_cfg,
         block_size=block_size,
-        has_bias=has_bias,
         accumulator_seed=accumulator_seed,
         is_splitk=is_splitk,
         gather_free=False,
         num_stages=num_stages,
         evict_b=False,
+        pid_k=pid_k,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
+    )
+    gemm_w8a8_tile_epilogue(
+        acc,
+        a_scale_ptr,
+        r_scale_ptr,
+        bias_ptr,
+        out_ptr,
+        None,
+        pid_n,
+        m_start,
+        tile_len,
+        n,
+        1,
+        block_m=block_m,
+        block_n=block_n,
+        warps_m=warps_m,
+        num_warps_cfg=num_warps_cfg,
+        has_bias=has_bias,
+        accumulator_seed=accumulator_seed,
+        is_splitk=is_splitk,
+        gather_free=False,
         partial_ptr=partial_ptr,
         done_cnt_ptr=done_cnt_ptr,
         pid_k=pid_k,
         split_k=split_k,
         tile_id=pid if is_splitk else 0,
         split_stride=split_stride,
-        uniform_bpb=uniform_bpb,
-        has_row_offsets=has_row_offsets,
     )
 
 

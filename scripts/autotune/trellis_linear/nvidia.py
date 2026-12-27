@@ -80,6 +80,48 @@ _NVIDIA_GEMV_WORKLOADS: tuple[tuple[int, int, int], ...] = (
 # ---------------------------------------------------------------------------
 
 
+def _make_nvidia_multi_spill_probe(
+    target: AcceleratorTarget,
+) -> Callable[[nv_launch.NvidiaLaunchSpec, int, tuple[bool, ...]], int]:
+    """Build a memoized 4-projection offline spill probe for NVIDIA multi-GEMV and multi-GEMM."""
+    assert target.architecture is not None
+    assert target.architecture.startswith("sm")
+    gpu_target = GPUTarget("cuda", int(target.architecture.removeprefix("sm")), 32)
+    captured: set[tuple[nv_launch.NvidiaLaunchSpec, int, tuple[bool, ...]]] = set()
+    memo: dict[tuple[nv_launch.NvidiaLaunchSpec, int, tuple[bool, ...]], int] = {}
+
+    def _probe(
+        spec: nv_launch.NvidiaLaunchSpec,
+        bs: int,
+        row_offsets_modes: tuple[bool, ...] = (True,),
+    ) -> int:
+        key = (spec, bs, row_offsets_modes)
+        capturing = is_capturing()
+        if capturing:
+            if key in captured:
+                return 0
+            captured.add(key)
+        elif key in memo:
+            return memo[key]
+        worst = 0
+        for has_roff in row_offsets_modes:
+            compiled = nv_launch.compile_spec(
+                gpu_target,
+                torch.bfloat16,
+                torch.float32,
+                spec=spec,
+                block_size=bs,
+                num_projs=4,
+                has_row_offsets=has_roff,
+            )
+            worst = max(worst, 0 if compiled is None else compiled_spills(compiled))
+        if not capturing:
+            memo[key] = worst
+        return worst
+
+    return _probe
+
+
 def _prepare_nv_gemm(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[int, int], WarpTileConfig]:
@@ -107,36 +149,7 @@ def _prepare_nv_gemm(
         for bs in _GEMM_SPILL_BLOCK_SIZES
     }
     spill_bias = torch.zeros(spill_out, device=dev, dtype=torch.bfloat16)
-    assert target.architecture is not None
-    assert target.architecture.startswith("sm")
-    gpu_target = GPUTarget("cuda", int(target.architecture.removeprefix("sm")), 32)
-    multi_captured: set[tuple[nv_launch.NvidiaGemmLaunch, int]] = set()
-    multi_memo: dict[tuple[nv_launch.NvidiaGemmLaunch, int], int] = {}
-
-    def _multi_gemm_spills(spec: nv_launch.NvidiaGemmLaunch, bs: int) -> int:
-        key = (spec, bs)
-        capturing = is_capturing()
-        if capturing:
-            if key in multi_captured:
-                return 0
-            multi_captured.add(key)
-        elif key in multi_memo:
-            return multi_memo[key]
-        worst = 0
-        for has_roff in (True, False):
-            compiled = nv_launch.compile_spec(
-                gpu_target,
-                torch.bfloat16,
-                torch.float32,
-                spec=spec,
-                block_size=bs,
-                num_projs=4,
-                has_row_offsets=has_roff,
-            )
-            worst = max(worst, 0 if compiled is None else compiled_spills(compiled))
-        if not capturing:
-            multi_memo[key] = worst
-        return worst
+    multi_spills = _make_nvidia_multi_spill_probe(target)
 
     def spills(_shape: tuple[int, int], cfg: WarpTileConfig) -> int:
         probes: list[Callable[[], object]] = []
@@ -172,7 +185,7 @@ def _prepare_nv_gemm(
                                 )
                             )
                         )
-                worst_multi = max(worst_multi, _multi_gemm_spills(spec, bs))
+                worst_multi = max(worst_multi, multi_spills(spec, bs, (True, False)))
         return max(all_launched_spills(target, probes), worst_multi)
 
     ring = ColdWeightRing(dev, dtype=torch.uint8)
@@ -275,59 +288,13 @@ GEMM = register_wave_schedule_stage(
 # ---------------------------------------------------------------------------
 
 
-def _make_multi_gemv_spill_probe(
-    target: AcceleratorTarget, *, use_pdl: bool
-) -> Callable[[int, int, int, int, int], int]:
-    """Build a memoized multi-projection GEMV offline spill probe matching CI zero-spill checks."""
-    assert target.architecture is not None
-    assert target.architecture.startswith("sm")
-    gpu_target = GPUTarget("cuda", int(target.architecture.removeprefix("sm")), 32)
-    captured: set[tuple[int, int, int, int, int]] = set()
-    memo: dict[tuple[int, int, int, int, int], int] = {}
-
-    def _probe(bs: int, rows: int, num_warps: int, rows_per_warp: int, warps_k: int) -> int:
-        key = (bs, rows, num_warps, rows_per_warp, warps_k)
-        capturing = is_capturing()
-        if capturing:
-            if key in captured:
-                return 0
-            captured.add(key)
-        elif key in memo:
-            return memo[key]
-
-        multi_spec = nv_launch.NvidiaGemvLaunch(
-            block_m=rows,
-            block_k=128,
-            num_warps=num_warps,
-            rows_per_warp=rows_per_warp,
-            split_k=1,
-            warps_k=warps_k,
-            maxnreg=None,
-            use_pdl=use_pdl,
-        )
-        compiled = nv_launch.compile_spec(
-            gpu_target,
-            torch.bfloat16,
-            torch.float32,
-            spec=multi_spec,
-            num_projs=4,
-            block_size=bs,
-        )
-        worst = 0 if compiled is None else compiled_spills(compiled)
-        if not capturing:
-            memo[key] = worst
-        return worst
-
-    return _probe
-
-
 def _prepare_nv_gemv(
     dev: torch.device, target: AcceleratorTarget
 ) -> StageHarness[tuple[TraitValue, ...], WarpTileConfig]:
     prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
     num_sms = max(1, device_multiprocessor_count(dev))
     use_pdl = target.supports_pdl
-    multi_spills = _make_multi_gemv_spill_probe(target, use_pdl=use_pdl)
+    multi_spills = _make_nvidia_multi_spill_probe(target)
 
     max_gemv_rows = max(rows for rows, _, _ in _NVIDIA_GEMV_WORKLOADS)
 
@@ -410,7 +377,10 @@ def _prepare_nv_gemv(
                                 )
                             )
                         )
-                worst_multi = max(worst_multi, multi_spills(bs, rows, wk, rpw, wk))
+                worst_multi = max(
+                    worst_multi,
+                    multi_spills(replace(base_spec, maxnreg=None), bs, (True,)),
+                )
         return max(all_launched_spills(target, probes), worst_multi)
 
     ring = ColdWeightRing(dev, dtype=torch.uint8, seed=399)

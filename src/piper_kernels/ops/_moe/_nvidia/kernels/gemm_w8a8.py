@@ -9,7 +9,10 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.weights.trellis._nvidia.gemm_w8a8 import gemm_w8a8_tile_matmul
+from piper_kernels.weights.trellis._nvidia.gemm_w8a8 import (
+    gemm_w8a8_tile_accumulate,
+    gemm_w8a8_tile_epilogue,
+)
 from piper_kernels.weights.trellis._nvidia.isa import gluon_resolve_slot_base
 
 from ...kernels._tile_helpers import _gluon_unpack_2d_tile_pid
@@ -88,15 +91,10 @@ def moe_trellis_w8a8_gemm_nvidia_kernel(
     slot_bs_u32_ptr = bs_u32_ptr + (slot_base_bytes >> 2)
 
     slot_bscale_ptr = b_scale_ptr + safe_slot * bscale_slot_stride
-    slot_rscale_ptr = r_scale_ptr + safe_slot * rscale_slot_stride
-    gemm_w8a8_tile_matmul(
+    acc = gemm_w8a8_tile_accumulate(
         a_ptr,
-        a_scale_ptr,
         slot_bs_u32_ptr,
         slot_bscale_ptr,
-        slot_rscale_ptr,
-        None,
-        out_ptr,
         slot_roff_ptr,
         compact_to_pair_ptr,
         pid_n,
@@ -114,8 +112,27 @@ def moe_trellis_w8a8_gemm_nvidia_kernel(
         warps_m=warps_m,
         warps_n=warps_n,
         block_size=block_size,
-        has_bias=False,
         gather_free=gather_free,
         uniform_bpb=uniform_bpb,
         has_row_offsets=has_row_offsets,
+    )
+    slot_rscale_ptr = r_scale_ptr + safe_slot * rscale_slot_stride
+    gemm_w8a8_tile_epilogue(
+        acc,
+        a_scale_ptr,
+        slot_rscale_ptr,
+        None,
+        out_ptr,
+        compact_to_pair_ptr,
+        pid_n,
+        m_start,
+        tile_len,
+        out_features,
+        top_k,
+        block_m=block_m,
+        block_n=block_n,
+        warps_m=warps_m,
+        warps_n=warps_n,
+        has_bias=False,
+        gather_free=gather_free,
     )

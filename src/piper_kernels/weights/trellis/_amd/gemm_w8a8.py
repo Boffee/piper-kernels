@@ -3,7 +3,7 @@
 # Gluon exposes low-level layouts and inline-GCN signatures not modeled by static type checkers.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false
 # pyright: reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false
-# pyright: reportOperatorIssue=false, reportReturnType=false
+# pyright: reportOperatorIssue=false, reportOptionalOperand=false, reportReturnType=false
 
 from __future__ import annotations
 
@@ -463,7 +463,7 @@ def _finalize_and_store(
 
 
 @gluon.jit
-def _epilogue_store(
+def gemm_w8a8_tile_epilogue(
     acc,
     a_scale_ptr,
     r_scale_ptr,
@@ -475,21 +475,27 @@ def _epilogue_store(
     tile_len,
     out_features,
     top_k,
-    partial_ptr,
-    done_cnt_ptr,
-    pid_k,
-    split_k,
-    tile_id,
-    split_stride,
     block_m: gl.constexpr,
     block_n: gl.constexpr,
-    wmma_layout: gl.constexpr,
+    warps_m: gl.constexpr,
+    num_warps_cfg: gl.constexpr,
     has_bias: gl.constexpr,
     accumulator_seed: gl.constexpr,
-    is_splitk: gl.constexpr,
-    gather_free: gl.constexpr,
+    is_splitk: gl.constexpr = False,
+    gather_free: gl.constexpr = False,
+    partial_ptr=None,
+    done_cnt_ptr=None,
+    pid_k=0,
+    split_k=1,
+    tile_id=0,
+    split_stride=0,
     has_bias_active=True,
 ):
+    """Reduce optional Split-K partials, dequantize, add optional bias, and store tile output."""
+    warp_bases: gl.constexpr = _wmma_warp_bases(warps_m, num_warps_cfg)
+    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=2, transposed=True, warp_bases=warp_bases
+    )
     if accumulator_seed != 0:
         acc = acc - accumulator_seed
 
@@ -722,172 +728,7 @@ def gemm_w8a8_tile_accumulate(
     return acc
 
 
-@gluon.jit
-def gemm_w8a8_tile_epilogue(
-    acc,
-    a_scale_ptr,
-    r_scale_ptr,
-    bias_ptr,
-    out_ptr,
-    compact_to_pair_ptr,
-    pid_n,
-    m_start,
-    tile_len,
-    out_features,
-    top_k,
-    block_m: gl.constexpr,
-    block_n: gl.constexpr,
-    warps_m: gl.constexpr,
-    num_warps_cfg: gl.constexpr,
-    has_bias: gl.constexpr,
-    accumulator_seed: gl.constexpr,
-    is_splitk: gl.constexpr = False,
-    gather_free: gl.constexpr = False,
-    partial_ptr=None,
-    done_cnt_ptr=None,
-    pid_k=0,
-    split_k=1,
-    tile_id=0,
-    split_stride=0,
-    has_bias_active=True,
-):
-    """Reduce optional Split-K partials, dequantize, add optional bias, and store tile output."""
-    warp_bases: gl.constexpr = _wmma_warp_bases(warps_m, num_warps_cfg)
-    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
-        version=2, transposed=True, warp_bases=warp_bases
-    )
-    _epilogue_store(
-        acc,
-        a_scale_ptr,
-        r_scale_ptr,
-        bias_ptr,
-        out_ptr,
-        compact_to_pair_ptr,
-        pid_n,
-        m_start,
-        tile_len,
-        out_features,
-        top_k,
-        partial_ptr,
-        done_cnt_ptr,
-        pid_k,
-        split_k,
-        tile_id,
-        split_stride,
-        block_m=block_m,
-        block_n=block_n,
-        wmma_layout=wmma_layout,
-        has_bias=has_bias,
-        accumulator_seed=accumulator_seed,
-        is_splitk=is_splitk,
-        gather_free=gather_free,
-        has_bias_active=has_bias_active,
-    )
-
-
-@gluon.jit
-def gemm_w8a8_tile_matmul(
-    a_ptr,
-    a_scale_ptr,
-    bs_u32_ptr,
-    b_scale_ptr,
-    r_scale_ptr,
-    bias_ptr,
-    out_ptr,
-    row_offsets_ptr,
-    pid_n,
-    m_start,
-    tile_len,
-    out_features,
-    blocks_per_row,
-    blk_start,
-    blk_end,
-    compact_to_pair_ptr,
-    top_k,
-    block_m: gl.constexpr,
-    block_n: gl.constexpr,
-    block_k: gl.constexpr,
-    warps_m: gl.constexpr,
-    num_warps_cfg: gl.constexpr,
-    block_size: gl.constexpr,
-    has_bias: gl.constexpr,
-    accumulator_seed: gl.constexpr,
-    is_splitk: gl.constexpr = False,
-    gather_free: gl.constexpr = False,
-    num_stages: gl.constexpr = 1,
-    evict_b: gl.constexpr = False,
-    partial_ptr=None,
-    done_cnt_ptr=None,
-    pid_k=0,
-    split_k=1,
-    tile_id=0,
-    split_stride=0,
-    uniform_bpb=0,
-    has_row_offsets: gl.constexpr = True,
-):
-    """Decode uniform or variable-row Trellis v4 blocks into LDS and accumulate INT8 WMMAs."""
-    if tile_len <= 0:
-        return
-    acc = gemm_w8a8_tile_accumulate(
-        a_ptr,
-        bs_u32_ptr,
-        b_scale_ptr,
-        row_offsets_ptr,
-        pid_n,
-        m_start,
-        tile_len,
-        out_features,
-        blocks_per_row,
-        blk_start,
-        blk_end,
-        compact_to_pair_ptr,
-        top_k,
-        block_m=block_m,
-        block_n=block_n,
-        block_k=block_k,
-        warps_m=warps_m,
-        num_warps_cfg=num_warps_cfg,
-        block_size=block_size,
-        accumulator_seed=accumulator_seed,
-        is_splitk=is_splitk,
-        gather_free=gather_free,
-        num_stages=num_stages,
-        evict_b=evict_b,
-        pid_k=pid_k,
-        uniform_bpb=uniform_bpb,
-        has_row_offsets=has_row_offsets,
-    )
-    gemm_w8a8_tile_epilogue(
-        acc,
-        a_scale_ptr,
-        r_scale_ptr,
-        bias_ptr,
-        out_ptr,
-        compact_to_pair_ptr,
-        pid_n,
-        m_start,
-        tile_len,
-        out_features,
-        top_k,
-        block_m=block_m,
-        block_n=block_n,
-        warps_m=warps_m,
-        num_warps_cfg=num_warps_cfg,
-        has_bias=has_bias,
-        accumulator_seed=accumulator_seed,
-        is_splitk=is_splitk,
-        gather_free=gather_free,
-        partial_ptr=partial_ptr,
-        done_cnt_ptr=done_cnt_ptr,
-        pid_k=pid_k,
-        split_k=split_k,
-        tile_id=tile_id,
-        split_stride=split_stride,
-    )
-
-
 __all__ = [
     "gemm_w8a8_tile_accumulate",
     "gemm_w8a8_tile_epilogue",
-    "gemm_w8a8_tile_matmul",
 ]

@@ -13,7 +13,6 @@ from triton.experimental.gluon import language as gl
 from piper_kernels.weights.trellis._nvidia.gemm_w8a8 import (
     gemm_w8a8_tile_accumulate,
     gemm_w8a8_tile_epilogue,
-    gemm_w8a8_tile_matmul,
 )
 
 _GROUP_M = gl.constexpr(8)
@@ -83,14 +82,10 @@ def trellis_w8a8_gemm_nvidia_kernel(
     b_end = gl.minimum(b_start + b_per_split, blocks_per_row) if is_splitk else blocks_per_row
     split_stride = m.to(gl.int64) * n.to(gl.int64) if is_splitk else 0
 
-    gemm_w8a8_tile_matmul(
+    acc = gemm_w8a8_tile_accumulate(
         a_ptr,
-        a_scale_ptr,
         bs_ptr.to(gl.pointer_type(gl.uint32)),
         b_scale_ptr,
-        r_scale_ptr,
-        bias_ptr,
-        out_ptr,
         row_offsets_ptr,
         None,
         pid_n,
@@ -108,6 +103,26 @@ def trellis_w8a8_gemm_nvidia_kernel(
         warps_m=warps_m,
         warps_n=warps_n,
         block_size=block_size,
+        gather_free=False,
+        uniform_bpb=uniform_bpb,
+        has_row_offsets=has_row_offsets,
+    )
+    gemm_w8a8_tile_epilogue(
+        acc,
+        a_scale_ptr,
+        r_scale_ptr,
+        bias_ptr,
+        out_ptr,
+        None,
+        pid_n,
+        m_start,
+        tile_len,
+        n,
+        1,
+        block_m=block_m,
+        block_n=block_n,
+        warps_m=warps_m,
+        warps_n=warps_n,
         has_bias=has_bias,
         is_splitk=is_splitk,
         gather_free=False,
@@ -117,8 +132,6 @@ def trellis_w8a8_gemm_nvidia_kernel(
         split_k=split_k,
         tile_id=pid,
         split_stride=split_stride,
-        uniform_bpb=uniform_bpb,
-        has_row_offsets=has_row_offsets,
     )
 
 

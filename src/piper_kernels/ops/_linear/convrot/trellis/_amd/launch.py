@@ -554,29 +554,32 @@ def compile_spec(
     """Compile any resolved AMD Trellis linear launch spec offline."""
     out_ty, bias_ty = _float_tys(input_dtype, bias_dtype)
     has_bias = bias_dtype is not None
+    is_multi = num_projs > 1
+    bias_mask = ((1 << num_projs) - 1) if has_bias else 0
     blocks_per_row = in_features // block_size
     options: dict[str, object] | None = None
-    overrides: dict[str, str | None]
+    overrides: dict[str, str | None] = (
+        _multi_proj_overrides(out_ty, bias_ty, has_row_offsets=has_row_offsets)
+        if is_multi
+        else {
+            "bias_ptr": bias_ty,
+            "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
+            "out_ptr": out_ty,
+        }
+    )
 
     if isinstance(spec, AmdGemvSplitkLaunch):
         kernel = trellis_int8_dot4_splitk_gemv_amd_kernel
         constexprs = _multiwarp_splitk_constexprs(
             spec, has_bias=has_bias, has_row_offsets=has_row_offsets
         )
-        overrides = {
-            "bias_ptr": bias_ty,
-            "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
-            "out_ptr": out_ty,
-        }
         options = lds_only_fence_options(True)
     elif isinstance(spec, AmdGemvLdsLaunch):
-        is_multi = num_projs > 1
         kernel = (
             trellis_int8_dot4_multi_lds_gemv_amd_kernel
             if is_multi
             else trellis_int8_dot4_lds_gemv_amd_kernel
         )
-        bias_mask = ((1 << num_projs) - 1) if has_bias else 0
         constexprs = _lds_constexprs(
             spec,
             blocks_per_row=blocks_per_row,
@@ -585,24 +588,13 @@ def compile_spec(
             bias_mask=bias_mask,
             has_row_offsets=has_row_offsets,
         )
-        overrides = (
-            _multi_proj_overrides(out_ty, bias_ty, has_row_offsets=has_row_offsets)
-            if is_multi
-            else {
-                "bias_ptr": bias_ty,
-                "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
-                "out_ptr": out_ty,
-            }
-        )
         options = lds_only_fence_options(True)
     elif isinstance(spec, AmdGemvLaunch):
-        is_multi = num_projs > 1
         kernel = (
             trellis_int8_dot4_multi_gemv_amd_kernel
             if is_multi
             else trellis_int8_dot4_gemv_amd_kernel
         )
-        bias_mask = ((1 << num_projs) - 1) if has_bias else 0
         constexprs = _gemv_constexprs(
             spec,
             block_size=block_size,
@@ -612,22 +604,16 @@ def compile_spec(
             bias_mask=bias_mask,
             has_row_offsets=has_row_offsets,
         )
-        if is_multi:
-            overrides = _multi_proj_overrides(out_ty, bias_ty, has_row_offsets=has_row_offsets)
-        else:
+        if not is_multi:
             is_splitk = spec.split_k > 1
-            overrides = {
-                "bias_ptr": None if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype],
-                "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
-                "out_ptr": out_ty,
-                "partial_ptr": opt_ptr(is_splitk, "*i32"),
-                "done_cnt_ptr": opt_ptr(is_splitk, "*i32"),
-            }
+            overrides["bias_ptr"] = (
+                None if bias_dtype is None else TRITON_FLOAT_POINTER_TYPES[bias_dtype]
+            )
+            overrides["partial_ptr"] = opt_ptr(is_splitk, "*i32")
+            overrides["done_cnt_ptr"] = opt_ptr(is_splitk, "*i32")
     else:
-        is_multi = num_projs > 1
         kernel = trellis_w8a8_multi_gemm_amd_kernel if is_multi else trellis_w8a8_gemm_amd_kernel
         is_splitk = spec.split_k > 1
-        bias_mask = ((1 << num_projs) - 1) if has_bias else 0
         constexprs = _gemm_constexprs(
             spec,
             block_size=block_size,
@@ -636,21 +622,8 @@ def compile_spec(
             bias_mask=bias_mask,
             has_row_offsets=has_row_offsets,
         )
-        overrides = (
-            {
-                **_multi_proj_overrides(out_ty, bias_ty, has_row_offsets=has_row_offsets),
-                "partial_ptr": opt_ptr(is_splitk, "*i32"),
-                "done_cnt_ptr": opt_ptr(is_splitk, "*i32"),
-            }
-            if is_multi
-            else {
-                "row_offsets_ptr": opt_ptr(has_row_offsets, "*i32"),
-                "bias_ptr": bias_ty,
-                "out_ptr": out_ty,
-                "partial_ptr": opt_ptr(is_splitk, "*i32"),
-                "done_cnt_ptr": opt_ptr(is_splitk, "*i32"),
-            }
-        )
+        overrides["partial_ptr"] = opt_ptr(is_splitk, "*i32")
+        overrides["done_cnt_ptr"] = opt_ptr(is_splitk, "*i32")
         options = gemm_w8a8_compiler_options()
 
     return compile_gluon_kernel(
