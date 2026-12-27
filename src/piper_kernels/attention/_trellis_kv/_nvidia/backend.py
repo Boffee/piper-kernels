@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING
 
 from piper_kernels._triton.runtime import device_multiprocessor_count
 from piper_kernels._triton.targets import (
+    WARP_SIZE,
     AcceleratorTarget,
     device_last_level_cache_bytes,
+    resolve_max_shared_mem_bytes,
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import TileConfig
@@ -57,8 +59,6 @@ from .tuning import (
     smem_bytes_for_persistent_encoder,
     smem_tier_encoder_geometry,
     target_encoder_l2_budget_bytes,
-    target_smem_bytes,
-    target_supports_pdl,
 )
 
 if TYPE_CHECKING:
@@ -188,7 +188,7 @@ class NvidiaBackend:
         """Resolve an NVIDIA Viterbi encoder plan for ``target`` (CPU-testable)."""
         arch = self._resolve_arch(target)
         sms = resolve_multiprocessor_count(target, num_sms)
-        smem_cap = target_smem_bytes(target)
+        smem_cap = resolve_max_shared_mem_bytes(target)
         l2_budget_bytes = target_encoder_l2_budget_bytes(target, llc_bytes)
         return self._plan_encoder(
             arch,
@@ -255,7 +255,7 @@ class NvidiaBackend:
             cfg = arch.encoder.select(bits_per_weight=bpw)
             thr = cfg.block_size
             st = cap // thr
-            grps = (cfg.num_warps * 32) // thr
+            grps = (cfg.num_warps * WARP_SIZE) // thr
             dbuf = cfg.num_stages >= 2
             smem_bp = False
 
@@ -276,7 +276,7 @@ class NvidiaBackend:
             total_grps = (2 * num_grps_per_side) if fuse_kv else num_grps_per_side
             needed_ctas = max(1, cdiv(total_grps, grps))
             smem_bytes = smem_bytes_for_persistent_encoder(bpw, grps, dbuf, pairs=pairs)
-            # target_smem_bytes is per-block opt-in (SM_SMEM - 1 KB); driver reserves 1 KB/CTA.
+            # smem_cap is per-block opt-in (SM_SMEM - 1 KB); driver reserves 1 KB/CTA.
             smem_ctas = max(1, (smem_cap + 1024) // (smem_bytes + 1024))
             bp_bytes_per_grp = head_dim * bp_step_u32 * 4
             l2_ctas = max(1, l2_budget_bytes // max(1, sms * bp_bytes_per_grp * grps))
@@ -284,7 +284,7 @@ class NvidiaBackend:
             grid_ctas = min(needed_ctas, sms * ctas_per_sm)
 
         grid_slots = grid_ctas * grps
-        num_warps = (grps * thr) // 32
+        num_warps = (grps * thr) // WARP_SIZE
         spec = NvidiaEncoderLaunch(
             bpw=bpw,
             cap=cap,
@@ -323,7 +323,7 @@ class NvidiaBackend:
             arch,
             sms,
             inputs,
-            pdl_supported=target_supports_pdl(target),
+            pdl_supported=target.supports_pdl,
         )
 
     def plan_attention(self, device: torch.device, inputs: AttentionInputs) -> AttentionPlan:

@@ -10,8 +10,10 @@ from typing import TYPE_CHECKING
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_multiprocessor_count
 from piper_kernels._triton.targets import (
+    WARP_SIZE,
     AcceleratorTarget,
     device_last_level_cache_bytes,
+    resolve_max_shared_mem_bytes,
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import TileConfig
@@ -49,7 +51,6 @@ from .tuning import (
     AmdArchTuning,
     resolve_arch_tuning,
     target_encoder_l2_budget_bytes,
-    target_lds_bytes,
 )
 
 if TYPE_CHECKING:
@@ -135,7 +136,7 @@ class AmdBackend:
         return self._plan_encoder(
             arch,
             wgps,
-            lds_cap_bytes=target_lds_bytes(target),
+            lds_cap_bytes=resolve_max_shared_mem_bytes(target),
             l2_budget_bytes=l2_budget_bytes,
             bpw=bpw,
             head_dim=head_dim,
@@ -180,7 +181,7 @@ class AmdBackend:
         l_bits = TRELLIS_KV_STATE_BITS
         m_bits = l_bits - bpw
         cap = 1 << m_bits
-        threads = min(max(32, cap), 256)
+        threads = min(max(WARP_SIZE, cap), 256)
         use_readlane = (m_bits < bpw) and (cap == 32)
         bp_itemsize = 2 if bpw == 2 else 4
         bp_step_stride = cap * (2 if bpw > 4 else 1)
@@ -191,7 +192,7 @@ class AmdBackend:
         num_groups = cdiv(total_tokens, 8)
         total_groups = (2 * num_groups) if fuse_kv else num_groups
         grid_ctas = max(1, min(total_groups, wgps * ctas_per_wgp, max_slots_by_l2))
-        num_warps = threads // 32
+        num_warps = threads // WARP_SIZE
         spec = AmdEncoderLaunch(
             bpw=bpw,
             cap=cap,

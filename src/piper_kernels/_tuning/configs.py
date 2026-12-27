@@ -28,10 +28,7 @@ ALLOWED_TRAIT_NAMES: frozenset[str] = frozenset(
         "block_size",
         "dtype",
         "epilogue",
-        "gqa_group_size",
-        "group_size",
         "head_dim",
-        "is_causal",
     }
 )
 
@@ -46,7 +43,6 @@ class BlockConfig:
     num_warps: int
     num_stages: int = 1
     maxnreg: int | None = None
-    waves_per_eu: int | None = None
     variant: str | None = None
 
 
@@ -61,7 +57,6 @@ class TileConfig:
     num_stages: int = 2
     group_size_m: int = 0
     maxnreg: int | None = None
-    waves_per_eu: int | None = None
     variant: str | None = None
 
 
@@ -74,17 +69,15 @@ class WarpTileConfig:
     block_k: int
     warps_m: int
     warps_n: int
-    warps_k: int = 1
     num_stages: int = 1
     group_size_m: int = 0
     maxnreg: int | None = None
-    waves_per_eu: int | None = None
     variant: str | None = None
 
     @property
     def num_warps(self) -> int:
         """Total warps per CTA derived from the explicit warp grid."""
-        return self.warps_m * self.warps_n * self.warps_k
+        return self.warps_m * self.warps_n
 
 
 type LeafConfig = BlockConfig | TileConfig | WarpTileConfig

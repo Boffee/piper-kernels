@@ -31,7 +31,6 @@ from .tuning import (
     AmdArchTuning,
     is_full_vgpr_gemm_tile,
     resolve_arch_tuning,
-    supports_128m_fast_path,
 )
 
 if TYPE_CHECKING:
@@ -55,7 +54,7 @@ def _supports_rdna4_128m_fast_path(
 ) -> bool:
     """Check shared RDNA4 128-row schedule eligibility and signed-INT32 SRD byte bounds."""
     if (
-        not supports_128m_fast_path(target)
+        not (target.is_amd_hip and target.architecture == "gfx1201")
         or plan.gemm_block_m != 128
         or out_features <= 0
         or in_features <= 0

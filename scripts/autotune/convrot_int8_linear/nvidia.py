@@ -145,7 +145,7 @@ def _prepare_nv_dp4a_max_rows(
         )
 
     spill_fix = make_prepared_fixture(dev, rows=1, out_features=4096, in_features=4096, seed=760)
-    use_pdl = nv_tuning.target_supports_pdl(target)
+    use_pdl = target.supports_pdl
 
     def spills(_rows: int, enabled: bool) -> int:
         if not enabled:

@@ -8,7 +8,12 @@ from functools import cache
 import torch
 
 from piper_kernels._triton.runtime import device_multiprocessor_count
-from piper_kernels._triton.targets import AcceleratorTarget, resolve_multiprocessor_count
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    resolve_max_shared_mem_bytes,
+    resolve_multiprocessor_count,
+    resolve_warp_size,
+)
 from piper_kernels._tuning import BlockConfig, TraitValue
 from piper_kernels.attention._trellis_kv._nvidia import backend as nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import kernels as nv_kernels
@@ -108,8 +113,8 @@ def _build_encoder_harness(
         sms = resolve_multiprocessor_count(
             target, device_multiprocessor_count(dev) if dev.type == "cuda" else 0
         )
-        smem_cap = nv_tuning.target_smem_bytes(target)
-        grps = (cfg.num_warps * 32) // cfg.block_size
+        smem_cap = resolve_max_shared_mem_bytes(target)
+        grps = (cfg.num_warps * resolve_warp_size(target)) // cfg.block_size
         probe_specs: list[tuple[int, int]] = [(64, 128), (64, 256)]
         for d in (128, 256):
             _, _, _, ctas_smem = nv_tuning.smem_tier_encoder_geometry(bpw, d, smem_cap=smem_cap)

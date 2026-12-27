@@ -27,7 +27,6 @@ from .launch import (
 )
 from .tuning import (
     NvidiaArchTuning,
-    gluon_kernel_variant,
     resolve_arch_tuning,
 )
 
@@ -89,7 +88,7 @@ class NvidiaSparseProjectionBackend:
         ):
             return SparseProjectionPlan(
                 accel_backend="cuda",
-                kernel=gluon_kernel_variant(target),
+                kernel="gluon_tma" if target.supports_tma else "gluon_async_copy",
                 block_m=nvidia_isa.GLUON_BLOCK_M,
                 block_k=nvidia_isa.GLUON_BLOCK_K,
                 heads_per_program=1,

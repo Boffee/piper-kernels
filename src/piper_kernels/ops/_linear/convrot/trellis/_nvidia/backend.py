@@ -30,7 +30,6 @@ from .tuning import (
     GEMM_SPLITK_MAX_BLOCK_M,
     NvidiaArchTuning,
     resolve_arch_tuning,
-    target_supports_pdl,
 )
 
 # Fixed NVIDIA kernel ABI and mechanical Split-K safety bounds (shared across SM80..SM121).
@@ -131,7 +130,7 @@ def _select_gemv_launch(
         split_k=split_k,
         warps_k=warps_k,
         maxnreg=cfg.maxnreg,
-        use_pdl=target_supports_pdl(inp.target),
+        use_pdl=inp.target.supports_pdl,
     )
 
 

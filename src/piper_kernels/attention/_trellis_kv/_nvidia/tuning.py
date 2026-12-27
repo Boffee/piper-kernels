@@ -10,6 +10,7 @@ from piper_kernels._triton.targets import (
     SUPPORTED_NVIDIA_ARCHITECTURES,
     AcceleratorTarget,
     resolve_last_level_cache_bytes,
+    resolve_warp_size,
 )
 from piper_kernels._tuning import (
     BlockConfig,
@@ -59,13 +60,13 @@ class NvidiaArchTuning:
     fused_tail_max_cap: DispatchThreshold
 
 
-def _check_encoder_entry(key: tuple[TraitValue, ...], cfg: BlockConfig, _arch: str | None) -> None:
+def _check_encoder_entry(key: tuple[TraitValue, ...], cfg: BlockConfig, arch: str | None) -> None:
     bpw = key[0]
     if not isinstance(bpw, int) or bpw not in (2, 3, 4, 5, 6):
         raise ValueError(f"Unsupported NVIDIA encoder bits_per_weight={bpw!r}")
     cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
     thr = cfg.block_size
-    threads = cfg.num_warps * 32
+    threads = cfg.num_warps * resolve_warp_size(AcceleratorTarget("cuda", arch))
     if cap % thr != 0 or threads % thr != 0:
         raise ValueError(f"NVIDIA encoder geometry mismatch for bpw={bpw}: {cfg}")
     st = cap // thr
@@ -187,16 +188,6 @@ def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> Non
     SCHEMA.validate(tuning, arch=arch)
 
 
-def target_supports_pdl(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` supports Programmatic Dependent Launch (PDL)."""
-    return target.supports_pdl
-
-
-def target_smem_bytes(target: AcceleratorTarget) -> int:
-    """Return per-SM usable shared memory budget in bytes for ``target``."""
-    return target.max_shared_mem_bytes or 98_304
-
-
 def target_encoder_l2_budget_bytes(target: AcceleratorTarget, llc_bytes: int = 0) -> int:
     """Derive persistent Viterbi backpointer scratch budget from hardware L2 size."""
     eff_llc = resolve_last_level_cache_bytes(target, llc_bytes)
@@ -264,7 +255,5 @@ __all__ = [
     "smem_bytes_for_persistent_encoder",
     "smem_tier_encoder_geometry",
     "target_encoder_l2_budget_bytes",
-    "target_smem_bytes",
-    "target_supports_pdl",
     "validate_tuning",
 ]

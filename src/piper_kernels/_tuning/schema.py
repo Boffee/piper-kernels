@@ -104,7 +104,6 @@ class BlockSpec(_LeafSpecBase[BlockConfig]):
     num_warps_values: tuple[int, ...]
     num_stages_values: tuple[int, ...] = (1,)
     maxnreg_values: tuple[int | None, ...] = (None,)
-    waves_per_eu_values: tuple[int | None, ...] = (None,)
     variant_values: tuple[str | None, ...] = (None,)
     extra_check: ExtraCheck[BlockConfig] | None = None
 
@@ -122,7 +121,6 @@ class TileSpec(_LeafSpecBase[TileConfig]):
     num_stages_values: tuple[int, ...] = (2,)
     group_size_m_values: tuple[int, ...] = (0,)
     maxnreg_values: tuple[int | None, ...] = (None,)
-    waves_per_eu_values: tuple[int | None, ...] = (None,)
     variant_values: tuple[str | None, ...] = (None,)
     extra_check: ExtraCheck[TileConfig] | None = None
 
@@ -138,11 +136,9 @@ class WarpTileSpec(_LeafSpecBase[WarpTileConfig]):
     block_k_values: tuple[int, ...]
     warps_m_values: tuple[int, ...]
     warps_n_values: tuple[int, ...]
-    warps_k_values: tuple[int, ...] = (1,)
     num_stages_values: tuple[int, ...] = (1,)
     group_size_m_values: tuple[int, ...] = (0,)
     maxnreg_values: tuple[int | None, ...] = (None,)
-    waves_per_eu_values: tuple[int | None, ...] = (None,)
     variant_values: tuple[str | None, ...] = (None,)
     extra_check: ExtraCheck[WarpTileConfig] | None = None
 
@@ -440,6 +436,7 @@ class TuningSchema[ArchT]:
     arch_type: type[ArchT]
     stages: Mapping[str, StageSpec]
     supported_archs: tuple[str, ...]
+    table_check: ExtraCheck[ArchT] | None = None
 
     def __post_init__(self) -> None:
         if not is_dataclass(self.arch_type):
@@ -469,6 +466,8 @@ class TuningSchema[ArchT]:
                 arch=arch,
                 label=f"{arch_label}.{stage_name}",
             )
+        if self.table_check is not None:
+            self.table_check(table, arch)
 
     def validate_raw_provenance(self, raw_entry: Mapping[str, Any], *, arch: str) -> None:
         """Enforce measured vs. analytical ``wave_cost`` discipline on raw JSON entries."""

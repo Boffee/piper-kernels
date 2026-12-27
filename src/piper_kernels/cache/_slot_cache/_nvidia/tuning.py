@@ -45,11 +45,6 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
     return target.resolve_tuning(ARCH_TUNINGS)
 
 
-def target_supports_pdl(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` enables hardware PDL chains for ``SlotCache``."""
-    return target.supports_pdl
-
-
 __all__ = [
     "ARCH_TUNINGS",
     "SCHEMA",
@@ -57,6 +52,5 @@ __all__ = [
     "VENDOR_STAGES",
     "NvidiaArchTuning",
     "resolve_arch_tuning",
-    "target_supports_pdl",
     "validate_tuning",
 ]

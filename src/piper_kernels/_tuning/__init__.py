@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from .configs import (
-    ALLOWED_TRAIT_NAMES,
     CLOSED_TUNING_TYPES,
     MAX_WAVE_SCHEDULE_TILES,
     WAVE_COST_SCALE,
@@ -11,7 +10,6 @@ from .configs import (
     DispatchThreshold,
     LeafConfig,
     TileConfig,
-    TileLike,
     TraitTable,
     TraitValue,
     WarpTileConfig,
@@ -21,9 +19,7 @@ from .configs import (
     parse_trait_key,
 )
 from .io import (
-    deserialize_leaf,
     read_raw_tuning_tables,
-    resolve_raw_tuning,
     serialize_tuning_value,
 )
 from .schedule import (
@@ -37,7 +33,6 @@ from .schedule import (
 )
 from .schema import (
     BlockSpec,
-    ExtraCheck,
     LeafSpec,
     StageSpec,
     ThresholdSpec,
@@ -49,20 +44,17 @@ from .schema import (
 )
 
 __all__ = [
-    "ALLOWED_TRAIT_NAMES",
     "CLOSED_TUNING_TYPES",
     "MAX_WAVE_SCHEDULE_TILES",
     "WAVE_COST_SCALE",
     "BlockConfig",
     "BlockSpec",
     "DispatchThreshold",
-    "ExtraCheck",
     "LeafConfig",
     "LeafSpec",
     "StageSpec",
     "ThresholdSpec",
     "TileConfig",
-    "TileLike",
     "TileSpec",
     "TraitTable",
     "TraitTableSpec",
@@ -75,12 +67,10 @@ __all__ = [
     "WaveTile",
     "analytical_wave_cost",
     "clamp_pow2_block_size",
-    "deserialize_leaf",
     "format_trait_key",
     "parse_trait_key",
     "plan_split_k",
     "read_raw_tuning_tables",
-    "resolve_raw_tuning",
     "select_paired_tiles",
     "select_splitk_tile",
     "select_tile",

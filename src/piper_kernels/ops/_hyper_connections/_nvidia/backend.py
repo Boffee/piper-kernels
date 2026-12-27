@@ -10,7 +10,7 @@ from piper_kernels._tuning import clamp_pow2_block_size
 from .._planning import BaseHyperConnectionsBackend, next_pow2
 from ..contracts import HcPrepareInputs, HcPrepareInt8M1Plan
 from .launch import INT8_M1_ALIGN_BYTES, NvidiaInt8M1Launch, launch_int8_m1
-from .tuning import NvidiaArchTuning, resolve_arch_tuning, target_supports_pdl
+from .tuning import NvidiaArchTuning, resolve_arch_tuning
 
 _INT8_M1_MAX_SPLIT_K = 32
 
@@ -24,7 +24,7 @@ class NvidiaHyperConnectionsBackend(BaseHyperConnectionsBackend[NvidiaArchTuning
         return resolve_arch_tuning(target)
 
     def _use_pdl(self, target: AcceleratorTarget) -> bool:
-        return target_supports_pdl(target)
+        return target.supports_pdl
 
     def plan_int8_m1(
         self,
@@ -67,7 +67,7 @@ class NvidiaHyperConnectionsBackend(BaseHyperConnectionsBackend[NvidiaArchTuning
             up_block_r_u32=up_block_r_u32,
             up_num_warps=up.num_warps,
             up_num_stages=up.num_stages,
-            use_pdl=target_supports_pdl(target),
+            use_pdl=target.supports_pdl,
         )
         return HcPrepareInt8M1Plan(
             align_bytes=INT8_M1_ALIGN_BYTES,

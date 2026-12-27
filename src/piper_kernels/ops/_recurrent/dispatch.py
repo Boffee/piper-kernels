@@ -20,6 +20,7 @@ from piper_kernels._rms_norm import (
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import (
     acquire_last_cta_counters,
+    cdiv,
     device_context,
     supports_device,
 )
@@ -46,10 +47,6 @@ from .contracts import (
     RecurrentBackend,
 )
 from .reference import update_gdn_pending_buffers
-
-
-def _cdiv(a: int, b: int) -> int:
-    return (a + b - 1) // b
 
 
 def _strides(tensor: torch.Tensor | None, rank: int) -> tuple[int, ...]:
@@ -179,7 +176,7 @@ def launch_causal_conv1d(
 
     with device_context(x.device):
         if seq_len <= CONV1D_STEP_MAX_SEQ_LEN:
-            kernels.causal_conv1d_step_kernel[(batch, _cdiv(channels, block_c))](
+            kernels.causal_conv1d_step_kernel[(batch, cdiv(channels, block_c))](
                 *conv_common_args,
                 commit_x=commit,
                 block_c=block_c,
@@ -190,8 +187,8 @@ def launch_causal_conv1d(
 
         prefill_block_c = plan.prefill_block_c
         grid_prefill = (
-            _cdiv(channels, prefill_block_c) * batch,
-            _cdiv(seq_len, plan.prefill_block_t),
+            cdiv(channels, prefill_block_c) * batch,
+            cdiv(seq_len, plan.prefill_block_t),
         )
         kernels.causal_conv1d_prefill_kernel[grid_prefill](
             *conv_common_args,
@@ -201,7 +198,7 @@ def launch_causal_conv1d(
             **conv_common_kwargs,
         )
         if has_state and commit:
-            kernels.causal_conv1d_commit_state_kernel[(batch, _cdiv(channels, block_c))](
+            kernels.causal_conv1d_commit_state_kernel[(batch, cdiv(channels, block_c))](
                 x,
                 state_arg,
                 cpos_arg,
@@ -390,7 +387,7 @@ def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_
     block_v = rec_plan.block_v
     num_warps = rec_plan.num_warps
     fuse_norm = want_norm and block_v >= d_v
-    grid_v = _cdiv(d_v, block_v)
+    grid_v = cdiv(d_v, block_v)
     fuse_norm_split_v = (
         want_norm and (not fuse_norm) and rec_plan.fuse_norm_split_v and grid_v > 1 and d_v <= 256
     )
@@ -562,8 +559,8 @@ def _alloc_gdn_chunk_buffers(
 ]:
     """Allocate head-major scratch buffers for chunked WY Gated DeltaNet / DeltaProduct."""
     seq_len_dp = seq_len * n_h
-    num_tok_chunks = _cdiv(seq_len, GDN_CHUNK_SIZE)
-    num_dp_chunks = _cdiv(seq_len_dp, GDN_CHUNK_SIZE)
+    num_tok_chunks = cdiv(seq_len, GDN_CHUNK_SIZE)
+    num_dp_chunks = cdiv(seq_len_dp, GDN_CHUNK_SIZE)
     q_prep = torch.empty((batch, h_k, seq_len, d_k), dtype=dtype, device=device).transpose(1, 2)
     k_prep = torch.empty((batch, h_k, seq_len_dp, d_k), dtype=dtype, device=device).transpose(1, 2)
     g_cum = (
@@ -643,8 +640,8 @@ def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
     has_state_indices = has_state and state_indices is not None
 
     seq_len_dp = seq_len * n_h
-    num_tok_chunks = _cdiv(seq_len, GDN_CHUNK_SIZE)
-    num_dp_chunks = _cdiv(seq_len_dp, GDN_CHUNK_SIZE)
+    num_tok_chunks = cdiv(seq_len, GDN_CHUNK_SIZE)
+    num_dp_chunks = cdiv(seq_len_dp, GDN_CHUNK_SIZE)
     block_k = max(16, next_pow2(d_k))
     scan_has_k2 = is_fp32 and d_k > 64
     scan_slice_k = 64 if scan_has_k2 else block_k
@@ -682,7 +679,7 @@ def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
 
     with device_context(device):
         # Stage 0: Coalesce and optionally L2-normalize Q and K once across H_k heads.
-        kernels.gdn_prepare_qk_kernel[(batch * h_k, _cdiv(seq_len, GDN_CHUNK_PREP_BLOCK_T))](
+        kernels.gdn_prepare_qk_kernel[(batch * h_k, cdiv(seq_len, GDN_CHUNK_PREP_BLOCK_T))](
             query,
             key,
             q_prep,
@@ -778,7 +775,7 @@ def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
         )
 
         # Stage 3: Sequential chunk state scan in FP32 registers -> chunk-initial H and V_new.
-        kernels.gdn_chunk_state_scan_kernel[(batch * h_v, _cdiv(d_v, plan.scan_block_v))](
+        kernels.gdn_chunk_state_scan_kernel[(batch * h_v, cdiv(d_v, plan.scan_block_v))](
             k_prep,
             w_buf,
             u_buf,
@@ -818,7 +815,7 @@ def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
         )
 
         # Stage 4: Fully parallel tiled inter+intra chunk output.
-        out_grid = (batch * h_v, num_tok_chunks, _cdiv(d_v, plan.out_block_v))
+        out_grid = (batch * h_v, num_tok_chunks, cdiv(d_v, plan.out_block_v))
         kernels.gdn_chunk_output_kernel[out_grid](
             q_prep,
             k_prep,
@@ -1137,7 +1134,7 @@ def launch_softplus_decay_gates(
     sdt_bias = dt_bias.stride(0) if dt_bias is not None else 0
 
     with device_context(a.device):
-        kernels.softplus_decay_gates_kernel[(total_rows, _cdiv(num_heads, block_h))](
+        kernels.softplus_decay_gates_kernel[(total_rows, cdiv(num_heads, block_h))](
             a,
             b,
             a_log,

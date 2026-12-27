@@ -225,14 +225,12 @@ def test_rdna4_trellis_policy_contract() -> None:
         ),
     )
     bad_gemv_lds_tiles = (
-        WarpTileConfig(block_m=8, block_n=64, block_k=256, warps_m=1, warps_n=8, warps_k=1),
-        WarpTileConfig(block_m=8, block_n=12, block_k=256, warps_m=1, warps_n=8, warps_k=1),
-        WarpTileConfig(
-            block_m=8, block_n=16, block_k=256, warps_m=1, warps_n=8, warps_k=1, num_stages=2
-        ),
+        WarpTileConfig(block_m=8, block_n=64, block_k=256, warps_m=1, warps_n=8),
+        WarpTileConfig(block_m=8, block_n=12, block_k=256, warps_m=1, warps_n=8),
+        WarpTileConfig(block_m=8, block_n=16, block_k=256, warps_m=1, warps_n=8, num_stages=2),
     )
     bad_wave_cfg = WarpTileConfig(
-        block_m=8, block_n=1, block_k=64, warps_m=1, warps_n=1, warps_k=1, num_stages=8
+        block_m=8, block_n=1, block_k=64, warps_m=1, warps_n=1, num_stages=8
     )
     bad_gemv_entries = {**tbl.gemv.entries, (256,): bad_wave_cfg}
     missing_gemv_entries = {k: v for k, v in tbl.gemv.entries.items() if k != (64,)}

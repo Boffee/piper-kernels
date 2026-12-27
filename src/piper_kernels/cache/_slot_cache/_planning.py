@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import WARP_SIZE, AcceleratorTarget
 from piper_kernels._tuning import BlockConfig
 
 from .contracts import (
@@ -41,10 +41,13 @@ def _resolve_query_tile(num_requested: int) -> tuple[int, bool]:
     return EWMA_QUERY_BUCKETS[-1], True
 
 
+_SM_REGFILE_WORDS = 65_536
+
+
 def _single_cta_maxnreg(num_warps: int, cap: int | None) -> int | None:
     if cap is None:
         return None
-    return min(cap, 65536 // (num_warps * 32))
+    return min(cap, _SM_REGFILE_WORDS // (num_warps * WARP_SIZE))
 
 
 def build_ewma_plan(

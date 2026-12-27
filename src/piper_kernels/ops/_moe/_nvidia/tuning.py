@@ -87,6 +87,18 @@ def _check_nv_trellis_gemm_tile(cfg: WarpTileConfig, arch: str | None) -> None:
         raise ValueError(f"{label}: invalid Trellis MoE GEMM warp grid: {cfg}")
 
 
+def _check_nv_table(tuning: NvidiaArchTuning, arch: str | None) -> None:
+    label = arch or "nvidia"
+    if (
+        tuning.trellis_gemm_max_avg_m.limit != 0
+        and tuning.trellis_gemm_max_avg_m.limit <= tuning.trellis_gemv_max_avg_m.limit
+    ):
+        raise ValueError(
+            f"{label}: trellis_gemm_max_avg_m ({tuning.trellis_gemm_max_avg_m.limit}) must "
+            f"exceed trellis_gemv_max_avg_m ({tuning.trellis_gemv_max_avg_m.limit})"
+        )
+
+
 SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
     arch_type=NvidiaArchTuning,
     supported_archs=SUPPORTED_NVIDIA_ARCHITECTURES,
@@ -97,7 +109,6 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
             block_k_values=(128,),
             warps_m_values=(1,),
             warps_n_values=(2, 4, 8),
-            warps_k_values=(1,),
             extra_check=_check_int8_gemv,
         ),
         "int8_down_fused": WarpTileSpec(
@@ -106,7 +117,6 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
             block_k_values=(128,),
             warps_m_values=(1,),
             warps_n_values=(2, 4, 8),
-            warps_k_values=(1,),
             extra_check=_check_int8_down_fused,
         ),
         "int8_gemm": WaveScheduleSpec(
@@ -132,7 +142,6 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
                 block_k_values=(128,),
                 warps_m_values=(1,),
                 warps_n_values=(1, 2, 4),
-                warps_k_values=(1,),
                 maxnreg_values=(None, 64, 128),
                 extra_check=_check_nv_trellis_gemv,
             ),
@@ -146,7 +155,6 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
                 block_k_values=(128,),
                 warps_m_values=(1,),
                 warps_n_values=(1, 2, 4),
-                warps_k_values=(1,),
                 maxnreg_values=(None, 64, 128),
                 extra_check=_check_nv_trellis_gemv,
             ),
@@ -172,7 +180,6 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
                 block_k_values=(128,),
                 warps_m_values=(1, 2, 4),
                 warps_n_values=(2, 4),
-                warps_k_values=(1,),
                 maxnreg_values=(None, 64, 80, 96, 128),
                 extra_check=_check_nv_trellis_gemm_tile,
             ),
@@ -192,32 +199,17 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
             num_warps_values=(2, 4),
         ),
     },
+    table_check=_check_nv_table,
 )
 
 
 def validate_tuning(tuning: NvidiaArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and cross-stage invariants for an NVIDIA MoE tuning table."""
     SCHEMA.validate(tuning, arch=arch)
-    label = arch or "nvidia"
-    if (
-        tuning.trellis_gemm_max_avg_m.limit != 0
-        and tuning.trellis_gemm_max_avg_m.limit <= tuning.trellis_gemv_max_avg_m.limit
-    ):
-        raise ValueError(
-            f"{label}: trellis_gemm_max_avg_m ({tuning.trellis_gemm_max_avg_m.limit}) must "
-            f"exceed trellis_gemv_max_avg_m ({tuning.trellis_gemv_max_avg_m.limit})"
-        )
-
-
-def target_supports_pdl(target: AcceleratorTarget) -> bool:
-    """Return whether ``target`` supports hardware PDL overlap for MoE decode kernels."""
-    return target.supports_pdl
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 ARCH_TUNINGS: Mapping[str, NvidiaArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
-for _arch_name, _arch_tuning in ARCH_TUNINGS.items():
-    validate_tuning(_arch_tuning, arch=_arch_name)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
@@ -232,6 +224,5 @@ __all__ = [
     "VENDOR_STAGES",
     "NvidiaArchTuning",
     "resolve_arch_tuning",
-    "target_supports_pdl",
     "validate_tuning",
 ]

@@ -11,7 +11,7 @@ from _nvidia_resources import compile_with_spill_stores
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_max_shared_mem_bytes
 from piper_kernels._tuning import TileConfig, WaveSchedule, WaveTile
 from piper_kernels.attention._trellis_kv import kernels as _trellis_triton
 from piper_kernels.attention._trellis_kv._nvidia import backend as _nv_be
@@ -116,7 +116,7 @@ def _build_small_n_encoder_cases() -> list[Any]:
     # Tier 1 SMEM-BP across bpw=2..6 on sm120 (D=128/256), plus sm80/sm89 canaries & pt=4 single.
     sm120_target = AcceleratorTarget("cuda", "sm120")
     sm120_arch = _nv_t.ARCH_TUNINGS["sm120"]
-    sm120_smem = _nv_t.target_smem_bytes(sm120_target)
+    sm120_smem = resolve_max_shared_mem_bytes(sm120_target)
     for bpw in (2, 3, 4, 5, 6):
         params.append(
             pytest.param(

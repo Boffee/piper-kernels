@@ -20,6 +20,7 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import WARP_SIZE
 from piper_kernels.weights.trellis._amd import gemm_w8a8_compiler_options
 from piper_kernels.weights.trellis._layout import (
     Trellis3DSlotMeta,
@@ -57,13 +58,11 @@ _MODE_SHORT, _MODE_LDS, _MODE_GENERAL = 0, 1, 2
 
 
 _HIP_MAX_WORKITEMS_X = 0xFFFF_FFFF
-# Conservative wave64 bound covers both wave32 (RDNA) and wave64 (CDNA) HIP targets.
-_HIP_MAX_WARP_SIZE = 64
 
 
 def hip_max_grid_x(num_warps: int) -> int:
     """Return the safe HIP ``gridDim.x`` block cap for ``num_warps`` warps/CTA."""
-    return _HIP_MAX_WORKITEMS_X // (num_warps * _HIP_MAX_WARP_SIZE)
+    return _HIP_MAX_WORKITEMS_X // (num_warps * WARP_SIZE)
 
 
 @dataclass(frozen=True, slots=True)

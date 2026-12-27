@@ -17,6 +17,7 @@ from piper_kernels._triton.compiler import (
     opt_ptr,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import WARP_SIZE
 
 from .kernels import candidate_selector_kernel
 from .validation import SelectorControls
@@ -56,7 +57,7 @@ def select_schedule(
     elems_per_thread = 8 if greedy_fast else 4
     max_r = (256 if greedy_fast else 128) if block_k == 16 else (64 if block_k == 32 else 16)
     block_r = min(max_r, max(16, triton.next_power_of_2(rank)))
-    num_warps = min(16, max(2, (block_k * block_r) // (32 * elems_per_thread)))
+    num_warps = min(16, max(2, (block_k * block_r) // (WARP_SIZE * elems_per_thread)))
     return block_k, block_r, num_warps
 
 

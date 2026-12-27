@@ -1556,7 +1556,7 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
 
     assert sched.moe_2d_tile_grid(4, 70_000, max_grid_x=amd_be.max_grid_x(8)) == (280_000, 1, 1)
     gx_hip, gy_hip, gz_hip = sched.moe_2d_tile_grid(1024, 70_000, max_grid_x=amd_be.max_grid_x(8))
-    assert (gz_hip, gy_hip > 1, gx_hip * 8 * 64 <= 0xFFFF_FFFF) == (1, True, True)
+    assert (gz_hip, gy_hip > 1, gx_hip * 8 * 32 <= 0xFFFF_FFFF) == (1, True, True)
     assert nv_backend.BACKEND.max_grid_x(8) == 0x7FFF_FFFF
 
     assert (

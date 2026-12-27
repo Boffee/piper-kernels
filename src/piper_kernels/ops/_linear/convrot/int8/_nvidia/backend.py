@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import (
+    WARP_SIZE,
     AcceleratorTarget,
     device_multiprocessor_count,
     resolve_multiprocessor_count,
@@ -33,11 +34,7 @@ from .tuning import (
     TRITON_RESIDUAL_MAX_ACCS_PER_THREAD,
     TRITON_UNALIGNED_MAX_ACCS_PER_THREAD,
     NvidiaArchTuning,
-    multi_gemm_explicit_bias_fma,
     resolve_arch_tuning,
-    supports_residual_variant,
-    supports_swiglu_variant,
-    target_supports_pdl,
     triton_tile_options,
     triton_tile_within_acc_budget,
 )
@@ -51,6 +48,16 @@ _SWIGLU_MIN_SM_FILL_DENOM = 2
 # Zero-SMEM dp4a GEMV uses 4 warps/CTA; yield to Split-K Triton GEMM when under 2 CTAs/SM
 # (8 warps/SM) and Split-K actually activates to populate idle SMs.
 _DP4A_MIN_CTAS_PER_SM = 2
+
+
+def _supports_swiglu_variant(target: AcceleratorTarget, variant: str) -> bool:
+    return variant == "gluon_async_copy" or (target.supports_tma and variant == "gluon_tma")
+
+
+def _supports_residual_variant(target: AcceleratorTarget, variant: str) -> bool:
+    if target.supports_tma:
+        return variant in ("triton", "gluon_tma")
+    return variant == "gluon_async_copy"
 
 
 def _select_gemm_tile(
@@ -70,7 +77,7 @@ def _select_gemm_tile(
     sms = resolve_multiprocessor_count(target, num_sms or 0)
     if swiglu:
         has_swiglu = any(
-            e.config.variant is not None and supports_swiglu_variant(target, e.config.variant)
+            e.config.variant is not None and _supports_swiglu_variant(target, e.config.variant)
             for e in arch.gemm.tiles
         )
         if has_swiglu:
@@ -80,7 +87,7 @@ def _select_gemm_tile(
                 cols=out_features,
                 num_multiprocessors=sms,
                 predicate=lambda t: (
-                    t.variant is not None and supports_swiglu_variant(target, t.variant)
+                    t.variant is not None and _supports_swiglu_variant(target, t.variant)
                 ),
             )
             # Paired SwiGLU passes out_features = 2*I and launches fused tiles at block_n // 2,
@@ -234,7 +241,7 @@ class NvidiaBackend:
         if not _is_fp16_or_bf16(logical_dtype):
             return False
         arch = self._resolve_arch(target)
-        return arch is not None and supports_swiglu_variant(target, plan.gemm_kernel)
+        return arch is not None and _supports_swiglu_variant(target, plan.gemm_kernel)
 
     def _should_launch_dp4a_gemv(
         self,
@@ -301,7 +308,7 @@ class NvidiaBackend:
         plan = execution_plan
         gemv_target = self._should_launch_dp4a_gemv(target, plan, operands)
         if gemv_target is not None:
-            launch.launch_dp4a_gemv(operands, use_pdl=target_supports_pdl(gemv_target))
+            launch.launch_dp4a_gemv(operands, use_pdl=gemv_target.supports_pdl)
             return
         if plan.gemm_kernel != "triton":
             aligned_tensors = (
@@ -384,7 +391,7 @@ class NvidiaBackend:
             return False
         arch = self._resolve_arch(target)
         plan = execution_plan
-        if arch is None or not supports_residual_variant(target, plan.gemm_kernel):
+        if arch is None or not _supports_residual_variant(target, plan.gemm_kernel):
             return False
         aligned = launch.operands_aligned(operands.input_qdata, operands.weight_qdata)
         if plan.gemm_kernel != "triton":
@@ -395,7 +402,7 @@ class NvidiaBackend:
                 else:
                     launch.launch_gluon_async_copy_residual_gemm(operands, spec)
                 return True
-            if not supports_residual_variant(target, "triton"):
+            if not _supports_residual_variant(target, "triton"):
                 return False
             # Keep unaligned TMA residual fallback 0-spill and single-compile across dynamic M.
             plan = self._triton_fallback_plan(
@@ -414,7 +421,7 @@ class NvidiaBackend:
                 if aligned
                 else TRITON_UNALIGNED_MAX_ACCS_PER_THREAD
             )
-            if plan.gemm_block_m * plan.gemm_block_n > max_accs * 32 * plan.gemm_num_warps:
+            if plan.gemm_block_m * plan.gemm_block_n > max_accs * WARP_SIZE * plan.gemm_num_warps:
                 plan = self._triton_fallback_plan(
                     target,
                     arch,
@@ -446,7 +453,7 @@ class NvidiaBackend:
             and k % 16 == 0
             and launch.dp4a_operands_aligned(operands.input_qdata, *weight_qdata)
         ):
-            launch.launch_dp4a_multi_gemv(operands, use_pdl=target_supports_pdl(target))
+            launch.launch_dp4a_multi_gemv(operands, use_pdl=target.supports_pdl)
             return True
         plan = self.multi_gemm_plan(target)
         return False if plan is None else try_launch_int8_multi(operands, plan)
@@ -470,7 +477,7 @@ class NvidiaBackend:
             block_k=mg.block_k,
             num_warps=mg.num_warps,
             num_stages=mg.num_stages,
-            explicit_bias_fma=multi_gemm_explicit_bias_fma(target),
+            explicit_bias_fma=not target.supports_tma,
         )
 
 

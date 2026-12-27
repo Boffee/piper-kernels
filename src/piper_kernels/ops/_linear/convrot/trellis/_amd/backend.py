@@ -353,7 +353,7 @@ def _select_gemm_launch(
         block_n=chosen.block_n,
         warps_m=chosen.warps_m,
         num_warps=chosen.num_warps,
-        block_k=gemm_tile_block_k(chosen, inp.block_size),
+        block_k=gemm_tile_block_k(chosen, inp.block_size, arch=inp.target.architecture),
         split_k=split_k,
         num_stages=chosen.num_stages,
         accumulator_seed=accumulator_seed,

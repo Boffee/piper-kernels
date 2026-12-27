@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_max_shared_mem_bytes
 from piper_kernels._tuning import (
     BlockConfig,
     DispatchThreshold,
@@ -55,7 +55,7 @@ def test_trellis_kv_nvidia_encoder_schedule_tiers(
 ) -> None:
     cap = 1 << (11 - bpw)
     num_sms = 170
-    smem_cap = _trellis_kv_nv_tuning.target_smem_bytes(target)
+    smem_cap = resolve_max_shared_mem_bytes(target)
     be = _trellis_kv_nv_backend.BACKEND
 
     # Tier 1: small N (1 page = 128 fused K+V pairs) fits in 1 resident SMEM-BP wave.

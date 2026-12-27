@@ -58,7 +58,13 @@ _DEFAULT_LAST_LEVEL_CACHE_BYTES: Mapping[str, int] = MappingProxyType(
         "gfx1201": 64 * 1024 * 1024,
     }
 )
-_WARP_SIZE = 32
+_MIN_SHARED_MEM_BYTES_BY_BACKEND: Mapping[str, int] = MappingProxyType(
+    {
+        "cuda": min(_MAX_SHARED_MEM_BYTES[arch] for arch in SUPPORTED_NVIDIA_ARCHITECTURES),
+        "hip": min(_MAX_SHARED_MEM_BYTES[arch] for arch in SUPPORTED_AMD_ARCHITECTURES),
+    }
+)
+WARP_SIZE = 32
 
 
 def _normalize_architecture(architecture: object | None) -> str | None:
@@ -187,7 +193,28 @@ class AcceleratorTarget:
         """Return hardware warp / wave32 lane width for known targets, or ``None``."""
         if not self.is_known_architecture:
             return None
-        return _WARP_SIZE
+        return WARP_SIZE
+
+
+def resolve_max_shared_mem_bytes(target: AcceleratorTarget) -> int:
+    """Return usable per-CTA dynamic shared memory / LDS budget in bytes for ``target``."""
+    if (smem := target.max_shared_mem_bytes) is not None:
+        return smem
+    if (
+        target.architecture is None
+        and (fallback := _MIN_SHARED_MEM_BYTES_BY_BACKEND.get(target.backend)) is not None
+    ):
+        return fallback
+    raise ValueError(f"Unsupported accelerator target for shared memory query: {target!r}")
+
+
+def resolve_warp_size(target: AcceleratorTarget) -> int:
+    """Return hardware warp / wave32 lane width for ``target``."""
+    if (warp := target.warp_size) is not None:
+        return warp
+    if target.architecture is None and (target.is_nvidia_cuda or target.is_amd_hip):
+        return WARP_SIZE
+    raise ValueError(f"Unsupported accelerator target for warp size query: {target!r}")
 
 
 def resolve_multiprocessor_count(target: AcceleratorTarget, count: int = 0) -> int:

@@ -6,7 +6,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, AcceleratorTarget
+from piper_kernels._triton.targets import (
+    SUPPORTED_AMD_ARCHITECTURES,
+    AcceleratorTarget,
+    resolve_max_shared_mem_bytes,
+)
 from piper_kernels._tuning import (
     DispatchThreshold,
     ThresholdSpec,
@@ -19,7 +23,6 @@ from piper_kernels._tuning import (
     WaveScheduleSpec,
 )
 
-_RDNA4_LDS_CAP_BYTES = 65_536
 _GEMV_BLOCK_SIZES: tuple[int, ...] = (16, 32, 64, 128, 256)
 _VALID_WMMA_WARP_SHAPES: frozenset[tuple[int, int]] = frozenset(
     {(4, 1), (4, 2), (8, 1), (8, 2), (8, 4), (16, 4), (16, 8), (32, 8), (32, 16)}
@@ -94,12 +97,10 @@ def clamp_lds_warps(blocks_per_row: int, num_warps: int) -> int:
     return min(num_warps, smem_bpr)
 
 
-def gemm_tile_block_k(cfg: WarpTileConfig, block_size: int) -> int:
-    """Derive ``block_k`` mechanically from ``block_size`` and the 64 KiB RDNA4 LDS cap."""
-    if (
-        block_size in (128, 256)
-        and cfg.num_stages * (cfg.block_m + cfg.block_n) * 128 <= _RDNA4_LDS_CAP_BYTES
-    ):
+def gemm_tile_block_k(cfg: WarpTileConfig, block_size: int, *, arch: str | None = None) -> int:
+    """Derive ``block_k`` mechanically from ``block_size`` and the target RDNA4 LDS cap."""
+    lds_cap = resolve_max_shared_mem_bytes(AcceleratorTarget("hip", arch))
+    if block_size in (128, 256) and cfg.num_stages * (cfg.block_m + cfg.block_n) * 128 <= lds_cap:
         return 128
     return 64
 
@@ -113,17 +114,27 @@ def _check_amd_gemv_lds_tile(cfg: WarpTileConfig, arch: str | None) -> None:
 def _check_amd_gemm_tile(cfg: WarpTileConfig, arch: str | None) -> None:
     label = arch or "amd"
     num_warps = cfg.num_warps
+    lds_cap = resolve_max_shared_mem_bytes(AcceleratorTarget("hip", arch))
     lds_bytes_64 = cfg.num_stages * (cfg.block_m + cfg.block_n) * 64
-    expected_bk = gemm_tile_block_k(cfg, 256)
+    expected_bk = gemm_tile_block_k(cfg, 256, arch=arch)
     if (
         (num_warps, cfg.warps_m) not in _VALID_WMMA_WARP_SHAPES
         or cfg.block_m < 16 * cfg.warps_m
         or cfg.block_n < max(16 * cfg.warps_n, 4 * num_warps)
         or cfg.block_k != expected_bk
-        or lds_bytes_64 > _RDNA4_LDS_CAP_BYTES
+        or lds_bytes_64 > lds_cap
         or (expected_bk == 64 and cfg.num_stages > 1)
     ):
         raise ValueError(f"{label}: invalid AMD GEMM tile {cfg}")
+
+
+def _check_amd_table(tuning: AmdArchTuning, arch: str | None) -> None:
+    label = arch or "amd"
+    if tuning.gemm_max_rows.limit != 0 and tuning.gemm_max_rows.limit <= tuning.gemv_max_rows.limit:
+        raise ValueError(
+            f"{label}: gemm_max_rows ({tuning.gemm_max_rows.limit}) must exceed "
+            f"gemv_max_rows ({tuning.gemv_max_rows.limit})"
+        )
 
 
 SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
@@ -139,7 +150,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
                 block_k_values=(64,),
                 warps_m_values=(1,),
                 warps_n_values=(1,),
-                warps_k_values=(1,),
                 num_stages_values=(1, 2, 4),
             ),
         ),
@@ -149,7 +159,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             block_k_values=(256,),
             warps_m_values=(1,),
             warps_n_values=(4, 8, 16),
-            warps_k_values=(1,),
             num_stages_values=(1,),
             extra_check=_check_amd_gemv_lds_tile,
         ),
@@ -160,7 +169,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
                 block_k_values=(64, 128),
                 warps_m_values=(1, 2, 4, 8, 16),
                 warps_n_values=(2, 4),
-                warps_k_values=(1,),
                 num_stages_values=(1, 2),
                 extra_check=_check_amd_gemm_tile,
             ),
@@ -176,25 +184,18 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             candidate_limits=(128, 256, 384, 512, 768, 1024, 1536),
         ),
     },
+    table_check=_check_amd_table,
 )
 
 
 def validate_tuning(tuning: AmdArchTuning, *, arch: str | None = None) -> None:
     """Validate physical, ABI, and cross-stage invariants for an AMD Trellis linear table."""
     SCHEMA.validate(tuning, arch=arch)
-    label = arch or "amd"
-    if tuning.gemm_max_rows.limit != 0 and tuning.gemm_max_rows.limit <= tuning.gemv_max_rows.limit:
-        raise ValueError(
-            f"{label}: gemm_max_rows ({tuning.gemm_max_rows.limit}) must exceed "
-            f"gemv_max_rows ({tuning.gemv_max_rows.limit})"
-        )
 
 
 TUNING_DATA_PATH = Path(__file__).with_name("tuning.json")
 VENDOR_STAGES: frozenset[str] = frozenset({"gemv_lds"})
 ARCH_TUNINGS: Mapping[str, AmdArchTuning] = SCHEMA.load(TUNING_DATA_PATH)
-for _arch_name, _arch_tuning in ARCH_TUNINGS.items():
-    validate_tuning(_arch_tuning, arch=_arch_name)
 
 
 def resolve_arch_tuning(target: AcceleratorTarget) -> AmdArchTuning | None:
