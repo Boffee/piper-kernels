@@ -27,7 +27,6 @@ from piper_kernels.ops._linear.convrot.trellis._amd import backend as amd_backen
 from piper_kernels.ops._linear.convrot.trellis._amd import launch as amd_launch
 from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 
-from .._precompile import is_capturing
 from .._v2 import (
     make_wave_calibrator,
     register_fixed_stage,
@@ -40,6 +39,7 @@ from ..engine import (
     StageHarness,
     all_launched_spills,
     compiled_spills,
+    is_capturing,
     resolve_prod_tuning,
     run_cold_weight_ring,
 )

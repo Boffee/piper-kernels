@@ -1,14 +1,7 @@
 {
-  "gfx1200": {
-    "provenance": {"source": "manual"},
-    "ewma": {"block_size": 256, "num_warps": 8},
-    "s3_fifo": {"block_size": 512, "num_warps": 8},
-    "transfer": {"block_size": 4096, "num_warps": 8}
-  },
   "gfx1201": {
-    "inherits": "gfx1200",
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "s3_fifo": {
         "source": "autotuned",
         "gpu": "AMD Radeon RX 9070 XT",
@@ -43,5 +36,9 @@
     "s3_fifo": {"block_size": 256, "num_warps": 8},
     "ewma": {"block_size": 256, "num_warps": 8},
     "transfer": {"block_size": 4096, "num_warps": 8}
+  },
+  "gfx1200": {
+    "inherits": "gfx1201",
+    "provenance": {"source": "manual"}
   }
 }

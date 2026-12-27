@@ -1,36 +1,7 @@
 {
-  "gfx1200": {
-    "provenance": {"source": "manual"},
-    "gemv": {
-      "traits": ["block_size"],
-      "entries": {
-        "block_size=16": {"block_m": 8, "block_n": 1, "block_k": 64, "warps_m": 1, "warps_n": 1, "num_stages": 2},
-        "block_size=32": {"block_m": 8, "block_n": 1, "block_k": 64, "warps_m": 1, "warps_n": 1, "num_stages": 2},
-        "block_size=64": {"block_m": 8, "block_n": 1, "block_k": 64, "warps_m": 1, "warps_n": 1, "num_stages": 2},
-        "block_size=128": {"block_m": 8, "block_n": 1, "block_k": 64, "warps_m": 1, "warps_n": 1, "num_stages": 2},
-        "block_size=256": {"block_m": 8, "block_n": 1, "block_k": 64, "warps_m": 1, "warps_n": 1, "num_stages": 2}
-      }
-    },
-    "gemv_lds": {"block_m": 8, "block_n": 16, "block_k": 256, "warps_m": 1, "warps_n": 8},
-    "gemm": {
-      "tiles": [
-        {"config": {"block_m": 16, "block_n": 64, "block_k": 128, "warps_m": 1, "warps_n": 4, "num_stages": 1}},
-        {"config": {"block_m": 32, "block_n": 32, "block_k": 128, "warps_m": 2, "warps_n": 2, "num_stages": 2}},
-        {"config": {"block_m": 64, "block_n": 32, "block_k": 128, "warps_m": 2, "warps_n": 2, "num_stages": 2}},
-        {"config": {"block_m": 64, "block_n": 64, "block_k": 128, "warps_m": 4, "warps_n": 2, "num_stages": 2}},
-        {"config": {"block_m": 128, "block_n": 32, "block_k": 128, "warps_m": 2, "warps_n": 2, "num_stages": 1}},
-        {"config": {"block_m": 128, "block_n": 64, "block_k": 128, "warps_m": 4, "warps_n": 2, "num_stages": 1}},
-        {"config": {"block_m": 256, "block_n": 64, "block_k": 128, "warps_m": 4, "warps_n": 2, "num_stages": 1}},
-        {"config": {"block_m": 512, "block_n": 128, "block_k": 64, "warps_m": 8, "warps_n": 4, "num_stages": 1}}
-      ]
-    },
-    "gemv_max_rows": {"limit": 8},
-    "gemm_max_rows": {"limit": 512}
-  },
   "gfx1201": {
-    "inherits": "gfx1200",
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "gemv": {
         "source": "autotuned",
         "gpu": "AMD Radeon RX 9070 XT",
@@ -99,18 +70,8 @@
     "gemv_lds": {"block_m": 8, "block_n": 16, "block_k": 256, "warps_m": 1, "warps_n": 8},
     "gemm": {
       "tiles": [
-        {
-          "config": {"block_m": 16, "block_n": 64, "block_k": 128, "warps_m": 1, "warps_n": 4},
-          "wave_cost": 1.72,
-          "cta_cost": 3.88,
-          "split_slope": 0.039
-        },
-        {
-          "config": {"block_m": 32, "block_n": 32, "block_k": 128, "warps_m": 2, "warps_n": 2, "num_stages": 2},
-          "wave_cost": 1.0,
-          "cta_cost": 2.97,
-          "split_slope": 0.0
-        },
+        {"config": {"block_m": 16, "block_n": 64, "block_k": 128, "warps_m": 1, "warps_n": 4}, "wave_cost": 1.72, "cta_cost": 3.88, "split_slope": 0.039},
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 128, "warps_m": 2, "warps_n": 2, "num_stages": 2}, "wave_cost": 1.0, "cta_cost": 2.97, "split_slope": 0.0},
         {
           "config": {"block_m": 64, "block_n": 32, "block_k": 128, "warps_m": 2, "warps_n": 2, "num_stages": 2},
           "wave_cost": 1.38,
@@ -123,35 +84,19 @@
           "cta_cost": 3.93,
           "split_slope": 0.188
         },
-        {
-          "config": {"block_m": 128, "block_n": 32, "block_k": 128, "warps_m": 2, "warps_n": 2},
-          "wave_cost": 1.99,
-          "cta_cost": 4.34,
-          "split_slope": 0.109
-        },
-        {
-          "config": {"block_m": 128, "block_n": 64, "block_k": 128, "warps_m": 4, "warps_n": 2},
-          "wave_cost": 3.56,
-          "cta_cost": 5.51,
-          "split_slope": 0.326
-        },
-        {
-          "config": {"block_m": 256, "block_n": 64, "block_k": 128, "warps_m": 4, "warps_n": 2},
-          "wave_cost": 5.53,
-          "cta_cost": 7.49,
-          "split_slope": 0.558
-        },
-        {
-          "config": {"block_m": 512, "block_n": 128, "block_k": 64, "warps_m": 8, "warps_n": 4},
-          "wave_cost": 21.37,
-          "cta_cost": 22.64,
-          "split_slope": 9.068
-        }
+        {"config": {"block_m": 128, "block_n": 32, "block_k": 128, "warps_m": 2, "warps_n": 2}, "wave_cost": 1.99, "cta_cost": 4.34, "split_slope": 0.109},
+        {"config": {"block_m": 128, "block_n": 64, "block_k": 128, "warps_m": 4, "warps_n": 2}, "wave_cost": 3.56, "cta_cost": 5.51, "split_slope": 0.326},
+        {"config": {"block_m": 256, "block_n": 64, "block_k": 128, "warps_m": 4, "warps_n": 2}, "wave_cost": 5.53, "cta_cost": 7.49, "split_slope": 0.558},
+        {"config": {"block_m": 512, "block_n": 128, "block_k": 64, "warps_m": 8, "warps_n": 4}, "wave_cost": 21.37, "cta_cost": 22.64, "split_slope": 9.068}
       ],
       "k_ref": 4096,
       "split_fixed": 0.458
     },
     "gemv_max_rows": {"limit": 6},
     "gemm_max_rows": {"limit": 1024}
+  },
+  "gfx1200": {
+    "inherits": "gfx1201",
+    "provenance": {"source": "manual"}
   }
 }

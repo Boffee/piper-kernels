@@ -73,7 +73,6 @@
     }
   },
   "sm120": {
-    "inherits": "sm86",
     "provenance": {
       "source": "autotuned",
       "frozen_d128": {
@@ -83,7 +82,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "5719d052",
-        "src_hash": "66ca974d5c00",
+        "src_hash": "22834ce39397",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -94,7 +93,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "5719d052",
-        "src_hash": "66ca974d5c00",
+        "src_hash": "22834ce39397",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -105,7 +104,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "5719d052",
-        "src_hash": "66ca974d5c00",
+        "src_hash": "22834ce39397",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -116,7 +115,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "5719d052",
-        "src_hash": "66ca974d5c00",
+        "src_hash": "22834ce39397",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -127,7 +126,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "5719d052",
-        "src_hash": "66ca974d5c00",
+        "src_hash": "22834ce39397",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -138,7 +137,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "5719d052",
-        "src_hash": "66ca974d5c00",
+        "src_hash": "22834ce39397",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -149,7 +148,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "5719d052",
-        "src_hash": "66ca974d5c00",
+        "src_hash": "22834ce39397",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -160,7 +159,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "5719d052",
-        "src_hash": "66ca974d5c00",
+        "src_hash": "22834ce39397",
         "zero_spill": true,
         "cuda_graph": true
       }

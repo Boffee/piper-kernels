@@ -1,7 +1,7 @@
 {
   "gfx1201": {
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "query": {
         "source": "autotuned",
         "gpu": "AMD Radeon RX 9070 XT",
@@ -9,7 +9,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "814ef8c4",
-        "src_hash": "5444bf15bece",
+        "src_hash": "c72f73242a47",
         "zero_spill": true
       },
       "key": {
@@ -19,7 +19,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "814ef8c4",
-        "src_hash": "5444bf15bece",
+        "src_hash": "c72f73242a47",
         "zero_spill": true
       },
       "value": {
@@ -29,7 +29,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "814ef8c4",
-        "src_hash": "5444bf15bece",
+        "src_hash": "c72f73242a47",
         "zero_spill": true
       }
     },

@@ -6,8 +6,9 @@ Eliminates duplicated search-space constants and hand-written ``build_patch`` / 
 
 from __future__ import annotations
 
+import itertools
 import statistics
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import cache
 from types import ModuleType
@@ -17,6 +18,7 @@ import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning import (
+    MAX_WAVE_SCHEDULE_TILES,
     BlockConfig,
     BlockSpec,
     DispatchThreshold,
@@ -46,7 +48,6 @@ from ._registry import (
     register_stage,
     resolve_prod_tuning,
 )
-from ._space import CandidateFamily, FixedCandidate, Guard, SpaceEntry
 
 _WAVE_COST_PRECISION = 2
 _SPLIT_COST_PRECISION = 3
@@ -87,9 +88,23 @@ def _require_stage_spec[SpecT: StageSpec](
     return cast(SpecT, spec)
 
 
-def _leaf_space(spec: LeafSpec) -> tuple[CandidateFamily[Any], ...]:
-    axes: dict[str | tuple[str, ...], Any] = {**spec.axes()}
-    return (CandidateFamily(spec.config_cls, axes=axes),)
+def _format_leaf_axes(spec: LeafSpec, *, pinned: Sequence[str] = ()) -> str:
+    parts = [
+        f"{name}={vals!r}"
+        for name, vals in spec.axes().items()
+        if name not in pinned and (len(vals) > 1 or vals != (None,))
+    ]
+    return f"Spec: {type(spec).__name__}({', '.join(parts)})"
+
+
+def _leaf_candidates(spec: LeafSpec) -> Callable[[AcceleratorTarget, Any], tuple[Any, ...]]:
+    axes = spec.axes()
+    names = tuple(axes)
+    all_cands: tuple[Any, ...] = tuple(
+        spec.config_cls(**dict(zip(names, combo, strict=True)))
+        for combo in itertools.product(*axes.values())
+    )
+    return lambda _target, _shape: all_cands
 
 
 def _shape_bm(shape: WaveTileShape) -> int:
@@ -100,19 +115,26 @@ def _shape_bn(shape: WaveTileShape) -> int:
     return shape[2] if len(shape) == 3 else shape[1]
 
 
-def _wave_tile_space(
+def _wave_tile_candidates(
     spec: TileSpec | WarpTileSpec,
     *,
     multi_variant: bool,
-) -> tuple[CandidateFamily[Any], ...]:
-    axes: dict[str | tuple[str, ...], Any] = {
-        **spec.axes(),
-        "block_m": lambda _t, shape: (_shape_bm(shape),),
-        "block_n": lambda _t, shape: (_shape_bn(shape),),
-    }
-    if multi_variant:
-        axes["variant"] = lambda _t, shape: (shape[0],)
-    return (CandidateFamily(spec.config_cls, axes=axes),)
+) -> Callable[[AcceleratorTarget, WaveTileShape], list[Any]]:
+    axes = spec.axes()
+    pinned = {"block_m", "block_n", *({"variant"} if multi_variant else ())}
+    free_names = tuple(name for name in axes if name not in pinned)
+    free_combos = tuple(itertools.product(*(axes[name] for name in free_names)))
+
+    def _cands(_target: AcceleratorTarget, shape: WaveTileShape) -> list[Any]:
+        fixed: dict[str, Any] = {"block_m": _shape_bm(shape), "block_n": _shape_bn(shape)}
+        if multi_variant:
+            fixed["variant"] = shape[0]
+        return [
+            spec.config_cls(**fixed, **dict(zip(free_names, combo, strict=True)))
+            for combo in free_combos
+        ]
+
+    return _cands
 
 
 def _default_wave_tile_shapes(
@@ -422,8 +444,7 @@ def _to_wave_tile[TileT: (TileConfig, WarpTileConfig)](
 def build_wave_schedule[ShapeT, TileT: (TileConfig, WarpTileConfig)](
     report: StageReport[ShapeT, TileT],
     *,
-    work_scale: Callable[[TileT], float] = _default_tile_work_scale,
-    max_tiles: int = 8,
+    max_tiles: int = MAX_WAVE_SCHEDULE_TILES,
     prune_dominated: bool = True,
     label: str = "build_wave_schedule",
 ) -> WaveSchedule[TileT]:
@@ -440,7 +461,7 @@ def build_wave_schedule[ShapeT, TileT: (TileConfig, WarpTileConfig)](
         cost = (
             float(cal.wave_ms)
             if cal is not None
-            else float(res.winner_ms) * float(work_scale(res.winner))
+            else float(res.winner_ms) * _default_tile_work_scale(res.winner)
         )
         if not (0.0 < cost < float("inf")):
             raise ValueError(f"{label} received invalid cost {cost!r} for {res.winner!r}")
@@ -571,14 +592,12 @@ def register_fixed_stage[CfgT: (BlockConfig, TileConfig, WarpTileConfig)](
     tuning: ModuleType,
     stage_field: str,
     prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[str, CfgT]],
-    shape_label: str | None = None,
     use_cuda_graph: bool = True,
     cold_l2: bool = True,
-    max_spill_bytes: int = 0,
 ) -> StageDefinition[str, CfgT]:
     """Register a single-config V2 autotune stage driven by a leaf ``StageSpec``."""
     spec = _require_stage_spec(tuning, stage_field, (BlockSpec, TileSpec, WarpTileSpec))
-    label = stage_field if shape_label is None else shape_label
+    spec_desc = (_format_leaf_axes(spec),)
     return register_stage(
         StageDefinition[str, CfgT](
             stage_id=stage_id,
@@ -586,8 +605,9 @@ def register_fixed_stage[CfgT: (BlockConfig, TileConfig, WarpTileConfig)](
             description=description,
             tuning=tuning,
             patch_field=stage_field,
-            shapes=(label,),
-            space=_leaf_space(spec),
+            shapes=(stage_field,),
+            candidates=_leaf_candidates(spec),
+            describe_space=spec_desc,
             spill_key=lambda _s, cfg: cfg,
             prod_cfg=lambda arch, _s: getattr(arch, stage_field),
             build_patch=lambda rep: rep.results[0].winner,
@@ -597,7 +617,6 @@ def register_fixed_stage[CfgT: (BlockConfig, TileConfig, WarpTileConfig)](
             prepare=prepare,
             use_cuda_graph=use_cuda_graph,
             cold_l2=cold_l2,
-            max_spill_bytes=max_spill_bytes,
         )
     )
 
@@ -612,13 +631,12 @@ def register_trait_stage[CfgT: (BlockConfig, TileConfig, WarpTileConfig)](
     prepare: Callable[
         [torch.device, AcceleratorTarget], StageHarness[tuple[TraitValue, ...], CfgT]
     ],
-    spill_key: Callable[[tuple[TraitValue, ...], CfgT], Hashable] | None = None,
     use_cuda_graph: bool = True,
     cold_l2: bool = True,
-    max_spill_bytes: int = 0,
 ) -> StageDefinition[tuple[TraitValue, ...], CfgT]:
     """Register a compile-time ``TraitTable`` V2 autotune stage driven by ``TraitTableSpec``."""
     spec = _require_stage_spec(tuning, stage_field, TraitTableSpec)
+    spec_desc = (f"Traits: {spec.traits!r}", _format_leaf_axes(spec.leaf))
 
     def _validate(target: AcceleratorTarget, key: tuple[TraitValue, ...], cfg: LeafConfig) -> None:
         spec.leaf.validate(cfg, arch=target.architecture, label=f"{stage_id}{key!r}")
@@ -633,8 +651,9 @@ def register_trait_stage[CfgT: (BlockConfig, TileConfig, WarpTileConfig)](
             tuning=tuning,
             patch_field=stage_field,
             shapes=spec.keys,
-            space=_leaf_space(spec.leaf),
-            spill_key=(lambda key, cfg: (key, cfg)) if spill_key is None else spill_key,
+            candidates=_leaf_candidates(spec.leaf),
+            describe_space=spec_desc,
+            spill_key=lambda key, cfg: (key, cfg),
             prod_cfg=lambda arch, key: getattr(arch, stage_field).entries[key],
             build_patch=lambda rep: TraitTable(
                 traits=spec.traits,
@@ -644,12 +663,11 @@ def register_trait_stage[CfgT: (BlockConfig, TileConfig, WarpTileConfig)](
             prepare=prepare,
             use_cuda_graph=use_cuda_graph,
             cold_l2=cold_l2,
-            max_spill_bytes=max_spill_bytes,
         )
     )
 
 
-def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: WaveTileShape](  # noqa: PLR0913
+def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: WaveTileShape](
     *,
     stage_id: str,
     backends: tuple[str, ...],
@@ -658,11 +676,9 @@ def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: Wa
     stage_field: str,
     prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[ShapeT, TileT]],
     tile_shapes: Sequence[ShapeT] | Callable[[AcceleratorTarget], Sequence[ShapeT]] | None = None,
-    work_scale: Callable[[TileT], float] = _default_tile_work_scale,
     prune_dominated: bool = True,
     use_cuda_graph: bool = True,
     cold_l2: bool = True,
-    max_spill_bytes: int = 0,
 ) -> StageDefinition[ShapeT, TileT]:
     """Register a ``WaveSchedule`` V2 autotune stage driven by ``WaveScheduleSpec``."""
     spec = _require_stage_spec(tuning, stage_field, WaveScheduleSpec)
@@ -673,6 +689,8 @@ def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: Wa
         if tile_shapes is None
         else tile_shapes
     )
+    pinned = ("block_m", "block_n", *({"variant"} if multi_variant else ()))
+    spec_desc = (_format_leaf_axes(tile_spec, pinned=pinned),)
 
     def _prod_tile(arch: object, shape: ShapeT) -> TileT | ParityBaseline[TileT]:
         schedule: WaveSchedule[TileT] = getattr(arch, stage_field)
@@ -685,7 +703,10 @@ def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: Wa
         # Use the smallest-area shipped tile as a guaranteed-legal parity baseline.
         ref_tile = min(
             schedule.tiles,
-            key=lambda t: (t.config.block_m * t.config.block_n, t.wave_cost),
+            key=lambda t: (
+                t.config.block_m * t.config.block_n,
+                float("inf") if t.wave_cost is None else t.wave_cost,
+            ),
         ).config
         return ParityBaseline(ref_tile)
 
@@ -697,12 +718,12 @@ def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: Wa
             tuning=tuning,
             patch_field=stage_field,
             shapes=shapes_arg,
-            space=_wave_tile_space(tile_spec, multi_variant=multi_variant),
+            candidates=_wave_tile_candidates(tile_spec, multi_variant=multi_variant),
+            describe_space=spec_desc,
             spill_key=lambda _s, cfg: cfg,
             prod_cfg=_prod_tile,
             build_patch=lambda rep: build_wave_schedule(
                 rep,
-                work_scale=work_scale,
                 max_tiles=spec.max_tiles,
                 prune_dominated=prune_dominated,
                 label=stage_id,
@@ -713,12 +734,11 @@ def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: Wa
             prepare=prepare,
             use_cuda_graph=use_cuda_graph,
             cold_l2=cold_l2,
-            max_spill_bytes=max_spill_bytes,
         )
     )
 
 
-def register_threshold_stage(  # noqa: PLR0913
+def register_threshold_stage(
     *,
     stage_id: str,
     backends: tuple[str, ...],
@@ -730,7 +750,6 @@ def register_threshold_stage(  # noqa: PLR0913
     disable_reason: str = "disable gated fast path",
     use_cuda_graph: bool = True,
     cold_l2: bool = True,
-    max_spill_bytes: int = 0,
 ) -> StageDefinition[int, bool]:
     """Register a monotonic crossover ``DispatchThreshold`` V2 stage driven by ``ThresholdSpec``."""
     spec = _require_stage_spec(tuning, stage_field, ThresholdSpec)
@@ -743,21 +762,9 @@ def register_threshold_stage(  # noqa: PLR0913
             f"{tuning.__name__}.SCHEMA.stages[{stage_field!r}].candidate_limits "
             f"must all exceed min_limit={spec.min_limit}"
         )
-
-    def _can_enable(target: AcceleratorTarget, pt: int) -> bool:
-        try:
-            spec.validate(DispatchThreshold(limit=pt), arch=target.architecture, label=stage_id)
-        except ValueError:
-            return False
-        return True
-
-    space: tuple[SpaceEntry[bool], ...] = (
-        FixedCandidate(False, reason=disable_reason),
-        FixedCandidate(
-            True,
-            reason=enable_reason,
-            when=Guard("ThresholdSpec hardware/range check", _can_enable),
-        ),
+    spec_desc = (
+        f"Threshold: min={spec.min_limit}, max={spec.max_limit} "
+        f"(False: {disable_reason}; True: {enable_reason})",
     )
 
     def _validate(target: AcceleratorTarget, pt: int, enabled: bool) -> None:
@@ -775,7 +782,8 @@ def register_threshold_stage(  # noqa: PLR0913
             tuning=tuning,
             patch_field=stage_field,
             shapes=spec.candidate_limits,
-            space=space,
+            candidates=lambda _target, _pt: (False, True),
+            describe_space=spec_desc,
             spill_key=lambda pt, enabled: (pt, enabled),
             prod_cfg=lambda arch, pt: spec.min_limit < pt <= getattr(arch, stage_field).limit,
             build_patch=lambda rep: DispatchThreshold(
@@ -785,7 +793,6 @@ def register_threshold_stage(  # noqa: PLR0913
             prepare=prepare,
             use_cuda_graph=use_cuda_graph,
             cold_l2=cold_l2,
-            max_spill_bytes=max_spill_bytes,
         )
     )
 

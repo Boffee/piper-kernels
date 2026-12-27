@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -457,11 +458,9 @@ def test_trellis_kv_calibration_sparse_union_tail_and_nvidia_encoder_harnesses(
             def plan_attention(self, _dev: torch.device, inputs: AttentionInputs) -> Any:
                 plan = base.plan(_SM120, inputs, num_sms=170)
                 if plan.frozen_pass is not None:
-                    plan = engine.replace(
+                    plan = replace(
                         plan,
-                        frozen_pass=engine.replace(
-                            plan.frozen_pass, kernel=_FakeKernel("frozen_stage1")
-                        ),
+                        frozen_pass=replace(plan.frozen_pass, kernel=_FakeKernel("frozen_stage1")),
                     )
                 return plan
 

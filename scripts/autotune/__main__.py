@@ -41,7 +41,6 @@ from .engine import (  # noqa: E402
     discover_plugins,
     ephemeral_triton_cache,
     format_report,
-    leaf_coverage_summary,
     make_provenance,
     match_stage_selectors,
     report_to_dict,
@@ -83,20 +82,6 @@ def _print_list() -> None:
         sys.stdout.write("\nTuning table coverage (top-level sections):\n")
         for label, stage_name, status in coverage:
             sys.stdout.write(f"  {label:<40s} {stage_name:<16s} [{status}]\n")
-
-    leaves = leaf_coverage_summary()
-    if leaves:
-        counts: dict[str, int] = {}
-        untuned: list[tuple[str, str, str]] = []
-        for label, sec, fld, status in leaves:
-            counts[status] = counts.get(status, 0) + 1
-            if status == "untuned":
-                untuned.append((label, sec, fld))
-        summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
-        sys.stdout.write(f"\nLeaf field coverage ({len(leaves)} fields: {summary}):\n")
-        for label, sec, fld in untuned:
-            leaf = f"{sec}.{fld}"
-            sys.stdout.write(f"  {label:<40s} {leaf:<42s} [untuned]\n")
 
 
 def _default_arch_for_stage(defn: StageDefinition[Any, Any]) -> str:
@@ -144,9 +129,11 @@ def _print_describe(selectors: Sequence[str], *, arch: str | None, run_all: bool
 
 def _print_status(selectors: Sequence[str], *, arch: str | None) -> None:
     active = _active_gpu()
-    resolved_arch = arch or (
-        active[1].architecture if active and active[1].architecture else "sm120"
-    )
+    resolved_arch = arch or (active[1].architecture if active and active[1].architecture else None)
+    if not resolved_arch:
+        raise SystemExit(
+            "No GPU detected; pass --arch (e.g. --arch sm120 or --arch gfx1201) with --status."
+        )
     try:
         rows = stage_provenance_status(resolved_arch, selectors=selectors)
     except ValueError as exc:
@@ -178,7 +165,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--describe",
         action="store_true",
-        help="Print declarative search space, bounds, guards, and prod coverage (CPU).",
+        help="Print V2 search space, bounds, candidate counts, and prod coverage (CPU).",
     )
     parser.add_argument(
         "--arch",
@@ -194,13 +181,13 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="require_zero_spill",
         action="store_true",
         default=True,
-        help="Drop candidates exceeding stage max_spill_bytes (default: enabled).",
+        help="Drop candidates with any register/scratch spill (default: enabled).",
     )
     spill_group.add_argument(
         "--allow-spills",
         dest="require_zero_spill",
         action="store_false",
-        help="Allow candidates exceeding stage max_spill_bytes (debugging opt-out).",
+        help="Allow candidates with register/scratch spills (debugging opt-out).",
     )
     cg_group = parser.add_mutually_exclusive_group()
     cg_group.add_argument(
@@ -299,7 +286,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     use_ephemeral = not args.persist_cache and not os.environ.get("TRITON_CACHE_DIR")
     cache_ctx = (
-        ephemeral_triton_cache(store_binary_only=(target.backend == "cuda"))
+        # NVIDIA spill inspection reads CUBIN ELF; AMD spill inspection needs amdgcn text.
+        ephemeral_triton_cache(store_binary_only=target.is_nvidia_cuda)
         if use_ephemeral
         else nullcontext(Path(str(knobs.cache.dir)))
     )

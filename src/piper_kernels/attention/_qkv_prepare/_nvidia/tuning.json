@@ -22,9 +22,8 @@
     "provenance": {"source": "manual"}
   },
   "sm120": {
-    "inherits": "sm80",
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "prepare": {
         "source": "autotuned",
         "gpu": "NVIDIA GeForce RTX 5090",
@@ -32,7 +31,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "b47dfa2b",
-        "src_hash": "ab5c0f61c615",
+        "src_hash": "d6466a7f9e2a",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -43,7 +42,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "b47dfa2b",
-        "src_hash": "ab5c0f61c615",
+        "src_hash": "d6466a7f9e2a",
         "zero_spill": true,
         "cuda_graph": true
       }

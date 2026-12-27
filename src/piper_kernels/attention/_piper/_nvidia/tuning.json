@@ -30,7 +30,7 @@
   },
   "sm120": {
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "minmax_score": {
         "source": "autotuned",
         "gpu": "NVIDIA GeForce RTX 5090",
@@ -38,7 +38,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "bfe3089a7627",
+        "src_hash": "995c879d07d5",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -49,7 +49,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "b47dfa2b",
-        "src_hash": "bfe3089a7627",
+        "src_hash": "995c879d07d5",
         "zero_spill": true
       },
       "prep": {
@@ -59,7 +59,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "b47dfa2b",
-        "src_hash": "bfe3089a7627",
+        "src_hash": "995c879d07d5",
         "zero_spill": true
       }
     },

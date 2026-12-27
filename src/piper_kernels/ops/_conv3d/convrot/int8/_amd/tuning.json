@@ -1,20 +1,7 @@
 {
-  "gfx1200": {
-    "provenance": {"source": "manual"},
-    "preparation": {"block_size": 8, "num_warps": 2},
-    "convolution": {
-      "tiles": [
-        {"config": {"block_m": 64, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 2}},
-        {"config": {"block_m": 64, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 2}},
-        {"config": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}},
-        {"config": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 2}}
-      ]
-    }
-  },
   "gfx1201": {
-    "inherits": "gfx1200",
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "preparation": {
         "source": "autotuned",
         "gpu": "AMD Radeon RX 9070 XT",
@@ -22,7 +9,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "9cc3b308",
-        "src_hash": "e740963fa8a6",
+        "src_hash": "7daaf6db0bdd",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -33,7 +20,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "e779c09e",
-        "src_hash": "e740963fa8a6",
+        "src_hash": "7daaf6db0bdd",
         "zero_spill": true,
         "cuda_graph": true
       }
@@ -49,5 +36,9 @@
         {"config": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8}, "wave_cost": 9.57, "cta_cost": 11.57}
       ]
     }
+  },
+  "gfx1200": {
+    "inherits": "gfx1201",
+    "provenance": {"source": "manual"}
   }
 }

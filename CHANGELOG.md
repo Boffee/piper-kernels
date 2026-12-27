@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `scripts/autotune`, AMD RDNA4 (`gfx1200`) tuning tables: switched all 14 AMD `tuning.json`
+  files to canonical `gfx1200 -> gfx1201` inheritance (upgrading `gfx1200` on 11 operators from
+  stale manual placeholders, including ConvRot INT8 linear's single-tile schedule, to calibrated
+  RDNA4 schedules), pruned dead `"inherits"` and synced arch-level `provenance.source` across all
+  28 `tuning.json` files (enforced in CI), upgraded `compute_source_hash` to vendor-scoped
+  kernel-closure hashing with cross-host and inheritance-aware `--status`, deleted obsolete V1
+  autotune machinery (`_space.py`, `leaf_coverage_summary`, unused knobs), and unified cold-cache
+  eviction sizing onto `AcceleratorTarget` LLC queries.
 - `piper_kernels` (internal cleanup & hardening): unified all autocast-disabling sites onto one
   Triton-free `piper_kernels._validation.autocast_disabled` helper, deleted dead pre-1.0 shims
   (`inverse_sqrt_group` on `convrot_rotate_groups_kernel` and `ProjectionExecutionPlan`), tightened

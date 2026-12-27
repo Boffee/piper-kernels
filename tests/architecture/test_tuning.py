@@ -496,6 +496,53 @@ def _side_b_feature_violations(feature_rel: Path) -> list[str]:
     return issues
 
 
+def _assert_raw_tuning_hygiene(
+    data_path: Path,
+    raw_tables: typing.Mapping[str, typing.Mapping[str, typing.Any]],
+    stage_names: tuple[str, ...],
+    *,
+    is_nv: bool,
+) -> None:
+    """Enforce no dead inherits, consistent arch provenance, and canonical RDNA4 root."""
+    allowed_prov_keys = frozenset({"source", "notes", *stage_names})
+    for arch_name, raw_entry in raw_tables.items():
+        prov = raw_entry.get("provenance")
+        assert isinstance(prov, dict), f"{data_path}:{arch_name} missing provenance dict"
+        assert prov, f"{data_path}:{arch_name} empty provenance"
+        unknown_prov = set(prov) - allowed_prov_keys
+        assert not unknown_prov, (
+            f"{data_path}:{arch_name} unknown provenance key(s): {sorted(unknown_prov)}"
+        )
+        orphan_stages = [s for s in stage_names if s in prov and s not in raw_entry]
+        assert not orphan_stages, (
+            f"{data_path}:{arch_name} provenance defines non-local stage(s): {orphan_stages}"
+        )
+        all_local = all(stage in raw_entry for stage in stage_names)
+        if "inherits" in raw_entry:
+            assert not all_local, (
+                f"{data_path}:{arch_name} carries dead 'inherits': {raw_entry['inherits']!r} "
+                "despite defining every stage locally"
+            )
+        all_autotuned = all_local and all(
+            isinstance(prov.get(stage), dict) and prov[stage].get("source") == "autotuned"
+            for stage in stage_names
+        )
+        expected_source = "autotuned" if all_autotuned else "manual"
+        assert prov.get("source") == expected_source, (
+            f"{data_path}:{arch_name} provenance.source={prov.get('source')!r}, "
+            f"expected {expected_source!r}"
+        )
+    if not is_nv:
+        assert "inherits" not in raw_tables["gfx1201"], (
+            f"{data_path}: gfx1201 must be the canonical RDNA4 root (no 'inherits')"
+        )
+        g0_prov = raw_tables["gfx1200"].get("provenance", {})
+        if not isinstance(g0_prov, dict) or g0_prov.get("source") != "autotuned":
+            assert raw_tables["gfx1200"].get("inherits") == "gfx1201", (
+                f"{data_path}: un-tuned gfx1200 must inherit gfx1201"
+            )
+
+
 def test_all_tuning_tables_satisfy_invariants(monkeypatch: pytest.MonkeyPatch) -> None:
     """Validate every JSON-backed GPU tuning table, provenance, and resolve_arch_tuning."""
     v2_tuning = importlib.import_module("piper_kernels._tuning")
@@ -552,10 +599,7 @@ def test_all_tuning_tables_satisfy_invariants(monkeypatch: pytest.MonkeyPatch) -
                         assert resolve_arch(target_cls(backend, arch_name)) is None
             raw_tables = v2_tuning.read_raw_tuning_tables(data_path)
             assert set(arch_tunings) == set(raw_tables)
-            for arch_name, raw_entry in raw_tables.items():
-                prov = raw_entry.get("provenance")
-                assert isinstance(prov, dict), f"{data_path}:{arch_name} missing provenance dict"
-                assert prov, f"{data_path}:{arch_name} empty provenance"
+            _assert_raw_tuning_hygiene(data_path, raw_tables, tuple(mod.SCHEMA.stages), is_nv=is_nv)
             for arch_name, table in arch_tunings.items():
                 validator(table, arch=arch_name)
 

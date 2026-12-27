@@ -2,10 +2,10 @@
 
 Splits the autotuner into small focused core modules while exposing one import surface
 for plugins and tests:
-- ``_io.py``: tournament config/report dataclasses and JSON persistence
-- ``_space.py``: declarative ``CandidateFamily`` / ``Guard`` DSL
+- ``_io.py``: tournament config/report dataclasses, kernel-closure hashing, and JSON persistence
 - ``_precompile.py``: pure-CPU multi-process Triton/Gluon pre-compilation
-- ``_registry.py``: Model C ``StageDefinition``, CPU validation, and plugin discovery
+- ``_registry.py``: V2 ``StageDefinition``, CPU validation, provenance status, and plugin discovery
+- ``_v2.py``: schema-driven V2 stage builders and 2-term wave-schedule calibration
 - ``engine.py`` (this file): GPU spill probing, coarse-to-fine tournament, and reporting
 """
 
@@ -19,7 +19,7 @@ from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cache, partial
 from types import MappingProxyType
 from typing import Any
@@ -31,7 +31,11 @@ from triton.runtime.errors import OutOfResources
 from triton.runtime.jit import JITFunction
 
 from piper_kernels._triton.runtime import GraphWorkspace
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    device_last_level_cache_bytes,
+    resolve_last_level_cache_bytes,
+)
 
 from ._io import (
     ShapeResult,
@@ -56,14 +60,13 @@ from ._precompile import (
 from ._registry import (
     CandidateRunner,
     ParityBaseline,
-    PatchBuilder,
     StageDefinition,
     StageHarness,
     apply_stage_patch,
     compress_crossover_threshold,
     describe_stage_space,
     discover_plugins,
-    leaf_coverage_summary,
+    expand_candidates,
     make_candidate_validator,
     match_stage_selectors,
     register_stage,
@@ -76,16 +79,10 @@ from ._registry import (
     validate_stage_space,
     write_stage_patch,
 )
-from ._space import (
-    CandidateFamily,
-    FixedCandidate,
-    Guard,
-    SpaceEntry,
-    expand_space,
-)
 
 _EMPTY_COUNTS: Mapping[str, int] = MappingProxyType({})
 _BENCHMARKING: ContextVar[bool] = ContextVar("autotune_benchmarking", default=False)
+_LLC_EVICTION_MULTIPLIER = 2.7
 # Track real AMDGPU VGPR/scratch spills: LLVM spills excess SGPRs into free VGPR lanes with
 # zero scratch memory (``amdhsa_private_segment_fixed_size == 0``), whereas any SGPR spill to
 # scratch raises ``amdhsa_private_segment_fixed_size > 0``.
@@ -101,8 +98,30 @@ def is_benchmarking() -> bool:
     return _BENCHMARKING.get()
 
 
+def _llc_eviction_bytes(
+    dev: torch.device,
+    *,
+    min_bytes: int,
+    max_bytes: int | None = None,
+    target: AcceleratorTarget | None = None,
+) -> int:
+    """Return a 16B-aligned cold-cache eviction size (>2.6x LLC) from ``AcceleratorTarget``."""
+    if target is not None:
+        llc_bytes = resolve_last_level_cache_bytes(target, 0)
+    elif dev.type == "cuda":
+        llc_bytes = resolve_last_level_cache_bytes(
+            AcceleratorTarget.from_device(dev), device_last_level_cache_bytes(dev)
+        )
+    else:
+        llc_bytes = 0
+    size = max(min_bytes, int(llc_bytes * _LLC_EVICTION_MULTIPLIER))
+    if max_bytes is not None:
+        size = min(max_bytes, size)
+    return ((size + 15) // 16) * 16
+
+
 class ColdWeightRing:
-    """Shared L2-overflowing slab producing cold weight views for CUDA-Graph GEMV loops."""
+    """Shared LLC-overflowing slab producing cold weight views for CUDA/HIP-Graph GEMV loops."""
 
     def __init__(
         self,
@@ -112,16 +131,11 @@ class ColdWeightRing:
         seed: int = 399,
         max_bytes: int = 256 * 1024 * 1024,
         min_bytes: int = 64 * 1024 * 1024,
+        target: AcceleratorTarget | None = None,
     ) -> None:
-        l2_bytes = torch.cuda.get_device_properties(dev).L2_cache_size if dev.type == "cuda" else 0
-        # AMD HIP reports only L2 (e.g. 8 MiB on RDNA4) and omits Infinity Cache (64 MiB MALL),
-        # so enforce the same 256 MiB eviction floor used by _readonly_l2_flush_buffer().
-        floor_bytes = (
-            min(max_bytes, max(min_bytes, 256 * 1024 * 1024))
-            if (dev.type == "cuda" and torch.version.hip is not None)
-            else min_bytes
+        self.ring_bytes = _llc_eviction_bytes(
+            dev, min_bytes=min_bytes, max_bytes=max_bytes, target=target
         )
-        self.ring_bytes = max(floor_bytes, min(max_bytes, int(l2_bytes * 2.7)))
         elem_bytes = torch.empty((), dtype=dtype).element_size()
         n_elems = self.ring_bytes // elem_bytes
         low, high = (-127, 128) if dtype.is_signed else (0, 256)
@@ -167,10 +181,6 @@ def run_cold_weight_ring[OutT](
     for w in weights[1:]:
         out = step(w)
     return out
-
-
-class UnsupportedCandidateError(ValueError):
-    """Signal that a candidate is intentionally unsupported for a shape (skip cleanly)."""
 
 
 def default_allclose(ref: torch.Tensor, out: torch.Tensor) -> bool:
@@ -519,16 +529,19 @@ _RO_FLUSH_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _readonly_l2_flush_buffer(dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return a cached ``(slab, out_scalar)`` pair for read-only L2 eviction (>2.6x L2)."""
+    """Return a cached ``(slab, out_scalar)`` pair for read-only LLC eviction (>2.6x LLC)."""
     idx = 0 if dev.index is None else int(dev.index)
     cached = _RO_FLUSH_CACHE.get(idx)
     if cached is not None:
         return cached
-    l2_bytes = torch.cuda.get_device_properties(dev).L2_cache_size
-    min_bytes = max(256 * 1024 * 1024, int(l2_bytes * 2.65))
-    driver_active: Any = triton.runtime.driver.active
-    buf: torch.Tensor = driver_active.get_empty_cache_for_benchmark()
-    if buf.device != dev or buf.numel() * buf.element_size() < min_bytes:
+    min_bytes = _llc_eviction_bytes(dev, min_bytes=256 * 1024 * 1024)
+    buf: torch.Tensor | None = None
+    if min_bytes <= 256 * 1024 * 1024:
+        driver_active: Any = triton.runtime.driver.active
+        cand: torch.Tensor = driver_active.get_empty_cache_for_benchmark()
+        if cand.device == dev and cand.numel() * cand.element_size() >= min_bytes:
+            buf = cand
+    if buf is None:
         buf = torch.zeros(min_bytes // 4, device=dev, dtype=torch.int32)
     out = torch.empty((), device=dev, dtype=torch.int64)
     _RO_FLUSH_CACHE[idx] = (buf, out)
@@ -729,7 +742,7 @@ def _screen[ShapeT, CfgT](
             else:
                 sp = harness.spills(shape, cand)
             state.spills[cand] = sp
-            if opts.require_zero_spill and sp is not None and sp > defn.max_spill_bytes:
+            if opts.require_zero_spill and sp is not None and sp > 0:
                 _reject(state, cand, "spill")
                 continue
             if not _verify_candidate(runners, refs, cand, check_fn):
@@ -746,8 +759,6 @@ def _screen[ShapeT, CfgT](
             )
         except OutOfResources:
             _reject(state, cand, "oom")
-        except UnsupportedCandidateError:
-            _reject(state, cand, "unsupported")
 
 
 def _select_finalists[CfgT](
@@ -814,7 +825,7 @@ def _tune_one_shape[ShapeT, CfgT](
     cands: Sequence[CfgT],
 ) -> tuple[ShapeResult[ShapeT, CfgT], float, float, float]:
     """Run prep, coarse screening, and fine scoring for a single shape."""
-    defn, harness, opts = ctx.defn, ctx.harness, ctx.opts
+    harness, opts = ctx.harness, ctx.opts
 
     t0 = time.perf_counter()
     runners = _normalize_runners(harness.runners(shape))
@@ -871,11 +882,7 @@ def _tune_one_shape[ShapeT, CfgT](
         prod_reason = state.reasons.get(prod)
         if prod_reason == "spill":
             prod_spills = state.spills.get(prod)
-            prod_rejected = (
-                f"spill({prod_spills}B>{defn.max_spill_bytes}B)"
-                if prod_spills is not None
-                else "spill"
-            )
+            prod_rejected = f"spill({prod_spills}B>0B)" if prod_spills is not None else "spill"
         elif prod_reason is not None:
             prod_rejected = prod_reason
 
@@ -913,16 +920,12 @@ def tune_stage[ShapeT, CfgT](
 
     shape_plans: list[tuple[ShapeT, CfgT | None, CfgT | None, list[CfgT]]] = []
     for shape in defn.resolve_shapes(target):
-        cands, _ = expand_space(defn.space, target, shape, validator=validator)
+        cands, _ = expand_candidates(defn, target, shape, validator=validator)
         if not cands:
             raise RuntimeError(
                 f"Search space produced 0 legal candidates for {report_name} shape={shape}"
             )
-        raw_prod = (
-            harness.prod_cfg(shape)
-            if harness.prod_cfg is not None
-            else (defn.prod_cfg(arch_tuning, shape) if defn.prod_cfg is not None else None)
-        )
+        raw_prod = defn.prod_cfg(arch_tuning, shape) if defn.prod_cfg is not None else None
         if isinstance(raw_prod, ParityBaseline):
             prod: CfgT | None = None
             ref_cfg: CfgT | None = raw_prod.cfg
@@ -955,7 +958,7 @@ def tune_stage[ShapeT, CfgT](
                 jobs.extend(
                     active_pool.capture(
                         _iter_candidate_probes(defn, harness, shape, runners, cands, seen_spills),
-                        skip_errors=(OutOfResources, UnsupportedCandidateError),
+                        skip_errors=(OutOfResources,),
                         seen_hashes=seen_hashes,
                     )
                 )
@@ -1047,21 +1050,14 @@ def format_report[ShapeT, CfgT](report: StageReport[ShapeT, CfgT]) -> str:
 
 
 __all__ = [
-    "CandidateFamily",
-    "CandidateRunner",
     "ColdWeightRing",
-    "FixedCandidate",
-    "Guard",
     "ParityBaseline",
-    "PatchBuilder",
     "PrecompilePool",
     "ShapeResult",
-    "SpaceEntry",
     "StageDefinition",
     "StageHarness",
     "StageReport",
     "TournamentConfig",
-    "UnsupportedCandidateError",
     "WaveTileCalibration",
     "all_launched_spills",
     "apply_stage_patch",
@@ -1071,21 +1067,19 @@ __all__ = [
     "compiled_spills",
     "compress_crossover_threshold",
     "compute_source_hash",
-    "default_allclose",
     "default_compile_workers",
     "default_int8_parity",
     "describe_stage_space",
     "discover_plugins",
     "ephemeral_triton_cache",
-    "expand_space",
+    "expand_candidates",
     "format_dataclass_literal",
     "format_report",
     "is_benchmarking",
-    "leaf_coverage_summary",
+    "is_capturing",
     "make_provenance",
     "match_stage_selectors",
     "register_stage",
-    "replace",
     "report_to_dict",
     "resolve_prod_tuning",
     "resolve_tuning_arch",

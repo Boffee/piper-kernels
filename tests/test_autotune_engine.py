@@ -10,7 +10,7 @@ import sys
 import weakref
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -139,7 +139,7 @@ def _make_stage(
     *,
     backends: tuple[str, ...] = ("cuda",),
     shapes: Any = (1,),
-    space: Sequence[Any] = (engine.FixedCandidate(1, reason="test"),),
+    candidates: Any = lambda _t, _s: (1,),
     prepare: Any = _default_prepare,
     tuning: ModuleType = _DUMMY_TUNING,
     patch_field: str = "stage",
@@ -152,7 +152,7 @@ def _make_stage(
         backends=backends,
         description=stage_id,
         shapes=shapes,
-        space=tuple(space),
+        candidates=candidates,
         prepare=prepare,
         tuning=tuning,
         patch_field=patch_field,
@@ -162,8 +162,9 @@ def _make_stage(
     )
 
 
-def _sample_space(pairs: tuple[tuple[int, int], ...]) -> tuple[engine.CandidateFamily[_SampleCfg]]:
-    return (engine.CandidateFamily(_SampleCfg, axes={("bm", "warps"): pairs}),)
+def _sample_cands(pairs: tuple[tuple[int, int], ...]) -> Callable[[Any, Any], list[_SampleCfg]]:
+    cfgs = [_SampleCfg(bm, warps) for bm, warps in pairs]
+    return lambda _t, _s: cfgs
 
 
 def _const_bench(fn: object, _warmup: int, _rep: int) -> float:
@@ -246,8 +247,31 @@ def test_write_stage_patch_contracts_with_inherits(tmp_path: Path) -> None:
     thr_0 = DispatchThreshold(limit=0)
     assert engine.write_stage_patch(pdl_stage, _SM120, thr_128, **kw_p)[1]
     assert not engine.write_stage_patch(pdl_stage, _SM120, thr_128, **kw_p)[1]
-    assert _load_json(qkv_dest)["sm120"]["provenance"]["pdl_max_tokens"]["gpu"] == "RTX 5090"
-    assert engine.write_stage_patch(pdl_stage, _SM121, thr_0, dest_override=qkv_dest)[1]
+    sm120_raw = _load_json(qkv_dest)["sm120"]
+    assert sm120_raw["provenance"]["pdl_max_tokens"]["gpu"] == "RTX 5090"
+    assert sm120_raw["provenance"]["source"] == "autotuned"
+    assert "inherits" not in sm120_raw
+    # Partial write on sm121 keeps inherits + manual arch provenance until all stages are tuned.
+    assert engine.write_stage_patch(pdl_stage, _SM121, thr_0, **kw_p)[1]
+    sm121_raw = _load_json(qkv_dest)["sm121"]
+    assert sm121_raw["inherits"] == "sm120"
+    assert sm121_raw["provenance"]["source"] == "manual"
+    # Writing the remaining stage promotes sm121 provenance.source and drops dead inherits.
+    assert engine.write_stage_patch(nv_qkv_stages.PREPARE, _SM121, before_qkv_prep, **kw_p)[1]
+    sm121_full = _load_json(qkv_dest)["sm121"]
+    assert sm121_full["provenance"]["source"] == "autotuned"
+    assert "inherits" not in sm121_full
+    # Writing all stages without provenance still prunes dead inherits while staying manual.
+    qkv_dest2 = tmp_path / "qkv_tuning_no_prov.json"
+    shutil.copy(qkv_t.TUNING_DATA_PATH, qkv_dest2)
+    assert engine.write_stage_patch(pdl_stage, _SM121, thr_0, dest_override=qkv_dest2)[1]
+    assert "inherits" in _load_json(qkv_dest2)["sm121"]
+    assert engine.write_stage_patch(
+        nv_qkv_stages.PREPARE, _SM121, before_qkv_prep, dest_override=qkv_dest2
+    )[1]
+    sm121_no_prov = _load_json(qkv_dest2)["sm121"]
+    assert "inherits" not in sm121_no_prov
+    assert sm121_no_prov["provenance"]["source"] == "manual"
     rel_qkv = qkv_t.SCHEMA.load(qkv_dest)
     assert (rel_qkv["sm120"].pdl_max_tokens, rel_qkv["sm121"].pdl_max_tokens) == (thr_128, thr_0)
     assert (rel_qkv["sm120"].prepare, rel_qkv["sm121"].prepare) == (
@@ -642,8 +666,6 @@ def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
     c_prod, c_spilling = _SampleCfg(16, 2), _SampleCfg(128, 8)
 
     def _inplace(cfg: _SampleCfg) -> torch.Tensor:
-        if cfg.bm == 99:
-            raise engine.UnsupportedCandidateError("unsupported tile")
         buf.fill_(5.0 if cfg.bm == 32 else 1.0)
         return buf
 
@@ -654,7 +676,7 @@ def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
         "synthetic.stage",
         shapes=((128, 16),),
         prod_cfg=lambda _a, _s: c_prod,
-        space=_sample_space(((16, 2), (32, 2), (64, 4), (128, 8), (99, 2))),
+        candidates=_sample_cands(((16, 2), (32, 2), (64, 4), (128, 8))),
     )
     harness = engine.StageHarness(
         runners=lambda _s: [_inplace, _second], spills=lambda _s, c: 8 if c == c_spilling else 0
@@ -662,8 +684,8 @@ def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
     opts = engine.TournamentConfig(require_zero_spill=True)
     report = engine.tune_stage(defn, harness, _SM120, opts, bench_fn=_const_bench)
     assert report.results[0].winner == c_prod
-    assert dict(report.results[0].rejected) == {"parity": 2, "spill": 1, "unsupported": 1}
-    assert "rej=parity:2,spill:1,unsupported:1" in engine.format_report(report)
+    assert dict(report.results[0].rejected) == {"parity": 2, "spill": 1}
+    assert "rej=parity:2,spill:1" in engine.format_report(report)
 
     json_path = tmp_path / "run.json"
     stages_out = [engine.report_to_dict(report, stage_id="synthetic.stage", patch=c_prod)]
@@ -675,8 +697,10 @@ def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
     assert payload["stages"][0]["results"][0]["rejected"]["parity"] == 2
     assert payload["stages"][0]["patch"] == {"bm": 16, "warps": 2}
 
-    one_probe = (engine.FixedCandidate(c_prod, reason="probe"),)
-    broken_defn = _make_stage("synthetic.broken", shapes=((128, 16),), space=one_probe)
+    def _one_probe(_t: object, _s: object) -> tuple[_SampleCfg, ...]:
+        return (c_prod,)
+
+    broken_defn = _make_stage("synthetic.broken", shapes=((128, 16),), candidates=_one_probe)
     broken_harness = engine.StageHarness(
         runners=lambda _s: lambda _c: torch.zeros(1),
         spills=lambda _s, _c: (_ for _ in ()).throw(RuntimeError("Spill probe did not launch")),
@@ -690,7 +714,10 @@ def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
     spill_calls: list[tuple[int, _SampleCfg]] = []
     memo_shapes = ((128, 8), (128, 16), (128, 64), (256, 8), (256, 64))
     memo_defn = _make_stage(
-        "synthetic.memo", shapes=memo_shapes, space=one_probe, spill_key=lambda s, c: (s[0], c)
+        "synthetic.memo",
+        shapes=memo_shapes,
+        candidates=_one_probe,
+        spill_key=lambda s, c: (s[0], c),
     )
     memo_h = engine.StageHarness(
         runners=lambda _s: lambda _c: torch.zeros(1),
@@ -700,16 +727,13 @@ def test_tune_stage_tracks_rejections_clones_refs_and_memoizes_spills(
     assert spill_calls == [(128, c_prod), (256, c_prod)]
 
 
-def test_max_spill_bytes_benchmarking_context_and_provenance_status(
+def test_zero_spill_benchmarking_context_and_provenance_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify per-stage spill budget, is_benchmarking() contextvar, and provenance status."""
+    """Verify zero-spill enforcement, is_benchmarking() contextvar, and provenance status."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    c_clean, c_budget, c_over = _SampleCfg(16, 2), _SampleCfg(32, 4), _SampleCfg(64, 8)
-    spills_map, lat_map = (
-        {c_clean: 0, c_budget: 24, c_over: 32},
-        {c_clean: 5.0, c_budget: 2.0, c_over: 1.0},
-    )
+    c_clean, c_spill = _SampleCfg(16, 2), _SampleCfg(32, 4)
+    spills_map, lat_map = {c_clean: 0, c_spill: 8}, {c_clean: 5.0, c_spill: 1.0}
     seen_bench, last_cfg = [], []
 
     def _runner(cfg: _SampleCfg) -> torch.Tensor:
@@ -723,18 +747,14 @@ def test_max_spill_bytes_benchmarking_context_and_provenance_status(
         fn()
         return lat_map[last_cfg[-1]]
 
-    defn = _make_stage(
-        "synthetic.spill_budget",
-        space=_sample_space(((16, 2), (32, 4), (64, 8))),
-        max_spill_bytes=24,
-    )
+    defn = _make_stage("synthetic.zero_spill", candidates=_sample_cands(((16, 2), (32, 4))))
     assert engine.is_benchmarking() is False
     h = engine.StageHarness(runners=lambda _s: _runner, spills=lambda _s, c: spills_map[c])
     rep = engine.tune_stage(
         defn, h, _SM120, engine.TournamentConfig(require_zero_spill=True), bench_fn=_ctx_bench
     )
     assert engine.is_benchmarking() is False
-    assert (rep.results[0].winner, dict(rep.results[0].rejected)) == (c_budget, {"spill": 1})
+    assert (rep.results[0].winner, dict(rep.results[0].rejected)) == (c_clean, {"spill": 1})
     assert set(seen_bench) == {False, True}
 
     src_hash = engine.compute_source_hash(nv_stages.nv_tuning)
@@ -750,7 +770,27 @@ def test_max_spill_bytes_benchmarking_context_and_provenance_status(
     assert (prov["src_hash"], prov["zero_spill"], prov["cuda_graph"]) == (src_hash, True, True)
     statuses = engine.stage_provenance_status("sm120", selectors=["trellis_kv.frozen_d128"])
     assert (len(statuses), statuses[0]["stage_id"]) == (1, "trellis_kv.frozen_d128")
-    assert statuses[0]["status"] in ("FRESH", "STALE", "MANUAL", "INHERITED")
+    assert statuses[0]["status"] == "FRESH"
+    # Cross-host torch tags (+rocm vs +cu) with the same base version must not cause false STALE.
+    base_torch = torch.__version__.partition("+")[0]
+    cross_host = engine.stage_provenance_status(
+        "sm120", selectors=["trellis_kv.frozen_d128"], torch_version=f"{base_torch}+rocm10.2.0"
+    )
+    assert cross_host[0]["status"] == "FRESH"
+    # Base version mismatch must mark both parent and inheriting child STALE.
+    stale_parent = engine.stage_provenance_status(
+        "sm120", selectors=["trellis_kv.frozen_d128"], torch_version="9.99.0+cu132"
+    )
+    stale_child = engine.stage_provenance_status(
+        "sm121", selectors=["trellis_kv.frozen_d128"], torch_version="9.99.0+cu132"
+    )
+    assert stale_parent[0]["status"] == "STALE"
+    assert stale_child[0]["status"] == "STALE"
+    assert "inherited from sm120:" in stale_child[0]["detail"]
+    # Multi-hop inheritance (sm89 -> sm86 -> sm80 manual) preserves "(manual)" origin detail.
+    sm89_rec = engine.stage_provenance_status("sm89", selectors=["recurrent.conv1d_step"])
+    assert sm89_rec[0]["status"] == "INHERITED"
+    assert "(manual)" in sm89_rec[0]["detail"]
 
 
 def test_multi_runner_coarse_screening_and_ephemeral_cache(
@@ -767,7 +807,7 @@ def test_multi_runner_coarse_screening_and_ephemeral_cache(
         "synthetic.multi_runner",
         backends=("hip",),
         shapes=(0,),
-        space=_sample_space(((16, 2), (32, 4))),
+        candidates=_sample_cands(((16, 2), (32, 4))),
     )
     rep = engine.tune_stage(
         defn,
@@ -861,7 +901,7 @@ def test_tune_stage_materializes_runners_before_precompile_capture(
         "test.precompile_order",
         backends=("hip",),
         shapes=(64, 128),
-        space=(engine.CandidateFamily(_ValCfg, axes={"val": (1, 2)}),),
+        candidates=lambda _t, _s: (_ValCfg(1), _ValCfg(2)),
         spill_key=lambda s, c: (s, c),
         prepare=lambda _d, _t: engine.StageHarness(runners=_runners),
     )
@@ -886,12 +926,12 @@ def test_prod_rejection_records_reason_warns_in_report_and_blocks_write_on_parit
     """Verify prod rejections are surfaced loudly and parity failures refuse ``--write``."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     c_prod, c_alt = _SampleCfg(16, 2), _SampleCfg(32, 4)
-    space = _sample_space(((16, 2), (32, 4)))
+    cands = _sample_cands(((16, 2), (32, 4)))
 
     # 1. Spill rejection on prod is recorded in ShapeResult, format_report, and report_to_dict.
     base_kw: dict[str, Any] = {
         "shapes": ((64, 16),),
-        "space": space,
+        "candidates": cands,
         "prod_cfg": lambda _a, _s: c_prod,
     }
     spill_defn = _make_stage("synthetic.prod_spill", **base_kw)
@@ -947,97 +987,77 @@ def test_prod_rejection_records_reason_warns_in_report_and_blocks_write_on_parit
 # ---------------------------------------------------------------------------
 
 
-def test_declarative_search_space_schema_legality_and_stage_guards() -> None:
-    """Verify schema checks, legality filtering, StageDefinition guards, and lossy roundtrip."""
-
-    # 1. Fail-fast schema validation on CandidateFamily, Guard, FixedCandidate.
-    def _bad_fam(match: str, axes: dict[Any, Any], **kw: Any) -> None:
-        _expect_error(match, lambda: engine.CandidateFamily(_SampleCfg, axes=axes, **kw))
-
-    _bad_fam("unknown field", {"bm": 16, "warps": 2, "typo": 1})
-    _bad_fam("missing required", {"bm": (16, 32)})
-    _bad_fam("duplicate field", {"bm": 16, ("bm", "warps"): ((16, 2),)})
-    _bad_fam("both axes and derive", {"bm": 16, "warps": 2}, derive={"warps": lambda _t, _s, _f: 2})
-    _bad_fam("immutability", {"bm": [16, 32], "warps": 2})
-    _bad_fam("2-tuples", {("bm", "warps"): ((16, 2, 3),)})
-    _expect_error("non-empty", lambda: engine.Guard("   ", lambda _t, _s: True))
-    _expect_error("non-empty", lambda: engine.FixedCandidate(None, reason=""))
-
-    # 2. Coupled axes + ValueError-only legality filter + non-ValueError bug crash.
-    guard = engine.Guard("not (bm=32 and pdl=True)", lambda _t, _s, c: not (c.bm == 32 and c.pdl))
-    axes = {"bm": (16, 32), "warps": (4, 8), "pdl": (False, True)}
-    space = (engine.CandidateFamily(_SampleCfg, axes=axes, where=(guard,)),)
+def test_candidate_expansion_legality_and_stage_guards() -> None:
+    """Verify candidate dedup, ValueError-only legality, StageDefinition guards, and roundtrip."""
+    # 1. Deduplication + ValueError-only legality filter + non-ValueError bug propagation.
+    raw_cands = (
+        _SampleCfg(16, 4, False),
+        _SampleCfg(16, 4, False),
+        _SampleCfg(16, 8, False),
+        _SampleCfg(32, 4, True),
+    )
 
     def _legality(_t: AcceleratorTarget, _s: int, cfg: _SampleCfg) -> None:
         if cfg.bm == 16 and cfg.warps > 4:
             raise ValueError("bm=16 does not support >4 warps")
 
-    cands, exps = engine.expand_space(space, _SM120, 128, validator=_legality)
-    assert cands == [
-        _SampleCfg(16, 4, False),
-        _SampleCfg(16, 4, True),
-        _SampleCfg(32, 4, False),
-        _SampleCfg(32, 8, False),
-    ]
-    assert (exps[0].raw_count, exps[0].legal_count, len(exps[0].candidates)) == (8, 6, 4)
+    legal_stage = _make_stage(
+        "synthetic.legal",
+        shapes=(128,),
+        candidates=lambda _t, _s: raw_cands,
+        validate_candidate=_legality,
+    )
+    cands, raw_count = engine.expand_candidates(legal_stage, _SM120, 128)
+    assert raw_count == 4
+    assert cands == [_SampleCfg(16, 4, False), _SampleCfg(32, 4, True)]
 
     def _buggy(_t: AcceleratorTarget, _s: int, _c: _SampleCfg) -> None:
         raise TypeError("unexpected internal bug")
 
     _expect_error(
         "unexpected internal bug",
-        lambda: engine.expand_space(space, _SM120, 128, validator=_buggy),
+        lambda: engine.expand_candidates(legal_stage, _SM120, 128, validator=_buggy),
         TypeError,
     )
 
-    # 3. Dead active family, production coverage drift, and lossy round-trip fail validation.
+    # 2. Empty candidate space, production coverage drift, and lossy round-trip fail validation.
     nv_t = nv_stages.nv_tuning
-    dead_fam = engine.CandidateFamily(
-        TileConfig,
-        axes={"block_m": 16, "block_n": 128, "block_k": 32, "num_warps": 4, "num_stages": 2},
-        where=(engine.Guard("impossible", lambda _t, _s, _c: False),),
-    )
-    dead_stage = _make_stage(
-        "synthetic.dead_family",
+    empty_stage = _make_stage(
+        "synthetic.empty_space",
         tuning=nv_t,
-        patch_field="frozen_d128",
-        build_patch=lambda _r: WaveSchedule(tiles=()),
+        patch_field="reduce",
+        shapes=("reduce",),
+        candidates=lambda _t, _s: (),
+        build_patch=_first_winner,
         validate_candidate=_noop_validate,
-        shapes=((16, 128),),
-        space=(
-            engine.FixedCandidate(
-                TileConfig(16, 128, 32, num_warps=4, num_stages=2), reason="base"
-            ),
-            dead_fam,
-        ),
     )
-    drift_fam = engine.CandidateFamily(BlockConfig, axes={"block_size": (16,), "num_warps": (2,)})
     drift_stage = _make_stage(
         "synthetic.prod_drift",
         tuning=nv_t,
         patch_field="reduce",
         shapes=("reduce",),
-        space=(drift_fam,),
+        candidates=lambda _t, _s: (BlockConfig(block_size=16, num_warps=2),),
         prod_cfg=lambda arch, _s: arch.reduce,
         build_patch=_first_winner,
         validate_candidate=_noop_validate,
     )
-    lossy_reduce = engine.replace(
+    lossy_reduce = replace(
         nv_stages.REDUCE,
         build_patch=lambda _rep: BlockConfig(block_size=16, num_warps=2),
     )
     for match, stg in (
-        ("produced 0 legal kept candidates", dead_stage),
+        ("search space empty", empty_stage),
         ("outside the declared search space", drift_stage),
         ("round-trip mismatch", lossy_reduce),
     ):
         _expect_error(match, lambda s=stg: engine.validate_stage_space(s))
 
-    # 4. StageDefinition constructor guards for tuning / patch_field / build_patch / validator.
+    # 3. StageDefinition constructor guards for tuning / patch_field / candidates / build_patch.
     def _bad_stage(match: str, exc: type[BaseException] = ValueError, **kw: Any) -> None:
         _expect_error(match, lambda: _make_stage("test.guard", **kw), exc)
 
     _bad_stage("must export SCHEMA", TypeError, tuning=ModuleType("_no_schema"))
+    _bad_stage("candidates must be callable", tuning=nv_t, patch_field="reduce", candidates=None)
     _bad_stage("build_patch must be callable", tuning=nv_t, patch_field="reduce", build_patch=None)
     _bad_stage(
         "validate_candidate must be callable",
@@ -1090,31 +1110,12 @@ def test_registered_autotune_search_spaces_are_valid_on_cpu(op_name: str) -> Non
 
 
 def test_registered_autotune_coverage_cli_pdl_and_registry_guards() -> None:
-    """Verify 100% stage/leaf coverage, CLI zero-spill defaults, PDL invariants, registry guards."""
+    """Verify 100% stage coverage, CLI zero-spill defaults, PDL invariants, registry guards."""
     assert "-> frozen_d128" in engine.describe_stage_space(nv_stages.FROZEN_D128, _SM120)
 
     coverage = engine.stage_coverage_summary()
     assert coverage
     assert all(status == "writable" for _, _, status in coverage), coverage
-
-    leaf_rows = engine.leaf_coverage_summary()
-    assert leaf_rows
-    by_leaf = {(label, sec, fld): status for label, sec, fld, status in leaf_rows}
-    assert set(by_leaf.values()) == {"writable"}
-    for key in (
-        ("attention/_trellis_kv/_nvidia", "frozen_d128", "tiles"),
-        ("attention/_trellis_kv/_nvidia", "encoder", "entries"),
-        ("attention/_trellis_kv/_nvidia", "fused_tail_max_cap", "limit"),
-        ("attention/_trellis_kv/_amd", "last_cta_quant_max_tokens", "limit"),
-        ("attention/_qkv_prepare/_nvidia", "pdl_max_tokens", "limit"),
-        ("ops/_conv3d/convrot/int8/_nvidia", "preparation", "block_size"),
-        ("ops/_conv3d/convrot/int8/_amd", "convolution", "tiles"),
-        ("ops/_linear/convrot/trellis/_nvidia", "gemm_max_rows", "limit"),
-        ("ops/_moe/_nvidia", "int8_gemv", "warps_n"),
-        ("ops/_moe/_nvidia", "trellis_gemm", "tiles"),
-        ("ops/_linear/convrot/trellis/_nvidia", "gemv_max_rows", "limit"),
-    ):
-        assert by_leaf[key] == "writable"
 
     parser = cli_main._build_parser()
     for argv, exp_zero in (
@@ -1164,12 +1165,7 @@ def test_autotune_plugin_layout_matches_stage_divergence() -> None:
 
     offenders: dict[str, list[str]] = {}
     for op, stages in sorted(by_op.items()):
-        cfg_cls = {
-            e.cfg_cls for s in stages for e in s.space if isinstance(e, engine.CandidateFamily)
-        }
-        needs_pkg = len({s.stage_id for s in stages}) > 1 or any(
-            c.__name__.startswith(("Nvidia", "Amd")) for c in cfg_cls
-        )
+        needs_pkg = len({s.stage_id for s in stages}) > 1
         flat_path, pkg_dir, issues = autotune_root / f"{op}.py", autotune_root / op, []
         if not needs_pkg:
             if not flat_path.is_file() or pkg_dir.is_dir():
@@ -1301,22 +1297,41 @@ def test_workload_and_shaped_stage_harnesses(monkeypatch: pytest.MonkeyPatch) ->
     assert no_spill.spills is None
 
 
-def test_compute_source_hash_scopes_vendor_and_excludes_host_files(tmp_path: Path) -> None:
-    """Opposite-vendor and pure-Python host edits must not churn autotune source hashes."""
+def test_compute_source_hash_scopes_vendor_and_tracks_kernel_closure(tmp_path: Path) -> None:
+    """Host/opposite-vendor edits must not churn hashes, while imported GPU kernels must."""
     feat = tmp_path / "_demo"
-    host_files = ("__init__.py", "ops.py", "reference.py", "validation.py")
-    kernel_files = (
-        "dispatch.py",
+    ext = tmp_path / "_shared_ext"
+    host_files = ("__init__.py", "dispatch.py", "ops.py", "reference.py", "validation.py")
+    for rel in (
+        *host_files,
         "kernels/shared.py",
         "_nvidia/tuning.py",
-        "_nvidia/kernels/attn.py",
         "_amd/tuning.py",
         "_amd/kernels/attn.py",
-    )
-    for rel in (*host_files, *kernel_files):
+    ):
         p = feat / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("x = 1\n", encoding="utf-8")
+    ext.mkdir(parents=True, exist_ok=True)
+    (ext / "sub").mkdir(parents=True, exist_ok=True)
+    (ext / "__init__.py").write_text("from .sub import jit_kernel\n", encoding="utf-8")
+    (ext / "sub" / "__init__.py").write_text(
+        "from .jit_mod import jit_kernel\nfrom .unrelated import extra_kernel\n",
+        encoding="utf-8",
+    )
+    (ext / "sub" / "jit_mod.py").write_text(
+        "import triton\n@triton.jit\ndef jit_kernel(): pass\n", encoding="utf-8"
+    )
+    (ext / "sub" / "unrelated.py").write_text(
+        "import triton.language as tl\nx = 1\n", encoding="utf-8"
+    )
+    (ext / "gpu_kernel.py").write_text("import triton.language as tl\nx = 1\n", encoding="utf-8")
+    (ext / "host_helper.py").write_text("x = 1\n", encoding="utf-8")
+    (feat / "_nvidia" / "kernels").mkdir(parents=True, exist_ok=True)
+    (feat / "_nvidia" / "kernels" / "attn.py").write_text(
+        "from ...._shared_ext import gpu_kernel, host_helper, jit_kernel\nx = 1\n",
+        encoding="utf-8",
+    )
 
     nv_mod, amd_mod = ModuleType("demo._nvidia.tuning"), ModuleType("demo._amd.tuning")
     nv_mod.__file__ = str(feat / "_nvidia" / "tuning.py")
@@ -1327,27 +1342,42 @@ def test_compute_source_hash_scopes_vendor_and_excludes_host_files(tmp_path: Pat
     assert amd0 is not None
     assert nv0 != amd0
 
+    # Pure-Python host files (including dispatch.py), non-kernel helpers, and unrelated barrel
+    # siblings behind multi-hop __init__.py re-exports are ignored.
     for host_file in host_files:
         (feat / host_file).write_text("x = 2\n", encoding="utf-8")
+    (ext / "host_helper.py").write_text("x = 2\n", encoding="utf-8")
+    (ext / "sub" / "unrelated.py").write_text(
+        "import triton.language as tl\nx = 2\n", encoding="utf-8"
+    )
     assert (engine.compute_source_hash(nv_mod), engine.compute_source_hash(amd_mod)) == (nv0, amd0)
 
+    # Opposite-vendor edits stay isolated.
     (feat / "_amd" / "kernels" / "attn.py").write_text("x = 2\n", encoding="utf-8")
     amd1 = engine.compute_source_hash(amd_mod)
     assert (engine.compute_source_hash(nv_mod), amd1 != amd0) == (nv0, True)
 
-    (feat / "_nvidia" / "kernels" / "attn.py").write_text("x = 2\n", encoding="utf-8")
+    # Out-of-tree imported Triton/Gluon kernels (both tl and @triton.jit via multi-hop __init__)
+    # invalidate the importing vendor only.
+    (ext / "gpu_kernel.py").write_text("import triton.language as tl\nx = 2\n", encoding="utf-8")
     nv1 = engine.compute_source_hash(nv_mod)
     assert (nv1 != nv0, engine.compute_source_hash(amd_mod)) == (True, amd1)
+    (ext / "sub" / "jit_mod.py").write_text(
+        "import triton\n@triton.jit\ndef jit_kernel(): return 1\n", encoding="utf-8"
+    )
+    nv2 = engine.compute_source_hash(nv_mod)
+    assert (nv2 != nv1, engine.compute_source_hash(amd_mod)) == (True, amd1)
 
+    # Shared feature kernels invalidate both vendors.
     (feat / "kernels" / "shared.py").write_text("x = 2\n", encoding="utf-8")
-    assert engine.compute_source_hash(nv_mod) != nv1
+    assert engine.compute_source_hash(nv_mod) != nv2
     assert engine.compute_source_hash(amd_mod) != amd1
 
 
-def test_cold_weight_ring_views_rotation_and_amd_hip_floor(
+def test_cold_weight_ring_views_rotation_and_llc_target_sizing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify 16B-aligned disjoint views, benchmarking rotation, and AMD HIP 256 MiB floor."""
+    """Verify 16B-aligned disjoint views, benchmarking rotation, and target LLC sizing."""
     cpu = torch.device("cpu")
     ring_i8 = engine.ColdWeightRing(cpu, dtype=torch.int8, seed=7, min_bytes=4096, max_bytes=4096)
     primary = torch.zeros((13, 17), dtype=torch.int8)  # 221 B -> 224 B aligned stride
@@ -1374,12 +1404,8 @@ def test_cold_weight_ring_views_rotation_and_amd_hip_floor(
     assert (len(seen_bench), out_bench) == (len(views), id(views[-1]))
     assert all(a is b for a, b in zip(seen_bench, views, strict=True))
 
-    # AMD HIP enforces 256 MiB floor despite small reported L2_cache_size; max_bytes still caps.
+    # Eviction size derives from AcceleratorTarget LLC (gfx1201 64 MiB -> 2.7x, sm120 -> 256 cap).
     allocated, mib = [], 1024 * 1024
-    monkeypatch.setattr(torch.version, "hip", "10.2.0")
-    monkeypatch.setattr(
-        torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(L2_cache_size=8 * mib)
-    )
 
     def _fake_gen(*, device: object) -> Any:
         del device
@@ -1397,11 +1423,16 @@ def test_cold_weight_ring_views_rotation_and_amd_hip_floor(
         )[1],
     )
     cuda = torch.device("cuda")
-    assert engine.ColdWeightRing(cuda, dtype=torch.uint8).ring_bytes == 256 * mib
-    assert allocated[-1] == ((256 * mib,), torch.uint8)
+    exp_gfx1201 = ((int(64 * mib * engine._LLC_EVICTION_MULTIPLIER) + 15) // 16) * 16
+    assert engine.ColdWeightRing(cuda, dtype=torch.uint8, target=_GFX1201).ring_bytes == exp_gfx1201
+    assert allocated[-1] == ((exp_gfx1201,), torch.uint8)
     assert (
-        engine.ColdWeightRing(cuda, dtype=torch.uint8, max_bytes=128 * mib).ring_bytes == 128 * mib
+        engine.ColdWeightRing(
+            cuda, dtype=torch.uint8, max_bytes=128 * mib, target=_GFX1201
+        ).ring_bytes
+        == 128 * mib
     )
+    assert engine.ColdWeightRing(cuda, dtype=torch.uint8, target=_SM120).ring_bytes == 256 * mib
 
 
 def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
@@ -1517,8 +1548,8 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
 
 
 def test_v2_builders_frontier_truncation_variants_and_nonzero_min_limit() -> None:
-    """Verify V2 wave-schedule frontier truncation, default work_scale, variants, and min_limit."""
-    # 1. Default work_scale preserves distinct-area tiles under synthetic winner_ms=1.0,
+    """Verify V2 wave-schedule frontier truncation, area-scaled fallback, variants, and limits."""
+    # 1. Default area scaling preserves distinct-area tiles under synthetic winner_ms=1.0,
     #    and frontier truncation retains BOTH min-cost anchor and max-throughput (area/cost) anchor.
     tiles_and_ms = (
         (TileConfig(16, 16, 64), 4.0),  # area=256, cost=1024, tput=0.25 (min-cost anchor)
@@ -1657,8 +1688,21 @@ def test_absent_wave_schedule_tile_still_enforces_parity_without_prod_reporting(
     assert isinstance(raw_prod, engine.ParityBaseline)
     assert raw_prod.cfg in {t.config for t in sm120_arch.minmax_score.tiles}
 
-    cands = engine.expand_space(
-        stage.space,
+    # Equal-area unmeasured (wave_cost=None) tiles must not raise TypeError in _prod_tile.
+    eq_area_arch = replace(
+        sm120_arch,
+        minmax_score=WaveSchedule(
+            tiles=(
+                WaveTile(TileConfig(32, 64, 16, num_warps=4, num_stages=2)),
+                WaveTile(TileConfig(64, 32, 16, num_warps=4, num_stages=2)),
+            )
+        ),
+    )
+    eq_prod = stage.prod_cfg(eq_area_arch, absent_shape)
+    assert isinstance(eq_prod, engine.ParityBaseline)
+
+    cands = engine.expand_candidates(
+        stage,
         _SM120,
         absent_shape,
         validator=engine.make_candidate_validator(stage),

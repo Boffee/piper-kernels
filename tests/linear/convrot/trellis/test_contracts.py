@@ -818,7 +818,7 @@ def test_rdna4_multi_gemv_stays_fused_and_prefers_lds() -> None:
         (AcceleratorTarget("cuda", "sm120"), nvidia_backend.BACKEND, 170, 16, 513),
         (AcceleratorTarget("cuda", "sm80"), nvidia_backend.BACKEND, 108, 16, 257),
         (AcceleratorTarget("hip", "gfx1201"), amd_backend.BACKEND, 32, 16, 1025),
-        (AcceleratorTarget("hip", "gfx1200"), amd_backend.BACKEND, 16, 16, 513),
+        (AcceleratorTarget("hip", "gfx1200"), amd_backend.BACKEND, 16, 16, 1025),
     ):
         qkv_plan = be.plan_multi(
             _plan_inp(accel, rows_ok, 5120, 2048, block_size=256, num_sms=sms, num_projs=3)

@@ -14,9 +14,8 @@
     "provenance": {"source": "manual"}
   },
   "sm120": {
-    "inherits": "sm80",
     "provenance": {
-      "source": "manual",
+      "source": "autotuned",
       "ewma": {
         "source": "autotuned",
         "gpu": "NVIDIA GeForce RTX 5090",
@@ -24,7 +23,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "ea4385f6e6b9",
+        "src_hash": "68c5f5922b99",
         "zero_spill": true
       },
       "s3_fifo": {
@@ -34,7 +33,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "ea4385f6e6b9",
+        "src_hash": "68c5f5922b99",
         "zero_spill": true
       },
       "transfer": {
@@ -44,7 +43,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "ea4385f6e6b9",
+        "src_hash": "68c5f5922b99",
         "zero_spill": true
       }
     },

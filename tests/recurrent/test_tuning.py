@@ -73,16 +73,10 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
         target, GdnRecurrentInputs(block_k=256, d_v=128, parallel_heads=32)
     )
     assert rec_64 == GdnRecurrentPlan(block_v=64, num_warps=4, lds_only_fences=True)
-    assert rec_128 == GdnRecurrentPlan(
-        block_v=64 if arch == "gfx1201" else 32,
-        num_warps=8 if arch == "gfx1201" else 4,
-        lds_only_fences=True,
-    )
-    assert rec_256 == GdnRecurrentPlan(
-        block_v=32, num_warps=4 if arch == "gfx1201" else 8, lds_only_fences=True
-    )
+    assert rec_128 == GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
+    assert rec_256 == GdnRecurrentPlan(block_v=32, num_warps=4, lds_only_fences=True)
 
-    # Split-V RMSNorm stays active up to each arch's tuned limit (8 on gfx1201, 16 on gfx1200).
+    # Split-V RMSNorm stays active up to RDNA4's tuned limit (8 on gfx1201 / inherited gfx1200).
     for seq_len in (1, 4, 8):
         s_norm = be.plan_gdn_recurrent(
             target,
@@ -96,7 +90,7 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
         target,
         GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=16, parallel_heads=32),
     )
-    assert s_norm_16.fuse_norm_split_v is (arch == "gfx1200")
+    assert s_norm_16.fuse_norm_split_v is False
 
     # d_v == 32 keeps full warp width (block_v=32 -> inline norm, never split).
     rec_v32 = be.plan_gdn_recurrent(
@@ -113,8 +107,8 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
             wy_block_d=128,
             wy_warps=8,
             wy_stages=1,
-            scan_block_v=16 if arch == "gfx1201" else 64,
-            scan_warps=4 if arch == "gfx1201" else 8,
+            scan_block_v=16,
+            scan_warps=4,
             scan_stages=1,
             out_pre_decay_q=False,
             out_block_k=64,

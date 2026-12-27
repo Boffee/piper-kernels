@@ -6,7 +6,7 @@ import importlib
 import json
 import pkgutil
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -24,16 +24,9 @@ from ._io import (
     compute_source_hash,
     prepare_tuning_patch,
 )
-from ._space import (
-    CandidateFamily,
-    CandidateValidator,
-    FixedCandidate,
-    SpaceEntry,
-    expand_space,
-    format_space_description,
-)
 
 type CandidateRunner[CfgT] = Callable[[CfgT], Any]
+type CandidateValidator[ShapeT, CfgT] = Callable[[AcceleratorTarget, ShapeT, CfgT], None]
 type PatchBuilder = Callable[[StageReport[Any, Any]], object]
 
 _CACHE_MISS = object()
@@ -53,7 +46,6 @@ class StageHarness[ShapeT, CfgT]:
     runners: Callable[[ShapeT], CandidateRunner[CfgT] | Sequence[CandidateRunner[CfgT]]]
     spills: Callable[[ShapeT, CfgT], int | None] | None = None
     check: Callable[[torch.Tensor, torch.Tensor], bool] | None = None
-    prod_cfg: Callable[[ShapeT], CfgT | ParityBaseline[CfgT]] | None = None
     calibrate: (
         Callable[
             [ShapeT, CfgT, Callable[[Callable[[], object]], float]],
@@ -71,7 +63,7 @@ class StageDefinition[ShapeT, CfgT]:
     backends: tuple[str, ...]
     description: str
     shapes: Sequence[ShapeT] | Callable[[AcceleratorTarget], Sequence[ShapeT]]
-    space: tuple[SpaceEntry[Any], ...]
+    candidates: Callable[[AcceleratorTarget, ShapeT], Sequence[CfgT]]
     prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[ShapeT, CfgT]]
     tuning: ModuleType
     patch_field: str
@@ -79,9 +71,9 @@ class StageDefinition[ShapeT, CfgT]:
     validate_candidate: Callable[[AcceleratorTarget, ShapeT, CfgT], None]
     prod_cfg: Callable[[Any, ShapeT], CfgT | ParityBaseline[CfgT]] | None = None
     spill_key: Callable[[ShapeT, CfgT], Hashable] | None = None
+    describe_space: tuple[str, ...] = ()
     use_cuda_graph: bool = False
     cold_l2: bool = True
-    max_spill_bytes: int = 0
 
     def _validate_tuning_binding(self) -> None:
         schema = getattr(self.tuning, "SCHEMA", None)
@@ -109,18 +101,10 @@ class StageDefinition[ShapeT, CfgT]:
 
     def __post_init__(self) -> None:
         self._validate_tuning_binding()
-        if self.max_spill_bytes < 0:
+        if not callable(self.candidates):
             raise ValueError(
-                f"stage {self.stage_id!r}: max_spill_bytes must be >= 0, got {self.max_spill_bytes}"
+                f"stage {self.stage_id!r}: candidates must be callable, got {self.candidates!r}"
             )
-        if not isinstance(self.space, tuple) or not self.space:
-            raise ValueError(f"stage {self.stage_id!r}: space must be a non-empty tuple")
-        for entry in self.space:
-            if not isinstance(entry, (CandidateFamily, FixedCandidate)):
-                raise ValueError(
-                    f"stage {self.stage_id!r}: space entries must be CandidateFamily or "
-                    f"FixedCandidate, got {entry!r}"
-                )
 
     def resolve_shapes(self, target: AcceleratorTarget) -> list[ShapeT]:
         return list(self.shapes(target) if callable(self.shapes) else self.shapes)
@@ -228,7 +212,9 @@ def write_stage_patch(
     schema = getattr(mod, "SCHEMA", None)
     if not isinstance(schema, TuningSchema):
         raise TypeError(f"{mod.__name__} must export SCHEMA: TuningSchema")
-    before = schema.load(dest)[arch_name]
+    original_text = dest.read_text(encoding="utf-8")
+    raw_before: dict[str, dict[str, Any]] = json.loads(original_text)
+    before = schema.deserialize_arch(raw_before, arch_name, source_name=dest.name)
     expected = apply_stage_patch(before, defn.patch_field, patch)
     mod.validate_tuning(expected, arch=arch_name)
     # Prepare and fully validate the serialized round-trip in memory before mutating disk.
@@ -238,7 +224,9 @@ def write_stage_patch(
         defn.patch_field,
         patch,
         provenance=provenance,
-        provenance_key=defn.patch_field,
+        stage_names=tuple(schema.stages),
+        raw_tables=raw_before,
+        original_text=original_text,
     )
     reloaded = schema.deserialize_arch(patched_raw, arch_name, source_name=dest.name)
     schema.validate_raw_provenance(patched_raw[arch_name], arch=arch_name)
@@ -288,6 +276,29 @@ def make_candidate_validator[ShapeT, CfgT](
     return _cached_validate
 
 
+def expand_candidates[ShapeT, CfgT](
+    defn: StageDefinition[ShapeT, CfgT],
+    target: AcceleratorTarget,
+    shape: ShapeT,
+    *,
+    validator: CandidateValidator[ShapeT, CfgT] | None = None,
+) -> tuple[list[CfgT], int]:
+    """Return deduplicated, legality-filtered candidates and raw count for ``(target, shape)``."""
+    raw = defn.candidates(target, shape)
+    check = make_candidate_validator(defn) if validator is None else validator
+    seen: set[CfgT] = set()
+    kept: list[CfgT] = []
+    for cand in raw:
+        try:
+            check(target, shape, cand)
+        except ValueError:
+            continue
+        if cand not in seen:
+            seen.add(cand)
+            kept.append(cand)
+    return kept, len(raw)
+
+
 def _validate_shape_space(
     defn: StageDefinition[Any, Any],
     target: AcceleratorTarget,
@@ -296,15 +307,11 @@ def _validate_shape_space(
     arch_name: str,
     validator: CandidateValidator[Any, Any],
 ) -> list[Any]:
-    cands, exps = expand_space(defn.space, target, shape, validator=validator)
+    cands, raw_count = expand_candidates(defn, target, shape, validator=validator)
     if not cands:
-        raise ValueError(f"{defn.stage_id} ({arch_name}) shape={shape}: search space empty")
-    for entry, exp in zip(defn.space, exps, strict=True):
-        if exp.active and not exp.candidates:
-            raise ValueError(
-                f"{defn.stage_id} ({arch_name}) shape={shape}: active family {entry.label!r} "
-                f"produced 0 legal kept candidates (raw={exp.raw_count}, legal={exp.legal_count})"
-            )
+        raise ValueError(
+            f"{defn.stage_id} ({arch_name}) shape={shape}: search space empty (raw={raw_count})"
+        )
     if defn.prod_cfg is not None:
         prod = defn.prod_cfg(base_table, shape)
         if not isinstance(prod, ParityBaseline):
@@ -358,7 +365,7 @@ def validate_stage_space(defn: StageDefinition[Any, Any]) -> None:
 
 
 def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTarget) -> str:
-    """Evaluate ``defn.space`` on CPU for ``target`` and format a readable spec sheet."""
+    """Evaluate ``defn``'s V2 search space on CPU for ``target`` and format a readable spec."""
     shapes = defn.resolve_shapes(target)
     validator = make_candidate_validator(defn)
     prod_by_shape: dict[Any, Any] | None = None
@@ -370,15 +377,29 @@ def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTar
             for s in shapes
             if not isinstance((prod := defn.prod_cfg(arch_tuning, s)), ParityBaseline)
         }
-    return format_space_description(
-        stage_id=defn.stage_id,
-        target=target,
-        dest_label=defn.dest_label,
-        shapes=shapes,
-        space=defn.space,
-        validator=validator,
-        prod_by_shape=prod_by_shape,
-    )
+    lines = [f"=== {defn.stage_id} ({target.backend}:{target.architecture}){defn.dest_label} ==="]
+    for spec_line in defn.describe_space:
+        lines.append(f"  {spec_line}")
+    lines.append(f"  Shapes ({len(shapes)}): {shapes}")
+    total_raw = total_kept = 0
+    covered = 0
+    outside: list[str] = []
+    for shape in shapes:
+        cands, raw_count = expand_candidates(defn, target, shape, validator=validator)
+        total_raw += raw_count
+        total_kept += len(cands)
+        if prod_by_shape is not None and shape in prod_by_shape:
+            prod = prod_by_shape[shape]
+            if prod in cands:
+                covered += 1
+            else:
+                outside.append(f"outside: shape={shape} prod={prod!r}")
+    lines.append(f"  Candidates: {total_kept} legal across {len(shapes)} shapes (raw={total_raw})")
+    if prod_by_shape is not None:
+        lines.append(f"  Production coverage: {covered}/{len(prod_by_shape)} shapes in space")
+        for msg in outside:
+            lines.append(f"    {msg}")
+    return "\n".join(lines)
 
 
 def _iter_vendor_tuning_modules() -> list[tuple[str, str, Any]]:
@@ -407,91 +428,130 @@ def stage_coverage_summary() -> list[tuple[str, str, str]]:
     ]
 
 
-def _collect_patch_stage_leaves(defn: StageDefinition[Any, Any]) -> set[str]:
-    """Return the set of leaf field names owned by a V2 ``patch_field`` stage."""
-    arch_tunings: Any = getattr(defn.tuning, "ARCH_TUNINGS", None)
-    if not isinstance(arch_tunings, Mapping) or not arch_tunings:
-        return set()
-    section_val = getattr(next(iter(arch_tunings.values())), defn.patch_field)
-    if isinstance(section_val, CLOSED_TUNING_TYPES) and is_dataclass(section_val):
-        return {f.name for f in fields(section_val)}
-    return set()
+def _torch_backend_family(local_tag: str) -> str:
+    if local_tag.startswith("rocm"):
+        return "rocm"
+    if local_tag.startswith("cu"):
+        return "cu"
+    return local_tag
 
 
-def leaf_coverage_summary() -> list[tuple[str, str, str, str]]:
-    """Return ``(module_label, section_name, field_name, status)`` across all tuning dataclasses.
-
-    Classifies every leaf inside V2 closed-vocabulary tuning sections across all vendor
-    ``tuning.py`` modules as ``"writable"`` or ``"untuned"``.
-    """
-    tuned_leaves: dict[tuple[str, str], set[str]] = {}
-    for s in discover_plugins():
-        bucket = tuned_leaves.setdefault((s.tuning.__name__, s.patch_field), set())
-        bucket.update(_collect_patch_stage_leaves(s))
-
-    rows: list[tuple[str, str, str, str]] = []
-    for label, mod_name, sample in _iter_vendor_tuning_modules():
-        for f in fields(sample):
-            val = getattr(sample, f.name)
-            if not is_dataclass(val):
-                continue
-            tuned = tuned_leaves.get((mod_name, f.name), set())
-            for sf in fields(val):
-                rows.append((label, f.name, sf.name, "writable" if sf.name in tuned else "untuned"))
-    return rows
+def _torch_version_stale(saved: object, current: str) -> bool:
+    """Compare PyTorch versions across same-backend updates without false cross-host staleness."""
+    if not isinstance(saved, str) or not saved:
+        return True
+    saved_base, _, saved_tag = saved.partition("+")
+    cur_base, _, cur_tag = current.partition("+")
+    if saved_base != cur_base:
+        return True
+    if _torch_backend_family(saved_tag) == _torch_backend_family(cur_tag):
+        return saved_tag != cur_tag
+    return False
 
 
-def _read_raw_arch_entry(source: Path, arch: str) -> dict[str, Any] | None:
-    if not source.is_file():
-        return None
-    root = json.loads(source.read_text(encoding="utf-8"))
-    entry = root.get(arch) if isinstance(root, dict) else None
-    return entry if isinstance(entry, dict) else None
+def _read_raw_tables(source: Path, cache: dict[Path, dict[str, Any]]) -> dict[str, Any]:
+    if source not in cache:
+        if source.is_file():
+            loaded = json.loads(source.read_text(encoding="utf-8"))
+            cache[source] = loaded if isinstance(loaded, dict) else {}
+        else:
+            cache[source] = {}
+    return cache[source]
+
+
+def _eval_arch_stage_status(
+    raw_tables: Mapping[str, Any],
+    arch: str,
+    patch_field: str,
+    *,
+    cur_hash: str | None,
+    cur_torch: str,
+    cur_triton: str,
+    visited: set[str],
+) -> tuple[str, str]:
+    raw_entry = raw_tables.get(arch)
+    raw: dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
+    raw_prov = raw.get("provenance")
+    prov: dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
+    stage_prov = prov.get(patch_field)
+
+    if (
+        patch_field in raw
+        and isinstance(stage_prov, dict)
+        and stage_prov.get("source") == "autotuned"
+    ):
+        reasons: list[str] = []
+        saved_hash = stage_prov.get("src_hash")
+        if not saved_hash:
+            reasons.append("no src_hash")
+        elif cur_hash is not None and saved_hash != cur_hash:
+            reasons.append(f"src_hash {saved_hash}->{cur_hash}")
+        if stage_prov.get("triton") != cur_triton:
+            reasons.append(f"triton {stage_prov.get('triton')}->{cur_triton}")
+        if _torch_version_stale(stage_prov.get("torch"), cur_torch):
+            reasons.append(f"torch {stage_prov.get('torch')}->{cur_torch}")
+        if reasons:
+            return "STALE", ", ".join(reasons)
+        return "FRESH", f"git={stage_prov.get('git', '?')}"
+
+    parent = raw.get("inherits")
+    if isinstance(parent, str) and patch_field not in raw and parent not in visited:
+        visited.add(arch)
+        p_status, p_detail = _eval_arch_stage_status(
+            raw_tables,
+            parent,
+            patch_field,
+            cur_hash=cur_hash,
+            cur_torch=cur_torch,
+            cur_triton=cur_triton,
+            visited=visited,
+        )
+        if p_status == "STALE":
+            detail = (
+                p_detail
+                if p_detail.startswith("inherited from ")
+                else f"inherited from {parent}: {p_detail}"
+            )
+            return "STALE", detail
+        suffix = " (manual)" if p_status == "MANUAL" or p_detail.endswith(" (manual)") else ""
+        return "INHERITED", f"from {parent}{suffix}"
+
+    return "MANUAL", str(prov.get("source", "manual"))
 
 
 def stage_provenance_status(
     arch: str,
     *,
     selectors: Sequence[str] = (),
+    torch_version: str | None = None,
+    triton_version: str | None = None,
 ) -> list[dict[str, Any]]:
     """Inspect provenance freshness for every registered stage supporting ``arch``."""
     all_stages = discover_plugins()
     matched = match_stage_selectors(all_stages, selectors) if selectors else list(all_stages)
-    cur_torch = torch.__version__
-    cur_triton = triton.__version__
+    cur_torch = torch.__version__ if torch_version is None else torch_version
+    cur_triton = triton.__version__ if triton_version is None else triton_version
+    raw_cache: dict[Path, dict[str, Any]] = {}
+    hash_cache: dict[ModuleType, str | None] = {}
     out: list[dict[str, Any]] = []
     for defn in matched:
         mod: Any = defn.tuning
         arch_tunings: Any = getattr(mod, "ARCH_TUNINGS", None)
         if not isinstance(arch_tunings, Mapping) or arch not in arch_tunings:
             continue
-        dest: Path = mod.TUNING_DATA_PATH
-        raw = _read_raw_arch_entry(dest, arch) or {}
-        raw_prov = raw.get("provenance")
-        prov: dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
-        stage_prov = prov.get(defn.patch_field)
-        cur_hash = compute_source_hash(defn.tuning)
-
-        if isinstance(stage_prov, dict) and stage_prov.get("source") == "autotuned":
-            reasons: list[str] = []
-            saved_hash = stage_prov.get("src_hash")
-            if not saved_hash:
-                reasons.append("no src_hash")
-            elif cur_hash is not None and saved_hash != cur_hash:
-                reasons.append(f"src_hash {saved_hash}->{cur_hash}")
-            if stage_prov.get("triton") != cur_triton:
-                reasons.append(f"triton {stage_prov.get('triton')}->{cur_triton}")
-            if stage_prov.get("torch") != cur_torch:
-                reasons.append(f"torch {stage_prov.get('torch')}->{cur_torch}")
-            status = "STALE" if reasons else "FRESH"
-            detail = ", ".join(reasons) if reasons else f"git={stage_prov.get('git', '?')}"
-        elif raw.get("inherits") and defn.patch_field not in raw:
-            status = "INHERITED"
-            detail = f"from {raw['inherits']}"
-        else:
-            status = "MANUAL"
-            detail = str(prov.get("source", "manual"))
-
+        raw_tables = _read_raw_tables(mod.TUNING_DATA_PATH, raw_cache)
+        if defn.tuning not in hash_cache:
+            hash_cache[defn.tuning] = compute_source_hash(defn.tuning)
+        cur_hash = hash_cache[defn.tuning]
+        status, detail = _eval_arch_stage_status(
+            raw_tables,
+            arch,
+            defn.patch_field,
+            cur_hash=cur_hash,
+            cur_torch=cur_torch,
+            cur_triton=cur_triton,
+            visited=set(),
+        )
         out.append(
             {
                 "stage_id": defn.stage_id,
@@ -590,6 +650,7 @@ def select_stages(
 
 __all__ = [
     "CandidateRunner",
+    "CandidateValidator",
     "ParityBaseline",
     "PatchBuilder",
     "StageDefinition",
@@ -598,7 +659,7 @@ __all__ = [
     "compress_crossover_threshold",
     "describe_stage_space",
     "discover_plugins",
-    "leaf_coverage_summary",
+    "expand_candidates",
     "make_candidate_validator",
     "match_stage_selectors",
     "register_stage",
