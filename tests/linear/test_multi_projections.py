@@ -423,6 +423,9 @@ def test_gpu_trellis_multi_projection_dtypes_blocks_and_biases(
         pytest.param(4, torch.float16, (256, 64, 64), id="m4-fp16-qkv"),
         pytest.param(1, torch.float32, (64, 32, 48, 16, 24), id="m1-fp32-p5"),
         pytest.param(8, torch.float32, (256, 64, 64), id="m8-fp32-qkv"),
+        pytest.param(13, torch.bfloat16, (32, 32), id="m13-bf16-narrow-pair"),
+        pytest.param(16, torch.float16, (32, 32, 32), id="m16-fp16-narrow-triple"),
+        pytest.param(31, torch.float32, (32, 32), id="m31-fp32-narrow-pair"),
     ],
 )
 def test_gpu_float_multi_projection_parity(
@@ -796,7 +799,7 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
 
     compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
     with torch.inference_mode():
-        for m in (3, 2, 4, 8, 16, 1):
+        for m in (3, 2, 4, 8, 16, 64, 68, 1):
             x = torch.randn((m, in_features), dtype=torch.bfloat16, device=device)
             res_c = torch.randn_like(x)
             res_e = res_c.clone()
@@ -807,10 +810,12 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
                 launches,
             )
             assert not any("rms_norm_kernel" in n for n in launches), (m, launches)
-            if m <= 8:
-                assert "linear_unquantized_multi_gemv_kernel" in launches, (m, launches)
-            else:
-                assert "linear_unquantized_multi_gemv_kernel" not in launches, (m, launches)
+            # w_ab=(64, 512): padded_rows * 64 * 512 < 2^21 for m <= 60 (CUDA) / <= 64 (ROCm).
+            expect_fused = m <= 16 or (m == 64 and torch.version.hip is not None)
+            assert ("linear_unquantized_multi_gemv_kernel" in launches) is expect_fused, (
+                m,
+                launches,
+            )
             x_norm = torch.empty_like(x)
             p_e = prepare_input(
                 x, wt0, residual=res_e, norm=Norm.rms(nw, eps=1e-6), norm_out=x_norm
@@ -819,5 +824,105 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
             assert torch.equal(o0, linear(p_e, wt0))
             assert torch.equal(o1, linear(p_e, wt1))
             torch.testing.assert_close(o_ab, F.linear(x_norm, w_ab), atol=2e-2, rtol=2e-2)
-            if m == 16:
+            if m == 68:
                 assert counter.frame_count == 1
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_gpu_unquantized_narrow_mac_budget_dispatch_and_parity() -> None:
+    """Regression for #842: narrow BF16 siblings fuse past M=8 while heavy chunks stay on BLAS."""
+    device = torch.device("cuda")
+    is_cuda = torch.version.hip is None
+    gen = torch.Generator(device="cpu").manual_seed(842)
+
+    def _rand_bf16(shape: tuple[int, ...], scale: float) -> torch.Tensor:
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * scale).to(
+            device=device, dtype=torch.bfloat16
+        )
+
+    def _ref(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None = None) -> torch.Tensor:
+        return F.linear(x.float(), w.float(), None if b is None else b.float()).to(x.dtype)
+
+    def _check_dispatch(
+        specs: list[torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]],
+        in_features: int,
+        cases: tuple[tuple[int, bool], ...],
+        *,
+        leading_batch: int | None = None,
+    ) -> None:
+        for m, expect_fused in cases:
+            x_shape = (m, in_features) if leading_batch is None else (leading_batch, m, in_features)
+            x = _rand_bf16(x_shape, 1.0)
+            _ = linear_projections(x, specs)
+            with capture_triton_launches() as launches:
+                outs = linear_projections(x, specs)
+            assert ("linear_unquantized_multi_gemv_kernel" in launches) is expect_fused, (
+                in_features,
+                m,
+                launches,
+            )
+            for out, spec in zip(outs, specs, strict=True):
+                w, b = spec if isinstance(spec, tuple) else (spec, None)
+                torch.testing.assert_close(out, _ref(x, w, b), atol=2e-2, rtol=2e-2)
+
+    # 1. Exact #842 shape: 2x (32, 2048) fuses through M=64 (incl. M=9/61) and yields at M=65.
+    _check_dispatch(
+        [
+            (_rand_bf16((32, 2048), 2048**-0.5), _rand_bf16((32,), 0.1)),
+            _rand_bf16((32, 2048), 2048**-0.5),
+        ],
+        2048,
+        ((9, True), (12, True), (16, True), (32, True), (61, True), (64, True), (65, False)),
+        leading_batch=1,
+    )
+    # 2. Single narrow (64, 2048): fuses through M=12 (<2M MACs CUDA); M=13 pads to 16 -> BLAS CUDA.
+    _check_dispatch(
+        [_rand_bf16((64, 2048), 2048**-0.5)],
+        2048,
+        ((9, True), (12, True), (13, not is_cuda), (17, False)),
+    )
+    # 3. Medium-wide 2x (256, 4096): fuses at M=4 (8.39M MACs) and yields to BLAS at M=8 (16.8M).
+    _check_dispatch(
+        [_rand_bf16((256, 4096), 4096**-0.5), _rand_bf16((256, 4096), 4096**-0.5)],
+        4096,
+        ((4, True), (8, False)),
+    )
+    # 4. Large-K (K=5120) narrow siblings stay fused within MAC budget; K=16384 yields to BLAS.
+    _check_dispatch(
+        [_rand_bf16((32, 5120), 5120**-0.5), _rand_bf16((32, 5120), 5120**-0.5)],
+        5120,
+        ((8, True), (12, True), (28, False)),
+    )
+    _check_dispatch(
+        [_rand_bf16((32, 16384), 16384**-0.5), _rand_bf16((32, 16384), 16384**-0.5)],
+        16384,
+        ((8, False),),
+    )
+    # 5. Small-K per-CTA floor (eff_k=max(K, 512)): 2x(16, 128) fuses at M=512 and yields at M=516.
+    _check_dispatch(
+        [_rand_bf16((16, 128), 128**-0.5), _rand_bf16((16, 128), 128**-0.5)],
+        128,
+        ((512, True), (516, False)),
+    )
+    # 6. Consistency: empty sibling + wide N=512 stays on BLAS, and 5-sibling (4 wide + 1 narrow)
+    #    fuses only the narrow trailing chunk at M=12 while keeping the wide chunk on BLAS.
+    w_wide = _rand_bf16((512, 512), 512**-0.5)
+    w_empty = torch.empty((0, 512), dtype=torch.bfloat16, device=device)
+    x1 = _rand_bf16((1, 512), 1.0)
+    with capture_triton_launches() as launches:
+        ow, oe = linear_projections(x1, [w_wide, w_empty])
+    assert "linear_unquantized_multi_gemv_kernel" not in launches, launches
+    assert oe.shape == (1, 0)
+    torch.testing.assert_close(ow, _ref(x1, w_wide), atol=2e-2, rtol=2e-2)
+
+    w_heavy = _rand_bf16((1024, 512), 512**-0.5)
+    w_narrow = _rand_bf16((64, 512), 512**-0.5)
+    x12 = _rand_bf16((12, 512), 1.0)
+    ws_five = [w_heavy, w_heavy, w_heavy, w_heavy, w_narrow]
+    _ = linear_projections(x12, ws_five)
+    with capture_triton_launches() as launches:
+        outs_five = linear_projections(x12, ws_five)
+    assert launches.count("linear_unquantized_multi_gemv_kernel") == 1, launches
+    torch.testing.assert_close(outs_five[0], _ref(x12, w_heavy), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(outs_five[4], _ref(x12, w_narrow), atol=2e-2, rtol=2e-2)

@@ -499,3 +499,74 @@ def test_two_pass_residual_streaming_and_inter_pass_barrier(
             assert "global_inv" in amdgcn
         else:
             assert "bar.sync" in compiled.asm["ptx"]
+
+
+@pytest.mark.parametrize(
+    ("target", "dtype_str", "num_projs", "block_m", "block_k", "bias_mask"),
+    [
+        *(
+            pytest.param(
+                target,
+                dtype_str,
+                num_projs,
+                block_m,
+                block_k,
+                bias_mask,
+                marks=REQUIRES_LINUX_HIP if target.backend == "hip" else (),
+                id=f"{target.backend}-{target.arch}-{dtype_str}-p{num_projs}-bm{block_m}-b{bias_mask}",
+            )
+            for target in (cuda_target(120), hip_target())
+            for dtype_str, num_projs, block_m, block_k, bias_mask in (
+                ("bf16", 1, 4, 512, 1),
+                ("bf16", 2, 4, 512, 3),
+                ("bf16", 4, 4, 512, 15),
+                ("fp32", 2, 4, 256, 3),
+            )
+        ),
+        pytest.param(cuda_target(80), "bf16", 2, 4, 512, 3, id="cuda-80-bf16-p2-bm4-b3"),
+    ],
+)
+def test_unquantized_multi_gemv_kernel_compiles_zero_spills(
+    target: GPUTarget,
+    dtype_str: str,
+    num_projs: int,
+    block_m: int,
+    block_k: int,
+    bias_mask: int,
+) -> None:
+    """Verify linear_unquantized_multi_gemv_kernel compiles zero-spill on CUDA and RDNA4."""
+    from piper_kernels._triton.amd_compiler_workarounds import (  # noqa: PLC0415
+        lds_only_fence_options,
+    )
+    from piper_kernels.ops._linear.kernels import (  # noqa: PLC0415
+        linear_unquantized_multi_gemv_kernel,
+    )
+
+    ptr = f"*{dtype_str}"
+    sig: dict[str, str] = {"x_ptr": ptr}
+    for idx in range(4):
+        sig.update(
+            {
+                f"w{idx}_ptr": ptr,
+                f"b{idx}_ptr": ptr,
+                f"o{idx}_ptr": ptr,
+                f"n{idx}": "i32",
+                f"s_w{idx}e": "i32",
+                f"s_w{idx}k": "i32",
+                f"s_b{idx}": "i32",
+            }
+        )
+    sig.update({"rows": "i32", "hidden_size": "i32", "stride_xm": "i32", "stride_xk": "i32"})
+    source = ASTSource(
+        linear_unquantized_multi_gemv_kernel,
+        sig,
+        constexprs={
+            "num_projs": num_projs,
+            "block_m": block_m,
+            "block_k": block_k,
+            "bias_mask": bias_mask,
+        },
+        attrs={},
+    )
+    opts: dict[str, object] = {"num_warps": 2, **lds_only_fence_options(target.backend == "hip")}
+    compile_and_assert_zero_spills(source, target, opts)
