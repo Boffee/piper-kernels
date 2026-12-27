@@ -158,20 +158,6 @@ def parse_collective_spec(
 
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-# Measured cold-DRAM crossover on RX 9070 XT: M <= 4 beats BLAS for all multi-projection widths
-# (up to 50 MB), while narrow siblings (total_n <= 512, e.g. GDN in_proj_a + in_proj_b) win up to
-# M <= 8. A single narrow projection (e.g. merged GDN in_proj_ab [64, 2048]) beats BLAS for
-# K <= 4096 when (M <= 4, N <= 256) or (M <= 8, N <= 128).
-# On CUDA (measured on RTX 5090 sm120), cuBLAS already wins wide multi-projections at M >= 3 and
-# single projections at N > 128, while fused GEMV beats cuBLAS 1.23-1.28x for wide M <= 2 and
-# 2.8-8.8x for narrow siblings (total_n <= 512, M <= 8) and single narrow (N <= 128, M <= 8).
-_MAX_FUSED_ROWS = 4
-_CUDA_MAX_FUSED_ROWS = 2
-_MAX_NARROW_FUSED_ROWS = 8
-_MAX_NARROW_TOTAL_N = 512
-_MAX_SINGLE_NARROW_N = 256
-_MAX_SINGLE_NARROW_M8_N = 128
-_MAX_SINGLE_NARROW_K = 4096
 _MAX_CHUNK_PROJS = 4
 
 type UnquantizedProjectionsOp = Callable[
@@ -180,14 +166,21 @@ type UnquantizedProjectionsOp = Callable[
 ]
 
 
+def _block_m_for_rows(rows: int) -> int:
+    return 1 if rows == 1 else (2 if rows == 2 else 4)
+
+
+def _is_single_narrow_shape(out_features: int, in_features: int) -> bool:
+    return 0 < out_features <= 256 and 0 < in_features <= 4096
+
+
 def _is_single_narrow_gemv_eligible(weight: torch.Tensor) -> bool:
     """Return whether a single floating-point sibling may use the narrow decode GEMV."""
     out_features, in_features = weight.shape
     return (
         isinstance(out_features, int)
         and isinstance(in_features, int)
-        and 0 < out_features <= _MAX_SINGLE_NARROW_N
-        and 0 < in_features <= _MAX_SINGLE_NARROW_K
+        and _is_single_narrow_shape(out_features, in_features)
     )
 
 
@@ -199,21 +192,24 @@ def _should_fuse_chunk(
     *,
     is_cuda: bool = False,
 ) -> bool:
-    wide_max_rows = _CUDA_MAX_FUSED_ROWS if is_cuda else _MAX_FUSED_ROWS
+    """Choose fused SIMT multi-GEMV vs. unfused BLAS via a 2-regime hardware roofline.
+
+    1. Wide memory-bound regime (multi-proj, M <= 2 CUDA / M <= 4 ROCm): both paths are
+       weight-DRAM bound and fusing eliminates duplicate input reads and extra BLAS launches.
+    2. Compute/launch-crossover regime (K <= 4096 single / K <= 8192 multi for serial K-loops,
+       K floored to one block_k=512 tile): SIMT cost scales with padded MACs while BLAS pays
+       fixed launch/WMMA latency (~2^21 MACs single, ~2^22 MACs/sibling multi).
+    """
+    if chunk_len >= 2 and rows <= (2 if is_cuda else 4):
+        return True
+    block_m = _block_m_for_rows(rows)
+    padded_rows = ((rows + block_m - 1) // block_m) * block_m
+    macs = padded_rows * total_n * max(hidden_size, 512)
     if chunk_len >= 2:
-        return rows <= wide_max_rows or (
-            rows <= _MAX_NARROW_FUSED_ROWS and total_n <= _MAX_NARROW_TOTAL_N
-        )
-    if is_cuda:
-        return (
-            hidden_size <= _MAX_SINGLE_NARROW_K
-            and rows <= _MAX_NARROW_FUSED_ROWS
-            and total_n <= _MAX_SINGLE_NARROW_M8_N
-        )
-    return hidden_size <= _MAX_SINGLE_NARROW_K and (
-        (rows <= _MAX_FUSED_ROWS and total_n <= _MAX_SINGLE_NARROW_N)
-        or (rows <= _MAX_NARROW_FUSED_ROWS and total_n <= _MAX_SINGLE_NARROW_M8_N)
-    )
+        return hidden_size <= 8192 and macs <= (1 << 22) * chunk_len
+    if not _is_single_narrow_shape(total_n, hidden_size):
+        return False
+    return macs < (1 << 21) if is_cuda else macs <= (1 << 21)
 
 
 def _flatten_2d(tensor: torch.Tensor) -> torch.Tensor:
@@ -222,6 +218,15 @@ def _flatten_2d(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.ndim == 2:
         return tensor
     return tensor.reshape(-1, tensor.shape[-1])
+
+
+def _run_blas_projections(
+    x: torch.Tensor,
+    weights: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+) -> list[torch.Tensor]:
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        return [F.linear(x, w, b) for w, b in zip(weights, biases, strict=True)]
 
 
 def _launch_chunk_gemv(
@@ -234,50 +239,29 @@ def _launch_chunk_gemv(
 ) -> list[torch.Tensor]:
     rows, hidden_size = x_2d.shape
     num_projs = len(weights)
-    device = x_2d.device
-    dtype = x_2d.dtype
-    outs = [torch.empty((rows, w.shape[0]), dtype=dtype, device=device) for w in weights]
-
-    dummy_bias: torch.Tensor | None = None
-    bias_mask = 0
-    for idx, b in enumerate(biases):
-        if b is not None:
-            if dummy_bias is None:
-                dummy_bias = b
-            bias_mask |= 1 << idx
-    fallback_bias = dummy_bias if dummy_bias is not None else outs[0]
-
-    pad_w = list(weights)
-    pad_b = [b if b is not None else fallback_bias for b in biases]
-    pad_sb = [b.stride(0) if b is not None else 0 for b in biases]
-    pad_o = list(outs)
-    ns = [w.shape[0] for w in weights]
-    while len(pad_w) < _MAX_CHUNK_PROJS:
-        pad_w.append(pad_w[-1])
-        pad_b.append(pad_b[-1])
-        pad_sb.append(0)
-        pad_o.append(pad_o[-1])
-        ns.append(0)
-
-    total_n = sum(ns[:num_projs])
-    block_m = 1 if rows == 1 else (2 if rows == 2 else 4)
-    max_bk = 256 if dtype is torch.float32 else 512
-    block_k = min(max_bk, max(64, triton.next_power_of_2(hidden_size)))
-    grid = (total_n, triton.cdiv(rows, block_m))
-
+    outs = [torch.empty((rows, w.shape[0]), dtype=x_2d.dtype, device=x_2d.device) for w in weights]
+    fallback_bias = next((b for b in biases if b is not None), outs[0])
+    bias_mask = sum((1 << idx) for idx, b in enumerate(biases) if b is not None)
     p0, p1, p2, p3 = (
         (
-            pad_w[i],
-            pad_b[i],
-            pad_o[i],
-            ns[i],
-            pad_w[i].stride(0),
-            pad_w[i].stride(1),
-            pad_sb[i],
+            w,
+            fallback_bias if b is None else b,
+            o,
+            w.shape[0] if idx < num_projs else 0,
+            w.stride(0),
+            w.stride(1),
+            b.stride(0) if idx < num_projs and b is not None else 0,
         )
-        for i in range(_MAX_CHUNK_PROJS)
+        for idx in range(_MAX_CHUNK_PROJS)
+        for i in (min(idx, num_projs - 1),)
+        for w, b, o in ((weights[i], biases[i], outs[i]),)
     )
-    with device_context(device):
+
+    block_m = _block_m_for_rows(rows)
+    max_bk = 256 if x_2d.dtype is torch.float32 else 512
+    block_k = min(max_bk, max(64, triton.next_power_of_2(hidden_size)))
+    grid = (sum(w.shape[0] for w in weights), triton.cdiv(rows, block_m))
+    with device_context(x_2d.device):
         linear_unquantized_multi_gemv_kernel[grid](
             x_2d,
             *p0,
@@ -312,52 +296,47 @@ def dispatch_unquantized_linear_projections(
     leading = input.shape[:-1]
     rows = math.prod(leading)
     hidden_size = input.shape[-1]
-    if (
-        rows == 0
-        or hidden_size == 0
-        or input.dtype not in _SUPPORTED_DTYPES
-        or rows > _MAX_NARROW_FUSED_ROWS
-    ):
-        with torch.amp.autocast(device_type=input.device.type, enabled=False):
-            return [F.linear(input, w, b) for w, b in zip(weights, biases, strict=True)]
+    if rows == 0 or hidden_size == 0 or input.dtype not in _SUPPORTED_DTYPES:
+        return _run_blas_projections(input, weights, biases)
+
+    target = AcceleratorTarget.from_device(input.device)
+    non_empty = [idx for idx, w in enumerate(weights) if w.shape[0] > 0]
+    plan = [
+        (
+            chunk,
+            _should_fuse_chunk(
+                len(chunk),
+                rows,
+                sum(weights[i].shape[0] for i in chunk),
+                hidden_size,
+                is_cuda=target.is_nvidia_cuda,
+            ),
+        )
+        for start in range(0, len(non_empty), _MAX_CHUNK_PROJS)
+        for chunk in (non_empty[start : start + _MAX_CHUNK_PROJS],)
+    ]
+    if not any(fuse for _, fuse in plan):
+        return _run_blas_projections(input, weights, biases)
 
     resolved_x = torch.resolve_neg(torch.resolve_conj(input))
     resolved_ws = [torch.resolve_neg(torch.resolve_conj(w)) for w in weights]
     resolved_bs = [None if b is None else torch.resolve_neg(torch.resolve_conj(b)) for b in biases]
     x_2d = _flatten_2d(resolved_x)
-    target = AcceleratorTarget.from_device(input.device)
     fence_opts = lds_only_fence_options(target.is_amd_hip)
 
-    results: list[torch.Tensor | None] = [None] * len(weights)
-    non_empty_indices: list[int] = []
-    for idx, w in enumerate(resolved_ws):
-        if w.shape[0] == 0:
-            results[idx] = input.new_empty((*leading, 0))
-        else:
-            non_empty_indices.append(idx)
-
-    for start in range(0, len(non_empty_indices), _MAX_CHUNK_PROJS):
-        chunk = non_empty_indices[start : start + _MAX_CHUNK_PROJS]
+    results: list[torch.Tensor | None] = [
+        input.new_empty((*leading, 0)) if w.shape[0] == 0 else None for w in resolved_ws
+    ]
+    for chunk, fuse in plan:
         chunk_ws = [resolved_ws[i] for i in chunk]
         chunk_bs = [resolved_bs[i] for i in chunk]
-        total_n = sum(w.shape[0] for w in chunk_ws)
-        if _should_fuse_chunk(
-            len(chunk), rows, total_n, hidden_size, is_cuda=target.is_nvidia_cuda
-        ):
-            chunk_outs = _launch_chunk_gemv(
-                x_2d,
-                chunk_ws,
-                chunk_bs,
-                leading=tuple(int(d) for d in leading),
-                fence_opts=fence_opts,
-            )
-            for idx, out in zip(chunk, chunk_outs, strict=True):
-                results[idx] = out
-        else:
-            with torch.amp.autocast(device_type=input.device.type, enabled=False):
-                for idx, w, b in zip(chunk, chunk_ws, chunk_bs, strict=True):
-                    results[idx] = F.linear(resolved_x, w, b)
-
+        chunk_outs = (
+            _launch_chunk_gemv(x_2d, chunk_ws, chunk_bs, leading=leading, fence_opts=fence_opts)
+            if fuse
+            else _run_blas_projections(resolved_x, chunk_ws, chunk_bs)
+        )
+        for idx, out in zip(chunk, chunk_outs, strict=True):
+            results[idx] = out
     return [out for out in results if out is not None]
 
 

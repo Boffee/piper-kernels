@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops.linear_projections`: replaced the flat `M <= 8` / `total_n <= 512` unquantized
+  narrow sibling cutoff with a padded-MAC hardware work budget (`padded_rows * total_n * max(K, 512)`
+  capped at `2^22 * chunk_len` for 2–4 siblings with `K <= 8192` and `< 2^21` on CUDA / `<= 2^21` on
+  ROCm for single narrow `N <= 256, K <= 4096` projections, plus the wide memory-bound `M <= 2` CUDA
+  / `M <= 4` ROCm fast path and lazy BLAS fast-exit). Eliminates the 5.2–6.2× `M = 9..16` cuBLAS
+  BF16 cliff on narrow sibling projections (`#842`, e.g., `2× [32, 2048]` 30-layer CUDA-graphed
+  time drops from `0.517–0.533 ms` to `0.084–0.100 ms`, and `0.193–0.238 ms` to `0.111–0.119 ms` at
+  `M = 24..32`) without regressing large-`K` (`K = 5120..8192`) or small-`K` high-`M` workloads.
 - `piper_kernels._tuning`, `piper_kernels.attention`, `scripts/autotune`, `tests/architecture`:
   completed post-V2 tuning framework and hygiene cleanup. Removed dead `Refine` secondary-pass
   machinery (`Refine`, `expand_refine_space`, `_run_refine_pass`, `AxisValues`), renamed
