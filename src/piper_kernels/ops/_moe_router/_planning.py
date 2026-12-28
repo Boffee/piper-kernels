@@ -128,11 +128,11 @@ def build_router_plan(
     # independent of standalone Stage-2 arch.topk.num_warps; gate on E <= 1024 (block_e) and
     # keep it orthogonal to simt_max_rows (which governs multi-row FP32 SIMT vs BLAS).
     can_fuse_topk = topk_plan.block_e <= FUSED_TOPK_MAX_EXPERTS
-    use_fused_simt = can_fuse_topk and inputs.rows <= arch.fused_simt_max_rows.limit
+    use_fused_simt = can_fuse_topk and arch.fused_simt_max_rows.allows(inputs.rows)
     use_tc = (not use_fused_simt) and inputs.rows > 1 and inputs.is_same_16bit
     if not use_fused_simt:
-        splitk_limit = arch.tc_max_rows.limit if use_tc else arch.simt_max_rows.limit
-        if inputs.rows > splitk_limit:
+        splitk_thr = arch.tc_max_rows if use_tc else arch.simt_max_rows
+        if not splitk_thr.allows(inputs.rows):
             return MoERouterPlan(
                 splitk=None,
                 topk=topk_plan,

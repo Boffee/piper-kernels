@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -19,6 +20,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import DispatchThreshold
 from piper_kernels.ops import (
     GraphWorkspace,
     Norm,
@@ -30,9 +32,16 @@ from piper_kernels.ops import (
     stream_step,
 )
 from piper_kernels.ops._hyper_connections._amd import backend as amd_backend
+from piper_kernels.ops._hyper_connections._amd import tuning as amd_tuning
 from piper_kernels.ops._hyper_connections._nvidia import backend as nv_backend
+from piper_kernels.ops._hyper_connections._nvidia import tuning as nv_tuning
 from piper_kernels.ops._hyper_connections.contracts import HcPrepareInputs, HcPrepareTcPlan
-from piper_kernels.ops._hyper_connections.dispatch import apply_hc_prologue_standalone
+from piper_kernels.ops._hyper_connections.dispatch import (
+    apply_hc_prologue_standalone,
+    hc_gate_mix_triton,
+    hc_prepare_int8_triton,
+    hc_prepare_triton,
+)
 from piper_kernels.ops._hyper_connections.reference import (
     apply_hc_residual_combine_reference,
     hc_gate_mix_reference,
@@ -65,14 +74,16 @@ def _plan_int8_tc(
     return backend.plan_int8_tc(target, inputs, num_sms=num_sms)
 
 
-def _tc_max_fused_rows(device: str) -> int:
+def _tc_max_fused_rows(device: str) -> DispatchThreshold:
     target = AcceleratorTarget.from_device(torch.device(device))
     backend = amd_backend.BACKEND if target.is_amd_hip else nv_backend.BACKEND
-    return backend.plan_tc(
-        target,
-        HcPrepareInputs(num_streams=4, hidden_dim=512, rank=128, n_down=132, total_rows=4),
-        num_sms=32,
-    ).max_fused_rows
+    return DispatchThreshold(
+        backend.plan_tc(
+            target,
+            HcPrepareInputs(num_streams=4, hidden_dim=512, rank=128, n_down=132, total_rows=4),
+            num_sms=32,
+        ).max_fused_rows
+    )
 
 
 def _int8_tol(dtype: torch.dtype) -> tuple[float, float]:
@@ -145,7 +156,7 @@ def _expected_dense_hc_launches(device: str, rows: int, dtype: torch.dtype) -> l
         return ["hc_down_m1_kernel", "hc_up_mix_m1_kernel"]
     if dtype not in (_FP16, _BF16):
         return None
-    if rows <= _tc_max_fused_rows(device):
+    if _tc_max_fused_rows(device).allows(rows):
         return ["hc_down_tc_kernel", "hc_up_mix_packed_tc_kernel"]
     return ["hc_gate_mix_kernel"]
 
@@ -182,19 +193,20 @@ def _assert_int8_hc_launches(
         "hc_reduce_rot_quant_kernel",
         "hc_up_mix_int8_tc_kernel",
     ]
+    within_fused = plan.allows_rows(rows)
     if with_prologue:
         if rows == 1 and target.is_supported:
             expected_m1 = ["hc_prologue_kernel", *m1_seq]
             assert launches[: len(expected_m1)] == expected_m1
-        elif rows <= plan.max_fused_rows and can_s1:
+        elif within_fused and can_s1:
             assert launches[:4] == tc_seq
             assert "hc_prologue_kernel" not in launches
-        elif rows <= plan.max_fused_rows and not can_s1:
+        elif within_fused and not can_s1:
             assert "hc_gate_mix_kernel" in launches
         return
     if rows == 1 and target.is_supported:
         assert launches == m1_seq
-    elif rows <= plan.max_fused_rows and can_s1:
+    elif within_fused and can_s1:
         assert launches[:4] == tc_seq
     else:
         assert "hc_gate_mix_kernel" in launches
@@ -1331,7 +1343,7 @@ def test_hc_prepare_ignores_ambient_autocast_and_fp32_bias_precision(device: str
             with torch.inference_mode(), torch.autocast("cuda", dtype=autocast_dtype):
                 pair, launches = record_triton_launches(partial(hc_prepare, x, w[0], w[1], **kw))
                 out_only = hc_prepare(x, w[0], w[1], down_bias=w[2], up_bias=w[3])
-            if rows > max_fused:
+            if not max_fused.allows(rows):
                 assert launches == ["hc_gate_mix_kernel"]
             with torch.inference_mode():
                 ref_pair = hc_prepare_reference(x, w[0], w[1], **kw)
@@ -1350,7 +1362,7 @@ def test_hc_prepare_ignores_ambient_autocast_and_fp32_bias_precision(device: str
                 record_launches=True,
                 down_bias=torch.full((1,), 256.5, device=device, dtype=_FP32),
             )
-        if math.prod(shape[:-2]) > max_fused:
+        if not max_fused.allows(math.prod(shape[:-2])):
             assert launches == ["hc_gate_mix_kernel"]
 
     for rows in (1, 4, 128):
@@ -1368,8 +1380,88 @@ def test_hc_prepare_ignores_ambient_autocast_and_fp32_bias_precision(device: str
                 inject_bias=torch.full((1,), 256.5, device=device, dtype=_FP32),
                 activation=None,
             )
-        if rows > max_fused:
+        if not max_fused.allows(rows):
             assert launches == ["hc_gate_mix_kernel"]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_hc_prepare_explicit_fallback_paths(device: str) -> None:
+    """Verify dense BLAS and ConvRot INT8 linear fallback paths stay covered under any tuning."""
+    target = AcceleratorTarget.from_device(torch.device(device))
+    if target.is_amd_hip:
+        arch = amd_tuning.resolve_arch_tuning(target)
+        assert arch is not None
+        fb_be: Any = amd_backend.make_backend(
+            replace(arch, tc_max_rows=DispatchThreshold(0), int8_tc_max_rows=DispatchThreshold(0))
+        )
+    else:
+        arch = nv_tuning.resolve_arch_tuning(target)
+        assert arch is not None
+        fb_be = nv_backend.make_backend(
+            replace(arch, tc_max_rows=DispatchThreshold(0), int8_tc_max_rows=DispatchThreshold(0))
+        )
+
+    # 1. Dense BF16/FP16 BLAS prefill + hc_gate_mix fallback (with down_scale).
+    torch.manual_seed(2140)
+    for dtype, dscale in ((_BF16, 0.0), (_FP16, 0.25)):
+        x = torch.randn(64, 4, 256, device=device, dtype=dtype) * 0.5
+        w = _make_hc_weights((4, 256, 64), device=device, dtype=dtype, with_bias=True, std=0.15)
+        rtol, atol = standard_dtype_tolerance(dtype)
+        with torch.inference_mode():
+            got, launches = record_triton_launches(
+                partial(
+                    hc_prepare_triton,
+                    x,
+                    w[0],
+                    w[1],
+                    down_bias=w[2],
+                    up_bias=w[3],
+                    inject_weight=w[4],
+                    inject_bias=w[5],
+                    use_silu=True,
+                    down_scale=dscale,
+                    gate_mix_fn=hc_gate_mix_triton,
+                    backend=fb_be,
+                )
+            )
+            ref = hc_prepare_reference(x, w[0], w[1], **_hc_kw(w, down_scale=dscale))
+        assert launches == ["hc_gate_mix_kernel"]
+        _assert_close(got, ref, rtol=rtol, atol=atol, expected_dtype=dtype)
+
+    # 2. ConvRot INT8 linear + hc_gate_mix fallback for both dense and quantized inject_weight.
+    for inj_mode in ("dense", "int8"):
+        x = torch.randn(64, 4, 256, device=device, dtype=_BF16) * 0.5
+        w = _make_hc_weights(
+            (4, 256, 128),
+            device=device,
+            dtype=_BF16,
+            quantized=True,
+            group_sizes=(64, 64),
+            with_bias=True,
+            inject_mode=inj_mode,
+        )
+        rtol, atol = _int8_tol(_BF16)
+        with torch.inference_mode():
+            got, launches = record_triton_launches(
+                partial(
+                    hc_prepare_int8_triton,
+                    x,
+                    w[0],
+                    w[1],
+                    down_bias=w[2],
+                    up_bias=w[3],
+                    inject_weight=w[4],
+                    inject_bias=w[5],
+                    use_silu=True,
+                    down_scale=0.25,
+                    gate_mix_fn=hc_gate_mix_triton,
+                    backend=fb_be,
+                )
+            )
+            ref = hc_prepare_reference(x, w[0], w[1], **_hc_kw(w, down_scale=0.25))
+        assert "hc_gate_mix_kernel" in launches
+        assert "hc_down_int8_tc_kernel" not in launches
+        _assert_close(got, ref, rtol=rtol, atol=atol, expected_dtype=_BF16)
 
 
 @pytest.mark.parametrize("device", _DEVICES)

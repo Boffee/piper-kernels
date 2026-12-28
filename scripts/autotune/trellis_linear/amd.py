@@ -84,8 +84,6 @@ def _prepare_amd_gemm(
     prod = resolve_prod_tuning(amd_tuning.resolve_arch_tuning, target)
     num_sms = max(1, device_multiprocessor_count(dev))
 
-    max_gemm_bm = max(bm for bm, _ in _AMD_GEMM_TILE_SHAPES)
-
     @cache
     def make_be(cfg: WarpTileConfig) -> amd_backend.AmdBackend:
         return amd_backend.make_backend(
@@ -93,7 +91,7 @@ def _prepare_amd_gemm(
                 prod,
                 gemm=WaveSchedule(tiles=(WaveTile(cfg),)),
                 gemv_max_rows=DispatchThreshold(limit=0),
-                gemm_max_rows=DispatchThreshold(limit=max(prod.gemm_max_rows.limit, max_gemm_bm)),
+                gemm_max_rows=DispatchThreshold(limit=None),
             )
         )
 
@@ -404,9 +402,7 @@ def _prepare_amd_gemv(
             replace(
                 prod,
                 gemv=TraitTable(traits=prod.gemv.traits, entries=entries),
-                gemv_max_rows=DispatchThreshold(
-                    limit=max(prod.gemv_max_rows.limit, amd_tuning.GEMV_MULTIWARP_MAX_ROWS)
-                ),
+                gemv_max_rows=DispatchThreshold(limit=amd_tuning.GEMV_MULTIWARP_MAX_ROWS),
             )
         )
 
@@ -476,9 +472,7 @@ def _prepare_amd_gemv_lds(
             replace(
                 prod,
                 gemv_lds=cfg,
-                gemv_max_rows=DispatchThreshold(
-                    limit=max(prod.gemv_max_rows.limit, amd_tuning.GEMV_MULTIWARP_MAX_ROWS)
-                ),
+                gemv_max_rows=DispatchThreshold(limit=amd_tuning.GEMV_MULTIWARP_MAX_ROWS),
             )
         )
 
@@ -585,6 +579,8 @@ GEMM_MAX_ROWS = register_threshold_stage(
     ),
     tuning=amd_tuning,
     stage_field="gemm_max_rows",
+    min_probe=16,
+    max_probe=4096,
     enable_reason="use fused LDS WMMA Trellis GEMM",
     disable_reason="use chunked scratch-decode + ConvRotInt8 GEMM",
     prepare=lambda dev, target: build_gemm_max_rows_harness(

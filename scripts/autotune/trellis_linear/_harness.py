@@ -230,11 +230,10 @@ def build_gemm_max_rows_harness[ArchT, BackendT: TrellisLinearBackend](
 ) -> StageHarness[int, bool]:
     """Build crossover harness comparing fused GEMM (True) vs scratch-decode fallback (False)."""
     prod = resolve_prod_tuning(resolve, target)
-    gemv_limit: int = prod.gemv_max_rows.limit  # type: ignore[attr-defined]
 
     @cache
     def make_be(rows: int, use_fused: bool) -> BackendT:
-        limit = rows if use_fused else gemv_limit
+        limit = rows if use_fused else 0
         return make_backend(replace(prod, gemm_max_rows=DispatchThreshold(limit=limit)))  # type: ignore[type-var]
 
     def runners(rows: int) -> list[Callable[[bool], torch.Tensor]]:

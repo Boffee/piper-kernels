@@ -81,7 +81,7 @@ def _demo_schema() -> TuningSchema[_DemoArchTuning]:
                     maxnreg_values=(None, 168),
                 ),
             ),
-            "pdl_max_tokens": ThresholdSpec(min_limit=0, candidate_limits=(1, 16)),
+            "pdl_max_tokens": ThresholdSpec(min_limit=0),
         },
     )
 
@@ -1148,7 +1148,7 @@ def test_tuning_schema_table_check_runs_on_validate_and_load(tmp_path: Path) -> 
     """Verify TuningSchema.table_check enforces cross-stage invariants during validate and load."""
 
     def _require_pdl_limit_le_block(table: _DemoArchTuning, arch: str | None) -> None:
-        if table.pdl_max_tokens.limit > table.prep.block_size:
+        if table.pdl_max_tokens.limit is None or table.pdl_max_tokens.limit > table.prep.block_size:
             raise ValueError(f"{arch or 'demo'}: pdl_max_tokens exceeds prep.block_size")
 
     base = _demo_schema()
@@ -1214,6 +1214,89 @@ def test_tuning_schema_table_check_runs_on_validate_and_load(tmp_path: Path) -> 
     bad_wk_path.write_text(json.dumps(bad_wk_json), encoding="utf-8")
     with pytest.raises(ValueError, match=r"unknown field.*warps_k"):
         schema.load(bad_wk_path)
+
+
+def test_dispatch_threshold_unbounded_helpers_validation_and_dynamo(tmp_path: Path) -> None:
+    """Verify DispatchThreshold(limit=None) helpers, JSON null round-trip, bounds, and Dynamo."""
+    off = DispatchThreshold(0)
+    bounded = DispatchThreshold(64)
+    unbounded = DispatchThreshold(None)
+
+    assert (off.enabled, bounded.enabled, unbounded.enabled) == (False, True, True)
+    assert (off.allows(0, min_value=0), off.allows(1), off.allows(64)) == (False, False, False)
+    assert (
+        bounded.allows(0),
+        bounded.allows(0, min_value=0),
+        bounded.allows(1),
+        bounded.allows(64),
+        bounded.allows(65),
+    ) == (False, True, True, True, False)
+    assert (
+        unbounded.allows(0),
+        unbounded.allows(0, min_value=0),
+        unbounded.allows(1),
+        unbounded.allows(1_000_000),
+    ) == (False, True, True, True)
+
+    # Pure crossover spec (max_limit=None) accepts None; physically capped spec rejects None.
+    pure_spec = ThresholdSpec(min_limit=0)
+    capped_spec = ThresholdSpec(min_limit=0, max_limit=8)
+    pure_spec.validate(unbounded, label="pure")
+    pure_spec.validate(off, label="pure")
+    with pytest.raises(ValueError, match="limit must be int >= 0"):
+        pure_spec.validate(DispatchThreshold(-1), label="pure")
+    with pytest.raises(ValueError, match="unbounded limit=None is forbidden"):
+        capped_spec.validate(unbounded, label="capped")
+    with pytest.raises(ValueError, match="limit must be <= 8"):
+        capped_spec.validate(DispatchThreshold(9), label="capped")
+    with pytest.raises(ValueError, match="max_limit must be int > min_limit"):
+        ThresholdSpec(min_limit=4, max_limit=4)
+
+    # JSON serialization & schema.load round-trip {"limit": null}.
+    assert serialize_tuning_value(unbounded) == {"limit": None}
+    schema = _demo_schema()
+    json_data = {
+        "sm80": {
+            "prep": {"block_size": 32, "num_warps": 2},
+            "gemm": {"tiles": [{"config": {"block_m": 32, "block_n": 32, "block_k": 64}}]},
+            "gluon": {
+                "traits": ["head_dim"],
+                "entries": {
+                    "head_dim=64": {
+                        "block_m": 64,
+                        "block_n": 64,
+                        "block_k": 64,
+                        "warps_m": 4,
+                        "warps_n": 1,
+                    },
+                    "head_dim=128": {
+                        "block_m": 64,
+                        "block_n": 128,
+                        "block_k": 64,
+                        "warps_m": 4,
+                        "warps_n": 1,
+                    },
+                },
+            },
+            "pdl_max_tokens": {"limit": None},
+        }
+    }
+    path = tmp_path / "unbounded.json"
+    path.write_text(json.dumps(json_data), encoding="utf-8")
+    loaded = schema.load(path)
+    assert loaded["sm80"].pdl_max_tokens == DispatchThreshold(None)
+
+    # Dynamo fullgraph=True, dynamic=True folds DispatchThreshold(None) cleanly with 0 breaks.
+    cnt = CompileCounterWithBackend("eager")
+
+    @torch.compile(backend=cnt, fullgraph=True, dynamic=True)
+    def _gated(x: torch.Tensor) -> torch.Tensor:
+        return x + 1 if unbounded.allows(x.shape[0]) else x
+
+    torch._dynamo.reset()
+    out1 = _gated(torch.zeros((8,), dtype=torch.float32))
+    out2 = _gated(torch.zeros((32,), dtype=torch.float32))
+    assert (cnt.frame_count, int(out1[0]), int(out2[0])) == (1, 1, 1)
 
 
 def test_row_reduction_num_warps() -> None:

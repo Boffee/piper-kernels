@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 
 from piper_kernels._triton.targets import CUDA_MAX_GRID_X, AcceleratorTarget
-from piper_kernels._tuning import WarpTileConfig
+from piper_kernels._tuning import DispatchThreshold, WarpTileConfig
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from .._planning import (
@@ -130,7 +130,7 @@ def _resolve_trellis_decode_specs(
         return None
     batched = regime == "batched"
     num_pairs = chunk_rows * inp.top_k
-    if batched and cdiv(num_pairs, max(1, expected_slots)) > arch.trellis_gemv_max_avg_m.limit:
+    if batched and not arch.trellis_gemv_max_avg_m.allows(cdiv(num_pairs, max(1, expected_slots))):
         return None
     use_pdl = inp.target.supports_pdl
 
@@ -198,7 +198,7 @@ def _plan_trellis_gluon_specs(
     arch: NvidiaArchTuning, inp: TrellisGluonPrefillInputs
 ) -> tuple[int, NvidiaTrellisGluonLaunch | None, NvidiaTrellisGluonLaunch | None]:
     bm, up_t, dn_t = plan_trellis_gemm_tiles(
-        arch.trellis_gemm, inp, max_avg_m=arch.trellis_gemm_max_avg_m.limit
+        arch.trellis_gemm, inp, max_avg_m=arch.trellis_gemm_max_avg_m
     )
     return (
         bm,
@@ -250,7 +250,7 @@ class NvidiaMoEBackend:
             inp,
             int8_gemv=None if arch is None else arch.int8_gemv,
             int8_down_fused=None if arch is None else arch.int8_down_fused,
-            max_avg_m=0 if arch is None else arch.int8_gemv_max_avg_m.limit,
+            max_avg_m=DispatchThreshold(0) if arch is None else arch.int8_gemv_max_avg_m,
         )
 
     def _decode_specs(self, inp: TrellisMoEPlanInputs) -> tuple[int, int, _NvDecodeSpecs | None]:

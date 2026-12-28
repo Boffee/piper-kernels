@@ -352,20 +352,38 @@ class WaveScheduleSpec:
 
 @dataclass(frozen=True, slots=True)
 class ThresholdSpec:
-    """Declarative bounds and sweep grid for :class:`DispatchThreshold`."""
+    """Declarative domain and physical bounds for :class:`DispatchThreshold`."""
 
     min_limit: int = 0
     max_limit: int | None = None
-    candidate_limits: tuple[int, ...] = ()
     extra_check: ExtraCheck[DispatchThreshold] | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.min_limit) is not int or self.min_limit < 0:
+            raise ValueError(f"ThresholdSpec.min_limit must be int >= 0, got {self.min_limit!r}")
+        if self.max_limit is not None and (
+            type(self.max_limit) is not int or self.max_limit <= self.min_limit
+        ):
+            raise ValueError(
+                f"ThresholdSpec.max_limit must be int > min_limit ({self.min_limit}), "
+                f"got {self.max_limit!r}"
+            )
 
     def validate(self, cfg: object, *, arch: str | None = None, label: str = "tuning") -> None:
         if not isinstance(cfg, DispatchThreshold):
             raise ValueError(f"{label}: expected DispatchThreshold, got {type(cfg).__name__}")
-        if type(cfg.limit) is not int or cfg.limit < self.min_limit:
-            raise ValueError(f"{label}: limit must be int >= {self.min_limit}, got {cfg.limit!r}")
-        if self.max_limit is not None and cfg.limit > self.max_limit:
-            raise ValueError(f"{label}: limit must be <= {self.max_limit}, got {cfg.limit!r}")
+        if cfg.limit is None:
+            if self.max_limit is not None:
+                raise ValueError(
+                    f"{label}: unbounded limit=None is forbidden when max_limit={self.max_limit}"
+                )
+        else:
+            if type(cfg.limit) is not int or cfg.limit < self.min_limit:
+                raise ValueError(
+                    f"{label}: limit must be int >= {self.min_limit}, got {cfg.limit!r}"
+                )
+            if self.max_limit is not None and cfg.limit > self.max_limit:
+                raise ValueError(f"{label}: limit must be <= {self.max_limit}, got {cfg.limit!r}")
         if self.extra_check is not None:
             self.extra_check(cfg, arch)
 

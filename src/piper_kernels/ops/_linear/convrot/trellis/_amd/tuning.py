@@ -130,10 +130,11 @@ def _check_amd_gemm_tile(cfg: WarpTileConfig, arch: str | None) -> None:
 
 def _check_amd_table(tuning: AmdArchTuning, arch: str | None) -> None:
     label = arch or "amd"
-    if tuning.gemm_max_rows.limit != 0 and tuning.gemm_max_rows.limit <= tuning.gemv_max_rows.limit:
+    gemm_lim = tuning.gemm_max_rows.limit
+    gemv_lim = tuning.gemv_max_rows.limit
+    if gemm_lim is not None and gemm_lim != 0 and (gemv_lim is None or gemm_lim <= gemv_lim):
         raise ValueError(
-            f"{label}: gemm_max_rows ({tuning.gemm_max_rows.limit}) must exceed "
-            f"gemv_max_rows ({tuning.gemv_max_rows.limit})"
+            f"{label}: gemm_max_rows ({gemm_lim}) must exceed gemv_max_rows ({gemv_lim})"
         )
 
 
@@ -176,13 +177,8 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
         "gemv_max_rows": ThresholdSpec(
             min_limit=0,
             max_limit=GEMV_MULTIWARP_MAX_ROWS,
-            candidate_limits=(1, 2, 4, 6, 8),
         ),
-        "gemm_max_rows": ThresholdSpec(
-            min_limit=0,
-            max_limit=1536,
-            candidate_limits=(128, 256, 384, 512, 768, 1024, 1536),
-        ),
+        "gemm_max_rows": ThresholdSpec(min_limit=0),
     },
     table_check=_check_amd_table,
 )

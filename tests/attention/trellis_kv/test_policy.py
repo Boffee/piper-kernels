@@ -474,16 +474,23 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
             arch="gfx1201",
         )
 
-    # Invalid DispatchThreshold limits rejected.
+    # Invalid DispatchThreshold limits rejected; unbounded None accepted on pure crossovers.
     with pytest.raises(ValueError, match="fused_tail_max_cap"):
         _trellis_kv_nv_tuning.validate_tuning(
-            replace(sm120, fused_tail_max_cap=DispatchThreshold(limit=512)), arch="sm120"
+            replace(sm120, fused_tail_max_cap=DispatchThreshold(limit=-1)), arch="sm120"
         )
+    _trellis_kv_nv_tuning.validate_tuning(
+        replace(sm120, fused_tail_max_cap=DispatchThreshold(limit=None)), arch="sm120"
+    )
     with pytest.raises(ValueError, match="last_cta_quant_max_tokens"):
         _trellis_kv_amd_tuning.validate_tuning(
-            replace(gfx1201, last_cta_quant_max_tokens=DispatchThreshold(limit=128)),
+            replace(gfx1201, last_cta_quant_max_tokens=DispatchThreshold(limit=-1)),
             arch="gfx1201",
         )
+    _trellis_kv_amd_tuning.validate_tuning(
+        replace(gfx1201, last_cta_quant_max_tokens=DispatchThreshold(limit=None)),
+        arch="gfx1201",
+    )
 
     # AMD reduce respects AMD_LAST_CTA_MIN_WARPS floor when last_cta_quant activates.
     amd_be = _trellis_kv_amd_backend.make_backend(gfx1201)

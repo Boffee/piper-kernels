@@ -475,7 +475,6 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
     make_backend: Callable[[Any], HyperConnectionsBackend],
     stage_field: str,
     max_rows_field: str,
-    min_fused_rows: int,
     is_int8: bool,
     is_up: bool,
     make_calib: Callable[[torch.device, int, int, int, int, int], tuple[Any, ...]],
@@ -512,7 +511,6 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
 
     @cache
     def _make_be(cfg: TileConfig, *, force_max_splitk: bool = False) -> HyperConnectionsBackend:
-        cur_limit = getattr(prod, max_rows_field).limit
         sched = (
             WaveSchedule(
                 tiles=(
@@ -534,7 +532,7 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
                 prod,
                 **{
                     stage_field: sched,
-                    max_rows_field: DispatchThreshold(limit=max(cur_limit, min_fused_rows)),
+                    max_rows_field: DispatchThreshold(limit=None),
                 },
             )
         )
@@ -855,7 +853,6 @@ def register_shared_stages(
                 make_backend=make_backend,
                 stage_field=field,
                 max_rows_field="int8_tc_max_rows" if is_int8 else "tc_max_rows",
-                min_fused_rows=128 if is_int8 else 64,
                 is_int8=is_int8,
                 is_up=is_up,
                 make_calib=make_calib,
@@ -886,6 +883,8 @@ def register_shared_stages(
             stage_id=f"hyper_connections.{field}",
             description=desc,
             stage_field=field,
+            min_probe=16,
+            max_probe=4096,
             prepare=lambda dev, tgt: _build_threshold_harness(
                 dev,
                 tgt,

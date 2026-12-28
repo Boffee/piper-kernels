@@ -610,14 +610,15 @@ def test_trellis_fused_small_live_tail_dispatch_and_tail_only(head_dim: int) -> 
     target = AcceleratorTarget.from_device(dev)
     arch_cfg = resolve_amd_arch(target) if rdna4_available() else resolve_nvidia_arch(target)
     assert arch_cfg is not None
-    fused_cap = arch_cfg.fused_tail_max_cap.limit
-
-    caps = tuple(dict.fromkeys(c for c in (16, fused_cap, fused_cap + 64) if c > 0))
+    fused_thr = arch_cfg.fused_tail_max_cap
+    fused_cap = fused_thr.limit
+    raw_caps = (16, 128) if fused_cap is None else (16, fused_cap, fused_cap + 64)
+    caps = tuple(dict.fromkeys(c for c in raw_caps if c > 0))
 
     with torch.inference_mode():
         for seq_q in (1, 4):
             for cap in caps:
-                expect_fused = cap <= fused_cap
+                expect_fused = fused_thr.allows(cap)
                 q = torch.randn((2, seq_q, 16, head_dim), dtype=_BF16, device=dev)
                 tk, tv = _rand_tail(2, cap, 2, head_dim, dev, scale=1.0)
                 tl = _i32([min(7, cap), min(13, cap)], dev)

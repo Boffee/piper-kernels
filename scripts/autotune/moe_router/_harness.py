@@ -40,7 +40,6 @@ from piper_kernels.ops._moe_router.dispatch import (
 from .._v2 import (
     WaveTileShape,
     make_wave_calibrator,
-    prepare_fixed_field,
     register_fixed_stage,
     register_threshold_stage,
     register_wave_schedule_stage,
@@ -298,9 +297,9 @@ TOPK_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
     ),
 )
 
-# rows=257 (> tc_max_rows.max_limit=256) exercises Stage-2 topk with piggybacked ConvRot prep
-# (prep_chunks > 0) and avoids launching RDNA4 Stage-1 TC under strict SGPR spill checks;
-# rows=1, E=2048 covers the 2-stage SIMT (split_k > 1) -> Stage-2 topk path.
+# rows=257 (with tc_max_rows pinned to 0 in _prepare_topk) exercises Stage-2 topk with
+# piggybacked ConvRot prep (prep_chunks > 0) without launching RDNA4 Stage-1 TC under strict
+# SGPR spill checks; rows=1, E=2048 covers the 2-stage SIMT (split_k > 1) -> Stage-2 topk path.
 TOPK_SPILL_SPECS: tuple[RouterWorkloadSpec, ...] = (
     RouterWorkloadSpec(
         rows=257,
@@ -487,12 +486,12 @@ def build_tc_wave_harness(
         )
 
     @cache
-    def _make_be(cfg: TileConfig, max_rows: int) -> MoERouterBackend:
+    def _make_be(cfg: TileConfig) -> MoERouterBackend:
         return make_backend(
             replace(
                 prod,
                 tc=WaveSchedule(tiles=(WaveTile(config=cfg),)),
-                tc_max_rows=DispatchThreshold(limit=max_rows),
+                tc_max_rows=DispatchThreshold(limit=None),
                 fused_simt_max_rows=DispatchThreshold(limit=1),
             )
         )
@@ -509,7 +508,7 @@ def build_tc_wave_harness(
         )
 
     def spills(_shape: WaveTileShape, cfg: TileConfig) -> int:
-        be = _make_be(cfg, 256)
+        be = _make_be(cfg)
         # CI offline compile contract allows zero-scratch SGPR-to-VGPR spills on RDNA4 TC.
         return all_launched_spills(
             target,
@@ -521,7 +520,7 @@ def build_tc_wave_harness(
 
     def _run_sat(cfg: TileConfig) -> torch.Tensor:
         fix = _calib_fixture()
-        be = _make_be(cfg, calib_m)
+        be = _make_be(cfg)
         views = ring.views(fix.weight, max_slots=128)
         return run_cold_weight_ring(
             views,
@@ -548,9 +547,7 @@ def build_tc_wave_harness(
             ),
             seed=seed_base + 700 + rows + experts + eff_k + split_k,
         )
-        pinned = _PinnedSplitKBackend(
-            _make_be(cfg, max(256, rows)), split_k, num_stages=cfg.num_stages
-        )
+        pinned = _PinnedSplitKBackend(_make_be(cfg), split_k, num_stages=cfg.num_stages)
         views = ring.views(fix.weight, max_slots=2048)
         if k is None:
             return (
@@ -638,9 +635,9 @@ def build_threshold_harness(
         limit = rows if enabled else disabled_limit
         overrides: dict[str, object] = {stage_field: DispatchThreshold(limit=limit)}
         if stage_field == "fused_simt_max_rows":
-            overrides["tc_max_rows"] = DispatchThreshold(limit=max(prod.tc_max_rows.limit, rows))
-        elif stage_field == "simt_max_rows":
-            # Prevent fused_simt_max_rows=8 from hijacking multi-row FP32 SIMT probes at pt=8.
+            overrides["tc_max_rows"] = DispatchThreshold(limit=None)
+        else:
+            # Prevent high/unbounded fused_simt_max_rows from hijacking TC or multi-row SIMT probes.
             overrides["fused_simt_max_rows"] = DispatchThreshold(limit=1)
         return make_backend(replace(prod, **overrides))
 
@@ -745,10 +742,19 @@ def register_shared_stages(
         prod = resolve_prod_tuning(tuning.resolve_arch_tuning, tgt)
         pinned = replace(
             prod,
-            simt_max_rows=DispatchThreshold(limit=max(prod.simt_max_rows.limit, 32)),
+            simt_max_rows=DispatchThreshold(limit=None),
             fused_simt_max_rows=DispatchThreshold(limit=1),
         )
         return build_simt_harness(dev, tgt, lambda cfg: make_backend(replace(pinned, simt=cfg)))
+
+    def _prepare_topk(dev: torch.device, tgt: AcceleratorTarget) -> StageHarness[str, BlockConfig]:
+        prod = resolve_prod_tuning(tuning.resolve_arch_tuning, tgt)
+        pinned = replace(
+            prod,
+            tc_max_rows=DispatchThreshold(limit=0),
+            fused_simt_max_rows=DispatchThreshold(limit=1),
+        )
+        return build_topk_harness(dev, tgt, lambda cfg: make_backend(replace(pinned, topk=cfg)))
 
     return (
         register_wave_schedule_stage(
@@ -791,12 +797,7 @@ def register_shared_stages(
             ),
             tuning=tuning,
             stage_field="topk",
-            prepare=prepare_fixed_field(
-                tuning=tuning,
-                make_backend=make_backend,
-                stage_field="topk",
-                build_harness=build_topk_harness,
-            ),
+            prepare=_prepare_topk,
             use_cuda_graph=True,
             cold_l2=False,
         ),
@@ -808,6 +809,8 @@ def register_shared_stages(
             ),
             tuning=tuning,
             stage_field="tc_max_rows",
+            min_probe=16,
+            max_probe=4096,
             prepare=lambda dev, tgt: build_threshold_harness(
                 dev,
                 tgt,
@@ -831,6 +834,8 @@ def register_shared_stages(
             ),
             tuning=tuning,
             stage_field="simt_max_rows",
+            min_probe=8,
+            max_probe=4096,
             prepare=lambda dev, tgt: build_threshold_harness(
                 dev,
                 tgt,
@@ -854,6 +859,7 @@ def register_shared_stages(
             ),
             tuning=tuning,
             stage_field="fused_simt_max_rows",
+            max_probe=64,
             prepare=lambda dev, tgt: build_threshold_harness(
                 dev,
                 tgt,

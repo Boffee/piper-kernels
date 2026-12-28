@@ -32,9 +32,7 @@ _prepare_nv_trait = prepare_trait_field(
         dev,
         target,
         make_be,
-        pdl_max_tokens=resolve_prod_tuning(
-            nv_tuning.resolve_arch_tuning, target
-        ).pdl_max_tokens.limit,
+        pdl_max_tokens=resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target).pdl_max_tokens,
     ),
 )
 

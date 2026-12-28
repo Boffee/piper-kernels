@@ -89,13 +89,12 @@ def _check_nv_trellis_gemm_tile(cfg: WarpTileConfig, arch: str | None) -> None:
 
 def _check_nv_table(tuning: NvidiaArchTuning, arch: str | None) -> None:
     label = arch or "nvidia"
-    if (
-        tuning.trellis_gemm_max_avg_m.limit != 0
-        and tuning.trellis_gemm_max_avg_m.limit <= tuning.trellis_gemv_max_avg_m.limit
-    ):
+    gemm_lim = tuning.trellis_gemm_max_avg_m.limit
+    gemv_lim = tuning.trellis_gemv_max_avg_m.limit
+    if gemm_lim is not None and gemm_lim != 0 and (gemv_lim is None or gemm_lim <= gemv_lim):
         raise ValueError(
-            f"{label}: trellis_gemm_max_avg_m ({tuning.trellis_gemm_max_avg_m.limit}) must "
-            f"exceed trellis_gemv_max_avg_m ({tuning.trellis_gemv_max_avg_m.limit})"
+            f"{label}: trellis_gemm_max_avg_m ({gemm_lim}) must "
+            f"exceed trellis_gemv_max_avg_m ({gemv_lim})"
         )
 
 
@@ -128,11 +127,7 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
                 num_stages_values=(2, 3),
             ),
         ),
-        "int8_gemv_max_avg_m": ThresholdSpec(
-            min_limit=0,
-            max_limit=16,
-            candidate_limits=(1, 2, 4, 6, 8),
-        ),
+        "int8_gemv_max_avg_m": ThresholdSpec(min_limit=0, max_limit=16),
         "trellis_gemv": TraitTableSpec(
             traits=("block_size",),
             keys=_TRELLIS_BLOCK_KEYS,
@@ -184,16 +179,8 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
                 extra_check=_check_nv_trellis_gemm_tile,
             ),
         ),
-        "trellis_gemv_max_avg_m": ThresholdSpec(
-            min_limit=0,
-            max_limit=8,
-            candidate_limits=(1, 2, 3),
-        ),
-        "trellis_gemm_max_avg_m": ThresholdSpec(
-            min_limit=0,
-            max_limit=1024,
-            candidate_limits=(256, 384, 512, 768),
-        ),
+        "trellis_gemv_max_avg_m": ThresholdSpec(min_limit=0, max_limit=16),
+        "trellis_gemm_max_avg_m": ThresholdSpec(min_limit=0),
         "weighted_reduce": BlockSpec(
             block_size_values=(128,),
             num_warps_values=(2, 4),

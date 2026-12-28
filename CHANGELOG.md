@@ -7,6 +7,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning` & `scripts/autotune` (adaptive threshold boundary discovery &
+  `DispatchThreshold(limit: int | None)`): removed manual `ThresholdSpec.candidate_limits` probe
+  grids and artificial `max_limit` ceilings on pure performance crossovers (keeping `max_limit`
+  only for physical/regime caps such as `dp4a_gemv_max_rows=4`, `trellis_linear.gemv_max_rows=8`,
+  `moe.*_gemv_max_avg_m=16`, and `recurrent.split_v_norm_max_seq_len=19`), added `.enabled` /
+  `.allows()` and unbounded `limit=None` (`{"limit": null}`) support to `DispatchThreshold`,
+  replaced static threshold sweeps in `scripts/autotune/` with adaptive exponential doubling +
+  bounded bisection, and refreshed all 14 `sm120` threshold stages on RTX 5090 (72/72 `FRESH`:
+  lifting `hyper_connections.int8_tc_max_rows` to unbounded `null`, `tc_max_rows` `512 -> 896`,
+  `trellis_linear.gemm_max_rows` `512 -> 640`, `moe.trellis_gemm_max_avg_m` `768 -> 1024`,
+  `moe_router.tc_max_rows` `256 -> 320`, and `moe_router.fused_simt_max_rows` `2 -> 1`).
 - `piper_kernels.ops.hc_prepare` (ConvRot INT8 & BF16/FP16 small/medium-batch TC kernels,
   `sm120` autotune, and `ops/_hyper_connections` dispatch split): moved unquantized
   `inject_weight` projection out of `hc_down_int8_tc_kernel` into Stage 1

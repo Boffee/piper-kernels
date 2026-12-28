@@ -1796,7 +1796,7 @@ def test_v2_builders_frontier_truncation_variants_and_nonzero_min_limit() -> Non
             variant_values=("a", "b"),
         )
     )
-    thr_spec = ThresholdSpec(min_limit=4, candidate_limits=(8, 16, 32))
+    thr_spec = ThresholdSpec(min_limit=4)
     schema = TuningSchema(
         arch_type=_VarArch,
         supported_archs=("sm120",),
@@ -1824,24 +1824,244 @@ def test_v2_builders_frontier_truncation_variants_and_nonzero_min_limit() -> Non
         )
         == 4
     )
-    # ThresholdSpec with candidate <= min_limit must fail fast at registration time.
+    # Adaptive threshold registration with min_probe <= min_limit must fail fast.
     bad_thr_mod = ModuleType("bad_thr_mod")
     bad_thr_mod.SCHEMA = TuningSchema(  # type: ignore[attr-defined]
         arch_type=_VarArch,
         supported_archs=("sm120",),
-        stages={"sched": var_spec, "thr": ThresholdSpec(min_limit=8, candidate_limits=(4, 16))},
+        stages={"sched": var_spec, "thr": ThresholdSpec(min_limit=8)},
     )
     _expect_error(
-        "exceed min_limit=8",
+        "must exceed min_limit",
         lambda: _v2.register_threshold_stage(
             stage_id="test_bad.thr",
             backends=("cuda",),
             description="bad",
             tuning=bad_thr_mod,
             stage_field="thr",
+            min_probe=4,
             prepare=_default_prepare,
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _ThrTestArch:
+    thr: DispatchThreshold
+
+
+def _run_adaptive_threshold_case(
+    *,
+    spec: ThresholdSpec,
+    prod_limit: int | None,
+    min_probe: int | None = None,
+    max_probe: int = 4096,
+    bisect_steps: int = 2,
+    win_fn: Callable[[int], bool],
+    spill_fn: Callable[[int, bool], int] | None = None,
+    stage_suffix: str,
+) -> tuple[DispatchThreshold, list[int]]:
+    schema = TuningSchema(
+        arch_type=_ThrTestArch,
+        supported_archs=("sm120",),
+        stages={"thr": spec},
+    )
+    mod = ModuleType(f"fake_thr_{stage_suffix}")
+    mod.SCHEMA = schema  # type: ignore[attr-defined]
+    mod.ARCH_TUNINGS = {"sm120": _ThrTestArch(DispatchThreshold(prod_limit))}  # type: ignore[attr-defined]
+    mod.resolve_arch_tuning = lambda tgt: mod.ARCH_TUNINGS.get(tgt.architecture)  # type: ignore[attr-defined]
+    mod.validate_tuning = lambda tbl, *, arch=None: schema.validate(tbl, arch=arch)  # type: ignore[attr-defined]
+
+    stage = _v2.register_threshold_stage(
+        stage_id=f"synthetic_thr_{stage_suffix}.thr",
+        backends=("cuda",),
+        description="adaptive threshold test",
+        tuning=mod,
+        stage_field="thr",
+        min_probe=min_probe,
+        max_probe=max_probe,
+        bisect_steps=bisect_steps,
+        prepare=_default_prepare,
+    )
+    engine.validate_stage_space(stage)
+
+    last: list[tuple[int, bool]] = []
+
+    def _runners(pt: int) -> Callable[[bool], torch.Tensor]:
+        def _run(enabled: bool) -> torch.Tensor:
+            last.append((pt, enabled))
+            return torch.ones(4, dtype=torch.float32)
+
+        return _run
+
+    def _bench(fn: object, _w: int, _r: int) -> float:
+        assert callable(fn)
+        fn()
+        pt, enabled = last[-1]
+        return (0.5 if win_fn(pt) else 2.0) if enabled else 1.0
+
+    harness = engine.StageHarness(runners=_runners, spills=spill_fn)
+    rep = engine.tune_stage(
+        stage,
+        harness,
+        _SM120,
+        engine.TournamentConfig(require_zero_spill=spill_fn is not None),
+        bench_fn=_bench,
+    )
+    patch = stage.build_patch(rep)
+    assert isinstance(patch, DispatchThreshold)
+    engine.validate_stage_patch(stage, _SM120, patch)
+    return patch, [r.shape for r in rep.results]
+
+
+def test_adaptive_threshold_search_doubling_bisection_unbounded_and_spills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify adaptive doubling, bisection, unbounded None, physical cap, jitter, and spills."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    # 1. Immediate loss at min_probe stops in 1 probe and returns min_limit (disabled).
+    assert _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=0),
+        prod_limit=0,
+        min_probe=16,
+        win_fn=lambda _pt: False,
+        stage_suffix="off",
+    ) == (DispatchThreshold(0), [16])
+
+    # 2. Interior crossover (~768) brackets 16..2048 and bisects (512, 1024) -> 768, 896.
+    assert _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=0),
+        prod_limit=512,
+        min_probe=16,
+        max_probe=4096,
+        win_fn=lambda pt: pt <= 800,
+        stage_suffix="mid",
+    ) == (DispatchThreshold(768), [16, 32, 64, 128, 256, 512, 768, 896, 1024, 2048])
+
+    # 3. Always-winning pure crossover returns unbounded DispatchThreshold(None).
+    assert _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=0),
+        prod_limit=512,
+        min_probe=16,
+        max_probe=4096,
+        win_fn=lambda _pt: True,
+        stage_suffix="unbounded",
+    ) == (DispatchThreshold(None), [16, 32, 64, 128, 256, 512, 1024, 2048, 4096])
+
+    # 4. Physical cap (max_limit=8): always-winning caps at 8; crossover at 6 bisects cleanly.
+    assert _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=0, max_limit=8),
+        prod_limit=4,
+        win_fn=lambda _pt: True,
+        stage_suffix="cap_max",
+    ) == (DispatchThreshold(8), [1, 2, 4, 8])
+    assert _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=0, max_limit=8),
+        prod_limit=4,
+        win_fn=lambda pt: pt <= 6,
+        stage_suffix="cap_6",
+    ) == (DispatchThreshold(6), [1, 2, 4, 6, 7, 8])
+
+    # 5. Single noisy interior dip (1->0->1 at pt=64) does not terminate bracketing early.
+    patch_jit, _ = _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=0),
+        prod_limit=0,
+        min_probe=16,
+        max_probe=2048,
+        win_fn=lambda pt: pt <= 256 and pt != 64,
+        stage_suffix="jitter",
+    )
+    assert patch_jit == DispatchThreshold(256)
+
+    # 6. Spill rejection at large pt automatically caps threshold below the spilling regime.
+    patch_sp, _ = _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=0),
+        prod_limit=0,
+        min_probe=16,
+        max_probe=1024,
+        win_fn=lambda _pt: True,
+        spill_fn=lambda pt, enabled: 16 if (enabled and pt >= 256) else 0,
+        stage_suffix="spill",
+    )
+    assert patch_sp == DispatchThreshold(224)
+
+
+def test_adaptive_threshold_edge_bounds_arch_checks_and_reachability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify extra_check disables arch, min_limit>0, bisect=0, subrange cap, and reachability."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    def _reject_enabled(cfg: DispatchThreshold, _arch: str | None) -> None:
+        if cfg.enabled:
+            raise ValueError("disabled on arch")
+
+    assert _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=0, extra_check=_reject_enabled),
+        prod_limit=0,
+        win_fn=lambda _pt: True,
+        stage_suffix="arch_disabled",
+    ) == (DispatchThreshold(0), [1])
+
+    # Nonzero min_limit=1 supports disabled (1) and unbounded (None), plus bisect_steps=0.
+    assert _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=1),
+        prod_limit=1,
+        max_probe=16,
+        win_fn=lambda _pt: False,
+        stage_suffix="min1_off",
+    ) == (DispatchThreshold(1), [2])
+    assert _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=1),
+        prod_limit=None,
+        max_probe=16,
+        win_fn=lambda _pt: True,
+        stage_suffix="min1_unb",
+    ) == (DispatchThreshold(None), [2, 4, 8, 16])
+    assert _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=0),
+        prod_limit=0,
+        min_probe=16,
+        max_probe=128,
+        bisect_steps=0,
+        win_fn=lambda pt: pt <= 48,
+        stage_suffix="no_bisect",
+    ) == (DispatchThreshold(32), [16, 32, 64, 128])
+
+    # min_probe == upper_probe and max_probe < max_limit never extrapolate to unprobed max_limit.
+    assert _run_adaptive_threshold_case(
+        spec=ThresholdSpec(min_limit=0, max_limit=8),
+        prod_limit=4,
+        min_probe=4,
+        max_probe=4,
+        win_fn=lambda _pt: True,
+        stage_suffix="capped_subrange",
+    ) == (DispatchThreshold(4), [4])
+
+    # validate_stage_space rejects unreachable shipped prod_thr limits.
+    for suffix, bad_prod in (("below_min_probe", 8), ("at_unb_upper", 64), ("above_upper", 128)):
+        bad_schema = TuningSchema(
+            arch_type=_ThrTestArch,
+            supported_archs=("sm120",),
+            stages={"thr": ThresholdSpec(min_limit=0)},
+        )
+        bad_mod = ModuleType(f"fake_thr_unreach_{suffix}")
+        bad_mod.SCHEMA = bad_schema  # type: ignore[attr-defined]
+        bad_mod.ARCH_TUNINGS = {"sm120": _ThrTestArch(DispatchThreshold(bad_prod))}  # type: ignore[attr-defined]
+        bad_mod.resolve_arch_tuning = lambda tgt, m=bad_mod: m.ARCH_TUNINGS.get(tgt.architecture)  # type: ignore[attr-defined]
+        bad_mod.validate_tuning = lambda tbl, *, arch=None, s=bad_schema: s.validate(tbl, arch=arch)  # type: ignore[attr-defined]
+        bad_stage = _v2.register_threshold_stage(
+            stage_id=f"synthetic_thr_unreach_{suffix}.thr",
+            backends=("cuda",),
+            description="unreachable prod test",
+            tuning=bad_mod,
+            stage_field="thr",
+            min_probe=16,
+            max_probe=64,
+            prepare=_default_prepare,
+        )
+        _expect_error("unreachable", lambda s=bad_stage: engine.validate_stage_space(s))
 
 
 def test_absent_wave_schedule_tile_still_enforces_parity_without_prod_reporting(

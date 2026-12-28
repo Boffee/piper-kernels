@@ -116,7 +116,7 @@ def build_gdn_recurrent_plan(
     split_v_norm = (
         inputs.has_rms_norm
         and block_v < inputs.d_v <= 256
-        and inputs.seq_len <= split_v_norm_max_seq_len.limit
+        and split_v_norm_max_seq_len.allows(inputs.seq_len)
     )
     return GdnRecurrentPlan(
         block_v=block_v,

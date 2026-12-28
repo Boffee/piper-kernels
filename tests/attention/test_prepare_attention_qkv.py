@@ -1470,11 +1470,12 @@ def test_amd_qkv_prepare_planner_clamps_tokens_per_cta_by_cu_occupancy() -> None
 def test_qkv_prepare_validate_tuning_rejects_invalid_tables() -> None:
     """Verify both NVIDIA and AMD validate_tuning reject physical, ABI, and PDL errors."""
     sm89 = nvidia_tuning.ARCH_TUNINGS["sm89"]
-    with pytest.raises(ValueError, match="requires PDL"):
-        nvidia_tuning.validate_tuning(
-            replace(sm89, pdl_max_tokens=DispatchThreshold(limit=16)),
-            arch="sm89",
-        )
+    for bad_limit in (16, None):
+        with pytest.raises(ValueError, match="requires PDL"):
+            nvidia_tuning.validate_tuning(
+                replace(sm89, pdl_max_tokens=DispatchThreshold(limit=bad_limit)),
+                arch="sm89",
+            )
     with pytest.raises(ValueError, match="block_size"):
         nvidia_tuning.validate_tuning(
             replace(

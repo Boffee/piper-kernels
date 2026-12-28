@@ -255,8 +255,8 @@ class AmdBackend:
             tail_target_warps_per_mp=max_warps_per_wgp // 4,
             uncalibrated_prefill_min_k_per_split=_PREFILL_FALLBACK_MIN_K_PER_SPLIT,
         )
-        use_last_cta_quant = inp.needs_rot_buf and (
-            prep.base.total_tokens <= arch.last_cta_quant_max_tokens.limit
+        use_last_cta_quant = inp.needs_rot_buf and arch.last_cta_quant_max_tokens.allows(
+            prep.base.total_tokens
         )
         reduce_block_s, reduce_num_warps = resolve_reduce_config(
             arch.reduce,

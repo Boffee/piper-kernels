@@ -116,16 +116,8 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             num_warps_values=(4, 8, 16),
             extra_check=_check_reduce_cfg,
         ),
-        "fused_tail_max_cap": ThresholdSpec(
-            min_limit=0,
-            max_limit=256,
-            candidate_limits=(16, 32, 64, 128, 192, 256),
-        ),
-        "last_cta_quant_max_tokens": ThresholdSpec(
-            min_limit=0,
-            max_limit=64,
-            candidate_limits=(4, 8, 16, 32, 64),
-        ),
+        "fused_tail_max_cap": ThresholdSpec(min_limit=0),
+        "last_cta_quant_max_tokens": ThresholdSpec(min_limit=0),
     },
 )
 

@@ -1019,12 +1019,12 @@ def _gemv_threshold_workloads(pt: int, *, weight_kind: str) -> tuple[MoEWorkload
 
 
 def _trellis_gemm_max_avg_m_workloads(pt: int) -> tuple[MoEWorkloadSpec, ...]:
-    # 16 slots x (2048x4096 = 134 MiB decoded > 64 MiB scratch) exercises real slot-windowing
-    # and fills >= 8 full waves on 170-SM GPUs with exact avg_m == pt.
+    # 12 slots x (2048x4096 = 96 MiB decoded > 64 MiB scratch) exercises real slot-windowing
+    # while staying below max_prefill_pairs (24,576 <= 29,114 at pt=2048) for exact avg_m == pt.
     return (
         MoEWorkloadSpec(
-            rows=pt * 4,
-            num_slots=16,
+            rows=pt * 3,
+            num_slots=12,
             hidden_size=4096,
             intermediate_size=1024,
             top_k=4,
@@ -1199,7 +1199,7 @@ def register_shared_moe_stages[BackendT: MoEBackend](
                 weight_kind="convrot_trellis",
                 block_size=256,
             ),
-            extra_overrides={"trellis_gemm_max_avg_m": DispatchThreshold(limit=512)},
+            extra_overrides={"trellis_gemm_max_avg_m": DispatchThreshold(limit=None)},
             seed_base=640,
         ),
         use_cuda_graph=True,
@@ -1210,6 +1210,8 @@ def register_shared_moe_stages[BackendT: MoEBackend](
         description="Tune fused Trellis MoE GEMM vs chunked scratch-decode + INT8 GEMM crossover.",
         tuning=tuning,
         stage_field="trellis_gemm_max_avg_m",
+        min_probe=64,
+        max_probe=2048,
         enable_reason="use fused Trellis W8A8 MoE grouped GEMM",
         disable_reason="use chunked INT8 scratch-decode + ConvRot INT8 grouped GEMM",
         prepare=lambda dev, target: build_moe_threshold_harness(

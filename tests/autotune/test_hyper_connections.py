@@ -72,7 +72,7 @@ def _install_hc_plan_capture(
             captured.append(("m1", backend.plan_m1(target, inp, num_sms=num_sms)))
         else:
             plan = backend.plan_tc(target, inp, num_sms=num_sms)
-            if total_rows > plan.max_fused_rows:
+            if not plan.allows_rows(total_rows):
                 captured.append(("blas", total_rows))
             else:
                 captured.append(("tc", replace(plan, max_fused_rows=0)))
@@ -109,7 +109,7 @@ def _install_hc_plan_capture(
                 total_rows=1,
             )
             captured.append(("int8_m1", backend.plan_int8_m1(target, m1_inp, num_sms=num_sms)))
-        elif total_rows > tc_plan.max_fused_rows:
+        elif not tc_plan.allows_rows(total_rows):
             captured.append(("int8_fallback", total_rows))
         else:
             captured.append(("int8_tc", replace(tc_plan, max_fused_rows=0)))

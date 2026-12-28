@@ -165,11 +165,7 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
             num_warps_values=(2, 4, 8),
             extra_check=_check_reduce_cfg,
         ),
-        "fused_tail_max_cap": ThresholdSpec(
-            min_limit=0,
-            max_limit=256,
-            candidate_limits=(4, 8, 16, 32, 64, 128),
-        ),
+        "fused_tail_max_cap": ThresholdSpec(min_limit=0),
     },
 )
 

@@ -255,9 +255,21 @@ class WaveSchedule[TileT: (TileConfig, WarpTileConfig)]:
 
 @dataclass(frozen=True, slots=True)
 class DispatchThreshold:
-    """Strictly allowlisted scalar crossover threshold (e.g. GEMV/GEMM or Blackwell PDL)."""
+    """Strictly allowlisted scalar crossover threshold (``None`` = unbounded / always enabled)."""
 
-    limit: int
+    limit: int | None
+
+    @property
+    def enabled(self) -> bool:
+        """Return ``True`` when the gated fast path can activate (``limit is None`` or ``> 0``)."""
+        return self.limit is None or self.limit > 0
+
+    def allows(self, value: int, *, min_value: int = 1) -> bool:
+        """Return ``True`` when enabled and ``value`` falls within ``[min_value, limit]``."""
+        limit = self.limit
+        if limit is None:
+            return value >= min_value
+        return limit > 0 and min_value <= value <= limit
 
 
 CLOSED_TUNING_TYPES: tuple[type[Any], ...] = (

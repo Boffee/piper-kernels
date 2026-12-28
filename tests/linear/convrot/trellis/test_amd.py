@@ -836,7 +836,7 @@ def test_gpu_rdna4_gluon_w8a8_k_stagger_bit_exact() -> None:
     arch = amd_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(torch.device("cuda")))
     assert arch is not None
     for rows, out_f, in_f, bs, uniform_2d, seed in cases:
-        if not arch.gemv_max_rows.limit < rows <= arch.gemm_max_rows.limit:
+        if arch.gemv_max_rows.allows(rows) or not arch.gemm_max_rows.allows(rows):
             continue
         gs = 256 if bs == 256 else 64
         if uniform_2d:

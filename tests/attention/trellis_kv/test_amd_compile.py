@@ -716,15 +716,30 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
 
     # seq_q<=8 fuses tails up to fused_tail_max_cap; exceeding cap/last_cta_quant splits them out.
     arch_cfg = _resolve_arch("gfx1201")
-    fused_cap = arch_cfg.fused_tail_max_cap.limit
-    quant_tok = arch_cfg.last_cta_quant_max_tokens.limit
-    verify_fused = _plan(batch=1, seq_q=4, max_pages=16, tail_cap=fused_cap, **convrot_base)
+    fused_cap, quant_tok = (
+        arch_cfg.fused_tail_max_cap.limit,
+        arch_cfg.last_cta_quant_max_tokens.limit,
+    )
+    verify_fused = _plan(
+        batch=1,
+        seq_q=4,
+        max_pages=16,
+        tail_cap=64 if fused_cap is None else fused_cap,
+        **convrot_base,
+    )
     assert (verify_fused.use_fused_small_tail, verify_fused.use_last_cta_quant) == (True, True)
 
     batch_plan = _plan(
-        batch=quant_tok // 4 + 1, seq_q=4, max_pages=4, tail_cap=fused_cap + 64, **convrot_base
+        batch=32 if quant_tok is None else quant_tok // 4 + 1,
+        seq_q=4,
+        max_pages=4,
+        tail_cap=256 if fused_cap is None else fused_cap + 64,
+        **convrot_base,
     )
-    assert (batch_plan.use_fused_small_tail, batch_plan.use_last_cta_quant) == (False, False)
+    assert (batch_plan.use_fused_small_tail, batch_plan.use_last_cta_quant) == (
+        fused_cap is None,
+        quant_tok is None,
+    )
     assert 1 <= batch_plan.eff_split_k <= 8
     exp_bs = min(
         arch_cfg.reduce.block_size,
