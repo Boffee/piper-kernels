@@ -27,7 +27,8 @@ from piper_kernels._triton.grid import supports_warp32_rotation, warp32_launch_c
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
 from piper_kernels._triton.runtime import cdiv as _cdiv
 from piper_kernels._triton.runtime import launch_serialized_kernel as _launch_kernel
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._tuning import row_reduction_num_warps
 from piper_kernels.weights._convrot.dispatch import rotate_input
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 from piper_kernels.weights._convrot.kernels import (
@@ -125,7 +126,12 @@ def fused_rotate_quantize_input(
         raise ValueError(f"fused preparation does not support row width {k}")
     chunk_count, chunk_size = fused_chunks
     use_warp32, launch_warps, grid_x = warp32_launch_config(
-        resolved, m, chunk_size, group_size, default_num_warps=4
+        resolved,
+        m,
+        chunk_size,
+        group_size,
+        default_num_warps=4,
+        num_wgps=device_multiprocessor_count(input.device),
     )
     if not use_warp32:
         raise ValueError(f"ConvRot INT8 preparation has no optimized policy for {resolved}")
@@ -229,9 +235,7 @@ def split_rotate_quantize_input(
     act_fn = activation_name(activation)
     up_first = False if activation is None else activation._up_first
     act_kwargs = activation_kernel_kwargs(activation)
-    split_warp32, _, _ = warp32_launch_config(
-        resolved, m, _SPLIT_K_BLOCK_K, group_size, default_num_warps=_SPLIT_K_NUM_WARPS
-    )
+    split_warp32 = supports_warp32_rotation(resolved, _SPLIT_K_BLOCK_K, group_size)
     backend = _select_vendor_backend(resolved)
     fence_opts = lds_only_fence_options(backend.lds_only_fences)
     with device_context(input.device):
@@ -260,13 +264,7 @@ def split_rotate_quantize_input(
             return
 
         if m >= streaming_min_rows:
-            stream_warp32, _, _ = warp32_launch_config(
-                resolved,
-                m,
-                _STREAMING_K_BLOCK_K,
-                group_size,
-                default_num_warps=_STREAMING_K_NUM_WARPS,
-            )
+            stream_warp32 = supports_warp32_rotation(resolved, _STREAMING_K_BLOCK_K, group_size)
             convrot_int8_rotate_quantize_streaming_rows_kernel[(m,)](
                 input,
                 input_qdata,
@@ -373,16 +371,6 @@ def can_fuse_grouped_in_row(num_groups: int, group_dim: int, group_size: int) ->
     )
 
 
-def _select_fused_norm_warps(tile_elems: int) -> int:
-    if tile_elems <= 256:
-        return 2
-    if tile_elems <= 1024:
-        return 4
-    if tile_elems <= 4096:
-        return 8
-    return 16
-
-
 def _select_fused_norm_schedule(
     row_width: int,
     num_groups: int,
@@ -395,10 +383,10 @@ def _select_fused_norm_schedule(
     if grouped_in_row:
         block_g = triton.next_power_of_2(num_groups)
         block_k = triton.next_power_of_2(group_dim)
-        return True, block_g, block_k, _select_fused_norm_warps(block_g * block_k)
+        return True, block_g, block_k, row_reduction_num_warps(block_g * block_k)
     if row_width <= _FUSED_NORM_SINGLE_PASS_MAX_WIDTH:
         block_k = max(group_size, triton.next_power_of_2(row_width))
-        return True, 1, block_k, _select_fused_norm_warps(block_k)
+        return True, 1, block_k, row_reduction_num_warps(block_k)
     return False, 1, _FUSED_NORM_TWO_PASS_BLOCK_K, 8
 
 
@@ -570,7 +558,12 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
 
     tile_elems = block_g * block_k if grouped_in_row else block_k
     use_warp32, num_warps, grid_x = warp32_launch_config(
-        resolved, rows, tile_elems, group_size, default_num_warps=num_warps
+        resolved,
+        rows,
+        tile_elems,
+        group_size,
+        default_num_warps=num_warps,
+        num_wgps=device_multiprocessor_count(input_2d.device),
     )
     # Two-pass residual kernels store res_ptr in Pass 1 and reload it in Pass 2; Triton may
     # assign different wave layouts to the store and reload (e.g. non-contiguous row strides),
@@ -680,14 +673,19 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
     slot_elems = slot_bytes // elem_bytes
     row_slot_units = _cdiv(row_width_int, vec_elems)
     block_k = max(group_size, triton.next_power_of_2(row_width_int))
-    num_warps = _select_fused_norm_warps(block_k)
+    default_warps = row_reduction_num_warps(block_k)
     # Keep grid=(rows,) for _advance_step; only enable warp32 when the launch preserves 1 CTA/row.
     use_warp32, num_warps, grid_x = warp32_launch_config(
-        resolved, rows, block_k, group_size, default_num_warps=num_warps
+        resolved,
+        rows,
+        block_k,
+        group_size,
+        default_num_warps=default_warps,
+        num_wgps=device_multiprocessor_count(input_2d.device),
     )
     if grid_x != rows:
         use_warp32 = False
-        num_warps = _select_fused_norm_warps(block_k)
+        num_warps = default_warps
     backend = _select_vendor_backend(resolved)
     pdl_launch_dependents = backend.use_pdl(resolved)
 

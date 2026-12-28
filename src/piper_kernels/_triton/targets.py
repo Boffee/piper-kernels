@@ -128,6 +128,7 @@ HIP_MAX_WORKITEMS_X = 0xFFFF_FFFF
 NVIDIA_SM_REGFILE_WORDS = 65_536
 NVIDIA_MAX_REGS_PER_THREAD = 255
 NVIDIA_WARP_REG_ALLOC_GRANULARITY = 256
+NVIDIA_SMEM_ALLOC_GRANULARITY = 128
 NVIDIA_CTA_RESERVED_SMEM_BYTES = 1024
 
 
@@ -360,6 +361,70 @@ def nvidia_single_cta_maxnreg(
     return min(cap, regs_per_warp // WARP_SIZE)
 
 
+def nvidia_max_active_ctas_per_sm(
+    target: AcceleratorTarget,
+    *,
+    n_regs: int,
+    shared_bytes: int,
+    num_warps: int,
+    regs_per_sm: int | None = None,
+    max_threads_per_sm: int | None = None,
+    smem_per_sm: int | None = None,
+    max_blocks_per_sm: int | None = None,
+) -> int:
+    """Compute exact SM80-SM121 resident CTAs/SM from compiled register & SMEM footprint."""
+    if not target.is_nvidia_cuda:
+        raise ValueError(
+            f"nvidia_max_active_ctas_per_sm requires an NVIDIA CUDA target, got {target!r}"
+        )
+    resolved_regs = NVIDIA_SM_REGFILE_WORDS if regs_per_sm is None else regs_per_sm
+    resolved_max_threads = (
+        resolve_max_warps_per_cu(target) * WARP_SIZE
+        if max_threads_per_sm is None
+        else max_threads_per_sm
+    )
+    resolved_smem = resolve_shared_mem_bytes_per_mp(target) if smem_per_sm is None else smem_per_sm
+    resolved_max_blocks = (
+        resolve_max_blocks_per_cu(target) if max_blocks_per_sm is None else max_blocks_per_sm
+    )
+    if num_warps <= 0:
+        raise ValueError(f"num_warps must be positive, got {num_warps}")
+    if n_regs < 0 or shared_bytes < 0:
+        raise ValueError(
+            f"n_regs and shared_bytes must be non-negative, got {(n_regs, shared_bytes)!r}"
+        )
+    if (
+        resolved_regs <= 0
+        or resolved_max_threads <= 0
+        or resolved_smem <= 0
+        or resolved_max_blocks <= 0
+    ):
+        raise ValueError(
+            "SM occupancy limits must be positive, got "
+            f"{(resolved_regs, resolved_max_threads, resolved_smem, resolved_max_blocks)!r}"
+        )
+    warps_cap = max(1, resolved_max_threads // (num_warps * WARP_SIZE))
+    if n_regs > 0:
+        # SM80-SM121 allocate registers across 4 warp schedulers in 256-reg/warp (8/thread) units.
+        granularity = NVIDIA_WARP_REG_ALLOC_GRANULARITY
+        regs_per_warp = -(-(n_regs * WARP_SIZE) // granularity) * granularity
+        sub_warps = (resolved_regs // 4) // regs_per_warp
+        reg_cap = (4 * sub_warps) // num_warps
+    else:
+        reg_cap = warps_cap
+    # SM80-SM121 allocate per-CTA SMEM in 128 B units plus 1 KiB driver reservation (cuOccupancy).
+    if shared_bytes > 0:
+        aligned_smem = (
+            (shared_bytes + NVIDIA_SMEM_ALLOC_GRANULARITY - 1)
+            // NVIDIA_SMEM_ALLOC_GRANULARITY
+            * NVIDIA_SMEM_ALLOC_GRANULARITY
+        )
+        smem_cap = resolved_smem // (aligned_smem + NVIDIA_CTA_RESERVED_SMEM_BYTES)
+    else:
+        smem_cap = warps_cap
+    return max(1, min(resolved_max_blocks, warps_cap, reg_cap, smem_cap))
+
+
 def resolve_warp_size(target: AcceleratorTarget) -> int:
     """Return hardware warp / wave32 lane width for ``target``."""
     if (warp := target.warp_size) is not None:
@@ -393,7 +458,7 @@ _LLC_BYTES_CACHE: dict[int, int] = {}
 
 
 def _resolve_cuda_device_index(device: torch.device | int) -> int | None:
-    if detect_fake_mode() is not None or (
+    if (not torch.compiler.is_dynamo_compiling() and detect_fake_mode() is not None) or (
         isinstance(device, torch.device) and device.type != "cuda"
     ):
         return None
@@ -411,15 +476,17 @@ def device_multiprocessor_count(device: torch.device | int) -> int:
     device_index = _resolve_cuda_device_index(device)
     if device_index is None:
         return 0
-    cached = _SM_COUNT_CACHE.get(device_index)
-    if cached is not None:
-        return cached
+    is_compiling = torch.compiler.is_compiling()
+    if not is_compiling:
+        cached = _SM_COUNT_CACHE.get(device_index)
+        if cached is not None:
+            return cached
     if not torch.cuda.is_available():
         return 0
     count = getattr(torch.cuda.get_device_properties(device_index), "multi_processor_count", None)
     if type(count) is not int or count <= 0:
         return 0
-    if not torch.compiler.is_compiling():
+    if not is_compiling:
         _SM_COUNT_CACHE[device_index] = count
     return count
 
@@ -435,14 +502,16 @@ def device_last_level_cache_bytes(device: torch.device | int) -> int:
     device_index = _resolve_cuda_device_index(device)
     if device_index is None:
         return 0
-    cached = _LLC_BYTES_CACHE.get(device_index)
-    if cached is not None:
-        return cached
+    is_compiling = torch.compiler.is_compiling()
+    if not is_compiling:
+        cached = _LLC_BYTES_CACHE.get(device_index)
+        if cached is not None:
+            return cached
     if not torch.cuda.is_available():
         return 0
     size = getattr(torch.cuda.get_device_properties(device_index), "L2_cache_size", None)
     if type(size) is not int or size <= 0:
         return 0
-    if not torch.compiler.is_compiling():
+    if not is_compiling:
         _LLC_BYTES_CACHE[device_index] = size
     return size

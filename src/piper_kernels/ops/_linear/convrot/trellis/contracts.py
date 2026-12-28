@@ -17,6 +17,9 @@ if TYPE_CHECKING:
 MAX_MULTI_GEMV_PROJS = 4
 SHARED_STAGES: frozenset[str] = frozenset({"gemv", "gemm", "gemv_max_rows", "gemm_max_rows"})
 TRELLIS_GEMV_MAX_SPLITK_ROWS = 8
+TRELLIS_GEMV_MAX_PART_BYTES = 32 * 1024 * 1024
+TRELLIS_GEMM_SPLITK_MAX = 8
+TRELLIS_GEMM_SPLITK_MAX_PART_BYTES = 16 * 1024 * 1024
 TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES = 32 * 1024 * 1024
 TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES = 64 * 1024 * 1024
 TRELLIS_LARGE_SCRATCH_MIN_ROWS = 1024
@@ -132,6 +135,30 @@ class LinearPlanInputs:
     has_row_offsets: bool = True
 
 
+def gemm_max_split_k(
+    inp: LinearPlanInputs,
+    *,
+    blocks_per_row: int,
+    weight_bytes: int,
+    calibrated: bool,
+    min_weight_bytes: int,
+    min_k_per_split: int,
+) -> int:
+    """Compute safe GEMM Split-K ceiling from partial-buffer memory budget and K depth."""
+    if blocks_per_row < 2:
+        return 1
+    max_sk_part = TRELLIS_GEMM_SPLITK_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)
+    if calibrated:
+        return max(1, min(TRELLIS_GEMM_SPLITK_MAX, max_sk_part, blocks_per_row))
+    if weight_bytes < min_weight_bytes:
+        return 1
+    min_blocks_per_split = max(2, (min_k_per_split + inp.block_size - 1) // inp.block_size)
+    return max(
+        1,
+        min(TRELLIS_GEMM_SPLITK_MAX, max_sk_part, blocks_per_row // min_blocks_per_split),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class KernelPlan[LaunchFn]:
     """1-shot runtime launch plan resolved by a vendor backend."""
@@ -164,6 +191,9 @@ __all__ = [
     "MAX_MULTI_GEMV_PROJS",
     "SHARED_STAGES",
     "TRELLIS_DEFAULT_SCRATCH_DECODE_MAX_BYTES",
+    "TRELLIS_GEMM_SPLITK_MAX",
+    "TRELLIS_GEMM_SPLITK_MAX_PART_BYTES",
+    "TRELLIS_GEMV_MAX_PART_BYTES",
     "TRELLIS_GEMV_MAX_SPLITK_ROWS",
     "TRELLIS_LARGE_LLC_MIN_BYTES",
     "TRELLIS_LARGE_SCRATCH_DECODE_MAX_BYTES",
@@ -180,5 +210,6 @@ __all__ = [
     "TrellisMultiGemvOperands",
     "align16",
     "default_w8a8_scratch_budget",
+    "gemm_max_split_k",
     "w8a8_chunk_rows",
 ]

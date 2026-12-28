@@ -10,11 +10,13 @@ from piper_kernels._tuning import WarpTileConfig, plan_split_k, select_splitk_ti
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from ..contracts import (
+    TRELLIS_GEMV_MAX_PART_BYTES,
     CompileCandidate,
     KernelPlan,
     LinearPlanInputs,
     MultiLaunchFn,
     PreparedLaunchFn,
+    gemm_max_split_k,
 )
 from .launch import (
     NvidiaGemmLaunch,
@@ -35,10 +37,7 @@ from .tuning import (
 # Fixed NVIDIA kernel ABI and mechanical Split-K safety bounds (shared across SM80..SM121).
 _GEMV_MAX_WARPS_K = 16
 _GEMV_SPLITK_MAX = 4
-_GEMV_MAX_PART_BYTES = 32 * 1024 * 1024
 _GEMV_MIN_K_GROUPS_PER_SPLIT = 4
-_GEMM_SPLITK_MAX = 8
-_GEMM_SPLITK_MAX_PART_BYTES = 16 * 1024 * 1024
 _GEMM_MIN_K_PER_SPLIT = 1024
 _GEMM_SPLITK_MIN_WEIGHT_BYTES = 256 * 1024
 
@@ -99,8 +98,7 @@ def _select_gemv_launch(
     k_groups = blocks_per_row // warps_k
     max_sk_safe = min(
         _GEMV_SPLITK_MAX,
-        max(1, _GEMV_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)),
-        max(1, (2**31 - 1) // max(1, inp.rows * inp.out_features)),
+        max(1, TRELLIS_GEMV_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)),
     )
     split_k = 1
     if (
@@ -147,27 +145,6 @@ def _gemv_aligned(inp: LinearPlanInputs, spec: NvidiaGemvLaunch) -> bool:
     )
 
 
-def _gemm_max_split_k(
-    inp: LinearPlanInputs,
-    *,
-    blocks_per_row: int,
-    weight_bytes: int,
-    calibrated: bool,
-) -> int:
-    """Compute safe Split-K ceiling from partial-buffer budget and K depth."""
-    if blocks_per_row < 2:
-        return 1
-    max_sk_part = _GEMM_SPLITK_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)
-    if calibrated:
-        return max(1, min(_GEMM_SPLITK_MAX, max_sk_part, blocks_per_row))
-    if weight_bytes < _GEMM_SPLITK_MIN_WEIGHT_BYTES:
-        return 1
-    min_blocks_per_split = max(2, (_GEMM_MIN_K_PER_SPLIT + inp.block_size - 1) // inp.block_size)
-    if blocks_per_row < 2 * min_blocks_per_split:
-        return 1
-    return max(1, min(_GEMM_SPLITK_MAX, max_sk_part, blocks_per_row // min_blocks_per_split))
-
-
 def _select_gemm_launch(
     arch: NvidiaArchTuning,
     inp: LinearPlanInputs,
@@ -199,8 +176,13 @@ def _select_gemm_launch(
 
     sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
     calibrated = arch.gemm.k_ref is not None
-    max_sk = _gemm_max_split_k(
-        inp, blocks_per_row=blocks_per_row, weight_bytes=weight_bytes, calibrated=calibrated
+    max_sk = gemm_max_split_k(
+        inp,
+        blocks_per_row=blocks_per_row,
+        weight_bytes=weight_bytes,
+        calibrated=calibrated,
+        min_weight_bytes=_GEMM_SPLITK_MIN_WEIGHT_BYTES,
+        min_k_per_split=_GEMM_MIN_K_PER_SPLIT,
     )
     chosen, split_k = select_splitk_tile(
         arch.gemm,

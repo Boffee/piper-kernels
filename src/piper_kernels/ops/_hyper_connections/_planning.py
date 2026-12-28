@@ -76,17 +76,6 @@ def next_pow2(n: int) -> int:
     return 1 << (n - 1).bit_length() if n > 1 else 1
 
 
-def row_norm_warps(block_d: int, *, dual_read: bool = False) -> int:
-    """Choose warp count (2..16) algebraically for a single-pass row-reduction norm kernel.
-
-    Maps ``block_d`` in ``16..256 -> 2``, ``512..1024 -> 4``, ``2048..4096 -> 8``, ``8192 -> 16``
-    (halving the 16-warp threshold to ``4096`` when ``dual_read`` holds two live stream reads).
-    """
-    eff = block_d * 2 if (dual_read and block_d > 1024) else block_d
-    shift = max(1, (eff.bit_length() - 6) // 2)
-    return min(16, 1 << shift)
-
-
 def _mhc_proj_dtype_key(*, use_ieee_dot: bool, split_fp32_w: bool) -> str:
     """Map ``mhc_rms_proj_kernel`` precision flags onto canonical ``MHC_PROJ_DTYPES`` trait key."""
     if use_ieee_dot and split_fp32_w:
@@ -429,5 +418,4 @@ __all__ = [
     "build_mhc_rms_proj_plan",
     "build_tc_plan",
     "next_pow2",
-    "row_norm_warps",
 ]

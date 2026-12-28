@@ -287,6 +287,7 @@ def _run_w8a8_chunk(  # noqa: PLR0913 - shared W8A8 MoE chunk driver
         use_compact_map=False,
         allow_pdl=ctx.backend.use_pdl(ctx.target),
         lds_only_fences=ctx.backend.lds_only_fences(ctx.target),
+        num_wgps=device_multiprocessor_count(device),
     )
     _launch.launch_int8_activate_quant(
         mid,
@@ -603,6 +604,7 @@ def _run_int8_prefill_chunk(
             use_compact_map=True,
             allow_pdl=ctx.backend.use_pdl(ctx.target),
             lds_only_fences=ctx.backend.lds_only_fences(ctx.target),
+            num_wgps=device_multiprocessor_count(device),
         )
         _launch.launch_int8_activate_quant(
             mid,

@@ -21,10 +21,10 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._tuning import row_reduction_num_warps
 from piper_kernels._validation import autocast_disabled, in_fake_mode
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
-from ._planning import row_norm_warps
 from .contracts import (
     HC_PREPARE_INT8_MAX_RANK,
     HC_PREPARE_INT8_MAX_STREAMS,
@@ -274,7 +274,7 @@ def _select_prologue_schedule(hidden_dim: int) -> tuple[bool, int, int]:
     if hidden_dim > _PROLOGUE_SINGLE_PASS_MAX_DIM:
         return False, _PROLOGUE_TWO_PASS_BLOCK_D, 4
     block_d = max(16, triton.next_power_of_2(hidden_dim))
-    return True, block_d, row_norm_warps(block_d)
+    return True, block_d, row_reduction_num_warps(block_d)
 
 
 def _can_launch_hc_prologue(x: torch.Tensor, prologue: HcPrologue) -> bool:
@@ -645,6 +645,7 @@ def _launch_int8_tc(  # noqa: PLR0913
         block_h_prep,
         down_weight.group_size,
         default_num_warps=plan.prep_default_warps,
+        num_wgps=device_multiprocessor_count(device),
     )
     # Pass branch_in (already mutated) for unused writeable pointers so Dynamo's direct
     # Triton wrapper never falsely marks read-only inputs as mutated.
