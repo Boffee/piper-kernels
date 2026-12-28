@@ -7,6 +7,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `cache._slot_cache`, `ops._linear.convrot.int8`, `ops._linear.convrot.trellis`,
+  `ops._moe_router`, and `scripts/autotune` (AMD `gfx1201` autotune refresh & Split-K fixed-cost
+  aggregation fix): fixed `scripts/autotune/_v2.py:build_wave_schedule` so NNLS `0.0`
+  boundary-clamped `split_fixed_ms` fits on large cache-spilling tiles do not collapse the
+  schedule-level `split_fixed` median; retuned the final 14 stale RX 9070 XT (`gfx1201`) stages
+  with zero-spill enforcement, bringing `gfx1201` to 70/70 `FRESH` (matching `sm120` 72/72
+  `FRESH`); `slot_cache.ewma` improved **1.83x** (`84.4 us -> 46.0 us`,
+  `block_size=64, num_warps=4`) and `trellis_linear.gemm` `(16, 64)` improved **1.07x**
+  (`310.3 us -> 290.2 us`, `num_stages=2`) with refreshed 2-term Little's-Law roofline and
+  Split-K reduction calibration.
 - `piper_kernels._tuning`, `piper_kernels._triton`, `piper_kernels._rms_norm`, `collectives`,
   `weights`, `ops`, and `attention` (deduplication & live RDNA4 WGP threading): added
   `row_reduction_num_warps` in `_tuning/schedule.py` replacing 5 duplicated single-pass row-warp

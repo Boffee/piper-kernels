@@ -474,11 +474,12 @@ def build_wave_schedule[ShapeT, TileT: (TileConfig, WarpTileConfig)](
     k_ref = next(iter(k_refs), None)
     shared_sf_ms: float | None = None
     if split_cals and k_ref is not None:
-        shared_sf_ms = float(
-            statistics.median(
-                cal.split_fixed_ms for cal in split_cals if cal.split_fixed_ms is not None
-            )
-        )
+        # Large tiles whose partial buffers spill cache at high split_k yield convex R(s) whose
+        # NNLS intercept clamps at 0.0; aggregate interior positive fits when present so
+        # boundary-clamped tiles do not collapse the shared Split-K fixed floor.
+        sf_vals = [cal.split_fixed_ms for cal in split_cals if cal.split_fixed_ms is not None]
+        pos_sf_vals = [v for v in sf_vals if v > 0.0]
+        shared_sf_ms = float(statistics.median(pos_sf_vals or sf_vals))
         projected: list[tuple[TileT, float, WaveTileCalibration | None]] = []
         for tile, cost, cal in scored:
             eff_cal = cal
