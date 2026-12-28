@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from . import trellis
-from ._convrot._rotation import SUPPORTED_GROUP_SIZES
 from ._convrot.int8.tensor import ConvRotInt8Tensor
 from ._convrot.trellis.tensor import ConvRotTrellisTensor
+from ._convrot.validation import SUPPORTED_GROUP_SIZES
 from ._dispatch import (
     ConcatSlotSpan,
     GatherSlotSpan,

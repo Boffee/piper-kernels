@@ -30,7 +30,7 @@ from piper_kernels.ops._moe_router.reference import (
     moe_router_reference,
     moe_router_topk_reference,
 )
-from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
+from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 
 _BF16 = torch.bfloat16
 _FP16 = torch.float16
@@ -432,8 +432,34 @@ def test_validation_contracts_and_prepare_for_reference() -> None:
         with pytest.raises(exc_type, match=match):
             moe_router(x_m, w_m, **{"top_k": 2, **kw})
 
+    class _BadWeight(QuantizedWeight):
+        def __new__(cls) -> _BadWeight:
+            return torch.Tensor._make_wrapper_subclass(
+                cls, (16, 64), device="meta", dtype=_BF16, requires_grad=False
+            )
+
+    q_grad_scale = ConvRotInt8Tensor(
+        torch.empty((16, 64), dtype=torch.int8, device="meta"),
+        torch.empty((16, 1), dtype=_FP32, device="meta", requires_grad=True),
+        group_size=64,
+        dtype=_BF16,
+    )
+    t_grad_scale = ConvRotTrellisTensor(
+        torch.empty((16, 16), dtype=torch.uint8, device="meta"),
+        torch.empty((16, 1), dtype=torch.uint8, device="meta"),
+        torch.empty((16, 1), dtype=_FP32, device="meta", requires_grad=True),
+        block_size=64,
+        group_size=64,
+        dtype=_BF16,
+    )
     prep_errors: list[tuple[type[BaseException], str, torch.Tensor, Any]] = [
         (TypeError, r"prepare_for must be a torch\.Tensor", x64, "bad"),
+        (
+            TypeError,
+            "prepare_for does not support quantized weight type _BadWeight",
+            x64,
+            _BadWeight(),
+        ),
         (ValueError, r"2-D .* or 3-D", x64, _meta((64,))),
         (ValueError, "3-D prepare_for weight requires input", _meta((64,)), _meta((4, 32, 64))),
         (ValueError, "prepare_for weight must be on", x64, torch.empty((4, 32, 64), dtype=_BF16)),
@@ -441,6 +467,8 @@ def test_validation_contracts_and_prepare_for_reference() -> None:
         (ValueError, "prepare_for weight hidden_size", x64, _meta((4, 32, 32))),
         (ValueError, "contiguous per expert slot", x64, _meta((4, 64, 32)).transpose(1, 2)),
         (RuntimeError, "autograd", x64, _meta((16, 64), requires_grad=True)),
+        (RuntimeError, "autograd", x64, q_grad_scale),
+        (RuntimeError, "autograd", x64, t_grad_scale),
     ]
     for exc_type, match, inp, bad_pf in prep_errors:
         with pytest.raises(exc_type, match=match):

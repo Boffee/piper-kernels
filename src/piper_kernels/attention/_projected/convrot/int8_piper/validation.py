@@ -36,7 +36,7 @@ from piper_kernels.attention._validation import (
     validate_attention_sinks,
 )
 from piper_kernels.ops._linear._common import validate_bias_dtype
-from piper_kernels.weights._convrot._quantization import validate_activation_scale
+from piper_kernels.weights._convrot.validation import validate_activation_scale
 
 from .. import _output as projection_output
 from .._validation import validate_projection_inputs, validate_qk_projection_inputs

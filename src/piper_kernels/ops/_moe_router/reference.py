@@ -9,7 +9,7 @@ import torch.nn.functional as F  # noqa: N812
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._validation import autocast_disabled
-from piper_kernels.weights._convrot._prepare import prepare_activation_reference
+from piper_kernels.weights._convrot.reference import prepare_activation_reference
 
 from .validation import (
     MoERouterScoring,

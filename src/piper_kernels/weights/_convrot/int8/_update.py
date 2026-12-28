@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._triton import runtime
-from piper_kernels.weights._convrot.int8._quantization import validate_storage
+from piper_kernels.weights._convrot.int8.validation import validate_storage
 from piper_kernels.weights._update import (
     narrow_rounding_seed,
     validate_add_operands,

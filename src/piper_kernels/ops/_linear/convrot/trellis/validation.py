@@ -13,12 +13,12 @@ from piper_kernels.ops._linear._common import (
     bind_linear_arguments,
     validate_linear_operands,
 )
-from piper_kernels.weights._convrot._rotation import validate_group_size
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._convrot.trellis.validation import (
     validate_storage as validate_trellis_storage,
 )
 from piper_kernels.weights._convrot.trellis.validation import validate_trellis_tensors
+from piper_kernels.weights._convrot.validation import validate_group_size
 from piper_kernels.weights._dispatch import require_untransposed
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)

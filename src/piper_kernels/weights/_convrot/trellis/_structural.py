@@ -8,7 +8,7 @@ from typing import Any, Protocol, Self, cast
 import torch
 
 from piper_kernels._validation import in_fake_mode, is_fake_tensor
-from piper_kernels.weights._convrot._quantization import merge_act_per_tensor_scales
+from piper_kernels.weights._convrot.validation import merge_act_per_tensor_scales
 from piper_kernels.weights._dispatch import (
     ConcatSlotSpan,
     QuantizedWeight,

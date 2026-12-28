@@ -9,9 +9,9 @@ from typing import Literal, overload
 
 import torch
 
-from ._convrot._rotation import validate_group_size
 from ._convrot.int8.tensor import ConvRotInt8Tensor
 from ._convrot.trellis.tensor import ConvRotTrellisTensor
+from ._convrot.validation import validate_group_size
 from ._dispatch import QuantizedWeight
 from .trellis._layout import validate_block_size
 

@@ -12,10 +12,8 @@ from piper_kernels.attention._validation import (
     fold_attention_sink,
     normalize_window_bounds,
 )
-from piper_kernels.weights._convrot._prepare import (
-    prepare_activation_reference,
-    validate_head_prepare_for,
-)
+from piper_kernels.weights._convrot._prepare import validate_head_prepare_for
+from piper_kernels.weights._convrot.reference import prepare_activation_reference
 
 
 def _attend_single_sequence(

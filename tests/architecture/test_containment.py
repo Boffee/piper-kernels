@@ -644,6 +644,87 @@ def test_feature_fire_doors_and_vendor_isolation() -> None:
     assert not vendor_leaks, f"Cross-feature _nvidia/_amd import blocked: {sorted(vendor_leaks)}"
 
 
+_TRITON_FREE_SEAM_MODULES: frozenset[str] = frozenset(
+    {
+        "piper_kernels._input_activations",
+        "piper_kernels.weights._convrot",
+        "piper_kernels.weights._convrot.validation",
+        "piper_kernels.weights._convrot._prepare",
+        "piper_kernels.weights._convrot.int8.validation",
+        "piper_kernels.weights._convrot.trellis.validation",
+        "piper_kernels.weights._convrot.trellis._structural",
+    }
+)
+_CONCRETE_CONVROT_TENSOR_MODULES: frozenset[str] = frozenset(
+    {
+        "piper_kernels.weights._convrot.int8.tensor",
+        "piper_kernels.weights._convrot.trellis.tensor",
+    }
+)
+
+
+_PUBLIC_PACKAGE_MODULES: frozenset[str] = frozenset(
+    ".".join(Path(init_rel).relative_to("src").parts[:-1]) for init_rel in PUBLIC_PACKAGE_INITS
+)
+
+
+def _triton_free_seam_violations(
+    adjacency: dict[str, set[str]],
+    seams: AbstractSet[str],
+    forbidden: AbstractSet[str],
+    *,
+    public_packages: AbstractSet[str] = _PUBLIC_PACKAGE_MODULES,
+) -> dict[str, list[str]]:
+    """Return ``{seam: sorted_forbidden_deps}`` reachable via imports or private package inits."""
+    offenders: dict[str, list[str]] = {}
+    for seam in sorted(seams):
+        if seam not in adjacency:
+            offenders[seam] = ["<missing module>"]
+            continue
+        seen: set[str] = set()
+        stack = [seam]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(adjacency.get(cur, ()))
+            # Python executes private parent package __init__.py files on submodule import.
+            parts = cur.split(".")
+            for depth in range(1, len(parts)):
+                parent = ".".join(parts[:depth])
+                if parent not in public_packages and parent in adjacency and parent not in seen:
+                    stack.append(parent)
+        if hits := sorted(seen & forbidden):
+            offenders[seam] = hits
+    return offenders
+
+
+def test_triton_free_convrot_and_activation_seams() -> None:
+    """Keep pure activation and ConvRot validation/prep seams free of Triton and weight tensors."""
+    adjacency = build_src_module_graph()
+    triton_mods = {
+        ".".join(
+            (
+                "piper_kernels",
+                *(rel.parts[:-1] if rel.name == "__init__.py" else (*rel.parts[:-1], rel.stem)),
+            )
+        )
+        for path in iter_python_files(SRC_ROOT)
+        for rel in (path.relative_to(SRC_ROOT),)
+        if all_imports_matching(parse_file_ast(path), "triton")
+    }
+    offenders = _triton_free_seam_violations(
+        adjacency,
+        _TRITON_FREE_SEAM_MODULES,
+        triton_mods | _CONCRETE_CONVROT_TENSOR_MODULES,
+    )
+    assert not offenders, (
+        "Pure activation / ConvRot validation seams must not transitively import Triton or "
+        f"concrete weight tensor modules: {offenders}"
+    )
+
+
 def test_no_internal_import_cycles() -> None:
     """Block all internal module import cycles across src/piper_kernels/."""
     cycles = sorted(tuple(sorted(c)) for c in find_import_cycles(build_src_module_graph()))
@@ -1072,6 +1153,23 @@ def test_containment_detectors_catch_violations() -> None:
     )
 
     assert find_import_cycles({"a": {"b"}, "b": {"a"}, "c": {"c"}}) == [["a", "b"], ["c"]]
+    assert _triton_free_seam_violations(
+        {
+            "piper_kernels.weights._clean": set(),
+            "piper_kernels.weights._pkg.sub": set(),
+            "piper_kernels.weights._pkg": {"triton_mod"},
+            "piper_kernels.weights": {"triton_mod"},
+            "seam": {"mid"},
+            "mid": {"triton_mod"},
+            "triton_mod": set(),
+        },
+        {"seam", "missing", "piper_kernels.weights._clean", "piper_kernels.weights._pkg.sub"},
+        {"triton_mod"},
+    ) == {
+        "missing": ["<missing module>"],
+        "piper_kernels.weights._pkg.sub": ["triton_mod"],
+        "seam": ["triton_mod"],
+    }
     assert _host_readback_calls_with_scope("def fn(x):\n    return x.item()\n") == [
         (2, "item", "fn")
     ]
