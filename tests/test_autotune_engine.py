@@ -2241,15 +2241,20 @@ def test_two_term_calibrator_k_depth_cta_and_schedule_split_fixed() -> None:
     assert res_drift.split_fixed_ms == pytest.approx(0.003, rel=1e-6)
     assert res_drift.split_slope_ms == pytest.approx(0.0005, rel=1e-6)
 
-    # build_wave_schedule lifts split_fixed onto WaveSchedule (median) while preserving R(s_hi).
+    # build_wave_schedule lifts split_fixed onto WaveSchedule from interior positive fits
+    # (ignoring NNLS 0.0 boundary clamps on mega-tiles) while preserving R(s_hi).
     t16 = TileConfig(16, 32, 128)
+    t32 = TileConfig(32, 32, 128)
     t64 = TileConfig(64, 64, 128)
     t128 = TileConfig(128, 64, 128)
     cal_a = engine.WaveTileCalibration(
         wave_ms=0.010, cta_ms=0.020, split_fixed_ms=0.008, split_slope_ms=0.0, k_ref=4096
     )
+    cal_c = engine.WaveTileCalibration(
+        wave_ms=0.015, cta_ms=0.020, split_fixed_ms=0.004, split_slope_ms=0.001, k_ref=4096
+    )
     cal_b = engine.WaveTileCalibration(
-        wave_ms=0.025, cta_ms=0.030, split_fixed_ms=0.0, split_slope_ms=0.0002, k_ref=4096
+        wave_ms=0.025, cta_ms=0.030, split_fixed_ms=0.0, split_slope_ms=0.002, k_ref=4096
     )
     cal_unsplit = engine.WaveTileCalibration(wave_ms=0.040, cta_ms=0.040)
     sched = _v2.build_wave_schedule(
@@ -2257,6 +2262,7 @@ def test_two_term_calibrator_k_depth_cta_and_schedule_split_fixed() -> None:
             "sf_test",
             (
                 engine.ShapeResult((16, 32), t16, 1.0, 0, t16, 1.0, 1, calibration=cal_a),
+                engine.ShapeResult((32, 32), t32, 1.0, 0, t32, 1.0, 1, calibration=cal_c),
                 engine.ShapeResult((64, 64), t64, 1.0, 0, t64, 1.0, 1, calibration=cal_b),
                 engine.ShapeResult((128, 64), t128, 1.0, 0, t128, 1.0, 1, calibration=cal_unsplit),
             ),
@@ -2268,11 +2274,27 @@ def test_two_term_calibrator_k_depth_cta_and_schedule_split_fixed() -> None:
         label="sf_test",
     )
     assert sched.k_ref == 4096
-    assert sched.split_fixed == pytest.approx(0.4)
-    # Monotonic R(s_hi=8) preservation across tiles sharing block_k: 0.004 / 8 / 0.010 = 0.05.
-    assert sched.tiles[0].split_slope == pytest.approx(0.05)
-    assert sched.tiles[1].split_slope == pytest.approx(0.0)
-    assert sched.tiles[2].split_slope is None
+    # Median of interior positive fits [0.008, 0.004] is 0.006 -> 0.6 wave units (not dragged by 0).
+    assert sched.split_fixed == pytest.approx(0.6)
+    # Monotonic R(s_hi=8) preservation across tiles sharing block_k.
+    assert sched.tiles[0].split_slope == pytest.approx(0.025)
+    assert sched.tiles[1].split_slope == pytest.approx(0.075)
+    assert sched.tiles[2].split_slope == pytest.approx(0.125)
+    assert sched.tiles[3].split_slope is None
+
+    # All-zero split_fixed fits still produce split_fixed == 0.0 cleanly.
+    sched_zero = _v2.build_wave_schedule(
+        engine.StageReport(
+            "sf_zero",
+            (engine.ShapeResult((64, 64), t64, 1.0, 0, t64, 1.0, 1, calibration=cal_b),),
+            0.0,
+            0.0,
+            0.0,
+        ),
+        prune_dominated=False,
+        label="sf_zero",
+    )
+    assert sched_zero.split_fixed == pytest.approx(0.0)
 
 
 def test_two_term_calibrator_preserves_pipeline_fill_cta_lower_bound() -> None:

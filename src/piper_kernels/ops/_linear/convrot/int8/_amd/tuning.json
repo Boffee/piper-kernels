@@ -8,8 +8,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "814ef8c4",
-        "src_hash": "0385fcf9f2b2",
+        "git": "e1c11d67",
+        "src_hash": "3544c3f089c4",
         "zero_spill": true
       },
       "gemm": {

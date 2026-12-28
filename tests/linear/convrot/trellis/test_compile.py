@@ -431,11 +431,11 @@ _MULTI_GEMM_CASES = (
     ("sm89-m64-p4-bs64-sk-var-canary", 89, 64, 2048, 4096, 64, 4, _BF16, _FP32, True, True),
     ("sm121-m16-qkv-sk-canary", 121, 16, 5120, 2048, 256, 3, _BF16, _BF16, True, True),
     ("gfx1201-m9-qkv-unsplit-var", "gfx1201", 9, 5120, 2048, 256, 3, _BF16, _BF16, False, True),
-    ("gfx1201-m16-p4-bs128-sk-unif", "gfx1201", 16, 2048, 4096, 128, 4, _FP16, _FP32, True, False),
+    ("gfx1201-m16-p4-bs128-sk-unif", "gfx1201", 16, 2048, 8192, 128, 4, _FP16, _FP32, True, False),
     ("gfx1201-m32-bs64-sk", "gfx1201", 32, 1024, 2048, 64, 2, _BF16, None, True, True),
     ("gfx1201-m256-p2-sk", "gfx1201", 256, 512, 4096, 256, 2, _BF16, _FP32, True, True),
     ("gfx1201-m512-p2-unsplit", "gfx1201", 512, 8192, 4096, 256, 2, _BF16, _BF16, False, True),
-    ("gfx1200-m16-p4-sk-canary", "gfx1200", 16, 2048, 4096, 256, 4, _BF16, _BF16, True, True),
+    ("gfx1200-m16-p4-sk-canary", "gfx1200", 16, 2048, 8192, 256, 4, _BF16, _BF16, True, True),
 )
 
 
@@ -613,10 +613,10 @@ _RDNA4_GLUON_BASE_CASES = (
 )
 
 _RDNA4_GLUON_SPLITK_HIGHCTA_CASES = (
-    ("gfx1201-m7-k4096-splitk-bs256-bf16", "gfx1201", 7, 2048, 4096, 256, _BF16, _BF16, True),
+    ("gfx1201-m7-k4096-splitk-bs256-bf16", "gfx1201", 7, 1024, 4096, 256, _BF16, _BF16, True),
     ("gfx1201-m8-shallow-k-bs256-bf16", "gfx1201", 8, 2048, 512, 256, _BF16, _BF16, False),
     ("gfx1201-m9-shallow-k-bs256-bf16", "gfx1201", 9, 2048, 512, 256, _BF16, _BF16, False),
-    ("gfx1201-m9-k4096-splitk-bs128-bf16", "gfx1201", 9, 2048, 4096, 128, _BF16, _BF16, True),
+    ("gfx1201-m9-k4096-splitk-bs128-bf16", "gfx1201", 9, 1024, 4096, 128, _BF16, _BF16, True),
     ("gfx1201-m9-wide-n-bs128-bf16", "gfx1201", 9, 16384, 4096, 128, _BF16, _BF16, False),
     ("gfx1201-m16-splitk-bk256-bf16", "gfx1201", 16, 2048, 14336, 256, _BF16, _BF16, True),
     ("gfx1201-m16-splitk-bk256-fp16-nobias", "gfx1201", 16, 2048, 14336, 256, _FP16, None, True),
