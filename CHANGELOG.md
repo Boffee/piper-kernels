@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning`, `ops._linear`, and `ops._moe`: capped L0 `plan_split_k` to the
+  `num_multiprocessors * target_waves` CTA budget in closed-form `O(1)` / `O(log max_splits)`
+  arithmetic (eliminating multi-wave Split-K spillover across uncalibrated callers and removing the
+  duplicated manual wave caps from `ops/_linear/convrot/int8/_planning.py` and
+  `ops/_moe/dispatch.py`; verified `+6.8%–175%` on RX 9070 XT `trellis_linear` wave GEMV,
+  `+3.3%–8.1%` on `moe_router` SIMT, and `+0.4%–1.9%` on `hyper_connections` M=1 under HIP Graphs).
 - `ops._linear`, `ops._moe`, `attention._sparse_indexer`, and `tests/architecture` (follow-up
   cleanup): deduplicated Trellis 32/64 MiB W8A8 scratch budget constants and helper onto
   `ops._linear.convrot.trellis.contracts.default_w8a8_scratch_budget(rows=0, ...)` (deleting the

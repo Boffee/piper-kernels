@@ -69,9 +69,7 @@ def select_decode_split_k(
     weight_bytes: int,
 ) -> int:
     """Select wave-capped Split-K count for ConvRot INT8 and Trellis MoE decode projections."""
-    base_ctas = active_tiles * out_features
-    max_for_wave = (_DECODE_SPLITK_TARGET_WAVES * num_sms) // base_ctas if base_ctas > 0 else 0
-    if num_sms <= 0 or weight_bytes < _DECODE_SPLITK_MIN_WEIGHT_BYTES or max_for_wave < 2:
+    if num_sms <= 0 or weight_bytes < _DECODE_SPLITK_MIN_WEIGHT_BYTES:
         return 1
     return plan_split_k(
         (1, 1, 1),
@@ -81,7 +79,7 @@ def select_decode_split_k(
         num_multiprocessors=num_sms,
         target_waves=_DECODE_SPLITK_TARGET_WAVES,
         min_k_per_split=_DECODE_SPLITK_MIN_K_TILES,
-        max_splits=min(_DECODE_SPLITK_MAX_SPLITS, max_for_wave),
+        max_splits=_DECODE_SPLITK_MAX_SPLITS,
     )
 
 
