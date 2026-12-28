@@ -5,8 +5,8 @@ from __future__ import annotations
 from triton.compiler import ASTSource
 from triton.experimental.gluon._runtime import GluonASTSource
 
-from . import viterbi_forward
-from .backend import (
+from . import kernels as viterbi_kernels
+from ._policy import (
     BUCKET_HIST_BLOCK,
     BUCKET_SCATTER_BLOCK,
     PACK_W_BLOCK,
@@ -24,7 +24,7 @@ def viterbi_utility_compile_sources() -> list[tuple[ASTSource, dict[str, object]
     return [
         (
             ASTSource(
-                viterbi_forward.trellis_viterbi_bucket_hist_nvidia_kernel,
+                viterbi_kernels.trellis_viterbi_bucket_hist_nvidia_kernel,
                 {"scale_codes_ptr": "*u8", "counts_ptr": "*i32", "n": "i32"},
                 constexprs={"block": BUCKET_HIST_BLOCK},
             ),
@@ -32,7 +32,7 @@ def viterbi_utility_compile_sources() -> list[tuple[ASTSource, dict[str, object]
         ),
         (
             ASTSource(
-                viterbi_forward.trellis_viterbi_bucket_plan_nvidia_kernel,
+                viterbi_kernels.trellis_viterbi_bucket_plan_nvidia_kernel,
                 {
                     "counts_ptr": "*i32",
                     "bin_slot_base_ptr": "*i32",
@@ -45,7 +45,7 @@ def viterbi_utility_compile_sources() -> list[tuple[ASTSource, dict[str, object]
         ),
         (
             ASTSource(
-                viterbi_forward.trellis_viterbi_bucket_scatter_nvidia_kernel,
+                viterbi_kernels.trellis_viterbi_bucket_scatter_nvidia_kernel,
                 {
                     "scale_codes_ptr": "*u8",
                     "counts_ptr": "*i32",
@@ -62,7 +62,7 @@ def viterbi_utility_compile_sources() -> list[tuple[ASTSource, dict[str, object]
         ),
         (
             ASTSource(
-                viterbi_forward.trellis_viterbi_pack_pairs_nvidia_kernel,
+                viterbi_kernels.trellis_viterbi_pack_pairs_nvidia_kernel,
                 {
                     "w_u32_ptr": "*u32",
                     "slot_to_row_ptr": "*i32",
@@ -79,7 +79,7 @@ def viterbi_utility_compile_sources() -> list[tuple[ASTSource, dict[str, object]
         ),
         (
             ASTSource(
-                viterbi_forward.trellis_viterbi_traceback_nvidia_kernel,
+                viterbi_kernels.trellis_viterbi_traceback_nvidia_kernel,
                 {
                     "bp_pair_ptr": "*u8",
                     "slot_to_row_ptr": "*i32",
@@ -147,9 +147,9 @@ def viterbi_forward_compile_source(
     )
     if butterfly:
         signature.update(ws_ptr="*u32", total_ctas="i32", grid_size="i32")
-        kernel = viterbi_forward.trellis_viterbi_forward_butterfly_nvidia_kernel
+        kernel = viterbi_kernels.trellis_viterbi_forward_butterfly_nvidia_kernel
     else:
-        kernel = viterbi_forward.trellis_viterbi_forward_smem_nvidia_kernel
+        kernel = viterbi_kernels.trellis_viterbi_forward_smem_nvidia_kernel
     return GluonASTSource(kernel, signature, constexprs=constexprs), options, SHARED_NEED
 
 

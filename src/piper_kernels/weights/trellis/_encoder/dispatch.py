@@ -46,8 +46,8 @@ from .._layout import (
     VECTOR_DIM,
     TrellisLayout,
 )
-from .._nvidia import FP16_SCALE, run_viterbi, supports_encoder_device
 from .._reference import compute_code_numerators
+from ._nvidia.backend import FP16_SCALE, run_viterbi, supports_encoder_device
 from .kernels import (
     trellis_encode_estimate_scales_kernel,
     trellis_encode_pack_states_kernel,

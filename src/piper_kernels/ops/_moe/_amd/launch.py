@@ -25,7 +25,7 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     hip_max_grid_x,
 )
-from piper_kernels.weights.trellis._amd import gemm_w8a8_compiler_options
+from piper_kernels.weights.trellis._amd.gemm_w8a8 import gemm_w8a8_compiler_options
 from piper_kernels.weights.trellis._layout import (
     Trellis3DSlotMeta,
     resolve_trellis_3d_slot_meta,

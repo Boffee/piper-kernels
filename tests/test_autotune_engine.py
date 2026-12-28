@@ -1504,19 +1504,17 @@ def test_source_hash_files_tracks_real_shared_kernel_deps() -> None:
 
     nv_trellis = _tracked(nv_trellis_linear_tuning)
     assert {
-        "weights/trellis/_nvidia/__init__.py",
         "weights/trellis/_nvidia/gemm_w8a8.py",
         "weights/trellis/_nvidia/gemv_w8a8.py",
         "weights/trellis/_nvidia/isa.py",
         "weights/trellis/_layout.py",
         "_triton/compiler.py",
     } <= nv_trellis
-    assert "weights/trellis/_nvidia/viterbi_forward.py" not in nv_trellis
+    assert not any("_encoder" in rel for rel in nv_trellis)
     assert not any("_amd" in rel for rel in nv_trellis)
 
     amd_trellis = _tracked(amd_trellis_linear_tuning)
     assert {
-        "weights/trellis/_amd/__init__.py",
         "weights/trellis/_amd/gemm_w8a8.py",
         "weights/trellis/_layout.py",
         "_triton/compiler.py",
@@ -1541,11 +1539,11 @@ def test_source_hash_files_tracks_real_shared_kernel_deps() -> None:
         "attention/_projected/convrot/_nvidia/_isa.py",
         "attention/_projected/convrot/_launch.py",
     } <= _tracked(nv_int8_piper_tuning)
-    assert {"_triton/grid.py", "weights/trellis/_nvidia/__init__.py"} <= _tracked(nv_moe_tuning)
+    assert {"_triton/grid.py", "weights/trellis/_nvidia/gemm_w8a8.py"} <= _tracked(nv_moe_tuning)
     assert {
         "_triton/grid.py",
         "_triton/_amd/grid.py",
-        "weights/trellis/_amd/__init__.py",
+        "weights/trellis/_amd/gemm_w8a8.py",
     } <= _tracked(amd_moe_tuning)
 
 

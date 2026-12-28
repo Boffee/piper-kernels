@@ -21,7 +21,7 @@ from piper_kernels._triton.compiler import (
     opt_ptr,
 )
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
-from piper_kernels.weights.trellis._amd import gemm_w8a8_compiler_options
+from piper_kernels.weights.trellis._amd.gemm_w8a8 import gemm_w8a8_compiler_options
 from piper_kernels.weights.trellis._layout import uniform_bpb
 
 from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
