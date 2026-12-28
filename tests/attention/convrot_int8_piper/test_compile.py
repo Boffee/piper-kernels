@@ -18,6 +18,11 @@ from triton.compiler import ASTSource
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 
+from piper_kernels._triton._amd.accumulator_seed import (
+    GFX1201_INT8_ACCUMULATOR_SEED,
+    GFX1201_MIN_FULL_GRID_TILES,
+    gfx1201_int8_accumulator_seed,
+)
 from piper_kernels._triton.amd_compiler_workarounds import (
     LDS_ONLY_FENCE_ATTRS,
     lds_only_fence_options,
@@ -328,6 +333,9 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
         "mask_rows": mask_rows,
         "group_m": gluon_plan.group_m,
         "emit_summaries": emit_summaries,
+        "accumulator_seed": gfx1201_int8_accumulator_seed(
+            AcceleratorTarget("hip", architecture), input_features, GFX1201_MIN_FULL_GRID_TILES
+        ),
     }
     constants = {name: item for name, item in constants.items() if name in function.arg_names}
     signature, attributes = {}, {}
@@ -364,6 +372,10 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
     assert "buffer_load_b64" in amdgcn
     assert "buffer_store_b64" in amdgcn
     assert compiled.metadata.shared <= 16384
+    expected_seed = constants["accumulator_seed"]
+    assert (f"dense<{GFX1201_INT8_ACCUMULATOR_SEED}>" in compiled.asm["ttgir"]) is (
+        expected_seed != 0
+    )
     truncations = [line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line]
     assert bool(truncations) is (operation == "value")
     assert all("f32" in line and "bf16" in line for line in truncations)
@@ -470,6 +482,23 @@ def test_amd_gluon_value_compile_variants_keep_zero_spills(
         mean_pool_summary=False,
         mask_rows=mask_rows,
         mask_block_lengths=mask_bl,
+    )
+
+
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("operation", ["query", "key", "value"])
+def test_amd_gluon_gfx1200_compiles_unseeded_with_zero_spills(operation):
+    """Verify gfx1200 compiles all AMD Gluon projections unseeded (no gfx1201 0x155555 seed)."""
+    _compile_amd_gluon_kernel(
+        "gfx1200",
+        operation,
+        head_dim=128,
+        rotary_dim=0 if operation == "value" else 96,
+        affine=True,
+        with_bias=False,
+        mean_pool_summary=False,
+        mask_rows=False,
+        mask_block_lengths=False,
     )
 
 

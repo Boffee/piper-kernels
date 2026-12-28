@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from piper_kernels._triton.targets import AcceleratorTarget, resolve_multiprocessor_count
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_compute_unit_count
 from piper_kernels._tuning import clamp_pow2_block_size
 
-from ..contracts import QKVPreparePlan, head_dim_bucket
+from ..contracts import QKVPreparePlan, head_dim_bucket, target_ctas_per_cu
 from .tuning import NvidiaArchTuning, resolve_arch_tuning
-
-# Saturated single-warp occupancy floor on SM8x/SM12x before grouping tokens per CTA.
-_NVIDIA_TARGET_CTAS_PER_MP = 14
 
 
 class NvidiaBackend:
@@ -36,13 +33,13 @@ class NvidiaBackend:
         if arch is None:
             raise ValueError(f"prepare_attention_qkv has no NVIDIA tuning for {target}")
         cfg = arch.prepare.select(head_dim=head_dim_bucket(head_dim))
-        num_mps = resolve_multiprocessor_count(target, num_multiprocessors)
+        eff_cus = resolve_compute_unit_count(target, num_multiprocessors)
         tpc = clamp_pow2_block_size(
             cfg.block_size,
             items=total_tokens,
             parallel_groups=total_heads,
-            num_multiprocessors=num_mps,
-            target_ctas_per_mp=_NVIDIA_TARGET_CTAS_PER_MP,
+            num_multiprocessors=eff_cus,
+            target_ctas_per_mp=target_ctas_per_cu(target),
         )
         return QKVPreparePlan(
             num_warps=cfg.num_warps,

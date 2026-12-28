@@ -5,6 +5,7 @@ from types import ModuleType
 import pytest
 import torch
 
+from piper_kernels._triton.targets import device_multiprocessor_count
 from piper_kernels.weights.trellis import TrellisLayout
 from piper_kernels.weights.trellis._reference import compute_code_numerator_pairs
 
@@ -171,7 +172,7 @@ def test_viterbi_large_batch_matches_small_batch(step_bits: int) -> None:
     ov_big = ov_base.repeat(large_n // 16).contiguous()
 
     _, pairs_big, _ = gluon._select_schedule(
-        18, step_bits, large_n, gluon._num_sms(w_big.device.index or 0), cost_only=False
+        18, step_bits, large_n, device_multiprocessor_count(w_big.device), cost_only=False
     )
     assert pairs_big == gluon._geometry(18, step_bits)[1]
 
@@ -315,7 +316,7 @@ def test_viterbi_multibatch_and_large_hist_match_single_batch(step_bits: int) ->
     overlap = torch.randint(0, 1 << (18 - step_bits), (n_rows,), generator=gen, device="cuda")
 
     threads, pairs, m_steps = gluon._select_schedule(
-        18, step_bits, n_rows, gluon._num_sms(w_norm_h.device.index or 0)
+        18, step_bits, n_rows, device_multiprocessor_count(w_norm_h.device)
     )
     for ov in (None, overlap):
         ref_single = gluon.run_viterbi(18, step_bits, w_norm_h, scale_codes, ov)

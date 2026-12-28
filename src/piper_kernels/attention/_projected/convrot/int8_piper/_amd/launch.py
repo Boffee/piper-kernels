@@ -8,7 +8,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
 from piper_kernels.attention._piper.contracts import TILE_ROWS
 
@@ -32,6 +34,7 @@ class AmdProjectionLaunch:
     num_warps: int
     group_m: int
     options: Mapping[str, object]
+    target: AcceleratorTarget
     tail_options: Mapping[str, object] | None = None
 
 
@@ -83,6 +86,9 @@ def launch_query(
                 mask_rows=mask_rows,
                 group_m=launch.group_m,
                 emit_summaries=operands.emit_summaries,
+                accumulator_seed=gfx1201_int8_accumulator_seed(
+                    launch.target, operands.input_qdata.shape[2], grid_x * batch
+                ),
                 num_warps=launch.num_warps,
                 **launch.options,
             )
@@ -143,6 +149,9 @@ def launch_key(
                 mask_rows=mask_rows,
                 group_m=launch.group_m,
                 emit_summaries=operands.emit_summaries,
+                accumulator_seed=gfx1201_int8_accumulator_seed(
+                    launch.target, operands.input_qdata.shape[2], grid_x * batch
+                ),
                 num_warps=launch.num_warps,
                 **options,
             )
@@ -189,6 +198,9 @@ def launch_value(
                 mask_block_lengths=mask_block_lengths,
                 mask_rows=mask_rows,
                 group_m=launch.group_m,
+                accumulator_seed=gfx1201_int8_accumulator_seed(
+                    launch.target, operands.input_qdata.shape[2], grid_x * batch
+                ),
                 num_warps=launch.num_warps,
                 **launch.options,
             )

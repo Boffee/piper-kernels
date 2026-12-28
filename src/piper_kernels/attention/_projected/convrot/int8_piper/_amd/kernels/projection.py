@@ -428,6 +428,7 @@ def int8_piper_project_query_amd_kernel(
     mask_rows: gl.constexpr,
     group_m: gl.constexpr,
     emit_summaries: gl.constexpr = True,
+    accumulator_seed: gl.constexpr = 0,
 ):
     """Project a Q window tile and emit per-token INT8 rows, scales, and Q64 summaries."""
     half_top, half_bot, batch_head_index, batch_head_stride, storage_tile_top, seq_first_row = (
@@ -450,6 +451,7 @@ def int8_piper_project_query_amd_kernel(
             True,
             mask_rows,
             group_m,
+            accumulator_seed=accumulator_seed,
         )
     )
     query_base_ptr = query_ptr + batch_head_stride * fragments.GL_TILE_ROWS * head_dim
@@ -538,6 +540,7 @@ def int8_piper_project_key_amd_kernel(
     mask_rows: gl.constexpr,
     group_m: gl.constexpr,
     emit_summaries: gl.constexpr = True,
+    accumulator_seed: gl.constexpr = 0,
 ):
     """Project a K tile and emit K64-centered INT8 keys, scales, centers, and summaries."""
     half_top, half_bot, batch_head_index, batch_head_stride, tile_top, seq_first_row = (
@@ -560,6 +563,7 @@ def int8_piper_project_key_amd_kernel(
             True,
             mask_rows,
             group_m,
+            accumulator_seed=accumulator_seed,
         )
     )
     key_base_ptr = key_ptr + batch_head_stride * fragments.GL_TILE_ROWS * head_dim
@@ -638,6 +642,7 @@ def int8_piper_project_value_amd_kernel(
     mask_block_lengths: gl.constexpr,
     mask_rows: gl.constexpr,
     group_m: gl.constexpr,
+    accumulator_seed: gl.constexpr = 0,
 ):
     """Project a V tile and emit K64 tile-centered AMD-WMMA INT8 values and BF16 means."""
     half_top, half_bot, batch_head_index, batch_head_stride, tile_top, seq_first_row = (
@@ -660,6 +665,7 @@ def int8_piper_project_value_amd_kernel(
             False,
             mask_rows,
             group_m,
+            accumulator_seed=accumulator_seed,
         )
     )
     value_base_ptr = value_ptr + batch_head_stride * fragments.GL_TILE_ROWS * head_dim

@@ -6,7 +6,10 @@ from functools import partial
 
 from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
 from piper_kernels._triton._amd.grid import dodge_rdna4_wave_cliff
-from piper_kernels._triton.targets import resolve_multiprocessor_count
+from piper_kernels._triton.targets import (
+    resolve_max_warps_per_mp,
+    resolve_multiprocessor_count,
+)
 from piper_kernels._tuning import WarpTileConfig, plan_split_k, select_splitk_tile
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
 
@@ -49,10 +52,6 @@ from .tuning import (
 )
 
 # Fixed AMD kernel ABI and mechanical occupancy bounds (shared across gfx1200/gfx1201).
-_RDNA4_WAVE_GRID_PAD_CTAS = 256
-# RDNA4 LDS latency-hiding knee (16 warps/WGP = 8 wave32s/CU); 1-warp SIMT & Split-K fill 32.
-_RDNA4_LATENCY_WARPS_PER_WGP = 16
-_GEMV_TARGET_WARPS_PER_WGP = 32
 _WAVE_GEMV_SPLITK_MAX = 8
 _WAVE_GEMV_MAX_PART_BYTES = 32 * 1024 * 1024
 _GEMM_SPLITK_MAX = 8
@@ -130,6 +129,7 @@ def _build_wave_launch(
     allow_splitk: bool,
 ) -> AmdGemvLaunch:
     sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
+    max_warps_per_wgp = resolve_max_warps_per_mp(inp.target)
     max_sk_safe = min(
         _WAVE_GEMV_SPLITK_MAX,
         max(1, _WAVE_GEMV_MAX_PART_BYTES // max(1, inp.rows * inp.out_features * 4)),
@@ -150,7 +150,7 @@ def _build_wave_launch(
             cols=inp.out_features,
             k=blocks_per_row,
             num_multiprocessors=sms,
-            target_waves=_GEMV_TARGET_WARPS_PER_WGP,
+            target_waves=max_warps_per_wgp // 2,
             min_k_per_split=2,
             max_splits=max_sk_safe,
             pow2=False,
@@ -158,7 +158,13 @@ def _build_wave_launch(
     grid_n = (
         inp.out_features
         if split_k > 1
-        else dodge_rdna4_wave_cliff(inp.out_features, 1, pad_ctas=_RDNA4_WAVE_GRID_PAD_CTAS)
+        else dodge_rdna4_wave_cliff(
+            inp.out_features,
+            1,
+            pad_ctas=(max_warps_per_wgp // 8) * sms,
+            target=inp.target,
+            num_wgps=sms,
+        )
     )
     return AmdGemvLaunch(
         block_m=inp.rows,
@@ -191,7 +197,9 @@ def _resolve_gemv_spec(
         splitk_can = (not is_multi) and resolve_splitk_warps(
             blocks_per_row, MULTIWARP_SPLITK_MAX_WARPS
         ) > 0
-        latency_warps = sms * _RDNA4_LATENCY_WARPS_PER_WGP
+        max_warps_per_wgp = resolve_max_warps_per_mp(inp.target)
+        # RDNA4 LDS latency-hiding knee (25% of WGP wave slots = 8 wave32s/CU).
+        latency_warps = sms * (max_warps_per_wgp // 4)
 
         # 1. Multi-warp LDS when legal and wide enough to fill >= 75% of RDNA4's latency knee
         #    (or unconditionally for multi-proj, which has no Split-K kernel). Step rows_per_warp
@@ -208,14 +216,18 @@ def _resolve_gemv_spec(
                         break
                     rpw //= 2
                 return AmdGemvLdsLaunch(
-                    block_m=inp.rows, num_warps=lds_nw, rows_per_warp=rpw, tile_b=tile_b
+                    block_m=inp.rows,
+                    num_warps=lds_nw,
+                    rows_per_warp=rpw,
+                    tile_b=tile_b,
+                    num_wgps=sms,
                 )
 
         # 2. Narrow-N intra-CTA Split-K: only when 1 warp/row cannot saturate target_warps.
         #    Scale warps_k up until out_features * warps_k fills the WGP warp target (floor at 4
         #    avoids under-occupied wk=2 on general bpr while resolve_splitk_warps still falls
         #    back to wk=2 for bpr in (4, 6)).
-        target_warps = sms * _GEMV_TARGET_WARPS_PER_WGP
+        target_warps = sms * (max_warps_per_wgp // 2)
         if splitk_can and inp.out_features < target_warps:
             target_wk = 4
             while (
@@ -224,7 +236,10 @@ def _resolve_gemv_spec(
                 target_wk <<= 1
             wk = resolve_splitk_warps(blocks_per_row, target_wk)
             return AmdGemvSplitkLaunch(
-                block_m=inp.rows, num_warps=wk, bpw_k=resolve_splitk_bpw(blocks_per_row, wk)
+                block_m=inp.rows,
+                num_warps=wk,
+                bpw_k=resolve_splitk_bpw(blocks_per_row, wk),
+                num_wgps=sms,
             )
 
     # 3. 1-warp wave fallback (bs != 256, bpr < 3, rows > 4 & bpr > 16, or 4B-aligned bitstreams).
@@ -325,7 +340,7 @@ def _select_gemm_launch(
         cols=inp.out_features,
         k=inp.in_features,
         num_multiprocessors=sms,
-        target_warps_per_mp=_RDNA4_LATENCY_WARPS_PER_WGP,
+        target_warps_per_mp=resolve_max_warps_per_mp(inp.target) // 4,
         max_splits=(
             max_sk
             if calibrated

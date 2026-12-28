@@ -55,6 +55,7 @@ class AmdGemvSplitkLaunch:
     block_m: int
     num_warps: int
     bpw_k: int
+    num_wgps: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +66,7 @@ class AmdGemvLdsLaunch:
     num_warps: int
     rows_per_warp: int = 1
     tile_b: int = 0
+    num_wgps: int = 0
 
 
 type AmdGemvMultiWarpLaunch = AmdGemvSplitkLaunch | AmdGemvLdsLaunch
@@ -337,7 +339,7 @@ def launch_gemv_multiwarp_splitk(
 ) -> None:
     """Launch AMD multi-warp in-CTA Split-K prepared Trellis GEMV."""
     n, blocks_per_row = block_scales.shape
-    grid_n = dodge_rdna4_wave_cliff(n, spec.num_warps)
+    grid_n = dodge_rdna4_wave_cliff(n, spec.num_warps, num_wgps=spec.num_wgps)
     constexprs = _multiwarp_splitk_constexprs(
         spec, has_bias=bias is not None, has_row_offsets=row_offsets is not None
     )
@@ -376,7 +378,11 @@ def launch_gemv_multiwarp_lds(
     """Launch AMD multi-warp LDS-cached prepared Trellis GEMV."""
     n, blocks_per_row = block_scales.shape
     rows_per_warp = _effective_lds_rpw(spec)
-    grid_n = dodge_rdna4_wave_cliff(triton.cdiv(n, spec.num_warps * rows_per_warp), spec.num_warps)
+    grid_n = dodge_rdna4_wave_cliff(
+        triton.cdiv(n, spec.num_warps * rows_per_warp),
+        spec.num_warps,
+        num_wgps=spec.num_wgps,
+    )
     constexprs = _lds_constexprs(
         spec,
         blocks_per_row=blocks_per_row,
@@ -415,7 +421,7 @@ def launch_gemv_multi_lds(
     rows_per_warp = _effective_lds_rpw(spec)
     cta_n = spec.num_warps * rows_per_warp
     total_ctas = sum(triton.cdiv(slots.ns[i], cta_n) for i in range(slots.num_projs))
-    grid_n = dodge_rdna4_wave_cliff(total_ctas, spec.num_warps)
+    grid_n = dodge_rdna4_wave_cliff(total_ctas, spec.num_warps, num_wgps=spec.num_wgps)
     constexprs = _lds_constexprs(
         spec,
         num_projs=slots.num_projs,

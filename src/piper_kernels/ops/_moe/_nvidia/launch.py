@@ -18,12 +18,12 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import CUDA_MAX_GRID_X, MAX_GRID_DIM_Y
 from piper_kernels.weights.trellis._layout import resolve_trellis_3d_slot_meta, trellis_slot_align
 from piper_kernels.weights.trellis._nvidia import gemm_w8a8_launch_opts
 
 from .._launch import alloc_fused_splitk_scratch, compile_gluon, opt_ptr
 from ..contracts import (
-    MAX_GRID_Y,
     MoECompileInputs,
     TrellisDownFusedOperands,
     TrellisGluonOperands,
@@ -41,8 +41,6 @@ from .kernels import (
     moe_trellis_dp4a_w8a8_up_swiglu_nvidia_kernel,
     moe_trellis_w8a8_gemm_nvidia_kernel,
 )
-
-CUDA_MAX_GRID_X = 0x7FFF_FFFF
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,7 +278,7 @@ def launch_trellis_up_swiglu(
         operands.inter_size, r.top_k, operands.num_slots
     ) <= 0 or meta.bs_bytes < trellis_slot_align(w.block_size):
         return
-    grid_y = min(r.top_k, MAX_GRID_Y)
+    grid_y = min(r.top_k, MAX_GRID_DIM_Y)
     grid = (
         triton.cdiv(operands.inter_size, FUSED_UP_SWIGLU_WARPS),
         grid_y,
@@ -501,7 +499,6 @@ def compile_trellis_gluon(
 
 
 __all__ = [
-    "CUDA_MAX_GRID_X",
     "NvidiaTrellisDownFusedLaunch",
     "NvidiaTrellisGemvLaunch",
     "NvidiaTrellisGluonLaunch",

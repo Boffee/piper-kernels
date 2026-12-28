@@ -7,7 +7,10 @@ from functools import partial
 
 from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
 from piper_kernels._triton.targets import (
+    MAX_GRID_DIM_Y,
     AcceleratorTarget,
+    hip_max_grid_x,
+    resolve_max_warps_per_mp,
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import WarpTileConfig
@@ -21,7 +24,6 @@ from .._planning import (
 )
 from ..contracts import (
     BATCH_BLOCK_M,
-    MAX_GRID_Y,
     Int8MoEPlan,
     Int8MoEPlanInputs,
     Int8PrefillInputs,
@@ -56,7 +58,6 @@ from .launch import (
     compile_trellis_gemv,
     compile_trellis_gluon,
     compile_trellis_up_swiglu,
-    hip_max_grid_x,
     launch_trellis_down_fused,
     launch_trellis_gluon,
     launch_trellis_proj,
@@ -74,7 +75,6 @@ from .tuning import (
 )
 
 _RDNA4_COOP_GRID_PAD_CTAS = 4
-_RDNA4_TARGET_WARPS_PER_WGP = 32
 _BATCHED_SHORT_MAX_BPR = 3
 _BATCHED_LDS_MAX_BPR = 16
 _DEFAULT_WEIGHTED_REDUCE_WARPS = 2
@@ -125,7 +125,7 @@ def _resolve_amd_trellis_gemv_mode(
         lds_cfg = arch.trellis_up_lds
         nw = lds_cfg.warps_n
         sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
-        target_warps = sms * _RDNA4_TARGET_WARPS_PER_WGP
+        target_warps = sms * (resolve_max_warps_per_mp(inp.target) // 2)
         # At bpr == 16 (4096 B LDS), cap rpw=1 to stay within gfx1201's <=84-VGPR occupancy tier.
         rpw = 1 if bpr >= M1_UP_LDS_MAX_BPR else (lds_cfg.block_n // nw)
         while rpw > 1 and cdiv(out_features, nw * rpw) * max(1, num_pairs) * nw < target_warps:
@@ -175,17 +175,29 @@ def _select_trellis_gemv_launch(
     bm = clamp_batched_gemv_block_m(arch.trellis_gemv_batched.block_m, chunk_rows) if batched else 1
     block_n = num_warps * rpw
     pad_ctas = _RDNA4_COOP_GRID_PAD_CTAS
+    wgps = resolve_multiprocessor_count(inp.target, inp.num_sms)
     if batched and kind != "1w" and num_pairs > 0 and inp.num_slots > 0:
         grid_tiles = max_bucket_tiles(num_pairs, inp.num_slots, bm)
         _, eff_nw, eff_bn = batched_launch_dims(kind, num_warps, block_n)
         grid_n = resolve_trellis_batched_grid_n(
-            out_features, eff_bn, grid_tiles, eff_nw, pad_ctas=pad_ctas
+            out_features,
+            eff_bn,
+            grid_tiles,
+            eff_nw,
+            pad_ctas=pad_ctas,
+            target=inp.target,
+            num_wgps=wgps,
         )
     elif not batched and kind == "m1_up_lds" and num_pairs > 0:
-        grid_y = min(num_pairs, MAX_GRID_Y)
+        grid_y = min(num_pairs, MAX_GRID_DIM_Y)
         grid_z = cdiv(num_pairs, grid_y)
         grid_n = resolve_trellis_up_swiglu_grid_n(
-            out_features, grid_y * grid_z, cta_n=block_n, pad_ctas=pad_ctas
+            out_features,
+            grid_y * grid_z,
+            cta_n=block_n,
+            pad_ctas=pad_ctas,
+            target=inp.target,
+            num_wgps=wgps,
         )
     else:
         grid_n = 0
@@ -199,6 +211,7 @@ def _select_trellis_gemv_launch(
         is_down=is_down,
         batched=batched,
         grid_n=grid_n,
+        num_wgps=wgps,
     )
 
 
@@ -245,6 +258,7 @@ def _resolve_trellis_decode_specs(
     if up_spec is None or down_spec is None:
         return None
     pad_ctas = _RDNA4_COOP_GRID_PAD_CTAS
+    wgps = resolve_multiprocessor_count(inp.target, inp.num_sms)
     use_coop = (
         down_spec.num_warps == 1
         and inp.down_block_size == 256
@@ -253,26 +267,30 @@ def _resolve_trellis_decode_specs(
     )
     if use_fused_up:
         num_pairs = chunk_rows * inp.top_k
-        grid_y = min(num_pairs, MAX_GRID_Y)
+        grid_y = min(num_pairs, MAX_GRID_DIM_Y)
         fused_up_grid_n = (
             resolve_trellis_up_swiglu_grid_n(
                 inp.intermediate_size,
                 grid_y * cdiv(num_pairs, grid_y),
                 cta_n=M1_UP_LDS_WARPS,
                 pad_ctas=pad_ctas,
+                target=inp.target,
+                num_wgps=wgps,
             )
             if grid_y > 0
             else 0
         )
         fused_up: AmdTrellisUpSwigluLaunch | None = AmdTrellisUpSwigluLaunch(
-            pad_ctas, fused_up_grid_n
+            pad_ctas, fused_up_grid_n, wgps
         )
     else:
         fused_up = None
     fused_dn = (
         None
         if eff_batched
-        else AmdTrellisDownFusedLaunch(down_spec.num_warps, down_spec.unroll_k, use_coop, pad_ctas)
+        else AmdTrellisDownFusedLaunch(
+            down_spec.num_warps, down_spec.unroll_k, use_coop, pad_ctas, wgps
+        )
     )
     return eff_batched, up_spec, down_spec, fused_up, fused_dn
 

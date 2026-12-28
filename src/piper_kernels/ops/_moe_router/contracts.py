@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_max_warps_per_cu
 
 SHARED_STAGES: frozenset[str] = frozenset(
     {"tc", "simt", "topk", "tc_max_rows", "simt_max_rows", "fused_simt_max_rows"}
@@ -19,9 +19,17 @@ TRITON_MAX_SHARED = 64
 # so E > 1024 keeps 2-stage (4-warp Stage 1 + 8-warp Stage 2) without atomic/warp bloat.
 FUSED_TOPK_MAX_EXPERTS = 1024
 
-# Analytical Split-K occupancy & compile-count ABI bounds across NVIDIA SMs and AMD RDNA4 CUs:
-# 16 warps/CU saturates RDNA4's 16-wave32/CU hardware ceiling (4x 4-warp or 2x 8-warp CTAs/CU).
-ROUTER_TARGET_WARPS_PER_CU = 16
+# Cross-arch Split-K latency-hiding warp ceiling (16 warps/CU = 4x 4-warp CTAs/CU across all
+# current SM80-SM121 and RDNA4 GPUs, defensively bounded at half of physical CU wave slots).
+_ROUTER_MAX_TARGET_WARPS_PER_CU = 16
+
+
+def router_target_warps_per_cu(target: AcceleratorTarget) -> int:
+    """Return analytical Split-K target warps/CU (16 on SM80-SM121/RDNA4, bounded by CU slots)."""
+    return min(_ROUTER_MAX_TARGET_WARPS_PER_CU, resolve_max_warps_per_cu(target) // 2)
+
+
+# Compile-count ABI bounds for Split-K router stages.
 TC_MIN_BLOCK_K = 64
 # Bounded powers-of-two Split-K caps compile specializations of tl.static_range(0, split_k).
 TC_MAX_SPLIT_K = 16
@@ -95,7 +103,6 @@ class MoERouterBackend(Protocol):
 
 __all__ = [
     "FUSED_TOPK_MAX_EXPERTS",
-    "ROUTER_TARGET_WARPS_PER_CU",
     "SHARED_STAGES",
     "SIMT_MAX_BLOCK_M",
     "SIMT_MAX_SPLIT_K",
@@ -110,4 +117,5 @@ __all__ = [
     "MoERouterPlan",
     "MoERouterSplitKPlan",
     "MoERouterTopKPlan",
+    "router_target_warps_per_cu",
 ]

@@ -7,6 +7,24 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._triton`, `cache._slot_cache`, `weights.trellis`, `ops`, and `attention`
+  (hardware-derivation cleanup & `gfx1200` correctness fixes): consolidated NVIDIA SM register-file
+  constants (`NVIDIA_SM_REGFILE_WORDS`, `NVIDIA_MAX_REGS_PER_THREAD`,
+  `NVIDIA_WARP_REG_ALLOC_GRANULARITY`, `NVIDIA_CTA_RESERVED_SMEM_BYTES`,
+  `nvidia_single_cta_maxnreg`), grid ceilings (`MAX_GRID_DIM_Y`, `CUDA_MAX_GRID_X`,
+  `HIP_MAX_WORKITEMS_X`, `hip_max_grid_x`), and fail-closed hardware resolvers
+  (`AcceleratorTarget.max_blocks_per_cu`, `resolve_max_blocks_per_cu`, `resolve_max_warps_per_mp`,
+  `resolve_shared_mem_bytes_per_mp`) into `_triton/targets.py` (retiring duplicates across
+  `_triton/grid.py`, `cache/_slot_cache`, `weights/trellis/_nvidia/viterbi_forward.py`,
+  `attention/_trellis_kv/_nvidia/launch.py`, `attention/_qkv_prepare/dispatch.py`, and
+  `ops/_moe`); generalized RDNA4 wave-cliff padding in `_triton/_amd/grid.py` to scale by
+  target/live WGP count (`gfx1200` 1024-wave vs `gfx1201` 2048-wave period); replaced hardcoded
+  `0x155555` accumulator seeding in `attention/_projected/convrot/_amd/_fragments.py` with
+  host-resolved `gfx1201_int8_accumulator_seed` so `gfx1200`, small grids, and overflow widths
+  stay unseeded; derived remaining hardcoded warp/CTA occupancy targets across
+  `ops/_linear/convrot/trellis`, `ops/_moe`, `ops/_moe_router`, `ops/_sampling`,
+  `attention/_trellis_kv`, and `attention/_qkv_prepare` from L0 hardware facts; and locked
+  `max_blocks_per_cu` into `SHARED_ARCH_PREDICATE_ATTRS` in `tests/architecture/`.
 - `piper_kernels._triton`, `weights._convrot.int8`, `attention._ring_kv`, `ops._dynamic_conv`,
   and `tests/architecture` (vendor-wall & L0 leftovers): relocated `GFX1201_INT8_ACCUMULATOR_SEED*`
   and `gfx1201_int8_accumulator_seed` from `_triton/targets.py` into

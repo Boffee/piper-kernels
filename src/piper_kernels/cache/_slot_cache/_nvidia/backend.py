@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import NVIDIA_MAX_REGS_PER_THREAD, AcceleratorTarget
 
 from .._planning import SlotCachePlannerBase
 from .tuning import NvidiaArchTuning, resolve_arch_tuning
@@ -13,7 +13,7 @@ class NvidiaSlotCacheBackend(SlotCachePlannerBase[NvidiaArchTuning]):
 
     # Single-CTA planners (grid=(1,)) have no co-resident CTAs on the SM; giving ptxas the
     # 255-register ceiling prevents occupancy-driven spilling at 56-72 regs/thread.
-    _single_cta_maxnreg = 255
+    _single_cta_maxnreg = NVIDIA_MAX_REGS_PER_THREAD
 
     def _resolve_arch(self, target: AcceleratorTarget) -> NvidiaArchTuning:
         resolved = resolve_arch_tuning(target)

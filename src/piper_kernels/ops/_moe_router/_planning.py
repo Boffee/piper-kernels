@@ -21,7 +21,6 @@ from piper_kernels._tuning import (
 
 from .contracts import (
     FUSED_TOPK_MAX_EXPERTS,
-    ROUTER_TARGET_WARPS_PER_CU,
     SIMT_MAX_BLOCK_M,
     SIMT_MAX_SPLIT_K,
     SIMT_MIN_BLOCK_K,
@@ -34,6 +33,7 @@ from .contracts import (
     MoERouterPlan,
     MoERouterSplitKPlan,
     MoERouterTopKPlan,
+    router_target_warps_per_cu,
 )
 
 # One 128-bit coalesced vector load (ld.global.v4 / global_load_b128) per thread on single-row
@@ -143,6 +143,7 @@ def build_router_plan(
 
     eff_mps = resolve_multiprocessor_count(target, num_multiprocessors)
     eff_cus = resolve_compute_unit_count(target, num_multiprocessors)
+    target_warps_per_cu = router_target_warps_per_cu(target)
     if use_tc:
         tile, split_k = select_splitk_tile(
             arch.tc,
@@ -150,7 +151,7 @@ def build_router_plan(
             cols=inputs.num_experts,
             k=inputs.hidden_size,
             num_multiprocessors=eff_mps if arch.tc.k_ref is not None else eff_cus,
-            target_warps_per_mp=ROUTER_TARGET_WARPS_PER_CU,
+            target_warps_per_mp=target_warps_per_cu,
             max_splits=TC_MAX_SPLIT_K,
             pow2=True,
         )
@@ -177,7 +178,7 @@ def build_router_plan(
             arch.simt, target, single_row=(simt_bm == 1), is_fp32_weight=is_fp32_weight
         )
         simt_bk = min(max_bk, max(SIMT_MIN_BLOCK_K, _next_pow2(inputs.hidden_size)))
-        simt_target_waves = max(1, ROUTER_TARGET_WARPS_PER_CU // arch.simt.num_warps)
+        simt_target_waves = max(1, target_warps_per_cu // arch.simt.num_warps)
         split_k = plan_split_k(
             (simt_bm, 1, simt_bk),
             rows=inputs.rows,

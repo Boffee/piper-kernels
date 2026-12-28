@@ -5,11 +5,8 @@ from __future__ import annotations
 from piper_kernels._triton.targets import AcceleratorTarget, resolve_compute_unit_count
 from piper_kernels._tuning import clamp_pow2_block_size
 
-from ..contracts import QKVPreparePlan, head_dim_bucket
+from ..contracts import QKVPreparePlan, head_dim_bucket, target_ctas_per_cu
 from .tuning import AmdArchTuning, resolve_arch_tuning
-
-# Saturated single-warp occupancy floor per CU (2 per RDNA4 WGP) before grouping tokens per CTA.
-_AMD_TARGET_CTAS_PER_CU = 14
 
 
 class AmdBackend:
@@ -42,7 +39,7 @@ class AmdBackend:
             items=total_tokens,
             parallel_groups=total_heads,
             num_multiprocessors=eff_cus,
-            target_ctas_per_mp=_AMD_TARGET_CTAS_PER_CU,
+            target_ctas_per_mp=target_ctas_per_cu(target),
         )
         return QKVPreparePlan(num_warps=cfg.num_warps, tokens_per_cta=tpc, use_pdl=False)
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import CUDA_MAX_GRID_X, AcceleratorTarget
 from piper_kernels._tuning import WarpTileConfig
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
@@ -33,7 +33,6 @@ from ..contracts import (
 )
 from .kernels import FUSED_DOWN_ROWS_PER_WARP, FUSED_DOWN_WARPS_K, FUSED_UP_SWIGLU_WARPS
 from .launch import (
-    CUDA_MAX_GRID_X,
     NvidiaTrellisDownFusedLaunch,
     NvidiaTrellisGemvLaunch,
     NvidiaTrellisGluonLaunch,

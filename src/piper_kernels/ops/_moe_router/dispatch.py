@@ -243,7 +243,12 @@ def _launch_router_stage2_topk(  # noqa: PLR0913 - validated Stage-2 router ABI
 
     pdl_opts = {"launch_pdl": True} if use_pdl else {}
     grid_x = (
-        rdna4_wave32_grid_x(rows, topk_plan.num_warps)
+        rdna4_wave32_grid_x(
+            rows,
+            topk_plan.num_warps,
+            target=target,
+            num_wgps=device_multiprocessor_count(device),
+        )
         if (prep_chunks > 0 and wave32_prep_grid)
         else rows
     )

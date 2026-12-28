@@ -25,11 +25,11 @@ from piper_kernels._tuning import (
     WaveTile,
 )
 from piper_kernels.ops._moe_router.contracts import (
-    ROUTER_TARGET_WARPS_PER_CU,
     TRITON_MAX_EXPERTS,
     MoERouterBackend,
     MoERouterInputs,
     MoERouterPlan,
+    router_target_warps_per_cu,
 )
 from piper_kernels.ops._moe_router.dispatch import (
     _launch_router_stage1_tc,
@@ -463,7 +463,9 @@ def build_tc_wave_harness(
     live_mps = device_multiprocessor_count(dev) if dev.type == "cuda" else 0
     eff_mps = resolve_multiprocessor_count(target, live_mps)
     eff_cus = resolve_compute_unit_count(target, live_mps)
-    max_target_waves = max(1, ROUTER_TARGET_WARPS_PER_CU // min(tc_tile_spec.num_warps_values))
+    max_target_waves = max(
+        1, router_target_warps_per_cu(target) // min(tc_tile_spec.num_warps_values)
+    )
     calib_m, calib_experts = _tc_calib_dims(
         eff_cus,
         max(tc_tile_spec.block_m_values),

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_multiprocessor_count
 
 from .._planning import BaseHyperConnectionsBackend, next_pow2
 from ..contracts import HcPrepareInputs, HcPrepareInt8M1Plan
@@ -31,7 +31,6 @@ class AmdHyperConnectionsBackend(BaseHyperConnectionsBackend[AmdArchTuning]):
         num_sms: int = 0,
     ) -> HcPrepareInt8M1Plan:
         """Resolve AMD RDNA4 2-kernel ``M=1`` ConvRot INT8 ``v_dot4`` plan and launcher."""
-        del num_sms
         arch = self._resolve_arch(target)
         down = arch.int8_m1_down
         up = arch.int8_m1_up
@@ -53,6 +52,7 @@ class AmdHyperConnectionsBackend(BaseHyperConnectionsBackend[AmdArchTuning]):
             up_block_r_u32=up_block_r // 4,
             up_num_warps=up_block_r // 256,
             up_num_stages=up.num_stages,
+            num_wgps=resolve_multiprocessor_count(target, num_sms),
         )
         return HcPrepareInt8M1Plan(
             align_bytes=INT8_M1_ALIGN_BYTES,

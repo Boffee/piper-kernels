@@ -8,12 +8,13 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import device_multiprocessor_count
 from piper_kernels._triton.targets import (
     WARP_SIZE,
     AcceleratorTarget,
     device_last_level_cache_bytes,
+    device_multiprocessor_count,
     resolve_max_shared_mem_bytes,
+    resolve_max_warps_per_mp,
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import TileConfig
@@ -56,9 +57,7 @@ from .tuning import (
 if TYPE_CHECKING:
     import torch
 
-# Uncalibrated RDNA4 occupancy targets (32 SIMD wave slots/WGP; unused once k_ref calibrated).
-_FROZEN_FALLBACK_WARPS_PER_WGP = 24
-_TAIL_FALLBACK_WARPS_PER_WGP = 16
+# Uncalibrated prefill min-K guard (unused once 2-term k_ref is calibrated).
 _PREFILL_FALLBACK_MIN_K_PER_SPLIT = 256
 
 _LDS_FENCE_OPTS: Mapping[str, object] = MappingProxyType(lds_only_fence_options(True))
@@ -220,7 +219,9 @@ class AmdBackend:
         """Resolve a complete 1-shot AMD attention plan for ``target`` (CPU-testable)."""
         arch = self._resolve_arch(target)
         wgps = resolve_multiprocessor_count(target, num_wgps)
-        return self._plan_for_arch(arch, wgps, inputs)
+        return self._plan_for_arch(
+            arch, wgps, inputs, max_warps_per_wgp=resolve_max_warps_per_mp(target)
+        )
 
     def plan_attention(self, device: torch.device, inputs: AttentionInputs) -> AttentionPlan:
         """Resolve a complete 1-shot AMD attention execution plan for ``device``."""
@@ -232,6 +233,8 @@ class AmdBackend:
         arch: AmdArchTuning,
         num_wgps: int,
         inp: AttentionInputs,
+        *,
+        max_warps_per_wgp: int,
     ) -> AttentionPlan:
         wgps = max(1, num_wgps)
         frozen_schedule = arch.frozen_d256 if inp.head_dim == 256 else arch.frozen_d128
@@ -247,8 +250,9 @@ class AmdBackend:
             num_mps=wgps,
             decode_max_splits=AMD_DECODE_MAX_SPLITS,
             prefill_max_splits=AMD_PREFILL_MAX_SPLITS,
-            frozen_target_warps_per_mp=_FROZEN_FALLBACK_WARPS_PER_WGP,
-            tail_target_warps_per_mp=_TAIL_FALLBACK_WARPS_PER_WGP,
+            # Uncalibrated occupancy targets (37.5% frozen, 25% tail of 64-wave RDNA4 WGP).
+            frozen_target_warps_per_mp=(3 * max_warps_per_wgp) // 8,
+            tail_target_warps_per_mp=max_warps_per_wgp // 4,
             uncalibrated_prefill_min_k_per_split=_PREFILL_FALLBACK_MIN_K_PER_SPLIT,
         )
         use_last_cta_quant = inp.needs_rot_buf and (

@@ -53,6 +53,7 @@ def _build_gluon_launch(
     plan: SparseProjectionPlan,
     operation: ProjectionOperation,
     *,
+    target: AcceleratorTarget,
     head_dim: int = 128,
     rotary_dim: int = 0,
     mask_block_lengths: bool = False,
@@ -92,6 +93,7 @@ def _build_gluon_launch(
         num_warps=plan.num_warps,
         group_m=plan.group_m,
         options=options,
+        target=target,
         tail_options=tail_options,
     )
 
@@ -229,6 +231,9 @@ class AmdSparseProjectionBackend:
     ) -> None:
         """Project a query window via RDNA4 Gluon or shared Triton."""
         query = operands.out[0]
+        resolved_target = (
+            AcceleratorTarget.from_device(operands.input_qdata.device) if target is None else target
+        )
         resolved = (
             self._resolve_plan(
                 operands.input_qdata,
@@ -237,13 +242,13 @@ class AmdSparseProjectionBackend:
                 head_dim=query.shape[3],
                 rotary_dim=operands.cos.shape[1],
                 storage_sequence_length=query.shape[2],
-                target=target,
+                target=resolved_target,
             )
             if plan is None
             else plan
         )
         if resolved.uses_gluon:
-            launch_query(operands, _build_gluon_launch(resolved, "query"))
+            launch_query(operands, _build_gluon_launch(resolved, "query", target=resolved_target))
             return
         launch_triton_query(operands, resolved)
 
@@ -256,6 +261,9 @@ class AmdSparseProjectionBackend:
     ) -> None:
         """Project keys via RDNA4 Gluon or shared Triton."""
         key = operands.out[0]
+        resolved_target = (
+            AcceleratorTarget.from_device(operands.input_qdata.device) if target is None else target
+        )
         resolved = (
             self._resolve_plan(
                 operands.input_qdata,
@@ -264,7 +272,7 @@ class AmdSparseProjectionBackend:
                 head_dim=key.shape[3],
                 rotary_dim=operands.cos.shape[1],
                 storage_sequence_length=key.shape[2],
-                target=target,
+                target=resolved_target,
             )
             if plan is None
             else plan
@@ -275,6 +283,7 @@ class AmdSparseProjectionBackend:
                 _build_gluon_launch(
                     resolved,
                     "key",
+                    target=resolved_target,
                     head_dim=key.shape[3],
                     rotary_dim=operands.cos.shape[1],
                     mask_block_lengths=operands.block_lengths is not None,
@@ -294,6 +303,9 @@ class AmdSparseProjectionBackend:
     ) -> None:
         """Project values via RDNA4 Gluon or shared Triton."""
         value_mean = operands.out[2]
+        resolved_target = (
+            AcceleratorTarget.from_device(operands.input_qdata.device) if target is None else target
+        )
         resolved = (
             self._resolve_plan(
                 operands.input_qdata,
@@ -301,13 +313,13 @@ class AmdSparseProjectionBackend:
                 operation="value",
                 head_dim=value_mean.shape[-1],
                 storage_sequence_length=value_mean.shape[2] * amd_isa.TILE_ROWS,
-                target=target,
+                target=resolved_target,
             )
             if plan is None
             else plan
         )
         if resolved.uses_gluon:
-            launch_value(operands, _build_gluon_launch(resolved, "value"))
+            launch_value(operands, _build_gluon_launch(resolved, "value", target=resolved_target))
             return
         launch_triton_value(operands, resolved)
 

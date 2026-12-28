@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from piper_kernels._rms_norm.validation import Norm
+from piper_kernels._triton.targets import AcceleratorTarget, resolve_max_blocks_per_cu
 
 if TYPE_CHECKING:
     import torch
@@ -13,6 +14,14 @@ if TYPE_CHECKING:
 MAX_HEAD_DIM = 1024
 HEAD_DIM_BUCKETS: tuple[int, ...] = (64, 128, 256, 512, 1024)
 SHARED_STAGES: frozenset[str] = frozenset({"prepare"})
+# Cross-arch single-warp occupancy floor (14 CTAs/CU across all current SM80-SM121 and RDNA4
+# GPUs, defensively bounded by 2 CTA slots below any target's hardware block limit).
+_MAX_TARGET_CTAS_PER_CU = 14
+
+
+def target_ctas_per_cu(target: AcceleratorTarget) -> int:
+    """Return target resident CTAs/CU (14 on SM80-SM121/RDNA4, bounded by hardware block limit)."""
+    return max(1, min(_MAX_TARGET_CTAS_PER_CU, resolve_max_blocks_per_cu(target) - 2))
 
 
 def next_power_of_2(n: int) -> int:
@@ -75,4 +84,5 @@ __all__ = [
     "QKVPreparePlan",
     "head_dim_bucket",
     "next_power_of_2",
+    "target_ctas_per_cu",
 ]

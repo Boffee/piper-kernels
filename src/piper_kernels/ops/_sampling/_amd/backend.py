@@ -34,6 +34,7 @@ class AmdBackend:
             num_rows=inputs.num_rows,
             vocab_size=inputs.vocab_size,
             num_multiprocessors=num_multiprocessors,
+            stats_warps=arch.stats.num_warps,
         )
         return SamplingPlan(
             num_chunks=num_chunks,

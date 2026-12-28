@@ -14,19 +14,36 @@ from piper_kernels._triton._amd.accumulator_seed import (
     GFX1201_MIN_FULL_GRID_TILES,
     gfx1201_int8_accumulator_seed,
 )
+from piper_kernels._triton.grid import (
+    dodge_rdna4_wave_cliff,
+    rdna4_wave32_grid_x,
+    warp32_launch_config,
+)
 from piper_kernels._triton.targets import (
+    CUDA_MAX_GRID_X,
+    HIP_MAX_WORKITEMS_X,
     INT8_MAX_REDUCTION_WIDTH,
+    MAX_GRID_DIM_Y,
+    NVIDIA_CTA_RESERVED_SMEM_BYTES,
+    NVIDIA_MAX_REGS_PER_THREAD,
+    NVIDIA_SM_REGFILE_WORDS,
+    NVIDIA_WARP_REG_ALLOC_GRANULARITY,
     SUPPORTED_AMD_ARCHITECTURES,
     SUPPORTED_NVIDIA_ARCHITECTURES,
     WARP_SIZE,
     AcceleratorTarget,
     device_last_level_cache_bytes,
     device_multiprocessor_count,
+    hip_max_grid_x,
+    nvidia_single_cta_maxnreg,
     resolve_compute_unit_count,
     resolve_last_level_cache_bytes,
+    resolve_max_blocks_per_cu,
     resolve_max_shared_mem_bytes,
     resolve_max_warps_per_cu,
+    resolve_max_warps_per_mp,
     resolve_multiprocessor_count,
+    resolve_shared_mem_bytes_per_mp,
     resolve_warp_size,
 )
 
@@ -342,6 +359,76 @@ def test_default_multiprocessor_count_warp_size_and_resolver() -> None:
     assert resolve_max_shared_mem_bytes(AcceleratorTarget("hip")) == 65_536
 
 
+def test_hardware_occupancy_grid_and_regfile_resolvers() -> None:
+    sm80 = AcceleratorTarget("cuda", "sm80")
+    sm86 = AcceleratorTarget("cuda", "sm86")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    gfx1200 = AcceleratorTarget("hip", "gfx1200")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    cpu = AcceleratorTarget("cpu")
+
+    assert resolve_max_warps_per_mp(sm80) == 64
+    assert resolve_max_warps_per_mp(sm120) == 48
+    assert resolve_max_warps_per_mp(AcceleratorTarget("cuda")) == 48
+    assert resolve_max_warps_per_mp(gfx1200) == 64
+    assert resolve_max_warps_per_mp(gfx1201) == 64
+    assert resolve_max_warps_per_mp(AcceleratorTarget("hip")) == 64
+    assert (sm80.max_blocks_per_cu, sm86.max_blocks_per_cu, sm120.max_blocks_per_cu) == (32, 16, 24)
+    assert (gfx1200.max_blocks_per_cu, gfx1201.max_blocks_per_cu, cpu.max_blocks_per_cu) == (
+        16,
+        16,
+        None,
+    )
+    assert resolve_max_blocks_per_cu(sm80) == 32
+    assert resolve_max_blocks_per_cu(sm86) == 16
+    assert resolve_max_blocks_per_cu(sm120) == 24
+    assert resolve_max_blocks_per_cu(AcceleratorTarget("cuda")) == 16
+    assert resolve_max_blocks_per_cu(gfx1200) == 16
+    assert resolve_max_blocks_per_cu(gfx1201) == 16
+    assert resolve_max_blocks_per_cu(AcceleratorTarget("hip")) == 16
+    assert resolve_shared_mem_bytes_per_mp(sm80) == 167_936
+    assert resolve_shared_mem_bytes_per_mp(sm120) == 102_400
+    assert resolve_shared_mem_bytes_per_mp(AcceleratorTarget("cuda")) == 102_400
+    assert resolve_shared_mem_bytes_per_mp(gfx1200) == 131_072
+    assert resolve_shared_mem_bytes_per_mp(gfx1201) == 131_072
+    assert resolve_shared_mem_bytes_per_mp(AcceleratorTarget("hip")) == 131_072
+    assert resolve_compute_unit_count(AcceleratorTarget("hip"), 16) == 32
+    assert (MAX_GRID_DIM_Y, CUDA_MAX_GRID_X, HIP_MAX_WORKITEMS_X) == (
+        65_535,
+        0x7FFF_FFFF,
+        0xFFFF_FFFF,
+    )
+    assert hip_max_grid_x(1) == HIP_MAX_WORKITEMS_X // WARP_SIZE
+    assert hip_max_grid_x(4) == HIP_MAX_WORKITEMS_X // (4 * WARP_SIZE)
+    assert (
+        NVIDIA_SM_REGFILE_WORDS,
+        NVIDIA_MAX_REGS_PER_THREAD,
+        NVIDIA_WARP_REG_ALLOC_GRANULARITY,
+        NVIDIA_CTA_RESERVED_SMEM_BYTES,
+    ) == (65_536, 255, 256, 1024)
+    assert nvidia_single_cta_maxnreg(4) == 255
+    assert nvidia_single_cta_maxnreg(12) == 168
+    assert nvidia_single_cta_maxnreg(16) == 128
+    assert nvidia_single_cta_maxnreg(4, cap=128) == 128
+    for bad_warps in (0, -1):
+        with pytest.raises(ValueError, match="num_warps must be positive"):
+            hip_max_grid_x(bad_warps)
+        with pytest.raises(ValueError, match="num_warps must be positive"):
+            nvidia_single_cta_maxnreg(bad_warps)
+    for unsupported in (
+        cpu,
+        AcceleratorTarget("cuda", "sm75"),
+        AcceleratorTarget("cuda", "sm90"),
+        AcceleratorTarget("hip", "gfx942"),
+    ):
+        with pytest.raises(ValueError, match="Unsupported accelerator target"):
+            resolve_max_warps_per_mp(unsupported)
+        with pytest.raises(ValueError, match="Unsupported accelerator target"):
+            resolve_max_blocks_per_cu(unsupported)
+        with pytest.raises(ValueError, match="Unsupported accelerator target"):
+            resolve_shared_mem_bytes_per_mp(unsupported)
+
+
 def test_last_level_cache_bytes_defaults_and_device_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -385,3 +472,49 @@ def test_last_level_cache_bytes_defaults_and_device_probe(
     # HIP returns 0 so callers fall back to RDNA4's Infinity Cache size, not per-SE L2.
     monkeypatch.setattr(torch.version, "hip", "7.0")
     assert device_last_level_cache_bytes(torch.device("cuda", synthetic_index)) == 0
+
+
+def test_rdna4_wave_grid_scales_period_by_target_and_live_wgps() -> None:
+    gfx1200 = AcceleratorTarget("hip", "gfx1200")
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+
+    # gfx1201 (32 WGPs * 64 waves/WGP = 2048): dodges 2048 waves, leaves 1024 untouched.
+    assert rdna4_wave32_grid_x(1024, 1, target=gfx1201) == 1024
+    assert rdna4_wave32_grid_x(2048, 1, target=gfx1201) == 2049
+    assert rdna4_wave32_grid_x(512, 4, target=gfx1201) == 513
+
+    # gfx1200 (16 WGPs * 64 waves/WGP = 1024): dodges both 1024 and 2048 waves.
+    assert rdna4_wave32_grid_x(1024, 1, target=gfx1200) == 1025
+    assert rdna4_wave32_grid_x(2048, 1, target=gfx1200) == 2049
+    assert rdna4_wave32_grid_x(256, 4, target=gfx1200) == 257
+
+    # Explicit live WGP count overrides arch defaults (e.g., 28-WGP SKU -> 1792-wave period).
+    assert rdna4_wave32_grid_x(1792, 1, target=gfx1201, num_wgps=28) == 1793
+    assert rdna4_wave32_grid_x(2048, 1, target=gfx1201, num_wgps=28) == 2048
+
+    # warp32_launch_config forwards target and live num_wgps so gfx1200 / cut-down SKUs scale.
+    assert warp32_launch_config(gfx1200, 256, 1024, 256, default_num_warps=4) == (True, 4, 257)
+    assert warp32_launch_config(gfx1201, 256, 1024, 256, default_num_warps=4) == (True, 4, 256)
+    assert warp32_launch_config(gfx1201, 512, 1024, 256, default_num_warps=4) == (True, 4, 513)
+    assert warp32_launch_config(gfx1201, 448, 1024, 256, default_num_warps=4, num_wgps=28) == (
+        True,
+        4,
+        449,
+    )
+
+    # dodge_rdna4_wave_cliff scales period, cliff_lo, and default pad by target / live WGP count.
+    assert dodge_rdna4_wave_cliff(1024, 1, target=gfx1201) == 1024
+    assert dodge_rdna4_wave_cliff(2048, 1, target=gfx1201) == 2048 + 32
+    assert dodge_rdna4_wave_cliff(1024, 1, target=gfx1200) == 1024 + 16
+    assert dodge_rdna4_wave_cliff(1009, 1, target=gfx1200) == 1024 + 16
+    assert dodge_rdna4_wave_cliff(1008, 1, target=gfx1200) == 1008
+    assert dodge_rdna4_wave_cliff(1792, 1, target=gfx1201, num_wgps=28) == 1792 + 28
+    # Padding is idempotent and skips futile padding when waves_per_cta is a multiple of period.
+    padded = dodge_rdna4_wave_cliff(256, 4, target=gfx1200)
+    assert padded == 256 + 4
+    assert dodge_rdna4_wave_cliff(padded, 4, target=gfx1200) == padded
+    assert dodge_rdna4_wave_cliff(8, 1024, target=gfx1200) == 8
+    with pytest.raises(ValueError, match="AMD HIP target"):
+        rdna4_wave32_grid_x(1024, 1, target=AcceleratorTarget("cuda", "sm120"))
+    with pytest.raises(ValueError, match="AMD HIP target"):
+        dodge_rdna4_wave_cliff(1024, 1, target=AcceleratorTarget("cuda", "sm120"))
