@@ -75,7 +75,7 @@ def test_qkv_prepare_autotune_v2_stages(monkeypatch: pytest.MonkeyPatch) -> None
     pdl_sm89 = engine.describe_stage_space(
         nv_qkv_stages.PDL_MAX_TOKENS, AcceleratorTarget("cuda", "sm89")
     )
-    assert "Candidates: 6 legal across 6 shapes (raw=12)" in pdl_sm89
+    assert "Endpoint candidates: @1=[False], @4096=[False]" in pdl_sm89
 
     assert_stage_roundtrip(nv_qkv_stages.PREPARE, AcceleratorTarget("cuda", "sm120"))
     assert_stage_roundtrip(nv_qkv_stages.PDL_MAX_TOKENS, AcceleratorTarget("cuda", "sm120"))

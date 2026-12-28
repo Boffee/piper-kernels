@@ -33,7 +33,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "edc832f1a397",
+        "src_hash": "f28eb802d304",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -44,7 +44,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "9cc3b308",
-        "src_hash": "edc832f1a397",
+        "src_hash": "f28eb802d304",
         "zero_spill": true
       },
       "dp4a_gemv_max_rows": {
@@ -53,8 +53,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "34ef2713",
-        "src_hash": "edc832f1a397",
+        "git": "9a1fdf05",
+        "src_hash": "f28eb802d304",
         "zero_spill": true,
         "cuda_graph": true
       }

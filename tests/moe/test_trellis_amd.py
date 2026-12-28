@@ -154,14 +154,16 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
     assert torch.equal(out_miss, torch.full_like(x_acc, 1.25))
 
     # avg_m > trellis_gemm_max_avg_m falls back to decoded INT8 scratch grouped GEMM bit-exactly.
-    over_rows = (amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit + 8) * 2
-    x_fb = rand_x(over_rows, 256)
-    ids_fb, wts_fb = randint_ids(over_rows, 2, 4), rand_wts(over_rows, 2)
-    actual_fb, launches_fb = run_moe_and_record(x_fb, w_acc, ids_fb, wts_fb)
-    assert not any(_GEMM in n for n in launches_fb)
-    assert sum(_DECODE_I8 in n for n in launches_fb) >= 2
-    assert sum(_I8_GROUPED in n for n in launches_fb) >= 2
-    assert torch.equal(actual_fb, call_moe(x_fb, w_acc_i8, ids_fb, wts_fb))
+    amd_gemm_lim = amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit
+    if amd_gemm_lim is not None:
+        over_rows = (amd_gemm_lim + 8) * 2
+        x_fb = rand_x(over_rows, 256)
+        ids_fb, wts_fb = randint_ids(over_rows, 2, 4), rand_wts(over_rows, 2)
+        actual_fb, launches_fb = run_moe_and_record(x_fb, w_acc, ids_fb, wts_fb)
+        assert not any(_GEMM in n for n in launches_fb)
+        assert sum(_DECODE_I8 in n for n in launches_fb) >= 2
+        assert sum(_I8_GROUPED in n for n in launches_fb) >= 2
+        assert torch.equal(actual_fb, call_moe(x_fb, w_acc_i8, ids_fb, wts_fb))
 
 
 def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:

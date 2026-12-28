@@ -94,11 +94,7 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
                 extra_check=_check_tc_tile_area,
             )
         ),
-        "tc_max_rows": ThresholdSpec(
-            min_limit=0,
-            max_limit=512,
-            candidate_limits=(16, 32, 64, 128, 256, 512),
-        ),
+        "tc_max_rows": ThresholdSpec(min_limit=0),
         "int8_m1_down": TileSpec(
             block_m_values=(1,),
             block_n_values=(2, 4, 8),
@@ -132,11 +128,7 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
                 num_stages_values=(1, 2, 3),
             )
         ),
-        "int8_tc_max_rows": ThresholdSpec(
-            min_limit=0,
-            max_limit=512,
-            candidate_limits=(32, 64, 128, 256, 512),
-        ),
+        "int8_tc_max_rows": ThresholdSpec(min_limit=0),
         "mhc_proj": TraitTableSpec(
             traits=("dtype", "block_size"),
             keys=MHC_PROJ_KEYS,

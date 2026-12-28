@@ -10,7 +10,7 @@ from typing import Protocol
 import torch
 
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
-from piper_kernels._tuning import BlockConfig, TraitValue
+from piper_kernels._tuning import BlockConfig, DispatchThreshold, TraitValue
 from piper_kernels.attention._qkv_prepare.contracts import (
     HEAD_DIM_BUCKETS,
     QKVPrepareOperands,
@@ -115,12 +115,15 @@ class _QkvPlanner(Protocol):
     ) -> QKVPreparePlan: ...
 
 
+_DISABLED_PDL = DispatchThreshold(0)
+
+
 def build_prepare_trait_harness(
     dev: torch.device,
     target: AcceleratorTarget,
     make_be: Callable[[tuple[TraitValue, ...], BlockConfig], _QkvPlanner],
     *,
-    pdl_max_tokens: int = 0,
+    pdl_max_tokens: DispatchThreshold = _DISABLED_PDL,
 ) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
     """Build a V2 TraitTable harness tuning ``BlockConfig`` per ``head_dim`` bucket.
 
@@ -171,9 +174,9 @@ def build_prepare_trait_harness(
             # Prefill / saturated path (single_token = (block_size == 1), use_pdl=False).
             (prefill_tokens, cfg.block_size, False),
             # Small-token decode path (single_token=True, with PDL when arch enables PDL).
-            (1, 1, pdl_max_tokens > 0),
+            (1, 1, pdl_max_tokens.enabled),
         ]
-        if cfg.block_size > 1 and pdl_max_tokens >= prefill_tokens:
+        if cfg.block_size > 1 and pdl_max_tokens.allows(prefill_tokens):
             # Multi-token PDL specialization (single_token=False, use_pdl=True).
             modes.append((prefill_tokens, cfg.block_size, True))
         probes = [

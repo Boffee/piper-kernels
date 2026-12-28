@@ -44,7 +44,7 @@ class NvidiaBackend:
         return QKVPreparePlan(
             num_warps=cfg.num_warps,
             tokens_per_cta=tpc,
-            use_pdl=0 < total_tokens <= arch.pdl_max_tokens.limit,
+            use_pdl=arch.pdl_max_tokens.allows(total_tokens),
         )
 
 

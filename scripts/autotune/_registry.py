@@ -15,7 +15,7 @@ import torch
 import triton
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning import CLOSED_TUNING_TYPES, TuningSchema
+from piper_kernels._tuning import CLOSED_TUNING_TYPES, DispatchThreshold, TuningSchema
 
 from ._io import (
     ShapeResult,
@@ -56,6 +56,53 @@ class StageHarness[ShapeT, CfgT]:
 
 
 @dataclass(frozen=True, slots=True)
+class AdaptiveThresholdSearch:
+    """Adaptive doubling + bisection search bounds for a ``DispatchThreshold`` stage."""
+
+    min_limit: int = 0
+    max_limit: int | None = None
+    min_probe: int = 1
+    max_probe: int = 4096
+    bisect_steps: int = 2
+
+    def __post_init__(self) -> None:
+        if type(self.min_limit) is not int or self.min_limit < 0:
+            raise ValueError(f"min_limit must be int >= 0, got {self.min_limit!r}")
+        if self.max_limit is not None and (
+            type(self.max_limit) is not int or self.max_limit <= self.min_limit
+        ):
+            raise ValueError(
+                f"max_limit must be int > min_limit ({self.min_limit}), got {self.max_limit!r}"
+            )
+        if type(self.min_probe) is not int or self.min_probe <= self.min_limit:
+            raise ValueError(
+                f"min_probe ({self.min_probe!r}) must exceed min_limit ({self.min_limit})"
+            )
+        if type(self.max_probe) is not int or self.max_probe < self.min_probe:
+            raise ValueError(
+                f"max_probe ({self.max_probe!r}) must be >= min_probe ({self.min_probe})"
+            )
+        if self.max_limit is not None and self.min_probe > self.max_limit:
+            raise ValueError(
+                f"min_probe ({self.min_probe}) must be <= max_limit ({self.max_limit})"
+            )
+        if type(self.bisect_steps) is not int or self.bisect_steps < 0:
+            raise ValueError(f"bisect_steps must be int >= 0, got {self.bisect_steps!r}")
+
+    @property
+    def upper_probe(self) -> int:
+        """Return the highest point probed during offline bracketing."""
+        return self.max_probe if self.max_limit is None else min(self.max_limit, self.max_probe)
+
+    def resolve_patch(self, results: Sequence[ShapeResult[int, bool]]) -> DispatchThreshold:
+        """Compress adaptive probe results into a ``DispatchThreshold`` (``None`` if unbounded)."""
+        cutoff = compress_crossover_threshold(results, key=int, disabled=self.min_limit)
+        if self.max_limit is None and cutoff >= self.upper_probe:
+            return DispatchThreshold(limit=None)
+        return DispatchThreshold(limit=cutoff)
+
+
+@dataclass(frozen=True, slots=True)
 class StageDefinition[ShapeT, CfgT]:
     """Pure-CPU V2 autotune stage contract paired with a lazy GPU ``prepare`` harness."""
 
@@ -74,6 +121,7 @@ class StageDefinition[ShapeT, CfgT]:
     describe_space: tuple[str, ...] = ()
     use_cuda_graph: bool = False
     cold_l2: bool = True
+    threshold_search: AdaptiveThresholdSearch | None = None
 
     def _validate_tuning_binding(self) -> None:
         schema = getattr(self.tuning, "SCHEMA", None)
@@ -324,16 +372,73 @@ def _validate_shape_space(
     return cands
 
 
+def _validate_adaptive_threshold_space(
+    defn: StageDefinition[Any, Any],
+    target: AcceleratorTarget,
+    base_table: object,
+    arch_name: str,
+    validator: CandidateValidator[Any, Any],
+) -> None:
+    ts = defn.threshold_search
+    assert ts is not None
+    prod_thr = getattr(base_table, defn.patch_field)
+    validate_stage_patch(defn, target, prod_thr)
+
+    probe_points: set[int] = {ts.min_probe, ts.upper_probe}
+    if prod_thr.limit is not None and ts.min_probe <= prod_thr.limit <= ts.upper_probe:
+        probe_points.add(prod_thr.limit)
+    ordered_points = sorted(probe_points)
+    cands_by_pt: dict[int, list[Any]] = {}
+    for pt in ordered_points:
+        cands_by_pt[pt] = _validate_shape_space(defn, target, base_table, pt, arch_name, validator)
+
+    def _check_patch(pairs: Sequence[tuple[int, bool]]) -> None:
+        rep = StageReport(
+            defn.stage_id,
+            tuple(ShapeResult(pt, flag, 1.0, 0, flag, 1.0, 2) for pt, flag in pairs),
+            0.0,
+            0.0,
+            0.0,
+        )
+        validate_stage_patch(defn, target, defn.build_patch(rep))
+
+    _check_patch(((ts.min_probe, False),))
+    if True in cands_by_pt[ts.min_probe]:
+        if ts.min_probe < ts.upper_probe:
+            _check_patch(((ts.min_probe, True), (ts.upper_probe, False)))
+        if True in cands_by_pt[ts.upper_probe]:
+            _check_patch(((ts.min_probe, True), (ts.upper_probe, True)))
+
+    # Synthesize prod_cfg outcomes over reachable probe points and verify build_patch round-trip.
+    if defn.prod_cfg is not None:
+        prod_results = tuple(
+            ShapeResult(pt, flag, 1.0, 0, flag, 1.0, 2)
+            for pt in ordered_points
+            for flag in (defn.prod_cfg(base_table, pt),)
+        )
+        prod_patch = defn.build_patch(StageReport(defn.stage_id, prod_results, 0.0, 0.0, 0.0))
+        validate_stage_patch(defn, target, prod_patch)
+        if prod_patch != prod_thr:
+            raise ValueError(
+                f"{defn.stage_id} ({arch_name}): shipped {prod_thr!r} is unreachable or "
+                f"failed build_patch round-trip (rebuilt {prod_patch!r}; "
+                f"probe={ts.min_probe}..{ts.upper_probe}, max_limit={ts.max_limit!r})"
+            )
+
+
 def validate_stage_space(defn: StageDefinition[Any, Any]) -> None:
     """Exhaustively validate ``defn``'s pure-CPU search space across every supported GPU arch."""
     mod: Any = defn.tuning
     backend = defn.backends[0]
     for arch_name, base_table in mod.ARCH_TUNINGS.items():
         target = AcceleratorTarget(backend=backend, architecture=arch_name)
+        validator = make_candidate_validator(defn)
+        if defn.threshold_search is not None:
+            _validate_adaptive_threshold_space(defn, target, base_table, arch_name, validator)
+            continue
         shapes = defn.resolve_shapes(target)
         if not shapes:
             raise ValueError(f"{defn.stage_id} ({arch_name}): shapes resolved empty")
-        validator = make_candidate_validator(defn)
         sample_results: list[ShapeResult[Any, Any]] = []
         for shape in shapes:
             cands = _validate_shape_space(defn, target, base_table, shape, arch_name, validator)
@@ -366,20 +471,42 @@ def validate_stage_space(defn: StageDefinition[Any, Any]) -> None:
 
 def describe_stage_space(defn: StageDefinition[Any, Any], target: AcceleratorTarget) -> str:
     """Evaluate ``defn``'s V2 search space on CPU for ``target`` and format a readable spec."""
-    shapes = defn.resolve_shapes(target)
     validator = make_candidate_validator(defn)
+    lines = [f"=== {defn.stage_id} ({target.backend}:{target.architecture}){defn.dest_label} ==="]
+    for spec_line in defn.describe_space:
+        lines.append(f"  {spec_line}")
+    if defn.threshold_search is not None:
+        ts = defn.threshold_search
+        mod: Any = defn.tuning
+        arch_tuning = mod.resolve_arch_tuning(target)
+        prod_thr = getattr(arch_tuning, defn.patch_field)
+        min_cands, _ = expand_candidates(defn, target, ts.min_probe, validator=validator)
+        max_cands, _ = expand_candidates(defn, target, ts.upper_probe, validator=validator)
+        max_lbl = "unbounded" if ts.max_limit is None else str(ts.max_limit)
+        lines.append(
+            f"  Adaptive search: min_probe={ts.min_probe}, upper_probe={ts.upper_probe}, "
+            f"bisect_steps={ts.bisect_steps}, max_limit={max_lbl}"
+        )
+        lines.append(
+            f"  Endpoint candidates: @{ts.min_probe}={min_cands}, @{ts.upper_probe}={max_cands}"
+        )
+        try:
+            validate_stage_patch(defn, target, prod_thr)
+            lines.append(f"  Production coverage: 1/1 threshold valid ({prod_thr!r})")
+        except ValueError:
+            lines.append(f"  Production coverage: 0/1 threshold valid ({prod_thr!r})")
+            lines.append(f"    outside: threshold={prod_thr!r}")
+        return "\n".join(lines)
+    shapes = defn.resolve_shapes(target)
     prod_by_shape: dict[Any, Any] | None = None
     if defn.prod_cfg is not None:
-        mod: Any = defn.tuning
+        mod = defn.tuning
         arch_tuning = mod.resolve_arch_tuning(target)
         prod_by_shape = {
             s: prod
             for s in shapes
             if not isinstance((prod := defn.prod_cfg(arch_tuning, s)), ParityBaseline)
         }
-    lines = [f"=== {defn.stage_id} ({target.backend}:{target.architecture}){defn.dest_label} ==="]
-    for spec_line in defn.describe_space:
-        lines.append(f"  {spec_line}")
     lines.append(f"  Shapes ({len(shapes)}): {shapes}")
     total_raw = total_kept = 0
     covered = 0
@@ -649,6 +776,7 @@ def select_stages(
 
 
 __all__ = [
+    "AdaptiveThresholdSearch",
     "CandidateRunner",
     "CandidateValidator",
     "ParityBaseline",

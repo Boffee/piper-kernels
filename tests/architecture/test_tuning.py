@@ -647,12 +647,13 @@ def _check_mod_pdl_capabilities(
         checked += 1
         for arch in supported_nv:
             if not target_cls("cuda", arch).supports_pdl:
-                patched = dataclasses.replace(
-                    mod.ARCH_TUNINGS[arch],
-                    pdl_max_tokens=v2.DispatchThreshold(limit=16),
-                )
-                with pytest.raises(ValueError, match="pdl"):
-                    mod.validate_tuning(patched, arch=arch)
+                for bad_limit in (16, None):
+                    patched = dataclasses.replace(
+                        mod.ARCH_TUNINGS[arch],
+                        pdl_max_tokens=v2.DispatchThreshold(limit=bad_limit),
+                    )
+                    with pytest.raises(ValueError, match="pdl"):
+                        mod.validate_tuning(patched, arch=arch)
     return checked
 
 

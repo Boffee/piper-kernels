@@ -41,10 +41,10 @@ from piper_kernels._tuning import (
 
 from ._io import StageReport, WaveTileCalibration
 from ._registry import (
+    AdaptiveThresholdSearch,
     ParityBaseline,
     StageDefinition,
     StageHarness,
-    compress_crossover_threshold,
     register_stage,
     resolve_prod_tuning,
 )
@@ -739,7 +739,7 @@ def register_wave_schedule_stage[TileT: (TileConfig, WarpTileConfig), ShapeT: Wa
     )
 
 
-def register_threshold_stage(
+def register_threshold_stage(  # noqa: PLR0913
     *,
     stage_id: str,
     backends: tuple[str, ...],
@@ -747,25 +747,28 @@ def register_threshold_stage(
     tuning: ModuleType,
     stage_field: str,
     prepare: Callable[[torch.device, AcceleratorTarget], StageHarness[int, bool]],
+    min_probe: int | None = None,
+    max_probe: int = 4096,
+    bisect_steps: int = 2,
     enable_reason: str = "enable gated fast path",
     disable_reason: str = "disable gated fast path",
     use_cuda_graph: bool = True,
     cold_l2: bool = True,
 ) -> StageDefinition[int, bool]:
-    """Register a monotonic crossover ``DispatchThreshold`` V2 stage driven by ``ThresholdSpec``."""
+    """Register an adaptive crossover ``DispatchThreshold`` V2 stage driven by ``ThresholdSpec``."""
     spec = _require_stage_spec(tuning, stage_field, ThresholdSpec)
-    if not spec.candidate_limits:
-        raise ValueError(
-            f"{tuning.__name__}.SCHEMA.stages[{stage_field!r}] must declare candidate_limits"
-        )
-    if any(pt <= spec.min_limit for pt in spec.candidate_limits):
-        raise ValueError(
-            f"{tuning.__name__}.SCHEMA.stages[{stage_field!r}].candidate_limits "
-            f"must all exceed min_limit={spec.min_limit}"
-        )
-    spec_desc = (
-        f"Threshold: min={spec.min_limit}, max={spec.max_limit} "
-        f"(False: {disable_reason}; True: {enable_reason})",
+    search = AdaptiveThresholdSearch(
+        min_limit=spec.min_limit,
+        max_limit=spec.max_limit,
+        min_probe=spec.min_limit + 1 if min_probe is None else min_probe,
+        max_probe=max_probe,
+        bisect_steps=bisect_steps,
+    )
+    spec_desc = (f"Threshold (False: {disable_reason}; True: {enable_reason})",)
+    endpoint_shapes = (
+        (search.min_probe,)
+        if search.min_probe == search.upper_probe
+        else (search.min_probe, search.upper_probe)
     )
 
     def _validate(target: AcceleratorTarget, pt: int, enabled: bool) -> None:
@@ -782,18 +785,19 @@ def register_threshold_stage(
             description=description,
             tuning=tuning,
             patch_field=stage_field,
-            shapes=spec.candidate_limits,
+            shapes=endpoint_shapes,
             candidates=lambda _target, _pt: (False, True),
             describe_space=spec_desc,
             spill_key=lambda pt, enabled: (pt, enabled),
-            prod_cfg=lambda arch, pt: spec.min_limit < pt <= getattr(arch, stage_field).limit,
-            build_patch=lambda rep: DispatchThreshold(
-                limit=compress_crossover_threshold(rep.results, key=int, disabled=spec.min_limit)
+            prod_cfg=lambda arch, pt: getattr(arch, stage_field).allows(
+                pt, min_value=spec.min_limit + 1
             ),
+            build_patch=lambda rep: search.resolve_patch(rep.results),
             validate_candidate=_validate,
             prepare=prepare,
             use_cuda_graph=use_cuda_graph,
             cold_l2=cold_l2,
+            threshold_search=search,
         )
     )
 

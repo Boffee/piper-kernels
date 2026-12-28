@@ -133,7 +133,6 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
         "dp4a_gemv_max_rows": ThresholdSpec(
             min_limit=0,
             max_limit=_DP4A_GEMV_MAX_ROWS_LIMIT,
-            candidate_limits=(1, 2, 3, 4),
         ),
     },
     table_check=_check_nv_table,

@@ -1434,7 +1434,7 @@ def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
             assert up_spec.maxnreg == (expected_reg if bs == 256 else None)
             high = _plan(
                 target=t,
-                chunk_rows=min(768, max_avg_m * 2),
+                chunk_rows=768 if max_avg_m is None else min(768, max_avg_m * 2),
                 num_slots=4,
                 hidden_size=1024,
                 intermediate_size=1024,
@@ -1449,16 +1449,17 @@ def test_nvidia_trellis_gluon_wave_occupancy_selector() -> None:
                 (high.bucket_block_m, 64),
                 (high.bucket_block_m, 64),
             )
-            assert _shapes(
-                _plan(
-                    target=t,
-                    chunk_rows=max_avg_m + 1,
-                    top_k=1,
-                    num_slots=1,
-                    up_block_size=bs,
-                    down_block_size=bs,
-                )
-            ) == (16, None, None)
+            if max_avg_m is not None:
+                assert _shapes(
+                    _plan(
+                        target=t,
+                        chunk_rows=max_avg_m + 1,
+                        top_k=1,
+                        num_slots=1,
+                        up_block_size=bs,
+                        down_block_size=bs,
+                    )
+                ) == (16, None, None)
             up_only = _plan(target=t, up_block_size=bs, down_block_size=32, **qwen_kw)
             assert up_only.bucket_block_m == 16
             assert up_only.down_plan is None
@@ -1618,9 +1619,12 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
     wide_plan = _amd_gluon(512, num_slots=4, hidden=2048, inter=1024, gate_up=2048)
     assert wide_plan is not None
     assert wide_plan.bucket_block_m == 256
-    g_over = _amd_gluon(amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit + 1)
-    assert g_over is not None
-    assert (g_over.up_plan, g_over.down_plan) == (None, None)
+    if (
+        amd_gemm_lim := amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit
+    ) is not None:
+        g_over = _amd_gluon(amd_gemm_lim + 1)
+        assert g_over is not None
+        assert (g_over.up_plan, g_over.down_plan) == (None, None)
     fb_plan = _amd_gluon(16, fallback_block_m=16, down_eligible=False)
     assert fb_plan is not None
     assert fb_plan.up_plan is not None

@@ -356,14 +356,15 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing() -> None:
             else nv_tuning.resolve_arch_tuning(target)
         )
         assert arch_cfg is not None
-        over_rows = arch_cfg.trellis_gemm_max_avg_m.limit + 8
-        actual_hi, x_hi, ids_hi, wts_hi, launches_hi, peak_hi = _run_windowed(over_rows)
-        dec_hi, grp_hi, gluon_hi = _prefill_launch_counts(launches_hi)
-        assert gluon_hi == 0
-        assert dec_hi > 2
-        assert grp_hi == dec_hi
-        assert peak_hi < _scratch_budget(over_rows)
-        assert_trellis_prefill_matches_oracle(actual_hi, x_hi, weights, ids_hi, wts_hi)
+        if arch_cfg.trellis_gemm_max_avg_m.limit is not None:
+            over_rows = arch_cfg.trellis_gemm_max_avg_m.limit + 8
+            actual_hi, x_hi, ids_hi, wts_hi, launches_hi, peak_hi = _run_windowed(over_rows)
+            dec_hi, grp_hi, gluon_hi = _prefill_launch_counts(launches_hi)
+            assert gluon_hi == 0
+            assert dec_hi > 2
+            assert grp_hi == dec_hi
+            assert peak_hi < _scratch_budget(over_rows)
+            assert_trellis_prefill_matches_oracle(actual_hi, x_hi, weights, ids_hi, wts_hi)
         return
     assert n_dec > 2
     assert n_grp == n_dec

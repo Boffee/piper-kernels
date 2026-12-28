@@ -60,6 +60,7 @@ from ._precompile import (
 )
 from ._registry import (
     CandidateRunner,
+    CandidateValidator,
     ParityBaseline,
     StageDefinition,
     StageHarness,
@@ -902,6 +903,95 @@ def _tune_one_shape[ShapeT, CfgT](
     return result, prep_s, coarse_s, fine_s
 
 
+def _resolve_shape_plan[ShapeT, CfgT](
+    defn: StageDefinition[ShapeT, CfgT],
+    target: AcceleratorTarget,
+    arch_tuning: object,
+    shape: ShapeT,
+    validator: CandidateValidator[ShapeT, CfgT],
+    report_name: str,
+) -> tuple[CfgT | None, CfgT | None, list[CfgT]]:
+    cands, _ = expand_candidates(defn, target, shape, validator=validator)
+    if not cands:
+        raise RuntimeError(
+            f"Search space produced 0 legal candidates for {report_name} shape={shape}"
+        )
+    raw_prod = defn.prod_cfg(arch_tuning, shape) if defn.prod_cfg is not None else None
+    if isinstance(raw_prod, ParityBaseline):
+        prod: CfgT | None = None
+        ref_cfg: CfgT | None = raw_prod.cfg
+    else:
+        prod = raw_prod
+        ref_cfg = raw_prod
+    if prod is not None and prod not in cands:
+        cands.append(prod)
+    return prod, ref_cfg, cands
+
+
+def _tune_adaptive_threshold(
+    defn: StageDefinition[Any, Any],
+    target: AcceleratorTarget,
+    arch_tuning: object,
+    validator: CandidateValidator[Any, Any],
+    ctx: _TuneContext[Any, Any],
+) -> StageReport[Any, Any]:
+    """Run exponential bracketing + bounded bisection for an adaptive threshold stage."""
+    ts = defn.threshold_search
+    assert ts is not None
+    prep_s = coarse_s = fine_s = 0.0
+    probed: dict[int, ShapeResult[Any, Any]] = {}
+
+    def _probe(pt: int) -> ShapeResult[Any, Any]:
+        nonlocal prep_s, coarse_s, fine_s
+        if pt in probed:
+            return probed[pt]
+        prod, ref_cfg, cands = _resolve_shape_plan(
+            defn, target, arch_tuning, pt, validator, ctx.report_name
+        )
+        res, p_dt, c_dt, f_dt = _tune_one_shape(ctx, pt, prod, ref_cfg, cands)
+        prep_s += p_dt
+        coarse_s += c_dt
+        fine_s += f_dt
+        probed[pt] = res
+        return res
+
+    upper = ts.upper_probe
+    pt = ts.min_probe
+    last_win: int | None = None
+    first_loss: int | None = None
+    consecutive_losses = 0
+    while True:
+        if _probe(pt).winner:
+            last_win = pt
+            first_loss = None
+            consecutive_losses = 0
+        elif last_win is None:
+            break
+        else:
+            if first_loss is None:
+                first_loss = pt
+            consecutive_losses += 1
+            if consecutive_losses >= 2:
+                break
+        if pt >= upper:
+            break
+        pt = min(upper, pt * 2)
+
+    if last_win is not None and first_loss is not None:
+        lo, hi = last_win, first_loss
+        for _ in range(ts.bisect_steps):
+            mid = (lo + hi) // 2
+            if mid <= lo or mid >= hi:
+                break
+            if _probe(mid).winner:
+                lo = mid
+            else:
+                hi = mid
+
+    ordered = tuple(probed[k] for k in sorted(probed))
+    return StageReport(ctx.report_name, ordered, prep_s, coarse_s, fine_s, precompile_s=0.0)
+
+
 def tune_stage[ShapeT, CfgT](
     defn: StageDefinition[ShapeT, CfgT],
     harness: StageHarness[ShapeT, CfgT],
@@ -918,23 +1008,29 @@ def tune_stage[ShapeT, CfgT](
     arch_tuning: Any = tuning_mod.resolve_arch_tuning(target)
     report_name = f"{defn.stage_id} ({target.backend}:{target.architecture})"
     validator = make_candidate_validator(defn)
+    effective_cuda_graph = (
+        (target.is_nvidia_cuda or target.is_amd_hip)
+        and bench_fn is None
+        and (defn.use_cuda_graph if opts.cuda_graph is None else opts.cuda_graph)
+    )
+    ctx = _TuneContext(
+        defn=defn,
+        harness=harness,
+        report_name=report_name,
+        spill_memo={},
+        opts=opts,
+        bench_fn=bench_fn,
+        use_cuda_graph=effective_cuda_graph,
+        cold_l2=defn.cold_l2,
+    )
+    if defn.threshold_search is not None:
+        return _tune_adaptive_threshold(defn, target, arch_tuning, validator, ctx)
 
     shape_plans: list[tuple[ShapeT, CfgT | None, CfgT | None, list[CfgT]]] = []
     for shape in defn.resolve_shapes(target):
-        cands, _ = expand_candidates(defn, target, shape, validator=validator)
-        if not cands:
-            raise RuntimeError(
-                f"Search space produced 0 legal candidates for {report_name} shape={shape}"
-            )
-        raw_prod = defn.prod_cfg(arch_tuning, shape) if defn.prod_cfg is not None else None
-        if isinstance(raw_prod, ParityBaseline):
-            prod: CfgT | None = None
-            ref_cfg: CfgT | None = raw_prod.cfg
-        else:
-            prod = raw_prod
-            ref_cfg = raw_prod
-        if prod is not None and prod not in cands:
-            cands.append(prod)
+        prod, ref_cfg, cands = _resolve_shape_plan(
+            defn, target, arch_tuning, shape, validator, report_name
+        )
         shape_plans.append((shape, prod, ref_cfg, cands))
 
     workers = default_compile_workers() if opts.compile_workers is None else opts.compile_workers
@@ -967,21 +1063,6 @@ def tune_stage[ShapeT, CfgT](
             active_pool.compile(jobs)
             precompile_s += time.perf_counter() - t_pre
 
-        effective_cuda_graph = (
-            (target.is_nvidia_cuda or target.is_amd_hip)
-            and bench_fn is None
-            and (defn.use_cuda_graph if opts.cuda_graph is None else opts.cuda_graph)
-        )
-        ctx = _TuneContext(
-            defn=defn,
-            harness=harness,
-            report_name=report_name,
-            spill_memo={},
-            opts=opts,
-            bench_fn=bench_fn,
-            use_cuda_graph=effective_cuda_graph,
-            cold_l2=defn.cold_l2,
-        )
         for shape, prod, ref_cfg, cands in shape_plans:
             res, prep_dt, coarse_dt, fine_dt = _tune_one_shape(ctx, shape, prod, ref_cfg, cands)
             results.append(res)

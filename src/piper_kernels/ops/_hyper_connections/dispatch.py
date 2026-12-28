@@ -711,7 +711,7 @@ def hc_prepare_triton(  # noqa: PLR0913
         )
 
     plan_tc = active_backend.plan_tc(target, inputs, num_sms=num_sms)
-    if concrete_rows is not None and concrete_rows > plan_tc.max_fused_rows:
+    if concrete_rows is not None and not plan_tc.allows_rows(concrete_rows):
         return _hc_prepare_blas_prefill(
             x,
             down_weight,

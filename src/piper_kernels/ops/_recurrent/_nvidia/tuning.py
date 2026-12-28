@@ -24,6 +24,7 @@ from piper_kernels._tuning import (
 from ..contracts import (
     GDN_CHUNK_DTYPES,
     GDN_CHUNK_HEAD_DIMS,
+    GDN_CHUNK_MIN_SEQ_LEN,
     GDN_CHUNK_PRECISION_DTYPES,
     GDN_CHUNK_SIZE,
     GDN_RECURRENT_HEAD_DIMS,
@@ -120,8 +121,7 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
         ),
         "split_v_norm_max_seq_len": ThresholdSpec(
             min_limit=0,
-            max_limit=16,
-            candidate_limits=(1, 2, 4, 8, 16),
+            max_limit=GDN_CHUNK_MIN_SEQ_LEN - 1,
         ),
         "gdn_chunk_wy": TraitTableSpec(
             traits=("dtype",),

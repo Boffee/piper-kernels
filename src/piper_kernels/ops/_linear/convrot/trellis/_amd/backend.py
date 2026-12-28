@@ -96,17 +96,17 @@ def _gemv_common_valid(
     # Single-projection GEMV yields to WMMA GEMM above gemv_max_rows; multi-projection LDS GEMV
     # keeps x_q in LDS across 2-4 projections up to GEMV_MULTIWARP_MAX_ROWS, while non-LDS
     # multi-GEMV yields to fused WMMA multi-GEMM above gemv_max_rows.
-    max_rows = (
-        GEMV_MULTIWARP_MAX_ROWS
-        if (
-            is_multi
-            and arch.gemv_max_rows.limit > 0
-            and inp.block_size == 256
-            and lds_gemv_supported(blocks_per_row, inp.rows)
-        )
-        else arch.gemv_max_rows.limit
+    use_multi_lds_cap = (
+        is_multi
+        and arch.gemv_max_rows.enabled
+        and inp.block_size == 256
+        and lds_gemv_supported(blocks_per_row, inp.rows)
     )
-    if not 1 <= inp.rows <= max_rows:
+    if not (
+        1 <= inp.rows <= GEMV_MULTIWARP_MAX_ROWS
+        if use_multi_lds_cap
+        else arch.gemv_max_rows.allows(inp.rows)
+    ):
         return None
     if inp.stream_bytes is not None:
         if inp.stream_bytes < 4 or inp.stream_bytes % 4 != 0 or (inp.stream_bytes >> 2) >= 2**31:
@@ -242,7 +242,7 @@ def _resolve_gemv_spec(
 
     # 3. 1-warp wave fallback (bs != 256, bpr < 3, rows > 4 & bpr > 16, or 4B-aligned bitstreams).
     #    Rows above gemv_max_rows (e.g. 4B-aligned bs=256 multi-proj M=7..8) yield to WMMA GEMM.
-    if inp.rows > arch.gemv_max_rows.limit:
+    if not arch.gemv_max_rows.allows(inp.rows):
         return None
     return _build_wave_launch(
         inp,
@@ -278,7 +278,8 @@ def _select_gemm_launch(
     inp: LinearPlanInputs,
 ) -> AmdGemmLaunch | None:
     if (
-        not arch.gemv_max_rows.limit < inp.rows <= arch.gemm_max_rows.limit
+        arch.gemv_max_rows.allows(inp.rows)
+        or not arch.gemm_max_rows.allows(inp.rows)
         or inp.block_size not in (64, 128, 256)
         or inp.out_features <= 0
         or inp.in_features <= 0

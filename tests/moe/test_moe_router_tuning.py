@@ -38,28 +38,31 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
         assert not p_m1.wave32_prep_grid
 
         # Multi-row BF16 uses Split-K TC up to tc_max_rows, then BLAS + topk.
+        tc_rows = 256 if cfg.tc_max_rows.limit is None else cfg.tc_max_rows.limit
         p_tc = nv_backend.BACKEND.plan(
             tgt,
-            MoERouterInputs(rows=cfg.tc_max_rows.limit, num_experts=256, hidden_size=4096, top_k=8),
+            MoERouterInputs(rows=tc_rows, num_experts=256, hidden_size=4096, top_k=8),
         )
         assert p_tc.splitk is not None
         assert p_tc.splitk.mode == "tc"
         assert p_tc.use_pdl is exp_pdl
-        p_blas = nv_backend.BACKEND.plan(
-            tgt,
-            MoERouterInputs(
-                rows=cfg.tc_max_rows.limit + 1, num_experts=256, hidden_size=4096, top_k=8
-            ),
-        )
-        assert p_blas.splitk is None
-        assert p_blas.topk is not None
-        assert not p_blas.use_pdl
+        if cfg.tc_max_rows.limit is not None:
+            p_blas = nv_backend.BACKEND.plan(
+                tgt,
+                MoERouterInputs(
+                    rows=cfg.tc_max_rows.limit + 1, num_experts=256, hidden_size=4096, top_k=8
+                ),
+            )
+            assert p_blas.splitk is None
+            assert p_blas.topk is not None
+            assert not p_blas.use_pdl
 
         # FP32 weights use Split-K SIMT up to simt_max_rows, then BLAS + topk.
+        simt_rows = 32 if cfg.simt_max_rows.limit is None else cfg.simt_max_rows.limit
         p_fp32 = nv_backend.BACKEND.plan(
             tgt,
             MoERouterInputs(
-                rows=cfg.simt_max_rows.limit,
+                rows=simt_rows,
                 num_experts=256,
                 hidden_size=2048,
                 top_k=8,
@@ -70,19 +73,20 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
         assert p_fp32.splitk is not None
         assert p_fp32.splitk.mode == "simt"
         assert p_fp32.splitk.block_k == cfg.simt.block_size
-        p_fp32_blas = nv_backend.BACKEND.plan(
-            tgt,
-            MoERouterInputs(
-                rows=cfg.simt_max_rows.limit + 1,
-                num_experts=256,
-                hidden_size=2048,
-                top_k=8,
-                is_same_16bit=False,
-                has_fp32_routed_weight=True,
-            ),
-        )
-        assert p_fp32_blas.splitk is None
-        assert p_fp32_blas.topk is not None
+        if cfg.simt_max_rows.limit is not None:
+            p_fp32_blas = nv_backend.BACKEND.plan(
+                tgt,
+                MoERouterInputs(
+                    rows=cfg.simt_max_rows.limit + 1,
+                    num_experts=256,
+                    hidden_size=2048,
+                    top_k=8,
+                    is_same_16bit=False,
+                    has_fp32_routed_weight=True,
+                ),
+            )
+            assert p_fp32_blas.splitk is None
+            assert p_fp32_blas.topk is not None
 
         # Beyond register-resident top-k caps falls back to BLAS + reference top-k.
         p_over = nv_backend.BACKEND.plan(

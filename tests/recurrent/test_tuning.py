@@ -334,7 +334,12 @@ def test_unsupported_targets_and_invalid_tunings_raise() -> None:
         )
     with pytest.raises(ValueError, match="split_v_norm_max_seq_len"):
         nv_tuning.validate_tuning(
-            replace(base_nv, split_v_norm_max_seq_len=DispatchThreshold(limit=32)),
+            replace(base_nv, split_v_norm_max_seq_len=DispatchThreshold(limit=20)),
+            arch="sm120",
+        )
+    with pytest.raises(ValueError, match="split_v_norm_max_seq_len"):
+        nv_tuning.validate_tuning(
+            replace(base_nv, split_v_norm_max_seq_len=DispatchThreshold(limit=None)),
             arch="sm120",
         )
     for bad_dt, bad_cfg in (

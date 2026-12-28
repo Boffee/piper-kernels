@@ -51,13 +51,9 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
         ),
         "simt": BlockSpec(block_size_values=(256, 512), num_warps_values=_ROUTER_WARPS),
         "topk": BlockSpec(block_size_values=(512, 1024), num_warps_values=_ROUTER_WARPS),
-        "tc_max_rows": ThresholdSpec(
-            min_limit=0, max_limit=256, candidate_limits=(32, 64, 128, 256)
-        ),
-        "simt_max_rows": ThresholdSpec(
-            min_limit=0, max_limit=256, candidate_limits=(8, 16, 32, 64)
-        ),
-        "fused_simt_max_rows": ThresholdSpec(min_limit=1, max_limit=16, candidate_limits=(2, 4, 8)),
+        "tc_max_rows": ThresholdSpec(min_limit=0),
+        "simt_max_rows": ThresholdSpec(min_limit=0),
+        "fused_simt_max_rows": ThresholdSpec(min_limit=1),
     },
 )
 

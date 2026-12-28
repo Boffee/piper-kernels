@@ -7,6 +7,7 @@ from functools import partial
 
 from piper_kernels._triton.targets import resolve_multiprocessor_count
 from piper_kernels._tuning import (
+    DispatchThreshold,
     TileConfig,
     WarpTileConfig,
     WaveSchedule,
@@ -106,14 +107,14 @@ def plan_trellis_gemm_tiles(
     schedule: WaveSchedule[WarpTileConfig],
     inp: TrellisGluonPrefillInputs,
     *,
-    max_avg_m: int,
+    max_avg_m: DispatchThreshold,
 ) -> tuple[int, WarpTileConfig | None, WarpTileConfig | None]:
     """Select K-weighted paired up/down Trellis grouped GEMM tiles sharing ``bucket_block_m``."""
     num_pairs = inp.chunk_rows * inp.top_k
     eff_slots = max(1, effective_active_slots(inp.num_slots, inp.active_slots_hint))
     up_ok = is_trellis_gluon_proj_eligible(inp, is_down=False)
     dn_ok = is_trellis_gluon_proj_eligible(inp, is_down=True)
-    if max_avg_m <= 0 or cdiv(num_pairs, eff_slots) > max_avg_m or not (up_ok or dn_ok):
+    if not max_avg_m.allows(cdiv(num_pairs, eff_slots), min_value=0) or not (up_ok or dn_ok):
         return inp.fallback_block_m, None, None
     active_slots = max(1, min(max(1, num_pairs), eff_slots))
     mps = resolve_multiprocessor_count(inp.target, inp.num_sms)
@@ -181,7 +182,7 @@ def resolve_int8_moe_plan(
     *,
     int8_gemv: WarpTileConfig | None,
     int8_down_fused: WarpTileConfig | None,
-    max_avg_m: int,
+    max_avg_m: DispatchThreshold,
     batch_x_loads: bool = False,
 ) -> Int8MoEPlan:
     """Resolve ConvRot INT8 MoE GEMV vs grouped prefill execution plan across vendors."""
@@ -195,7 +196,7 @@ def resolve_int8_moe_plan(
         eff_chunk = min(inp.rows, chunk_rows)
         num_pairs = eff_chunk * inp.top_k
         slots = max(1, expected_slots)
-        if regime == "m1" or (num_pairs > 0 and cdiv(num_pairs, slots) <= max_avg_m):
+        if regime == "m1" or (num_pairs > 0 and max_avg_m.allows(cdiv(num_pairs, slots))):
             eff_batched = (regime == "batched") and (
                 eff_chunk * (eff_chunk - 1) * inp.top_k * inp.top_k
                 >= 2 * _MIN_BUCKET_DUPLICATE_HITS * slots

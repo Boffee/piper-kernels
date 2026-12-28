@@ -519,7 +519,7 @@ def _run_sm80_trellis_kernel_case(
     if gemm:
         nv_arch = nvidia_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(x.device))
         assert nv_arch is not None
-        expect_k = rows <= nv_arch.gemm_max_rows.limit
+        expect_k = nv_arch.gemm_max_rows.allows(rows)
 
     for b in biases:
         actual, launched = record_triton_launches(lambda b_=b: F.linear(x, w_t, b_))
@@ -677,6 +677,8 @@ def test_gpu_sm120_ineligible_fallbacks(
             AcceleratorTarget.from_device(torch.device("cuda"))
         )
         assert nv_arch is not None
+        if nv_arch.gemm_max_rows.limit is None:
+            pytest.skip("gemm_max_rows is unbounded on this arch")
         rows = nv_arch.gemm_max_rows.limit + 1
     w = _gpu_weight(out_f, in_f, bs=bs, gs=gs, bpb=bpb, var=use_var, seed=930 + rows + bs)
     x = torch.randn(rows, in_f, dtype=_BF16, device="cuda") * 0.05

@@ -259,10 +259,7 @@ class NvidiaBackend:
                 group_m=cfg.group_size_m,
             )
         allow_gemv = (
-            arch.dp4a_gemv_max_rows.limit > 0
-            and rows is not None
-            and 0 < rows <= arch.dp4a_gemv_max_rows.limit
-            and bool(out_features)
+            rows is not None and arch.dp4a_gemv_max_rows.allows(rows) and bool(out_features)
         )
         return _tile_to_plan(
             target, in_features, cfg, allow_dp4a_gemv=allow_gemv, gemm_split_k=split_k
@@ -299,7 +296,7 @@ class NvidiaBackend:
             AcceleratorTarget.from_device(operands.input_qdata.device) if target is None else target
         )
         arch = self._resolve_arch(resolved)
-        if arch is None or not (1 <= m <= arch.dp4a_gemv_max_rows.limit):
+        if arch is None or not arch.dp4a_gemv_max_rows.allows(m):
             return None
         tensors = (
             (operands.input_qdata, operands.weight_qdata, operands.second_weight)
@@ -472,7 +469,7 @@ class NvidiaBackend:
             return False
         m, k = operands.input_qdata.shape
         if (
-            1 <= m <= arch.dp4a_gemv_max_rows.limit
+            arch.dp4a_gemv_max_rows.allows(m)
             and k > 0
             and k % 16 == 0
             and launch.dp4a_operands_aligned(operands.input_qdata, *weight_qdata)

@@ -13,7 +13,7 @@ from piper_kernels._triton.targets import (
     resolve_max_warps_per_mp,
     resolve_multiprocessor_count,
 )
-from piper_kernels._tuning import WarpTileConfig
+from piper_kernels._tuning import DispatchThreshold, WarpTileConfig
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES
 
 from .._planning import (
@@ -158,7 +158,7 @@ def _select_trellis_gemv_launch(
         or in_features % block_size != 0
     ):
         return None
-    if batched and cdiv(num_pairs, max(1, expected_slots)) > arch.trellis_gemv_max_avg_m.limit:
+    if batched and not arch.trellis_gemv_max_avg_m.allows(cdiv(num_pairs, max(1, expected_slots))):
         return None
     bpr = in_features // block_size
     kind, num_warps, rpw, unroll_k = _resolve_amd_trellis_gemv_mode(
@@ -315,7 +315,7 @@ def _plan_trellis_gluon_specs(
     arch: AmdArchTuning, inp: TrellisGluonPrefillInputs
 ) -> tuple[int, AmdTrellisGluonLaunch | None, AmdTrellisGluonLaunch | None]:
     bm, up_t, dn_t = plan_trellis_gemm_tiles(
-        arch.trellis_gemm, inp, max_avg_m=arch.trellis_gemm_max_avg_m.limit
+        arch.trellis_gemm, inp, max_avg_m=arch.trellis_gemm_max_avg_m
     )
     return (
         bm,
@@ -374,7 +374,7 @@ class AmdMoEBackend:
             inp,
             int8_gemv=None if arch is None else arch.int8_gemv,
             int8_down_fused=None if arch is None else arch.int8_down_fused,
-            max_avg_m=0 if arch is None else arch.int8_gemv_max_avg_m.limit,
+            max_avg_m=DispatchThreshold(0) if arch is None else arch.int8_gemv_max_avg_m,
             batch_x_loads=True,
         )
 

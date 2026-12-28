@@ -601,10 +601,9 @@ def test_nvidia_trellis_v2_stages_roundtrip() -> None:
         assert len(gm_patch.tiles) == len(base.gemm.tiles)
         assert min(t.wave_cost for t in gm_patch.tiles if t.wave_cost is not None) == 1.0
 
-        # 3. GEMV/GEMM DispatchThreshold crossovers
+        # 3. GEMV/GEMM DispatchThreshold crossovers (adaptive doubling + bisection)
         gv_thr_res = tuple(
-            engine.ShapeResult(pt, pt <= 6, 1.0, 0, pt <= 6, 1.0, 2)
-            for pt in nv_linear_stages.GEMV_MAX_ROWS.resolve_shapes(target)
+            engine.ShapeResult(pt, pt <= 6, 1.0, 0, pt <= 6, 1.0, 2) for pt in (1, 2, 4, 6, 7, 8)
         )
         gv_thr = nv_linear_stages.GEMV_MAX_ROWS.build_patch(
             engine.StageReport(nv_linear_stages.GEMV_MAX_ROWS.stage_id, gv_thr_res, 0.0, 0.0, 0.0),
@@ -614,7 +613,7 @@ def test_nvidia_trellis_v2_stages_roundtrip() -> None:
 
         gm_thr_res = tuple(
             engine.ShapeResult(pt, pt <= 512, 1.0, 0, pt <= 512, 1.0, 2)
-            for pt in nv_linear_stages.GEMM_MAX_ROWS.resolve_shapes(target)
+            for pt in (16, 32, 64, 128, 256, 512, 640, 768, 1024, 2048)
         )
         gm_thr = nv_linear_stages.GEMM_MAX_ROWS.build_patch(
             engine.StageReport(nv_linear_stages.GEMM_MAX_ROWS.stage_id, gm_thr_res, 0.0, 0.0, 0.0),

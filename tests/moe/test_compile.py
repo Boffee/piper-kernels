@@ -1090,8 +1090,11 @@ def test_offline_rdna4_trellis_moe_fast_paths_dense_batched_and_exclusions() -> 
         assert ("bucket" in compiled) == (rows > 1)
         _assert_amd_trellis_compiled_kernels(compiled, "gfx1201")
 
-    over_rows = (amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit + 1) * 4
-    _assert_trellis_gluon_prefill_excluded(_GFX1201, ((over_rows, 64), (32, 32)))
+    amd_gemm_lim = amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit
+    ex_cases: tuple[tuple[int, int], ...] = (
+        ((32, 32),) if amd_gemm_lim is None else (((amd_gemm_lim + 1) * 4, 64), (32, 32))
+    )
+    _assert_trellis_gluon_prefill_excluded(_GFX1201, ex_cases)
     compiled_ex = _trellis(_GFX1201, 32, 2, slots=8, bs=32, group_size=16, fns=set())
     _assert_keys(compiled_ex, _SCRATCH_KEYS, _AMD_TRELLIS_GEMV_KEYS | _TRELLIS_GLUON_KEYS)
 
@@ -1207,10 +1210,13 @@ def test_offline_nvidia_sm12x_trellis_exclusions_and_edge_shapes(subcase: str) -
     if subcase == "exclusions":
         sm120_arch = nv_backend.BACKEND._resolve_arch(AcceleratorTarget("cuda", "sm120"))
         assert sm120_arch is not None
-        over_rows = (sm120_arch.trellis_gemm_max_avg_m.limit + 8) * 4
-        _assert_trellis_gluon_prefill_excluded(
-            _SM120, ((over_rows, 64), (over_rows, 256), (4, 32), (32, 32), (1, 16))
+        nv_gemm_lim = sm120_arch.trellis_gemm_max_avg_m.limit
+        over_cases = (
+            ()
+            if nv_gemm_lim is None
+            else (((nv_gemm_lim + 8) * 4, 64), ((nv_gemm_lim + 8) * 4, 256))
         )
+        _assert_trellis_gluon_prefill_excluded(_SM120, (*over_cases, (4, 32), (32, 32), (1, 16)))
         compiled_ex = _trellis(_SM120, 32, 2, slots=8, bs=32, group_size=16, fns=set(), clean=False)
         _assert_keys(
             compiled_ex,

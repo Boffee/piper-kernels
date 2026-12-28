@@ -58,7 +58,7 @@ def _select_gemv_launch(
     inp: LinearPlanInputs,
 ) -> NvidiaGemvLaunch | None:
     if (
-        not 1 <= inp.rows <= arch.gemv_max_rows.limit
+        not arch.gemv_max_rows.allows(inp.rows)
         or inp.out_features <= 0
         or inp.in_features <= 0
         or inp.block_size not in (64, 128, 256)
@@ -150,7 +150,8 @@ def _select_gemm_launch(
     inp: LinearPlanInputs,
 ) -> NvidiaGemmLaunch | None:
     if (
-        not arch.gemv_max_rows.limit < inp.rows <= arch.gemm_max_rows.limit
+        arch.gemv_max_rows.allows(inp.rows)
+        or not arch.gemm_max_rows.allows(inp.rows)
         or inp.block_size not in (64, 128, 256)
         or inp.out_features <= 0
         or inp.in_features <= 0

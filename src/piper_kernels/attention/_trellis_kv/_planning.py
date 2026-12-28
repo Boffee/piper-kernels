@@ -650,7 +650,7 @@ def prepare_attention_stages(  # noqa: PLR0913 - unified 1-shot stage planner
     use_fused_small_tail = (
         inp.has_tail
         and (inp.seq_q <= FUSED_TAIL_MAX_SEQ_Q)
-        and (inp.tail_cap <= fused_tail_max_cap.limit)
+        and fused_tail_max_cap.allows(inp.tail_cap)
     )
     if inp.has_tail and not use_fused_small_tail:
         tail_cfg, tail_split_k = _select_from_schedule(

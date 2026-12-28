@@ -129,8 +129,6 @@ def _prepare_nv_gemm(
     prod = resolve_prod_tuning(nv_tuning.resolve_arch_tuning, target)
     num_sms = max(1, device_multiprocessor_count(dev))
 
-    max_gemm_bm = max(bm for bm, _ in _NVIDIA_GEMM_TILE_SHAPES)
-
     @cache
     def make_be(cfg: WarpTileConfig) -> nv_backend.NvidiaBackend:
         return nv_backend.make_backend(
@@ -138,7 +136,7 @@ def _prepare_nv_gemm(
                 prod,
                 gemm=WaveSchedule(tiles=(WaveTile(cfg),)),
                 gemv_max_rows=DispatchThreshold(limit=0),
-                gemm_max_rows=DispatchThreshold(limit=max(prod.gemm_max_rows.limit, max_gemm_bm)),
+                gemm_max_rows=DispatchThreshold(limit=None),
             )
         )
 
@@ -309,7 +307,7 @@ def _prepare_nv_gemv(
             replace(
                 prod,
                 gemv=TraitTable(traits=prod.gemv.traits, entries=entries),
-                gemv_max_rows=DispatchThreshold(limit=max(prod.gemv_max_rows.limit, max_gemv_rows)),
+                gemv_max_rows=DispatchThreshold(limit=max_gemv_rows),
             )
         )
 
@@ -467,6 +465,8 @@ GEMM_MAX_ROWS = register_threshold_stage(
     ),
     tuning=nv_tuning,
     stage_field="gemm_max_rows",
+    min_probe=16,
+    max_probe=4096,
     enable_reason="use fused SMEM mma_v2 Trellis GEMM",
     disable_reason="use chunked scratch-decode + ConvRotInt8 GEMM",
     prepare=lambda dev, target: build_gemm_max_rows_harness(

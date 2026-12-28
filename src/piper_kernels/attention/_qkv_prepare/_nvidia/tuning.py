@@ -21,7 +21,6 @@ from ..contracts import HEAD_DIM_BUCKETS
 
 NUM_WARPS_VALUES: tuple[int, ...] = (1, 2, 4, 8)
 TOKENS_PER_CTA_VALUES: tuple[int, ...] = (1, 2, 4, 8)
-PDL_CANDIDATE_TOKENS: tuple[int, ...] = (1, 16, 64, 256, 1024, 4096)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,8 +32,8 @@ class NvidiaArchTuning:
 
 
 def _check_pdl_target(cfg: DispatchThreshold, arch: str | None) -> None:
-    if arch is not None and cfg.limit > 0 and not AcceleratorTarget("cuda", arch).supports_pdl:
-        raise ValueError(f"{arch}: pdl_max_tokens > 0 requires PDL hardware, got {cfg.limit}")
+    if arch is not None and cfg.enabled and not AcceleratorTarget("cuda", arch).supports_pdl:
+        raise ValueError(f"{arch}: pdl_max_tokens enabled requires PDL hardware, got {cfg.limit}")
 
 
 SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
@@ -51,7 +50,6 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
         ),
         "pdl_max_tokens": ThresholdSpec(
             min_limit=0,
-            candidate_limits=PDL_CANDIDATE_TOKENS,
             extra_check=_check_pdl_target,
         ),
     },
@@ -76,7 +74,6 @@ def resolve_arch_tuning(target: AcceleratorTarget) -> NvidiaArchTuning | None:
 __all__ = [
     "ARCH_TUNINGS",
     "NUM_WARPS_VALUES",
-    "PDL_CANDIDATE_TOKENS",
     "SCHEMA",
     "TOKENS_PER_CTA_VALUES",
     "TUNING_DATA_PATH",

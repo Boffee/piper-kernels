@@ -505,9 +505,13 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
         )
     with pytest.raises(ValueError, match="tc_max_rows"):
         nv_tuning.validate_tuning(
-            replace(nv_base, tc_max_rows=DispatchThreshold(limit=1024)),
+            replace(nv_base, tc_max_rows=DispatchThreshold(limit=-1)),
             arch="sm80",
         )
+    nv_tuning.validate_tuning(
+        replace(nv_base, tc_max_rows=DispatchThreshold(limit=None)),
+        arch="sm80",
+    )
     with pytest.raises(ValueError, match="Unsupported architecture"):
         amd_tuning.validate_tuning(amd_base, arch="gfx1100")
     with pytest.raises(ValueError, match="block_k // 256"):

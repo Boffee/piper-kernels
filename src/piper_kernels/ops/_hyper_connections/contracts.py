@@ -80,7 +80,7 @@ class HcPrepareM1Plan:
 class HcPrepareTcPlan:
     """Launch plan for small-batch unquantized and ConvRot INT8 TC/WMMA ``hc_prepare``."""
 
-    max_fused_rows: int
+    max_fused_rows: int | None
     split_k: int
     block_m: int
     down_block_n: int
@@ -98,6 +98,11 @@ class HcPrepareTcPlan:
     reduce_num_stages: int = 2
     use_pdl: bool = False
     lds_only_fences: bool = False
+
+    def allows_rows(self, rows: int) -> bool:
+        """Return ``True`` when ``rows`` fits within ``max_fused_rows`` (``None`` = unbounded)."""
+        limit = self.max_fused_rows
+        return rows >= 1 if limit is None else 0 < rows <= limit
 
 
 @dataclass(frozen=True, slots=True)

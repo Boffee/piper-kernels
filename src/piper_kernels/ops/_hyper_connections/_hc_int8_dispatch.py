@@ -754,7 +754,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
 
     # 2. Large-batch prefill or exotic non-stream-aligned shapes: ConvRot INT8 linear fallback.
     if stream_strides is None or (
-        concrete_rows is not None and concrete_rows > plan.max_fused_rows
+        concrete_rows is not None and not plan.allows_rows(concrete_rows)
     ):
         return _hc_prepare_int8_linear_fallback(
             _materialize_streams(),

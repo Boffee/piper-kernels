@@ -532,7 +532,7 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
     sm120_arch = nvidia_tuning.resolve_arch_tuning(AcceleratorTarget("cuda", "sm120"))
     assert sm120_arch is not None
     assert sm120_arch.gemv_max_rows.limit == 8
-    assert sm120_arch.gemm_max_rows.limit >= 256
+    assert sm120_arch.gemm_max_rows.limit is None or sm120_arch.gemm_max_rows.limit >= 256
 
     def _gv(a: AcceleratorTarget, sms: int, r: int, n: int, k: int, bs: int) -> Any:
         return plan_nvidia_gemv(a, sms, r, out_features=n, in_features=k, block_size=bs)
@@ -579,8 +579,13 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
         arch = nvidia_tuning.resolve_arch_tuning(accel)
         assert arch is not None
         max_gemm = arch.gemm_max_rows.limit
+        gemm_probe_rows = (
+            (9, 16, 32, 64, 96, 128, 192, 256, 1024)
+            if max_gemm is None
+            else (9, 16, 32, 64, 96, 128, 192, 256, max_gemm)
+        )
         for r, (bs, k), n in product(
-            (9, 16, 32, 64, 96, 128, 192, 256, max_gemm),
+            gemm_probe_rows,
             ((64, 4096), (128, 4096), (256, 4096), (256, 14336)),
             (4096, 14336),
         ):
@@ -589,11 +594,18 @@ def test_sm12x_gluon_w8a8_policy_is_bounded() -> None:
             s = _gm(accel, 170, r, n, k, bs)
             _assert_gemm_contract(s, arch, r, n, bs)
 
+        over_cases = (
+            ()
+            if max_gemm is None
+            else (
+                (max_gemm + 1, 4096, 4096, 256, None),
+                (max_gemm + 1, 14336, 4096, 64, None),
+                (max_gemm + 1, 14336, 4096, 128, None),
+            )
+        )
         for r, n, k, bs, sb in (
             (8, 4096, 4096, 256, None),
-            (max_gemm + 1, 4096, 4096, 256, None),
-            (max_gemm + 1, 14336, 4096, 64, None),
-            (max_gemm + 1, 14336, 4096, 128, None),
+            *over_cases,
             (16, 4096, 4608, 192, None),
             (16, 4096, 4480, 320, None),
             (16, 4096, 4096, 32, None),
@@ -671,12 +683,18 @@ def test_rdna4_gluon_w8a8_policy_is_bounded() -> None:
         assert arch is not None
         gemv_lim = arch.gemv_max_rows.limit
         gemm_lim = arch.gemm_max_rows.limit
+        assert gemv_lim is not None
         assert 1 <= gemv_lim <= amd_tuning.GEMV_MULTIWARP_MAX_ROWS
-        assert gemv_lim < gemm_lim <= 1536
+        assert gemm_lim is None or gemm_lim > gemv_lim
         tile_map = {(e.config.block_m, e.config.block_n): e.config for e in arch.gemm.tiles}
 
+        amd_probe_rows = (
+            (gemv_lim + 1, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024)
+            if gemm_lim is None
+            else (gemv_lim + 1, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, gemm_lim)
+        )
         for r, (bs, k), n in product(
-            (gemv_lim + 1, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, gemm_lim),
+            amd_probe_rows,
             ((64, 4096), (128, 4096), (256, 4096), (256, 14336)),
             (256, 2048, 4096, 14336),
         ):
@@ -817,23 +835,36 @@ def test_rdna4_multi_gemv_stays_fused_and_prefers_lds() -> None:
 
     # Both NVIDIA and AMD fuse M > gemv_max_rows through gemm_multi (including Split-K) and yield
     # to scratch fallback above gemm_max_rows or on unaligned pointers.
-    for accel, be, sms, rows_ok, rows_over in (
-        (AcceleratorTarget("cuda", "sm120"), nvidia_backend.BACKEND, 170, 16, 513),
-        (AcceleratorTarget("cuda", "sm80"), nvidia_backend.BACKEND, 108, 16, 257),
-        (AcceleratorTarget("hip", "gfx1201"), amd_backend.BACKEND, 32, 16, 1025),
-        (AcceleratorTarget("hip", "gfx1200"), amd_backend.BACKEND, 16, 16, 1025),
+    for accel, be, tun_mod, sms, rows_ok in (
+        (AcceleratorTarget("cuda", "sm120"), nvidia_backend.BACKEND, nvidia_tuning, 170, 16),
+        (AcceleratorTarget("cuda", "sm80"), nvidia_backend.BACKEND, nvidia_tuning, 108, 16),
+        (AcceleratorTarget("hip", "gfx1201"), amd_backend.BACKEND, amd_tuning, 32, 16),
+        (AcceleratorTarget("hip", "gfx1200"), amd_backend.BACKEND, amd_tuning, 16, 16),
     ):
         qkv_plan = be.plan_multi(
             _plan_inp(accel, rows_ok, 5120, 2048, block_size=256, num_sms=sms, num_projs=3)
         )
         assert qkv_plan is not None
         assert qkv_plan.name == "gemm_multi"
+        arch_tbl = tun_mod.ARCH_TUNINGS[accel.architecture]
+        gemm_lim = arch_tbl.gemm_max_rows.limit
         assert (
-            be.plan_multi(
-                _plan_inp(accel, rows_over, 5120, 2048, block_size=256, num_sms=sms, num_projs=3)
+            be
+            if gemm_lim is not None
+            else (amd_backend if accel.is_amd_hip else nvidia_backend).make_backend(
+                replace(arch_tbl, gemm_max_rows=DispatchThreshold(256))
             )
-            is None
-        )
+        ).plan_multi(
+            _plan_inp(
+                accel,
+                257 if gemm_lim is None else gemm_lim + 1,
+                5120,
+                2048,
+                block_size=256,
+                num_sms=sms,
+                num_projs=3,
+            )
+        ) is None
         assert (
             be.plan_multi(
                 _plan_inp(

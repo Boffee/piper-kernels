@@ -1329,6 +1329,8 @@ def register_fused_tail_threshold_stage(
         tuning=tuning,
         stage_field="fused_tail_max_cap",
         prepare=_prepare,
+        min_probe=4,
+        max_probe=512,
         enable_reason="fuse live tail inside Split-KV reduce",
         disable_reason="launch separate FlashAttention live-tail kernel",
         use_cuda_graph=True,
