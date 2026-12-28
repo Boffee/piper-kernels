@@ -9,7 +9,6 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.weights._convrot.int8 import kernels as kernels_weights
 from piper_kernels.weights._convrot.kernels import convrot_rotate_groups_kernel
 
@@ -44,7 +43,7 @@ _LORA_CONFIGS = (
 
 # Covering matrix across primary targets (sm80, sm89, sm120, gfx1201) + sm121 canary:
 # all 12 (dtype, config) pairs are covered on CUDA alone (Windows + Linux), every primary
-# target covers all 4 configs and all 3 dtypes, and _supports_fused_addmm runs on all 5.
+# target covers all 4 configs and all 3 dtypes, and target.is_supported runs on all 5.
 _FUSED_LORA_MERGE_CASES = arch_covering_params(
     [(_DTYPES[(ci + di) % 3], *cfg) for ci, cfg in enumerate(_LORA_CONFIGS) for di in range(3)],
     split=_CUDA_TARGETS,
@@ -64,7 +63,7 @@ _FUSED_LORA_MERGE_CASES = arch_covering_params(
 def test_fused_lora_merge_compiles(
     target, dtype, group_size, width, rank, write_maxima, stochastic
 ):
-    assert int8_dispatch._supports_fused_addmm(AcceleratorTarget.from_compiler_target(target))
+    assert AcceleratorTarget.from_compiler_target(target).is_supported
     block_n = max(128, group_size)
     compiled = triton.compile(
         ASTSource(
@@ -97,15 +96,15 @@ def test_fused_lora_merge_compiles(
                 "write_maxima": write_maxima,
                 "single_tile": width <= block_n,
                 "accelerator_backend": target.backend,
-                "block_m": int8_dispatch._ADDMM_BLOCK_M,
+                "block_m": kernels_weights.ADDMM_BLOCK_M,
                 "block_n": block_n,
-                "block_k": int8_dispatch._ADDMM_BLOCK_K,
+                "block_k": kernels_weights.ADDMM_BLOCK_K,
             },
         ),
         target=target,
         options={
-            "num_warps": int8_dispatch._ADDMM_NUM_WARPS,
-            "num_stages": int8_dispatch._ADDMM_NUM_STAGES,
+            "num_warps": kernels_weights.ADDMM_NUM_WARPS,
+            "num_stages": kernels_weights.ADDMM_NUM_STAGES,
         },
     )
     assert compiled.asm["hsaco" if target.backend == "hip" else "ptx"]

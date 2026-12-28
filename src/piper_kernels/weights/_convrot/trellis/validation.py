@@ -7,9 +7,8 @@ from typing import cast
 
 import torch
 
-from piper_kernels._validation import is_fake_or_compiling, is_fake_tensor
+from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES, is_fake_or_compiling, is_fake_tensor
 from piper_kernels.weights._convrot.validation import (
-    SUPPORTED_LOGICAL_DTYPES,
     validate_activation_scale,
     validate_group_size,
 )

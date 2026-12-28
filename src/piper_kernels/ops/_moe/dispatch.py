@@ -17,6 +17,7 @@ from piper_kernels._triton.targets import (
     device_multiprocessor_count,
 )
 from piper_kernels._tuning import plan_split_k
+from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
@@ -54,7 +55,6 @@ from .contracts import (
     select_unquantized_prefill_plan,
 )
 
-_SUPPORTED_LOGICAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _DECODE_SPLITK_MIN_WEIGHT_BYTES = 1024 * 1024
 _DECODE_SPLITK_MAX_SPLITS = 8
 _DECODE_SPLITK_TARGET_WAVES = 4
@@ -918,7 +918,7 @@ def _dispatch_int8_moe(
             hidden_size=ctx.hidden_size,
             intermediate_size=ctx.intermediate_size,
             gate_up_out=ctx.gate_up_out,
-            logical_dtype_supported=(out_2d.dtype in _SUPPORTED_LOGICAL_DTYPES),
+            logical_dtype_supported=(out_2d.dtype in SUPPORTED_LOGICAL_DTYPES),
             weights_aligned=_int8_gemv_weights_aligned(ctx),
         )
     )
@@ -1117,7 +1117,7 @@ def _dispatch_trellis_moe(
             up_block_size=w.gate_up_block_size,
             down_block_size=w.down_block_size,
             activation_fn=ctx.activation.name,
-            logical_dtype_supported=(out_2d.dtype in _SUPPORTED_LOGICAL_DTYPES),
+            logical_dtype_supported=(out_2d.dtype in SUPPORTED_LOGICAL_DTYPES),
             up_aligned=(
                 _is_trellis_qdata_aligned(
                     w.gate_up_qdata, min_bytes=up_min_bytes, align_bytes=up_align

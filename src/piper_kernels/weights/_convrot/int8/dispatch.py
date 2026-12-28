@@ -1,19 +1,17 @@
-"""Host orchestration and kernel launchers for ConvRot INT8 preparation and weight updates."""
+"""Host vendor-door routing, activation prep, and head-epilogue launchers for ConvRot INT8."""
 
 # Triton JITFunction grid launches pass constexprs and compiler kwargs dynamically.
 # pyright: reportArgumentType=false, reportCallIssue=false
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal
 
 import torch
 import triton
-import triton.language as tl
-from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from piper_kernels._input_activations import (
     Activation,
@@ -21,15 +19,10 @@ from piper_kernels._input_activations import (
     activation_name,
     activation_width,
 )
-from piper_kernels._rms_norm.validation import Norm, unpack_input_norm_launch_args
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import supports_warp32_rotation, warp32_launch_config
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
-from piper_kernels._triton.runtime import cdiv as _cdiv
-from piper_kernels._triton.runtime import launch_serialized_kernel as _launch_kernel
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
-from piper_kernels._tuning import row_reduction_num_warps
-from piper_kernels.weights._convrot.dispatch import rotate_input
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 from piper_kernels.weights._convrot.kernels import (
     convrot_quantize_head_groups_kernel,
@@ -38,14 +31,9 @@ from piper_kernels.weights._convrot.kernels import (
 
 from ._amd import backend as _amd_backend
 from ._nvidia import backend as _nvidia_backend
-from .kernels import (
-    convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,
-    convrot_int8_merge_lora_tiles_kernel,
+from .kernels.quantize import (
     convrot_int8_quantize_rows_kernel,
     convrot_int8_quantize_split_k_rows_kernel,
-    convrot_int8_reduce_row_scales_kernel,
-    convrot_int8_requantize_update_rows_kernel,
-    convrot_int8_rms_norm_rotate_quantize_rows_kernel,
     convrot_int8_rotate_quantize_rows_kernel,
     convrot_int8_rotate_quantize_split_k_kernel,
     convrot_int8_rotate_quantize_streaming_rows_kernel,
@@ -58,37 +46,20 @@ _SPLIT_K_WORKSPACE_BYTES = 32 * 1024 * 1024
 _STREAMING_K_BLOCK_K = 2048
 _STREAMING_K_NUM_WARPS = 8
 _DEFAULT_STREAMING_MIN_ROWS = 128
-# Amortize GEMM/launch overhead while bounding scratch independently of output rows.
-_UPDATE_WORKSPACE_BYTES = 32 * 1024 * 1024
-# Shared conservative schedule for fused addmm_; only block_n varies with group_size.
-_ADDMM_BLOCK_M = 16
-_ADDMM_BLOCK_K = 32
-_ADDMM_NUM_WARPS = 4
-_ADDMM_NUM_STAGES = 1
-_FUSED_NORM_SINGLE_PASS_MAX_WIDTH = 8192
-_FUSED_NORM_SUBGROUP_MAX_WIDTH = 4096
-_FUSED_NORM_TWO_PASS_BLOCK_K = 2048
-# PyTorch's metadata-only alias predicate is missing from its type stubs.
-_shares_storage: Callable[[torch.Tensor, torch.Tensor], bool] = torch._C._is_alias_of  # pyright: ignore[reportAttributeAccessIssue]
+
+type VendorBackend = _amd_backend.AmdBackend | _nvidia_backend.NvidiaBackend
 
 
-type _VendorBackend = _amd_backend.AmdBackend | _nvidia_backend.NvidiaBackend
-
-
-def _select_vendor_backend(target: AcceleratorTarget) -> _VendorBackend:
+def select_vendor_backend(target: AcceleratorTarget) -> VendorBackend:
+    """Return the static NVIDIA or AMD capability backend for ``target``."""
     if target.is_amd_hip:
         return _amd_backend.BACKEND
     return _nvidia_backend.BACKEND
 
 
-def _supports_fused_addmm(target: AcceleratorTarget) -> bool:
-    """NVIDIA SM80+ (BF16/TF32x3 dots) and AMD RDNA4 (IEEE FP32 dots) share one fused merge."""
-    return target.is_supported
-
-
 def use_convrot_pdl(target: AcceleratorTarget) -> bool:
     """Return whether ConvRot INT8 prep kernels should emit PDL dependent launches."""
-    return _select_vendor_backend(target).use_pdl(target)
+    return select_vendor_backend(target).use_pdl(target)
 
 
 def fused_rotate_quantize_input(
@@ -135,7 +106,7 @@ def fused_rotate_quantize_input(
     )
     if not use_warp32:
         raise ValueError(f"ConvRot INT8 preparation has no optimized policy for {resolved}")
-    backend = _select_vendor_backend(resolved)
+    backend = select_vendor_backend(resolved)
     rows_arg: int | None = m if backend.pass_fused_rotate_rows else None
     with device_context(input.device):
         convrot_int8_rotate_quantize_rows_kernel[(grid_x,)](
@@ -236,7 +207,7 @@ def split_rotate_quantize_input(
     up_first = False if activation is None else activation._up_first
     act_kwargs = activation_kernel_kwargs(activation)
     split_warp32 = supports_warp32_rotation(resolved, _SPLIT_K_BLOCK_K, group_size)
-    backend = _select_vendor_backend(resolved)
+    backend = select_vendor_backend(resolved)
     fence_opts = lds_only_fence_options(backend.lds_only_fences)
     with device_context(input.device):
         if has_static:
@@ -338,7 +309,7 @@ def quantize_input(
 ) -> None:
     """Apply the portable split-path rowwise quantization."""
     resolved = AcceleratorTarget.from_device(rotated.device) if target is None else target
-    backend = _select_vendor_backend(resolved)
+    backend = select_vendor_backend(resolved)
     m, k = rotated.shape
     with device_context(rotated.device):
         convrot_int8_quantize_rows_kernel[(m,)](
@@ -351,688 +322,6 @@ def quantize_input(
             static_scale_ptr=input_scale,
             num_warps=num_warps,
         )
-
-
-def can_fuse_grouped_in_row(num_groups: int, group_dim: int, group_size: int) -> bool:
-    """Return whether grouped-in-row RMSNorm + ConvRot + INT8 fits the single-pass 2-D tile."""
-    if num_groups <= 0 or group_dim <= 0 or group_size <= 0:
-        return False
-    block_g = triton.next_power_of_2(num_groups)
-    block_h = triton.next_power_of_2(group_dim)
-    if group_dim >= group_size:
-        return (
-            group_dim % group_size == 0 and block_g * block_h <= _FUSED_NORM_SINGLE_PASS_MAX_WIDTH
-        )
-    return (
-        block_h == group_dim
-        and group_size % group_dim == 0
-        and (num_groups * group_dim) % group_size == 0
-        and block_g * block_h <= _FUSED_NORM_SUBGROUP_MAX_WIDTH
-    )
-
-
-def _select_fused_norm_schedule(
-    row_width: int,
-    num_groups: int,
-    group_dim: int,
-    group_size: int,
-    *,
-    grouped_in_row: bool,
-) -> tuple[bool, int, int, int]:
-    """Select ``(single_pass, block_g, block_k, num_warps)`` for fused norm+ConvRot+INT8."""
-    if grouped_in_row:
-        block_g = triton.next_power_of_2(num_groups)
-        block_k = triton.next_power_of_2(group_dim)
-        return True, block_g, block_k, row_reduction_num_warps(block_g * block_k)
-    if row_width <= _FUSED_NORM_SINGLE_PASS_MAX_WIDTH:
-        block_k = max(group_size, triton.next_power_of_2(row_width))
-        return True, 1, block_k, row_reduction_num_warps(block_k)
-    return False, 1, _FUSED_NORM_TWO_PASS_BLOCK_K, 8
-
-
-def _all_rows_contiguous(
-    row_width: int | torch.SymInt,
-    group_dim: int | torch.SymInt,
-    *,
-    is_grouped_weight: bool,
-    norm_weight: torch.Tensor | None,
-    tensors: tuple[torch.Tensor | None, ...],
-    norm_gate_2d: torch.Tensor | None = None,
-    gate_broadcast_width: int = 1,
-) -> bool:
-    """Return whether every active 2-D tensor has row stride equal to its logical width."""
-    if not all(t is None or bool(statically_known_true(t.stride(0) == row_width)) for t in tensors):
-        return False
-    if norm_gate_2d is not None:
-        gate_row_width = (
-            row_width if gate_broadcast_width == 1 else (row_width // gate_broadcast_width)
-        )
-        if not bool(statically_known_true(norm_gate_2d.stride(0) == gate_row_width)):
-            return False
-    return (
-        not is_grouped_weight
-        or norm_weight is None
-        or bool(statically_known_true(norm_weight.stride(0) == group_dim))
-    )
-
-
-def _resolve_fused_norm_buffers(
-    input_2d: torch.Tensor,
-    norm_gate_2d: torch.Tensor | None,
-    gate_broadcast_width: int,
-    out: tuple[torch.Tensor, torch.Tensor] | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Validate optional gate/out metadata and return contiguous ``(q_out, scale_out)``."""
-    rows, row_width = input_2d.shape
-    row_width_int = int(row_width)
-    if gate_broadcast_width < 1 or row_width_int % gate_broadcast_width != 0:
-        raise ValueError(
-            f"gate_broadcast_width ({gate_broadcast_width}) must divide row_width ({row_width_int})"
-        )
-    if norm_gate_2d is not None:
-        expected_gate_cols = row_width_int // gate_broadcast_width
-        if norm_gate_2d.ndim != 2 or norm_gate_2d.shape != (rows, expected_gate_cols):
-            raise ValueError(
-                f"norm_gate_2d must have shape ({rows}, {expected_gate_cols}), "
-                f"got {tuple(norm_gate_2d.shape)}"
-            )
-        if expected_gate_cols > 1 and norm_gate_2d.stride(1) != 1:
-            raise ValueError("norm_gate_2d inner dimension must be contiguous")
-    if out is None:
-        return (
-            torch.empty((rows, row_width), device=input_2d.device, dtype=torch.int8),
-            torch.empty((rows,), device=input_2d.device, dtype=torch.float32),
-        )
-    q_out, scale_out = out
-    if (
-        q_out.shape != (rows, row_width)
-        or q_out.dtype is not torch.int8
-        or q_out.device != input_2d.device
-        or not q_out.is_contiguous()
-        or scale_out.shape != (rows,)
-        or scale_out.dtype is not torch.float32
-        or scale_out.device != input_2d.device
-        or not scale_out.is_contiguous()
-    ):
-        raise ValueError(
-            "fused preparation out buffers must be contiguous int8 [rows, row_width] "
-            "and float32 [rows] on input device"
-        )
-    return q_out, scale_out
-
-
-def _resolve_norm_group_layout(
-    row_width: int | torch.SymInt,
-    row_width_int: int,
-    *,
-    has_rms_norm: bool,
-    norm_weight: torch.Tensor | None,
-) -> tuple[bool, int, int | torch.SymInt, int, int | torch.SymInt, int | torch.SymInt]:
-    """Return ``(is_grouped, num_groups, group_dim_raw, group_dim, sw_group, sw)``."""
-    if has_rms_norm and norm_weight is not None and norm_weight.ndim == 2:
-        group_dim_raw: int | torch.SymInt = norm_weight.shape[1]
-        return (
-            True,
-            int(norm_weight.shape[0]),
-            group_dim_raw,
-            int(group_dim_raw),
-            norm_weight.stride(0),
-            norm_weight.stride(1),
-        )
-    return (
-        False,
-        1,
-        row_width,
-        row_width_int,
-        0,
-        norm_weight.stride(0) if norm_weight is not None else 0,
-    )
-
-
-def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep signature
-    input_2d: torch.Tensor,
-    group_size: int,
-    *,
-    residual_2d: torch.Tensor | None = None,
-    input_norm: Norm | None = None,
-    has_rms_norm: bool = True,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
-    norm_gate_2d: torch.Tensor | None = None,
-    norm_gate_type: str = "silu",
-    norm_before_gate: bool = True,
-    gate_broadcast_width: int = 1,
-    norm_out_2d: torch.Tensor | None = None,
-    input_scale: torch.Tensor | None = None,
-    grouped_in_row: bool = False,
-    out: tuple[torch.Tensor, torch.Tensor] | None = None,
-    target: AcceleratorTarget | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch fused ``(input_norm + residual_add +) (rms_norm +) (gate +) ConvRot + INT8``."""
-    resolved = AcceleratorTarget.from_device(input_2d.device) if target is None else target
-    rows, row_width = input_2d.shape
-    row_width_int = int(row_width)
-    q_out, scale_out = _resolve_fused_norm_buffers(
-        input_2d, norm_gate_2d, gate_broadcast_width, out
-    )
-    if isinstance(rows, int) and rows == 0:
-        return q_out, scale_out
-
-    is_compiling = torch.compiler.is_compiling()
-    in_args = unpack_input_norm_launch_args(input_norm, input_2d, resolve_views=is_compiling)
-    is_grouped_weight, num_groups_int, group_dim_raw, group_dim_int, sw_group, sw = (
-        _resolve_norm_group_layout(
-            row_width,
-            row_width_int,
-            has_rms_norm=has_rms_norm,
-            norm_weight=norm_weight,
-        )
-    )
-    single_pass, block_g, block_k, num_warps = _select_fused_norm_schedule(
-        row_width_int, num_groups_int, group_dim_int, group_size, grouped_in_row=grouped_in_row
-    )
-
-    has_norm_weight = has_rms_norm and norm_weight is not None
-    has_norm_weight_offset = has_norm_weight and (
-        is_compiling or isinstance(norm_weight_offset, torch.SymFloat) or norm_weight_offset != 0.0
-    )
-
-    # Pass already-mutated q_out for unused outputs and scale_out for unused static_scale so
-    # Dynamo never falsely marks read-only inputs as mutated.
-    res_arg = residual_2d if residual_2d is not None else q_out
-    w_arg = norm_weight if norm_weight is not None else input_2d
-    g_arg = norm_gate_2d if norm_gate_2d is not None else input_2d
-    n_arg = norm_out_2d if norm_out_2d is not None else q_out
-    static_arg = input_scale if input_scale is not None else scale_out
-
-    all_row_contiguous = _all_rows_contiguous(
-        row_width,
-        group_dim_raw,
-        is_grouped_weight=is_grouped_weight,
-        norm_weight=norm_weight,
-        tensors=(input_2d, residual_2d, norm_out_2d),
-        norm_gate_2d=norm_gate_2d,
-        gate_broadcast_width=gate_broadcast_width,
-    )
-
-    tile_elems = block_g * block_k if grouped_in_row else block_k
-    use_warp32, num_warps, grid_x = warp32_launch_config(
-        resolved,
-        rows,
-        tile_elems,
-        group_size,
-        default_num_warps=num_warps,
-        num_wgps=device_multiprocessor_count(input_2d.device),
-    )
-    # Two-pass residual kernels store res_ptr in Pass 1 and reload it in Pass 2; Triton may
-    # assign different wave layouts to the store and reload (e.g. non-contiguous row strides),
-    # so RDNA4 workgroup barriers must retain store waits and L0 invalidation across CUs.
-    # When neither RMSNorm nor dynamic scaling needs Pass 1, the kernel streams in one pass.
-    reloads_residual = (
-        (not single_pass) and (residual_2d is not None) and (has_rms_norm or input_scale is None)
-    )
-    backend = _select_vendor_backend(resolved)
-    compiler_options = lds_only_fence_options(backend.lds_only_fences, allow=not reloads_residual)
-    pdl_launch_dependents = backend.use_pdl(resolved)
-
-    with device_context(input_2d.device):
-        convrot_int8_rms_norm_rotate_quantize_rows_kernel[(grid_x,)](
-            input_2d,
-            res_arg,
-            w_arg,
-            g_arg,
-            n_arg,
-            q_out,
-            scale_out,
-            static_arg,
-            rows,
-            row_width_int,
-            num_groups_int,
-            group_dim_int,
-            input_2d.stride(0),
-            residual_2d.stride(0) if residual_2d is not None else row_width_int,
-            sw_group,
-            sw,
-            norm_gate_2d.stride(0) if norm_gate_2d is not None else row_width_int,
-            norm_out_2d.stride(0) if norm_out_2d is not None else row_width_int,
-            norm_eps,
-            norm_weight_offset,
-            in_args.weight,
-            in_args.stride,
-            in_args.eps,
-            in_args.weight_offset,
-            group_size=group_size,
-            has_residual=residual_2d is not None,
-            has_rms_norm=has_rms_norm,
-            has_norm_weight=has_norm_weight,
-            is_grouped_weight=is_grouped_weight,
-            grouped_in_row=grouped_in_row,
-            has_norm_weight_offset=has_norm_weight_offset,
-            has_norm_gate=norm_gate_2d is not None,
-            gate_is_sigmoid=norm_gate_type == "sigmoid",
-            has_norm_out=has_rms_norm and norm_out_2d is not None,
-            has_static_scale=input_scale is not None,
-            single_pass=single_pass,
-            block_g=block_g,
-            block_k=block_k,
-            accelerator_backend=resolved.backend,
-            reciprocal_scale=backend.reciprocal_scale,
-            all_row_contiguous=all_row_contiguous,
-            gate_broadcast_width=gate_broadcast_width,
-            use_warp32=use_warp32,
-            pdl_launch_dependents=pdl_launch_dependents,
-            norm_before_gate=norm_before_gate,
-            has_input_norm=in_args.has_input_norm,
-            has_input_norm_weight=in_args.has_weight,
-            num_warps=num_warps,
-            **compiler_options,
-        )
-    return q_out, scale_out
-
-
-def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused collective+prep signature
-    input_2d: torch.Tensor,
-    group_size: int,
-    data_ptrs: torch.Tensor,
-    flag_ptrs: torch.Tensor,
-    state: torch.Tensor,
-    *,
-    rank: int,
-    world_size: int,
-    slot_bytes: int,
-    num_slots: int,
-    flag_row_stride: int,
-    is_p2p_push: bool,
-    timeout_ns: int,
-    residual_2d: torch.Tensor | None = None,
-    input_norm: Norm | None = None,
-    has_rms_norm: bool = True,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_weight_offset: float = 0.0,
-    norm_gate_2d: torch.Tensor | None = None,
-    norm_gate_type: str = "silu",
-    norm_before_gate: bool = True,
-    norm_out_2d: torch.Tensor | None = None,
-    input_scale: torch.Tensor | None = None,
-    target: AcceleratorTarget | None = None,
-    warmup_only: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch 1-CTA/row fused ``all_reduce + sandwich norm + ConvRot + INT8``."""
-    resolved = AcceleratorTarget.from_device(input_2d.device) if target is None else target
-    rows, row_width = input_2d.shape
-    q_out = torch.empty((rows, row_width), device=input_2d.device, dtype=torch.int8)
-    scale_out = torch.empty((rows,), device=input_2d.device, dtype=torch.float32)
-    if rows == 0:
-        return q_out, scale_out
-
-    row_width_int = int(row_width)
-    elem_bytes = input_2d.element_size()
-    vec_elems = 16 // elem_bytes
-    slot_elems = slot_bytes // elem_bytes
-    row_slot_units = _cdiv(row_width_int, vec_elems)
-    block_k = max(group_size, triton.next_power_of_2(row_width_int))
-    default_warps = row_reduction_num_warps(block_k)
-    # Keep grid=(rows,) for _advance_step; only enable warp32 when the launch preserves 1 CTA/row.
-    use_warp32, num_warps, grid_x = warp32_launch_config(
-        resolved,
-        rows,
-        block_k,
-        group_size,
-        default_num_warps=default_warps,
-        num_wgps=device_multiprocessor_count(input_2d.device),
-    )
-    if grid_x != rows:
-        use_warp32 = False
-        num_warps = default_warps
-    backend = _select_vendor_backend(resolved)
-    pdl_launch_dependents = backend.use_pdl(resolved)
-
-    is_vec16 = (input_2d.data_ptr() % 16 == 0) and (row_width_int % vec_elems == 0)
-    row_units = row_width_int // vec_elems if is_vec16 else row_width_int
-    slot_units = slot_elems // vec_elems if is_vec16 else slot_elems
-
-    has_norm_weight = has_rms_norm and norm_weight is not None
-    in_args = unpack_input_norm_launch_args(input_norm, input_2d)
-    res_arg = residual_2d if residual_2d is not None else q_out
-    w_arg = norm_weight if norm_weight is not None else input_2d
-    g_arg = norm_gate_2d if norm_gate_2d is not None else input_2d
-    n_arg = norm_out_2d if norm_out_2d is not None else q_out
-    static_arg = input_scale if input_scale is not None else scale_out
-
-    _launch_kernel(
-        convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,
-        device=input_2d.device,
-        grid=(rows,),
-        args=(
-            input_2d,
-            res_arg,
-            w_arg,
-            g_arg,
-            n_arg,
-            q_out,
-            scale_out,
-            static_arg,
-            data_ptrs,
-            flag_ptrs,
-            state,
-            rank,
-            rows,
-            row_units,
-            slot_units,
-            row_slot_units,
-            flag_row_stride,
-            residual_2d.stride(0) if residual_2d is not None else row_width_int,
-            norm_weight.stride(0) if norm_weight is not None else 0,
-            norm_gate_2d.stride(0) if norm_gate_2d is not None else row_width_int,
-            norm_out_2d.stride(0) if norm_out_2d is not None else row_width_int,
-            norm_eps,
-            norm_weight_offset,
-            timeout_ns,
-            in_args.weight,
-            in_args.stride,
-            in_args.eps,
-            in_args.weight_offset,
-        ),
-        constexprs={
-            "group_size": group_size,
-            "world_size": world_size,
-            "num_slots": num_slots,
-            "block_k": block_k,
-            "vec_elems": vec_elems,
-            "is_p2p_push": is_p2p_push,
-            "is_vec16": is_vec16,
-            "has_residual": residual_2d is not None,
-            "has_rms_norm": has_rms_norm,
-            "has_norm_weight": has_norm_weight,
-            "has_norm_weight_offset": has_norm_weight and norm_weight_offset != 0.0,
-            "has_norm_gate": has_rms_norm and norm_gate_2d is not None,
-            "gate_is_sigmoid": norm_gate_type == "sigmoid",
-            "has_norm_out": has_rms_norm and norm_out_2d is not None,
-            "has_static_scale": input_scale is not None,
-            "accelerator_backend": resolved.backend,
-            "reciprocal_scale": backend.reciprocal_scale,
-            "use_warp32": use_warp32,
-            "pdl_launch_dependents": pdl_launch_dependents,
-            "norm_before_gate": norm_before_gate,
-            "has_input_norm": in_args.has_input_norm,
-            "has_input_norm_weight": in_args.has_weight,
-            "in_w_is_unit_stride": in_args.is_unit_stride,
-        },
-        num_warps=num_warps,
-        warmup_only=warmup_only,
-    )
-    return q_out, scale_out
-
-
-def _addmm_fused_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    mat1: torch.Tensor,
-    mat2: torch.Tensor,
-    *,
-    group_size: int,
-    beta: float,
-    alpha: float,
-    rounding_seed: int | None = None,
-    target: AcceleratorTarget | None = None,
-) -> None:
-    """Merge contiguous INT8 rows with group-aligned tiles.
-
-    The first pass computes maxima; the second recomputes and packs the
-    product using complete-row scales. Keeping the old scales until all
-    packing CTAs finish prevents a race with base-weight dequantization.
-    One-column-tile rows can reduce and pack in one pass. Rotation and GEMM
-    retain the batched path's dtype rounding boundaries, including autocast.
-    """
-    resolved = AcceleratorTarget.from_device(qdata.device) if target is None else target
-    if alpha == 0 or mat1.shape[1] == 0:
-        _requantize_update_(
-            qdata,
-            scale,
-            qdata,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            has_update=False,
-            target=resolved,
-        )
-        return
-    rows, width = qdata.shape
-    block_n = max(128, group_size)
-    tiles = triton.cdiv(width, block_n)
-    maxima = (
-        torch.empty((rows, tiles), device=qdata.device, dtype=torch.float32) if tiles > 1 else None
-    )
-    new_scale = torch.empty_like(scale) if tiles > 1 else scale
-    dtype = (
-        torch.get_autocast_dtype(qdata.device.type)
-        if torch.is_autocast_enabled(qdata.device.type)
-        else mat1.dtype
-    )
-    matmul_dtype = {
-        torch.float16: tl.float16,
-        torch.bfloat16: tl.bfloat16,
-        torch.float32: tl.float32,
-    }[dtype]
-    with device_context(qdata.device):
-        for write_maxima in (True, False) if tiles > 1 else (False,):
-            convrot_int8_merge_lora_tiles_kernel[(triton.cdiv(rows, _ADDMM_BLOCK_M), tiles)](
-                qdata,
-                scale,
-                new_scale,
-                mat1,
-                mat2,
-                maxima,
-                rows,
-                width,
-                mat1.shape[1],
-                *mat1.stride(),
-                *mat2.stride(),
-                beta,
-                alpha,
-                0 if rounding_seed is None else rounding_seed,
-                group_size=group_size,
-                matmul_dtype=matmul_dtype,
-                has_base=beta != 0,
-                stochastic=rounding_seed is not None,
-                write_maxima=write_maxima,
-                single_tile=tiles == 1,
-                accelerator_backend=resolved.backend,
-                block_m=_ADDMM_BLOCK_M,
-                block_n=block_n,
-                block_k=_ADDMM_BLOCK_K,
-                num_warps=_ADDMM_NUM_WARPS,
-                num_stages=_ADDMM_NUM_STAGES,
-            )
-            if write_maxima:
-                convrot_int8_reduce_row_scales_kernel[(rows,)](
-                    maxima,
-                    new_scale,
-                    tiles,
-                    block_size=triton.next_power_of_2(tiles),
-                    reciprocal_scale=_select_vendor_backend(resolved).reciprocal_scale,
-                    num_warps=4,
-                )
-        # Every packing CTA must finish reading the old scales before replacement.
-        if tiles > 1:
-            scale.copy_(new_scale)
-
-
-def addmm_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    mat1: torch.Tensor,
-    mat2: torch.Tensor,
-    group_size: int,
-    beta: float,
-    alpha: float,
-    rounding_seed: int | None = None,
-) -> None:
-    """Fuse supported matrix updates, with bounded GEMM batches on other targets."""
-    if alpha != 0 and mat1.shape[1] != 0:
-        # Tiles and row batches overwrite storage while other tiles/batches
-        # may still read the factors. Snapshot only factors sharing that storage.
-        if _shares_storage(mat1, qdata) or _shares_storage(mat1, scale):
-            mat1 = mat1.clone()
-        if _shares_storage(mat2, qdata) or _shares_storage(mat2, scale):
-            mat2 = mat2.clone()
-    target = AcceleratorTarget.from_device(qdata.device)
-    if _supports_fused_addmm(target):
-        _addmm_fused_(
-            qdata,
-            scale,
-            mat1,
-            mat2,
-            group_size=group_size,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            target=target,
-        )
-    else:
-        _addmm_batched_(
-            qdata,
-            scale,
-            mat1,
-            mat2,
-            group_size=group_size,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            target=target,
-        )
-
-
-def _addmm_batched_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    mat1: torch.Tensor,
-    mat2: torch.Tensor,
-    *,
-    group_size: int,
-    beta: float,
-    alpha: float,
-    rounding_seed: int | None = None,
-    target: AcceleratorTarget | None = None,
-) -> None:
-    """Rotate the right factor and merge row batches with a bounded product buffer."""
-    has_update = alpha != 0 and mat1.shape[1] != 0
-    if not has_update:
-        _requantize_update_(
-            qdata,
-            scale,
-            qdata,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            has_update=False,
-            target=target,
-        )
-        return
-
-    mat2_contiguous = mat2.contiguous()
-    rotated_mat2 = torch.empty_like(mat2_contiguous)
-    rotate_input(mat2_contiguous, rotated_mat2, group_size, num_warps=4)
-    rows, width = qdata.shape
-    batch_rows = min(rows, max(1, _UPDATE_WORKSPACE_BYTES // (width * mat1.element_size())))
-    if batch_rows == rows:
-        update = torch.mm(mat1, rotated_mat2)
-        _requantize_update_(
-            qdata,
-            scale,
-            update,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            has_update=True,
-            target=target,
-        )
-        return
-    for start in range(0, rows, batch_rows):
-        stop = min(start + batch_rows, rows)
-        batch_update = torch.mm(mat1[start:stop], rotated_mat2)
-        _requantize_update_(
-            qdata[start:stop],
-            scale[start:stop],
-            batch_update,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            has_update=True,
-            start_row=start,
-            target=target,
-        )
-        # Release before the next matmul allocates, keeping only one product live.
-        del batch_update
-
-
-def _requantize_update_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    update: torch.Tensor,
-    *,
-    beta: float,
-    alpha: float,
-    rounding_seed: int | None,
-    has_update: bool,
-    start_row: int = 0,
-    target: AcceleratorTarget | None = None,
-) -> None:
-    """Refill rowwise storage with one shared schedule on the weight's device."""
-    resolved = AcceleratorTarget.from_device(qdata.device) if target is None else target
-    out_features, in_features = qdata.shape
-    with device_context(qdata.device):
-        convrot_int8_requantize_update_rows_kernel[(out_features,)](
-            qdata,
-            scale,
-            update,
-            in_features,
-            qdata.stride(0),
-            qdata.stride(1),
-            scale.stride(0),
-            update.stride(0),
-            update.stride(1),
-            beta,
-            alpha,
-            0 if rounding_seed is None else rounding_seed,
-            start_row,
-            block_size=max(128, triton.next_power_of_2(in_features)),
-            has_base=beta != 0,
-            has_update=has_update,
-            stochastic=rounding_seed is not None,
-            reciprocal_scale=_select_vendor_backend(resolved).reciprocal_scale,
-            num_warps=8,
-        )
-
-
-def add_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    update: torch.Tensor,
-    group_size: int,
-    beta: float,
-    alpha: float,
-    rounding_seed: int | None = None,
-) -> None:
-    """Rotate a dense update and merge it into existing rowwise storage."""
-    has_update = alpha != 0
-    if has_update:
-        update_contiguous = update.contiguous()
-        rotated_update = torch.empty_like(update_contiguous)
-        rotate_input(update_contiguous, rotated_update, group_size, num_warps=4)
-    else:
-        rotated_update = qdata
-    _requantize_update_(
-        qdata,
-        scale,
-        rotated_update,
-        beta=beta,
-        alpha=alpha,
-        rounding_seed=rounding_seed,
-        has_update=has_update,
-    )
 
 
 _DEFAULT_LAST_CTA_MAX_TOKENS = 16
@@ -1134,7 +423,7 @@ def plan_convrot_head_epilogue(
     pdl_max_tokens: int | None = None,
 ) -> ConvRotHeadEpiloguePlan:
     """Resolve fused head-epilogue mode, cross-head stride-64 flag, last-CTA, and PDL."""
-    backend = _select_vendor_backend(target)
+    backend = select_vendor_backend(target)
     use_fused, needs_stride64, needs_rot_buf = _convrot_head_flags(
         q_heads=q_heads,
         head_dim=head_dim,
@@ -1320,16 +609,13 @@ class ConvRotHeadEpilogue:
 __all__ = [
     "ConvRotHeadEpilogue",
     "ConvRotHeadEpiloguePlan",
-    "add_",
-    "addmm_",
-    "all_reduce_rms_norm_rotate_quantize_input",
-    "can_fuse_grouped_in_row",
+    "VendorBackend",
     "convrot_head_needs_rot_buf",
     "fused_rotate_quantize_input",
     "plan_convrot_head_epilogue",
     "quantize_input",
-    "rms_norm_rotate_quantize_input",
     "rotate_quantize_input",
+    "select_vendor_backend",
     "split_rotate_quantize_input",
     "use_convrot_pdl",
 ]

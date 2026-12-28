@@ -24,6 +24,11 @@ _MAX_FINITE_FLOAT_INT = (1 << 1024) - (1 << 970) - 1
 _INT64_MIN = -(1 << 63)
 INT64_MAX = (1 << 63) - 1
 _UINT64_MAX = (1 << 64) - 1
+SUPPORTED_LOGICAL_DTYPES: tuple[torch.dtype, ...] = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+)
 
 
 def _require_real_scalar(
@@ -507,6 +512,7 @@ def tensors_may_overlap(
 
 __all__ = [
     "INT64_MAX",
+    "SUPPORTED_LOGICAL_DTYPES",
     "PrevalidationSlot",
     "autocast_disabled",
     "check_tensor_mutability",

@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any, Protocol
+from typing import Any
 
 import torch
 import triton
 from triton.compiler import ASTSource
 
 from piper_kernels._triton import runtime
+from piper_kernels._triton.compiler import JITKernel
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._validation import in_fake_mode
 
@@ -24,10 +25,6 @@ from .kernels import (
 )
 from .reference import reference_merge_attention_lse
 from .validation import can_launch_merge_attention_lse, coalesce_4d_strides
-
-
-class _JitKernel(Protocol):
-    arg_names: list[str]
 
 
 def _compile_pointer_attrs(
@@ -44,7 +41,7 @@ def _compile_pointer_attrs(
 
 
 def _build_triton_source(
-    kernel: _JitKernel,
+    kernel: JITKernel,
     *,
     constants: dict[str, object],
     overrides: dict[str, str],
