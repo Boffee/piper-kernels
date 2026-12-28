@@ -1630,3 +1630,201 @@ def test_trellis_decode_pdl_separate_tail_no_temp_aliasing() -> None:
 
     if target.supports_pdl and num_sms >= 2 * q_heads:
         assert seen_two_stage == {True, False}
+
+
+def _poison_trellis_pool(pool: TrellisKVPagePool) -> None:
+    pool.key_bitstreams.fill_(0xA5A5A5A5)
+    pool.value_bitstreams.fill_(0x5A5A5A5A)
+    pool.key_scale.fill_(float("nan"))
+    pool.value_scale.fill_(float("nan"))
+
+
+def _assert_poisoned_pool_slots(
+    pool: TrellisKVPagePool,
+    ref: TrellisKVPagePool,
+    valid_dsts: tuple[int, ...],
+) -> None:
+    valid_set = set(valid_dsts)
+    for slot in range(pool.num_pages):
+        if slot in valid_set:
+            assert torch.equal(pool.key_bitstreams[slot], ref.key_bitstreams[slot])
+            assert torch.equal(pool.value_bitstreams[slot], ref.value_bitstreams[slot])
+            assert torch.equal(pool.key_scale[slot], ref.key_scale[slot])
+            assert torch.equal(pool.value_scale[slot], ref.value_scale[slot])
+        else:
+            assert (pool.key_bitstreams[slot] == 0xA5A5A5A5).all()
+            assert (pool.value_bitstreams[slot] == 0x5A5A5A5A).all()
+            assert torch.isnan(pool.key_scale[slot]).all()
+            assert torch.isnan(pool.value_scale[slot]).all()
+
+
+@pytest.mark.gpu
+@REQUIRE_TRELLIS_KV_GPU
+def test_trellis_freeze_sentinel_and_oob_skip_all_tiers() -> None:
+    """Verify sentinel ``-1`` and OOB ``>= num_pool_pages`` early-exit across all encoder tiers."""
+    dev = torch.device("cuda")
+    backend = _active_trellis_backend(dev)
+    # n % 8 == 1 guarantees v_grps == 3 on any SM count (including hypothetical odd-SM GPUs)
+    # so ((2, 3),) always exercises the max_v_extra > 0 K->V seam fallback branch.
+    sms = device_multiprocessor_count(dev)
+    n_4tok_straddle = ((max(129, 4 * sms + 17) + 7) & ~7) | 1
+    n_16tok_t3 = max(65, (sms * 2) + 3) | 1
+    n_t3_multiwave = max(64, sms)  # forces >1 persistent wave on grps=4
+    cases = [
+        (64, 16, 2, 256, 4, 4, 8, ((0, 0), (31, 3), (63, 5)), True),  # Tier 2 (pairs=1, grps=4)
+        (
+            n_t3_multiwave,
+            64,
+            2,
+            256,
+            4,
+            4,
+            8,
+            ((0, 1), (n_t3_multiwave // 2, 4), (n_t3_multiwave - 1, 7)),
+            True,
+        ),  # Tier 3 multi-wave (pairs=4, grps=4)
+        (64, 16, 2, 256, 5, 5, 8, ((1, 0), (62, 6)), True),  # Tier 3 (pairs=4, grps=2)
+        (64, 16, 2, 256, 6, 6, 8, ((0, 2), (63, 5)), True),  # Tier 2 (pairs=1, grps=4)
+        (64, 16, 2, 128, 4, 5, 8, ((0, 0), (33, 3), (63, 6)), True),  # Unfused K!=V
+        (64, 64, 2, 128, 2, 2, 8, ((0, 0), (63, 5)), False),  # w_grp=4 persistent barrier
+        (64, 64, 2, 128, 3, 3, 8, ((1, 2), (62, 7)), False),  # w_grp=2 persistent barrier
+        (4, 4, 1, 128, 4, 4, 1, ((2, 0),), False),  # Tier 1 smem_bp=True, kv_heads=1, pool=1
+        (n_16tok_t3, 16, 1, 128, 4, 4, 8, ((0, 1), (n_16tok_t3 - 1, 6)), True),  # pt=16 odd Tier 3
+        (63, 4, 3, 128, 4, 4, 8, ((0, 0), (19, 3), (62, 7)), True),  # Non-pow2 kv_heads=3, pt=4
+        (63, 16, 3, 128, 4, 4, 8, ((0, 1), (31, 4), (62, 6)), True),  # Non-pow2 kv_heads=3, pt=16
+        # page_tokens=4, kv_heads=1 -> 8-token 4-pair group straddles 2 consecutive pages:
+        # [0]=valid/[1]=-1, [2]=-1/[3]=valid, [4]=valid/[5]=OOB, [last]=valid (partial 4-tok group).
+        (
+            n_4tok_straddle,
+            4,
+            1,
+            128,
+            4,
+            4,
+            8,
+            ((0, 0), (3, 1), (4, 2), (n_4tok_straddle - 1, 7)),
+            True,
+        ),
+        # K->V seam straddle where K-side end pages are -1 and ONLY V-side page 2 (max_v_extra > 0)
+        # or page 0 is valid — directly tests the ~ok seam fallback branch.
+        (n_4tok_straddle, 4, 1, 128, 4, 4, 8, ((2, 3),), True),
+        (n_4tok_straddle, 4, 1, 128, 4, 4, 8, ((0, 0),), True),
+    ]
+    for idx, (
+        n_pages,
+        pt,
+        h_kv,
+        head_dim,
+        k_bpw,
+        v_bpw,
+        pool_pages,
+        valid_map,
+        expect_grps_gt1,
+    ) in enumerate(cases):
+        raw_k, raw_v = make_structured_kv(
+            n_pages, h_kv, pt, head_dim, device=dev, dtype=_BF16, seed=980 + idx
+        )
+        plan = backend.plan_encoder(
+            dev,
+            bpw=k_bpw,
+            head_dim=head_dim,
+            total_tokens=n_pages * h_kv * pt,
+            fuse_kv=(k_bpw == v_bpw),
+        )
+        if expect_grps_gt1 and hasattr(plan.launch, "grps"):
+            assert plan.launch.grps > 1
+        if pt == 4 and h_kv == 1 and n_pages == n_4tok_straddle and hasattr(plan.launch, "pairs"):
+            assert plan.launch.pairs == 4
+
+        pool = TrellisKVPagePool.empty(
+            pool_pages, h_kv, head_dim, page_tokens=pt, key_bpw=k_bpw, value_bpw=v_bpw, device=dev
+        )
+        ref = TrellisKVPagePool.empty(
+            pool_pages, h_kv, head_dim, page_tokens=pt, key_bpw=k_bpw, value_bpw=v_bpw, device=dev
+        )
+        _poison_trellis_pool(pool)
+        _poison_trellis_pool(ref)
+
+        all_bad = torch.full((n_pages,), -1, dtype=_I32, device=dev)
+        all_bad[0], all_bad[-1] = pool_pages, pool_pages + 77
+        freeze_trellis_kv_pages_(raw_k, raw_v, pool, all_bad)
+        _assert_poisoned_pool_slots(pool, ref, ())
+
+        pids = torch.full((n_pages,), -1, dtype=_I32, device=dev)
+        if n_pages > 6:
+            pids[5] = pool_pages
+            pids[n_pages - 2] = pool_pages + 13
+        src_idxs = [src for src, _ in valid_map]
+        dst_idxs = tuple(dst for _, dst in valid_map)
+        for src, dst in valid_map:
+            pids[src] = dst
+
+        freeze_trellis_kv_pages_(raw_k, raw_v, pool, pids)
+        freeze_trellis_kv_pages_(
+            raw_k[src_idxs].contiguous(),
+            raw_v[src_idxs].contiguous(),
+            ref,
+            _i32(list(dst_idxs), dev),
+        )
+        _assert_poisoned_pool_slots(pool, ref, dst_idxs)
+
+
+@pytest.mark.gpu
+@REQUIRE_TRELLIS_KV_GPU
+def test_trellis_freeze_sentinel_cuda_graph_and_compile() -> None:
+    """Verify live ``page_ids`` sentinel mutations under CUDA Graph and ``torch.compile``."""
+    dev = torch.device("cuda")
+    pool_pages, n_g, pt_g, h_g, d_g = 8, 64, 16, 2, 256
+    rk_g, rv_g = make_structured_kv(n_g, h_g, pt_g, d_g, device=dev, dtype=_BF16, seed=995)
+    pool_g = TrellisKVPagePool.empty(
+        pool_pages, h_g, d_g, page_tokens=pt_g, key_bpw=4, value_bpw=4, device=dev
+    )
+    ref_g = TrellisKVPagePool.empty(
+        pool_pages, h_g, d_g, page_tokens=pt_g, key_bpw=4, value_bpw=4, device=dev
+    )
+    pids_g = torch.full((n_g,), -1, dtype=_I32, device=dev)
+    pids_g[0] = 0
+    for _ in range(2):
+        freeze_trellis_kv_pages_(rk_g, rv_g, pool_g, pids_g)
+    torch.cuda.synchronize(dev)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        freeze_trellis_kv_pages_(rk_g, rv_g, pool_g, pids_g)
+
+    _poison_trellis_pool(pool_g)
+    _poison_trellis_pool(ref_g)
+    pids_g.fill_(-1)
+    graph.replay()
+    torch.cuda.synchronize(dev)
+    _assert_poisoned_pool_slots(pool_g, ref_g, ())
+
+    pids_g[n_g - 1] = 6
+    graph.replay()
+    torch.cuda.synchronize(dev)
+    freeze_trellis_kv_pages_(
+        rk_g[n_g - 1 : n_g].contiguous(),
+        rv_g[n_g - 1 : n_g].contiguous(),
+        ref_g,
+        _i32([6], dev),
+    )
+    _assert_poisoned_pool_slots(pool_g, ref_g, (6,))
+
+    counter = CompileCounterWithBackend("eager")
+
+    @torch.compile(fullgraph=True, dynamic=True, backend=counter)
+    def _compiled_freeze(k_t: torch.Tensor, v_t: torch.Tensor, p_t: torch.Tensor) -> None:
+        freeze_trellis_kv_pages_(k_t, v_t, pool_g, p_t)
+
+    _poison_trellis_pool(pool_g)
+    _poison_trellis_pool(ref_g)
+    pids_c = torch.full((n_g,), -1, dtype=_I32, device=dev)
+    pids_c[17] = 4
+    _compiled_freeze(rk_g, rv_g, pids_c)
+    freeze_trellis_kv_pages_(
+        rk_g[17:18].contiguous(),
+        rv_g[17:18].contiguous(),
+        ref_g,
+        _i32([4], dev),
+    )
+    assert counter.frame_count == 1
+    _assert_poisoned_pool_slots(pool_g, ref_g, (4,))

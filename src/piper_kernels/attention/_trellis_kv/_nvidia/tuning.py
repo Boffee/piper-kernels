@@ -194,12 +194,29 @@ def target_encoder_l2_budget_bytes(target: AcceleratorTarget, llc_bytes: int = 0
     return max(_MIN_ENCODER_L2_BUDGET_BYTES, 4 * eff_llc)
 
 
+def bp_step_u32_for_encoder(bpw: int, *, pairs: int) -> int:
+    """Return per-step uint32 backpointer stride for one NVIDIA Viterbi token group."""
+    cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
+    bp_mode = 0 if bpw == 2 else (1 if bpw <= 4 else 2)
+    return (cap * pairs) >> (3 - bp_mode)
+
+
+def encoder_maxnreg(*, pairs: int, states_per_th: int) -> int | None:
+    """Return PTXAS register cap matching the Viterbi DP live set without spilling."""
+    # Schedules with >=2 states/thread hold 8-32 live DP registers; capping at 96 (4-pair) or
+    # 64 (1-pair) stops unconstrained ptxas from spilling while chasing SMEM-impossible residency.
+    # Single-state schedules (states_per_th < 2) stay spill-free at higher occupancy without a cap.
+    if states_per_th < 2:
+        return None
+    return 96 if pairs == 4 else 64
+
+
 def smem_bytes_for_1pair_bp(bpw: int, head_dim: int, double_buf: bool) -> int:
     """Return physical SMEM bytes/CTA for the 1-pair in-SMEM-BP + preloaded-x_rot_t kernel."""
     cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
     q_bytes = (1 << TRELLIS_KV_STATE_BITS) * 4
     ws_words = max((2 if double_buf else 1) * cap, head_dim)
-    bp_step_bytes = (cap // 2) if bpw == 2 else (cap if bpw <= 4 else cap * 2)
+    bp_step_bytes = bp_step_u32_for_encoder(bpw, pairs=1) * 4
     return q_bytes + ws_words * 4 + head_dim * bp_step_bytes
 
 
@@ -250,6 +267,8 @@ __all__ = [
     "TUNING_DATA_PATH",
     "VENDOR_STAGES",
     "NvidiaArchTuning",
+    "bp_step_u32_for_encoder",
+    "encoder_maxnreg",
     "resolve_arch_tuning",
     "smem_bytes_for_1pair_bp",
     "smem_bytes_for_persistent_encoder",

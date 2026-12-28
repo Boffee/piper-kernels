@@ -58,6 +58,8 @@ from .tuning import (
     NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
     NVIDIA_SPARSE_UNION_HASH_WARPS,
     NvidiaArchTuning,
+    bp_step_u32_for_encoder,
+    encoder_maxnreg,
     resolve_arch_tuning,
     smem_bytes_for_persistent_encoder,
     smem_tier_encoder_geometry,
@@ -239,7 +241,6 @@ class NvidiaBackend:
     ) -> EncoderPlan:
         sms = max(1, num_sms)
         cap = 1 << (TRELLIS_KV_STATE_BITS - bpw)
-        bp_mode = 0 if bpw == 2 else (1 if bpw <= 4 else 2)
         total_pairs = total_tokens if fuse_kv else (total_tokens // 2)
 
         # Tier 1: small batch fits in 1 resident SMEM-BP wave (zero global backpointer traffic).
@@ -249,9 +250,7 @@ class NvidiaBackend:
         if 0 < total_pairs <= ctas_smem * sms:
             thr, st, grps, pairs, smem_bp, dbuf = smem_thr, smem_st, 1, 1, True, smem_dbuf
             num_grps_per_side = total_tokens // 2
-            bp_step_u32 = (
-                (cap // 8) if bp_mode == 0 else ((cap // 4) if bp_mode == 1 else (cap // 2))
-            )
+            bp_step_u32 = bp_step_u32_for_encoder(bpw, pairs=1)
             grid_ctas = max(1, total_pairs)
         else:
             # Tier 2 (1-pair) vs Tier 3 (4-pair) using the per-bpw tuned throughput geometry.
@@ -268,13 +267,10 @@ class NvidiaBackend:
             if total_pairs > 0 and needed_ctas_4pair < _ENCODER_4PAIR_MIN_WAVES * sms:
                 pairs = 1
                 num_grps_per_side = total_tokens // 2
-                bp_step_u32 = (
-                    (cap // 8) if bp_mode == 0 else ((cap // 4) if bp_mode == 1 else (cap // 2))
-                )
             else:
                 pairs = 4
                 num_grps_per_side = grps_4pair_side
-                bp_step_u32 = (cap // 2) if bp_mode == 0 else (cap if bp_mode == 1 else cap * 2)
+            bp_step_u32 = bp_step_u32_for_encoder(bpw, pairs=pairs)
 
             total_grps = (2 * num_grps_per_side) if fuse_kv else num_grps_per_side
             needed_ctas = max(1, cdiv(total_grps, grps))
@@ -303,6 +299,7 @@ class NvidiaBackend:
             grid_slots=grid_slots,
             num_warps=num_warps,
             num_sms=sms,
+            maxnreg=encoder_maxnreg(pairs=pairs, states_per_th=st),
         )
         return EncoderPlan(
             rht_num_warps=NVIDIA_ENCODER_RHT_WARPS,
