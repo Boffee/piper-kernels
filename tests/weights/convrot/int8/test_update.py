@@ -5,7 +5,6 @@ import torch
 from _oracles import rotate_groups
 from _triton_inspection import capture_triton_launches
 
-from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights import ConvRotInt8Tensor
 
 _GPU_MARKS = [
@@ -668,27 +667,3 @@ def test_updates_reject_invalid_coefficients_before_mutation(operation, coeffici
     with pytest.raises(error, match=f"{coefficient} must be"):
         getattr(weight, f"{operation}_")(*operands, **{"alpha": 0, coefficient: value})
     assert versions == (weight.qdata._version, weight.scale._version)
-
-
-@pytest.mark.parametrize(
-    ("target", "supported"),
-    [
-        (AcceleratorTarget("cuda", "sm80"), True),
-        (AcceleratorTarget("cuda", "sm89"), True),
-        (AcceleratorTarget("cuda", "sm120"), True),
-        (AcceleratorTarget("cuda", "sm121"), True),
-        (AcceleratorTarget("hip", "gfx1200"), True),
-        (AcceleratorTarget("hip", "gfx1201"), True),
-        (AcceleratorTarget("hip", "gfx1030"), False),
-        (AcceleratorTarget("hip", "gfx1100"), False),
-        (AcceleratorTarget("hip", "gfx942"), False),
-        (AcceleratorTarget("cuda", "sm75"), False),
-        (AcceleratorTarget("cuda"), False),
-        (AcceleratorTarget("cpu"), False),
-    ],
-)
-def test_fused_addmm_target_support(target: AcceleratorTarget, supported: bool) -> None:
-    pytest.importorskip("triton")
-    from piper_kernels.weights._convrot.int8 import dispatch as int8_triton  # noqa: PLC0415
-
-    assert int8_triton._supports_fused_addmm(target) is supported

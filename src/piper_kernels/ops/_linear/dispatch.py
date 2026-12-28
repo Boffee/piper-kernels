@@ -33,8 +33,12 @@ from piper_kernels._validation import (
     require_strided,
 )
 from piper_kernels.collectives import CollectiveMailbox, all_reduce
-from piper_kernels.weights._convrot.int8 import dispatch as int8_weight_dispatch
+from piper_kernels.weights._convrot.int8._rms_norm import (
+    all_reduce_rms_norm_rotate_quantize_input,
+    rms_norm_rotate_quantize_input,
+)
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8.validation import can_fuse_grouped_in_row
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
@@ -626,7 +630,7 @@ def _try_fused_convrot_int8_collective(
         else _as_2d_view(norm_spec.norm_out, rows, in_features)
     )
     with autocast_disabled(input.device):
-        q_2d, s_1d = int8_weight_dispatch.all_reduce_rms_norm_rotate_quantize_input(
+        q_2d, s_1d = all_reduce_rms_norm_rotate_quantize_input(
             inp_2d,
             group_size,
             mb.data_ptrs,
@@ -689,7 +693,7 @@ def _try_fused_convrot_int8_norm(
         if isinstance(g_dim, torch.SymInt) or isinstance(h_dim, torch.SymInt):
             grouped_ok = False
         elif norm_spec.grouped_in_row:
-            grouped_ok = int8_weight_dispatch.can_fuse_grouped_in_row(g_dim, h_dim, group_size)
+            grouped_ok = can_fuse_grouped_in_row(g_dim, h_dim, group_size)
         else:
             grouped_ok = g_dim > 0 and h_dim > 0
     triton_ok = (
@@ -762,7 +766,7 @@ def _try_fused_convrot_int8_norm(
         else _as_2d_view(norm_spec.norm_out, rows, in_features, flatten_groups=flatten_groups)
     )
     with autocast_disabled(input.device):
-        q_2d, s_1d = int8_weight_dispatch.rms_norm_rotate_quantize_input(
+        q_2d, s_1d = rms_norm_rotate_quantize_input(
             inp_2d,
             group_size,
             residual_2d=res_2d,

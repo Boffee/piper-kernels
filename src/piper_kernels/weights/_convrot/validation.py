@@ -7,10 +7,9 @@ from collections.abc import Sequence
 import torch
 from torch._subclasses.functional_tensor import FunctionalTensor
 
-from piper_kernels._validation import in_fake_mode
+from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES, in_fake_mode
 
 SUPPORTED_GROUP_SIZES = (16, 64, 256)
-SUPPORTED_LOGICAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 def validate_group_size(group_size: int) -> int:
@@ -130,7 +129,6 @@ def merge_act_per_tensor_scales(
 
 __all__ = [
     "SUPPORTED_GROUP_SIZES",
-    "SUPPORTED_LOGICAL_DTYPES",
     "merge_act_per_tensor_scales",
     "validate_activation_scale",
     "validate_group_size",

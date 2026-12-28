@@ -15,17 +15,13 @@ from _compile_resources import (
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from piper_kernels.weights._convrot.int8.validation import can_fuse_grouped_in_row
+
 
 def _load_int8_kernels():
     from piper_kernels.weights._convrot.int8 import kernels as int8_kernels  # noqa: PLC0415
 
     return int8_kernels
-
-
-def _load_int8_dispatch():
-    from piper_kernels.weights._convrot.int8 import dispatch as int8_dispatch  # noqa: PLC0415
-
-    return int8_dispatch
 
 
 _FUSED_NORM_CASES = [
@@ -377,7 +373,6 @@ def test_all_reduce_rms_norm_rotate_quantize_kernel_compiles_zero_spills(
 
 
 def test_can_fuse_grouped_in_row_sub_group_size_contracts() -> None:
-    int8_dispatch = _load_int8_dispatch()
     # Supported sub-group-size shapes: group_size % group_dim == 0, row aligned, <= 4096 tile.
     for g, h, gs in (
         (32, 128, 256),
@@ -389,7 +384,7 @@ def test_can_fuse_grouped_in_row_sub_group_size_contracts() -> None:
         (16, 16, 256),
         (4, 2048, 256),
     ):
-        assert int8_dispatch.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
+        assert can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
     # Rejected: exceeds 4096 sub-group spill bound, straddles Hadamard group, or non-divisor.
     for g, h, gs in (
         (48, 128, 256),
@@ -400,7 +395,7 @@ def test_can_fuse_grouped_in_row_sub_group_size_contracts() -> None:
         (32, 0, 256),
         (32, 128, 0),
     ):
-        assert not int8_dispatch.can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
+        assert not can_fuse_grouped_in_row(g, h, gs), (g, h, gs)
 
 
 @pytest.mark.parametrize(

@@ -9,6 +9,7 @@ import torch
 
 from piper_kernels._triton import runtime
 from piper_kernels._validation import (
+    SUPPORTED_LOGICAL_DTYPES,
     autocast_disabled,
     in_fake_mode,
     is_fake_or_compiling,
@@ -18,7 +19,6 @@ from piper_kernels._validation import (
 from piper_kernels.weights._convrot._quantization import dequantize_weight
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.validation import (
-    SUPPORTED_LOGICAL_DTYPES,
     validate_activation_scale,
     validate_group_size,
     validate_hp_weight,

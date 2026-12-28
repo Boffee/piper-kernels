@@ -15,6 +15,12 @@ from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
 
 from .quantize import quantize_int8
 
+# Shared conservative schedule for fused addmm_; only block_n varies with group_size.
+ADDMM_BLOCK_M = 16
+ADDMM_BLOCK_K = 32
+ADDMM_NUM_WARPS = 4
+ADDMM_NUM_STAGES = 1
+
 
 @triton.jit
 def convrot_int8_requantize_update_rows_kernel(
@@ -183,6 +189,10 @@ def convrot_int8_merge_lora_tiles_kernel(
 
 
 __all__ = [
+    "ADDMM_BLOCK_K",
+    "ADDMM_BLOCK_M",
+    "ADDMM_NUM_STAGES",
+    "ADDMM_NUM_WARPS",
     "convrot_int8_merge_lora_tiles_kernel",
     "convrot_int8_requantize_update_rows_kernel",
 ]

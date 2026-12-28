@@ -12,7 +12,7 @@ from piper_kernels._input_activations import (
     parse_activation,
 )
 from piper_kernels._triton.targets import INT8_MAX_REDUCTION_WIDTH
-from piper_kernels._validation import require_strided, tensors_may_overlap
+from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES, require_strided, tensors_may_overlap
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._convrot.trellis.validation import validate_stacked_trellis_tensors
@@ -22,12 +22,6 @@ from piper_kernels.weights._dispatch import is_slot_contiguous as _is_slot_conti
 from piper_kernels.weights.trellis._layout import validate_block_size
 
 from .contracts import MoEOperands, MoEWeightKind, MoEWeightOperands
-
-SUPPORTED_LOGICAL_DTYPES: tuple[torch.dtype, ...] = (
-    torch.float16,
-    torch.bfloat16,
-    torch.float32,
-)
 
 
 def validate_convrot_widths(
@@ -690,7 +684,6 @@ def reject_weight_aliasing(ops: MoEOperands) -> None:
 
 
 __all__ = [
-    "SUPPORTED_LOGICAL_DTYPES",
     "extract_weight_storage",
     "reject_autograd",
     "reject_weight_aliasing",

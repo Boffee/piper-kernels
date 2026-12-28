@@ -5,8 +5,8 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._stochastic_quantization import stochastic_round_to_int
+from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES
 from piper_kernels.weights._convrot._rotation import rotate_groups
-from piper_kernels.weights._convrot.validation import SUPPORTED_LOGICAL_DTYPES
 
 
 def dequantize_weight(

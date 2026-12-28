@@ -1122,8 +1122,8 @@ def test_l0_jit_modules_are_pure_gpu_compute() -> None:
             "attention/_projected/convrot/int8_piper",
             None,
             '__all__ = ["v"]\n',
-            {"piper_kernels.attention._projected.convrot._output"},
-            "_output",
+            {"piper_kernels.attention._projected.convrot._launch"},
+            "_launch",
         ),
         (
             "ops",

@@ -16,11 +16,19 @@ from .rms_norm import (
     convrot_int8_rms_norm_rotate_quantize_rows_kernel,
 )
 from .update import (
+    ADDMM_BLOCK_K,
+    ADDMM_BLOCK_M,
+    ADDMM_NUM_STAGES,
+    ADDMM_NUM_WARPS,
     convrot_int8_merge_lora_tiles_kernel,
     convrot_int8_requantize_update_rows_kernel,
 )
 
 __all__ = [
+    "ADDMM_BLOCK_K",
+    "ADDMM_BLOCK_M",
+    "ADDMM_NUM_STAGES",
+    "ADDMM_NUM_WARPS",
     "convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel",
     "convrot_int8_merge_lora_tiles_kernel",
     "convrot_int8_quantize_rows_kernel",

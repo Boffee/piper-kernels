@@ -4,11 +4,42 @@ from __future__ import annotations
 
 import torch
 
-from piper_kernels.weights._convrot.validation import (
-    SUPPORTED_LOGICAL_DTYPES,
-    validate_group_size,
-)
+from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES
+from piper_kernels.weights._convrot.validation import validate_group_size
 from piper_kernels.weights._dispatch import is_slot_contiguous
+
+FUSED_NORM_SINGLE_PASS_MAX_WIDTH = 8192
+_FUSED_NORM_SUBGROUP_MAX_WIDTH = 4096
+
+
+def _next_power_of_2(n: int) -> int:
+    # Pure-Python bit smear mirrors ``triton.next_power_of_2`` without importing Triton
+    # and stays symbolic under TorchDynamo (``.bit_length()`` specializes SymInts early
+    # and triggers PyTorch 2.15's ``TensorVariable._method_size_stride`` SymInt crash).
+    n -= 1
+    n |= n >> 1
+    n |= n >> 2
+    n |= n >> 4
+    n |= n >> 8
+    n |= n >> 16
+    n |= n >> 32
+    return n + 1
+
+
+def can_fuse_grouped_in_row(num_groups: int, group_dim: int, group_size: int) -> bool:
+    """Return whether grouped-in-row RMSNorm + ConvRot + INT8 fits the single-pass 2-D tile."""
+    if num_groups <= 0 or group_dim <= 0 or group_size <= 0:
+        return False
+    block_g = _next_power_of_2(num_groups)
+    block_h = _next_power_of_2(group_dim)
+    if group_dim >= group_size:
+        return group_dim % group_size == 0 and block_g * block_h <= FUSED_NORM_SINGLE_PASS_MAX_WIDTH
+    return (
+        block_h == group_dim
+        and group_size % group_dim == 0
+        and (num_groups * group_dim) % group_size == 0
+        and block_g * block_h <= _FUSED_NORM_SUBGROUP_MAX_WIDTH
+    )
 
 
 def validate_conv3d_channels(channels: int) -> None:
@@ -74,4 +105,9 @@ def validate_storage(
         )
 
 
-__all__ = ["validate_conv3d_channels", "validate_storage"]
+__all__ = [
+    "FUSED_NORM_SINGLE_PASS_MAX_WIDTH",
+    "can_fuse_grouped_in_row",
+    "validate_conv3d_channels",
+    "validate_storage",
+]
