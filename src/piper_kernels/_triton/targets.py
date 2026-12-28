@@ -16,10 +16,6 @@ SUPPORTED_AMD_PLATFORMS: tuple[str, ...] = ("linux", "win32")
 
 # Largest K avoiding signed int32 wrap on 128 x 128 worst-case int8 products.
 INT8_MAX_REDUCTION_WIDTH = (2**31 - 1) // (128 * 128)
-GFX1201_INT8_ACCUMULATOR_SEED = 0x155555
-GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION = 4096
-# Two output workgroups per WGP on 32-WGP gfx1201.
-GFX1201_MIN_FULL_GRID_TILES = 64
 
 _BLACKWELL_ARCHITECTURES = frozenset({"sm120", "sm121"})
 _MAX_SHARED_MEM_BYTES: Mapping[str, int] = MappingProxyType(
@@ -273,40 +269,6 @@ def resolve_last_level_cache_bytes(target: AcceleratorTarget, cache_bytes: int =
     if cache_bytes > 0:
         return cache_bytes
     return target.default_last_level_cache_bytes or 0
-
-
-def int8_accumulator_seed_for_width(
-    reduction_width: int,
-    output_tiles: int,
-    *,
-    min_tiles: int = GFX1201_MIN_FULL_GRID_TILES,
-) -> int:
-    """Return ``0x155555`` when ``(reduction_width, output_tiles)`` fits the safe seed window."""
-    seed = GFX1201_INT8_ACCUMULATOR_SEED
-    if (
-        output_tiles >= min_tiles
-        and GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION
-        <= reduction_width
-        <= (2**31 - 1 - seed) // (128 * 128)
-    ):
-        return seed
-    return 0
-
-
-def gfx1201_int8_accumulator_seed(
-    target: AcceleratorTarget, reduction_width: int, output_tiles: int
-) -> int:
-    """Return the ``0x155555`` zero-crossing seed for long INT8 reductions on gfx1201.
-
-    For reductions of 4,096+ INT8 elements across a full grid (>= 64 output tiles) on
-    ``gfx1201``, seeding INT32 accumulators with ``0x155555`` centers partial sums away
-    from the signed zero crossing, sustaining higher matrix clock frequency on a stock
-    RX 9070 XT. Kernels subtract the seed in INT32 before scaling; each INT8 product
-    contributes at most ``128 * 128``, bounding the overflow-safe reduction width.
-    """
-    if not (target.backend == "hip" and target.architecture == "gfx1201"):
-        return 0
-    return int8_accumulator_seed_for_width(reduction_width, output_tiles)
 
 
 _SM_COUNT_CACHE: dict[int, int] = {}

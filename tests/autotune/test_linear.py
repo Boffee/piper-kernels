@@ -9,7 +9,8 @@ from typing import Any
 import pytest
 import torch
 
-from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
+from piper_kernels._triton._amd.accumulator_seed import GFX1201_INT8_ACCUMULATOR_SEED
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning import (
     DispatchThreshold,
     TraitTable,

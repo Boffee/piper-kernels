@@ -322,7 +322,7 @@ def dispatch_unquantized_linear_projections(
     resolved_ws = [torch.resolve_neg(torch.resolve_conj(w)) for w in weights]
     resolved_bs = [None if b is None else torch.resolve_neg(torch.resolve_conj(b)) for b in biases]
     x_2d = _flatten_2d(resolved_x)
-    fence_opts = lds_only_fence_options(target.is_amd_hip)
+    fence_opts = lds_only_fence_options(target)
 
     results: list[torch.Tensor | None] = [
         input.new_empty((*leading, 0)) if w.shape[0] == 0 else None for w in resolved_ws

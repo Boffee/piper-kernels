@@ -7,6 +7,7 @@ from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.int8.dispatch import (
     convrot_head_needs_rot_buf,
     plan_convrot_head_epilogue,
+    use_convrot_pdl,
 )
 
 
@@ -30,6 +31,8 @@ def test_plan_convrot_head_epilogue_nvidia_pdl_and_caps() -> None:
     assert p_def.needs_rot_buf is True
     assert p_def.use_last_cta is False
     assert p_def.use_pdl is True
+    assert p_def.reciprocal_scale is False
+    assert p_def.lds_only_fences is False
     assert p_def.reduce_constexprs() == {
         "convrot_h4_groups": 128,
         "needs_stride64": True,
@@ -163,7 +166,29 @@ def test_plan_convrot_head_epilogue_static_amd_and_fallbacks() -> None:
     assert p_small.accel_backend == "hip"
     assert p_small.num_heads_pad == 16
     assert p_small.use_pdl is False
+    assert p_small.reciprocal_scale is True
+    assert p_small.lds_only_fences is True
     assert p_small.quant_launch_kwargs() == {}
+    assert use_convrot_pdl(sm120) is True
+    assert use_convrot_pdl(AcceleratorTarget("cuda", "sm89")) is False
+    assert use_convrot_pdl(gfx1201) is False
+    assert use_convrot_pdl(AcceleratorTarget("cpu")) is False
+    p_cpu = plan_convrot_head_epilogue(
+        batch=1,
+        seq_q=1,
+        q_heads=16,
+        head_dim=128,
+        group_size=256,
+        has_input_scale=False,
+        target=AcceleratorTarget("cpu"),
+    )
+    assert (
+        p_cpu.accel_backend,
+        p_cpu.use_last_cta,
+        p_cpu.use_pdl,
+        p_cpu.reciprocal_scale,
+        p_cpu.lds_only_fences,
+    ) == ("cuda", False, False, False, False)
 
     p_large_s64 = plan_convrot_head_epilogue(
         batch=2,

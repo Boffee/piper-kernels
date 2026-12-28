@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from functools import partial
 
+from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
 from piper_kernels._triton._amd.grid import dodge_rdna4_wave_cliff
-from piper_kernels._triton.targets import (
-    gfx1201_int8_accumulator_seed,
-    resolve_multiprocessor_count,
-)
+from piper_kernels._triton.targets import resolve_multiprocessor_count
 from piper_kernels._tuning import WarpTileConfig, plan_split_k, select_splitk_tile
 from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
 

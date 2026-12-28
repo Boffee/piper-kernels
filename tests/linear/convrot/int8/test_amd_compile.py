@@ -20,8 +20,9 @@ from _compile_resources import (
 from triton.compiler import ASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
+from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
 from piper_kernels._triton.grid import warp32_launch_config
-from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning import TileConfig
 from piper_kernels.ops._linear.convrot.int8 import _compile, kernels
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod

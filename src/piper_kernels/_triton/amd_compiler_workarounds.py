@@ -47,6 +47,7 @@ import torch
 from triton import knobs
 
 from piper_kernels._triton.runtime import triton_version
+from piper_kernels._triton.targets import AcceleratorTarget
 
 _TRITON_VERSION = triton_version()
 
@@ -79,9 +80,24 @@ memory written by one wave is then not ordered for the rest of its workgroup.
 """
 
 
-def lds_only_fence_options(requested: bool) -> dict[str, object]:
-    """Launch options applying :data:`LDS_ONLY_FENCE_ATTRS` when an execution plan asks."""
-    return {"llvm_fn_attrs": LDS_ONLY_FENCE_ATTRS} if requested and LDS_ONLY_FENCE_ATTRS else {}
+def lds_only_fence_options(
+    requested: bool | AcceleratorTarget, *, allow: bool = True
+) -> dict[str, object]:
+    """Return :data:`LDS_ONLY_FENCE_ATTRS` launch options when enabled and ``allow`` is true."""
+    if isinstance(requested, AcceleratorTarget):
+        is_requested = requested.is_amd_hip
+    elif isinstance(requested, bool):
+        is_requested = requested
+    else:
+        raise TypeError(
+            "lds_only_fence_options expected bool or AcceleratorTarget, "
+            f"got {type(requested).__name__}"
+        )
+    return (
+        {"llvm_fn_attrs": LDS_ONLY_FENCE_ATTRS}
+        if is_requested and allow and LDS_ONLY_FENCE_ATTRS
+        else {}
+    )
 
 
 # Mask 1 lets only non-memory ALU work cross; Triton emits it after each memory op.

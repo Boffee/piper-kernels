@@ -35,7 +35,8 @@ from piper_kernels.weights._convrot.kernels import (
     convrot_quantize_head_stride64_kernel,
 )
 
-from ._nvidia.backend import use_pdl as _nvidia_use_pdl
+from ._amd import backend as _amd_backend
+from ._nvidia import backend as _nvidia_backend
 from .kernels import (
     convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,
     convrot_int8_merge_lora_tiles_kernel,
@@ -70,6 +71,15 @@ _FUSED_NORM_TWO_PASS_BLOCK_K = 2048
 _shares_storage: Callable[[torch.Tensor, torch.Tensor], bool] = torch._C._is_alias_of  # pyright: ignore[reportAttributeAccessIssue]
 
 
+type _VendorBackend = _amd_backend.AmdBackend | _nvidia_backend.NvidiaBackend
+
+
+def _select_vendor_backend(target: AcceleratorTarget) -> _VendorBackend:
+    if target.is_amd_hip:
+        return _amd_backend.BACKEND
+    return _nvidia_backend.BACKEND
+
+
 def _supports_fused_addmm(target: AcceleratorTarget) -> bool:
     """NVIDIA SM80+ (BF16/TF32x3 dots) and AMD RDNA4 (IEEE FP32 dots) share one fused merge."""
     return target.is_supported
@@ -77,7 +87,7 @@ def _supports_fused_addmm(target: AcceleratorTarget) -> bool:
 
 def use_convrot_pdl(target: AcceleratorTarget) -> bool:
     """Return whether ConvRot INT8 prep kernels should emit PDL dependent launches."""
-    return _nvidia_use_pdl(target) if target.is_nvidia_cuda else False
+    return _select_vendor_backend(target).use_pdl(target)
 
 
 def fused_rotate_quantize_input(
@@ -119,7 +129,8 @@ def fused_rotate_quantize_input(
     )
     if not use_warp32:
         raise ValueError(f"ConvRot INT8 preparation has no optimized policy for {resolved}")
-    rows_arg: int | None = m if resolved.is_amd_hip else None
+    backend = _select_vendor_backend(resolved)
+    rows_arg: int | None = m if backend.pass_fused_rotate_rows else None
     with device_context(input.device):
         convrot_int8_rotate_quantize_rows_kernel[(grid_x,)](
             input,
@@ -135,9 +146,9 @@ def fused_rotate_quantize_input(
             up_first=False if activation is None else activation._up_first,
             **activation_kernel_kwargs(activation),
             rows=rows_arg,
-            pdl_launch_dependents=use_convrot_pdl(resolved),
+            pdl_launch_dependents=backend.use_pdl(resolved),
             num_warps=launch_warps,
-            **lds_only_fence_options(resolved.is_amd_hip),
+            **lds_only_fence_options(backend.lds_only_fences),
         )
 
 
@@ -221,7 +232,8 @@ def split_rotate_quantize_input(
     split_warp32, _, _ = warp32_launch_config(
         resolved, m, _SPLIT_K_BLOCK_K, group_size, default_num_warps=_SPLIT_K_NUM_WARPS
     )
-    fence_opts = lds_only_fence_options(resolved.is_amd_hip)
+    backend = _select_vendor_backend(resolved)
+    fence_opts = lds_only_fence_options(backend.lds_only_fences)
     with device_context(input.device):
         if has_static:
             convrot_int8_rotate_quantize_split_k_kernel[(m, num_tiles)](
@@ -328,6 +340,7 @@ def quantize_input(
 ) -> None:
     """Apply the portable split-path rowwise quantization."""
     resolved = AcceleratorTarget.from_device(rotated.device) if target is None else target
+    backend = _select_vendor_backend(resolved)
     m, k = rotated.shape
     with device_context(rotated.device):
         convrot_int8_quantize_rows_kernel[(m,)](
@@ -336,7 +349,7 @@ def quantize_input(
             row_scales,
             k,
             block_size=max(128, triton.next_power_of_2(k)),
-            reciprocal_scale=resolved.is_amd_hip,
+            reciprocal_scale=backend.reciprocal_scale,
             static_scale_ptr=input_scale,
             num_warps=num_warps,
         )
@@ -566,8 +579,9 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
     reloads_residual = (
         (not single_pass) and (residual_2d is not None) and (has_rms_norm or input_scale is None)
     )
-    compiler_options = lds_only_fence_options(resolved.is_amd_hip and not reloads_residual)
-    pdl_launch_dependents = use_convrot_pdl(resolved)
+    backend = _select_vendor_backend(resolved)
+    compiler_options = lds_only_fence_options(backend.lds_only_fences, allow=not reloads_residual)
+    pdl_launch_dependents = backend.use_pdl(resolved)
 
     with device_context(input_2d.device):
         convrot_int8_rms_norm_rotate_quantize_rows_kernel[(grid_x,)](
@@ -610,7 +624,7 @@ def rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused norm+prep si
             block_g=block_g,
             block_k=block_k,
             accelerator_backend=resolved.backend,
-            reciprocal_scale=resolved.is_amd_hip,
+            reciprocal_scale=backend.reciprocal_scale,
             all_row_contiguous=all_row_contiguous,
             gate_broadcast_width=gate_broadcast_width,
             use_warp32=use_warp32,
@@ -674,7 +688,8 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
     if grid_x != rows:
         use_warp32 = False
         num_warps = _select_fused_norm_warps(block_k)
-    pdl_launch_dependents = use_convrot_pdl(resolved)
+    backend = _select_vendor_backend(resolved)
+    pdl_launch_dependents = backend.use_pdl(resolved)
 
     is_vec16 = (input_2d.data_ptr() % 16 == 0) and (row_width_int % vec_elems == 0)
     row_units = row_width_int // vec_elems if is_vec16 else row_width_int
@@ -739,7 +754,7 @@ def all_reduce_rms_norm_rotate_quantize_input(  # noqa: PLR0913 - public fused c
             "has_norm_out": has_rms_norm and norm_out_2d is not None,
             "has_static_scale": input_scale is not None,
             "accelerator_backend": resolved.backend,
-            "reciprocal_scale": resolved.is_amd_hip,
+            "reciprocal_scale": backend.reciprocal_scale,
             "use_warp32": use_warp32,
             "pdl_launch_dependents": pdl_launch_dependents,
             "norm_before_gate": norm_before_gate,
@@ -839,7 +854,7 @@ def _addmm_fused_(
                     new_scale,
                     tiles,
                     block_size=triton.next_power_of_2(tiles),
-                    reciprocal_scale=resolved.is_amd_hip,
+                    reciprocal_scale=_select_vendor_backend(resolved).reciprocal_scale,
                     num_warps=4,
                 )
         # Every packing CTA must finish reading the old scales before replacement.
@@ -989,7 +1004,7 @@ def _requantize_update_(
             has_base=beta != 0,
             has_update=has_update,
             stochastic=rounding_seed is not None,
-            reciprocal_scale=resolved.is_amd_hip,
+            reciprocal_scale=_select_vendor_backend(resolved).reciprocal_scale,
             num_warps=8,
         )
 
@@ -1079,7 +1094,9 @@ class ConvRotHeadEpiloguePlan:
     num_heads_pad: int
     has_static_scale: bool
     accel_backend: Literal["cuda", "hip"]
-    use_pdl: bool = False
+    use_pdl: bool
+    reciprocal_scale: bool
+    lds_only_fences: bool
 
     def reduce_constexprs(self) -> dict[str, object]:
         """Return ConvRot epilogue constexpr kwargs for a head-per-CTA reduce kernel."""
@@ -1103,9 +1120,7 @@ class ConvRotHeadEpiloguePlan:
                 "pdl_launch_dependents": True,
                 "launch_pdl": True,
             }
-        if self.needs_stride64 and self.accel_backend == "hip":
-            return lds_only_fence_options(True)
-        return {}
+        return lds_only_fence_options(self.lds_only_fences, allow=self.needs_stride64)
 
 
 def plan_convrot_head_epilogue(
@@ -1121,7 +1136,7 @@ def plan_convrot_head_epilogue(
     pdl_max_tokens: int | None = None,
 ) -> ConvRotHeadEpiloguePlan:
     """Resolve fused head-epilogue mode, cross-head stride-64 flag, last-CTA, and PDL."""
-    is_hip = target.is_amd_hip
+    backend = _select_vendor_backend(target)
     use_fused, needs_stride64, needs_rot_buf = _convrot_head_flags(
         q_heads=q_heads,
         head_dim=head_dim,
@@ -1131,7 +1146,11 @@ def plan_convrot_head_epilogue(
     total_tokens = batch * seq_q
     # AMD RDNA4 benefits from single-launch last-CTA fusion; NVIDIA prefers parallel quant + PDL.
     resolved_last_cta = (
-        (is_hip and needs_rot_buf and (total_tokens <= _DEFAULT_LAST_CTA_MAX_TOKENS))
+        (
+            backend.prefer_last_cta_head_epilogue
+            and needs_rot_buf
+            and (total_tokens <= _DEFAULT_LAST_CTA_MAX_TOKENS)
+        )
         if use_last_cta is None
         else (needs_rot_buf and use_last_cta)
     )
@@ -1141,7 +1160,7 @@ def plan_convrot_head_epilogue(
     use_pdl = (
         use_fused
         and (not resolved_last_cta)
-        and use_convrot_pdl(target)
+        and backend.use_pdl(target)
         and (pdl_cap > 0)
         and (total_tokens <= pdl_cap)
     )
@@ -1155,8 +1174,10 @@ def plan_convrot_head_epilogue(
         q_heads=q_heads,
         num_heads_pad=triton.next_power_of_2(q_heads) if resolved_last_cta else 1,
         has_static_scale=use_fused and has_input_scale,
-        accel_backend="hip" if is_hip else "cuda",
+        accel_backend=backend.accelerator_backend,
         use_pdl=use_pdl,
+        reciprocal_scale=backend.reciprocal_scale,
+        lds_only_fences=backend.lds_only_fences,
     )
 
 
@@ -1256,7 +1277,7 @@ class ConvRotHeadEpilogue:
             return
         plan = self.plan
         if plan.needs_rot_buf and not plan.use_last_cta:
-            recip_scale = plan.accel_backend == "hip"
+            recip_scale = plan.reciprocal_scale
             quant_kwargs = plan.quant_launch_kwargs()
             with device_context(self._rot_buf.device):
                 if plan.needs_stride64:

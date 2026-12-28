@@ -223,7 +223,10 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
                 "piper_kernels.attention._kernels.qk_quantization.int8.sage.reference",
             }
         ),
-        external_vendor_exact_tpls=("piper_kernels._triton.{vendor}.grid",),
+        external_vendor_exact_tpls=(
+            "piper_kernels._triton.{vendor}.accumulator_seed",
+            "piper_kernels._triton.{vendor}.grid",
+        ),
     ),
     "launch": RoleImportRule(
         own_exact=frozenset({"_launch", "validation"}),

@@ -112,6 +112,7 @@ _BLESSED_L0_AND_LAYOUT_SEAMS: frozenset[str] = frozenset(
         "piper_kernels._residual",
         "piper_kernels._rms_norm",
         "piper_kernels._stochastic_quantization",
+        "piper_kernels._triton._amd.accumulator_seed",
         "piper_kernels._triton._nvidia.tma",
         "piper_kernels._triton.amd_compiler_workarounds",
         "piper_kernels._triton.compiler",
@@ -650,6 +651,8 @@ _TRITON_FREE_SEAM_MODULES: frozenset[str] = frozenset(
         "piper_kernels.weights._convrot",
         "piper_kernels.weights._convrot.validation",
         "piper_kernels.weights._convrot._prepare",
+        "piper_kernels.weights._convrot.int8._amd.backend",
+        "piper_kernels.weights._convrot.int8._nvidia.backend",
         "piper_kernels.weights._convrot.int8.validation",
         "piper_kernels.weights._convrot.trellis.validation",
         "piper_kernels.weights._convrot.trellis._structural",
@@ -811,14 +814,17 @@ _VENDOR_DEVICE_GATE_MODULES: frozenset[str] = frozenset(
         "src/piper_kernels/collectives/_collectives/validation.py",
     }
 )
-# Positive list of tuning-free 3-role / L1 shared dispatchers (no _nvidia/_amd folders).
+# Positive list of tuning-free 3-role / L1 shared dispatchers (no _nvidia/_amd backend doors).
 _SHARED_VENDOR_DISPATCH_MODULES: frozenset[str] = frozenset(
     {
-        "src/piper_kernels/attention/_ring_kv/dispatch.py",
-        "src/piper_kernels/ops/_dynamic_conv/dispatch.py",
         "src/piper_kernels/ops/_linear/dispatch.py",
-        "src/piper_kernels/weights/_convrot/int8/dispatch.py",
         "src/piper_kernels/weights/trellis/_decode/dispatch.py",
+    }
+)
+# Non-4-role vendor-door dispatchers that own _nvidia/ and _amd/ backends (strict router-only rule).
+_VENDOR_DOOR_DISPATCH_MODULES: frozenset[str] = frozenset(
+    {
+        "src/piper_kernels/weights/_convrot/int8/dispatch.py",
     }
 )
 _VENDOR_ROUTER_FN_PREFIXES: tuple[str, ...] = ("select_", "_select_", "resolve_", "_resolve_")
@@ -830,12 +836,10 @@ def test_no_arch_predicates_outside_vendor_folders() -> None:
     offenders: dict[str, list[tuple[int, str]]] = {}
     for path in iter_python_files(SRC_ROOT):
         rel = path.relative_to(SRC_ROOT)
-        if rel.parts[0] == "_triton":
-            continue
         source = read_text(path)
         filename = str(path)
         hits: list[tuple[int, str]] = []
-        if not any(part in ("_nvidia", "_amd") for part in rel.parts):
+        if rel.parts[0] != "_triton" and not any(part in ("_nvidia", "_amd") for part in rel.parts):
             hits.extend(shared_arch_predicate_hits(source, filename))
         if "_amd" not in rel.parts:
             hits.extend(
@@ -851,13 +855,14 @@ def test_no_arch_predicates_outside_vendor_folders() -> None:
 def test_vendor_predicates_contained_to_vendor_doors() -> None:
     """Contain host vendor predicates to L0 ``_triton/``, ``_nvidia/``, ``_amd/``, & doors.
 
-    - Inside 4-role features (which own ``_nvidia/`` and ``_amd/``): vendor predicates may appear
+    - Inside 4-role features (and ``_VENDOR_DOOR_DISPATCH_MODULES``): vendor predicates may appear
       only in top-level ``if`` branch tests of ``dispatch.py`` backend/plan selector functions
       (never in call args, ternaries, assignments, nested defs, or any other feature module).
-    - Outside 4-role features: allowed only in the exact shared-dispatcher and device-gate lists.
+    - Outside vendor-door features: allowed only in the exact shared-dispatcher & device-gate lists.
     """
     offenders: dict[str, list[tuple[int, str, str, bool]]] = {}
     observed_shared_dispatch: set[str] = set()
+    observed_vendor_doors: set[str] = set()
     observed_device_gates: set[str] = set()
     four_role_prefixes = tuple(f"{feat}/" for feat in FOUR_ROLE_FEATURES)
     for path in iter_python_files(SRC_ROOT):
@@ -869,8 +874,11 @@ def test_vendor_predicates_contained_to_vendor_doors() -> None:
             continue
         rel_src = rel.as_posix()
         rel_repo = path.relative_to(REPO_ROOT).as_posix()
-        if rel_src.startswith(four_role_prefixes):
-            is_root_dispatch = (
+        is_vendor_door = rel_repo in _VENDOR_DOOR_DISPATCH_MODULES
+        if rel_src.startswith(four_role_prefixes) or is_vendor_door:
+            if is_vendor_door:
+                observed_vendor_doors.add(rel_repo)
+            is_root_dispatch = is_vendor_door or (
                 rel.parent.as_posix() in FOUR_ROLE_FEATURES and rel.name == "dispatch.py"
             )
             bad = (
@@ -899,6 +907,12 @@ def test_vendor_predicates_contained_to_vendor_doors() -> None:
         "Leaky vendor predicates outside _triton/, _nvidia/, _amd/, and dispatch.py vendor doors "
         "(expose semantic capabilities on vendor backends or L0 _triton/ instead): "
         f"{offenders}"
+    )
+    assert_exact_allowlist(
+        observed_vendor_doors,
+        _VENDOR_DOOR_DISPATCH_MODULES,
+        label="_VENDOR_DOOR_DISPATCH_MODULES",
+        guidance="Keep vendor checks inside _nvidia/, _amd/, or strict dispatch.py doors",
     )
     assert_exact_allowlist(
         observed_shared_dispatch,
@@ -1178,10 +1192,19 @@ def test_containment_detectors_catch_violations() -> None:
         (1, "supports_tma"),
     ]
     assert shared_arch_predicate_hits(
-        "gfx1201_int8_accumulator_seed(t, 1, 1)\n",
+        "from piper_kernels._triton._amd.accumulator_seed import (\n"
+        "    gfx1201_int8_accumulator_seed as seed_fn,\n"
+        ")\n"
+        "def gfx1201_int8_accumulator_seed(): pass\n"
+        "x = GFX1201_INT8_ACCUMULATOR_SEED\n"
+        "seed_fn(t, 1, 1)\n",
         names=AMD_ONLY_ARCH_HELPERS,
         include_bare_names=True,
-    ) == [(1, "gfx1201_int8_accumulator_seed")]
+    ) == [
+        (1, "gfx1201_int8_accumulator_seed"),
+        (4, "gfx1201_int8_accumulator_seed"),
+        (5, "GFX1201_INT8_ACCUMULATOR_SEED"),
+    ]
     assert vendor_predicate_hits(
         "def select_backend(t, b: Literal['cuda', 'hip'] = 'cuda'):\n"
         "    if t.is_amd_hip: return 1\n"
