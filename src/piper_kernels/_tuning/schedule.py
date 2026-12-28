@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from .configs import (
-    WAVE_COST_SCALE,
     TileConfig,
     TileLike,
     WarpTileConfig,
@@ -351,10 +350,11 @@ def plan_split_k(
     max_splits: int = 8,
     pow2: bool = False,
 ) -> int:
-    """Choose analytical Split-K / Split-KV factor minimizing wave-completion + reduction cost.
+    """Choose wave-capped Split-K / Split-KV factor minimizing K-tiles/CTA within ``target_waves``.
 
     Accepts a ``TileConfig``/``WarpTileConfig`` or a ``(block_m, block_n, block_k)`` tuple and
-    picks the smallest ``s`` in ``1..limit`` minimizing wave-completion + reduction cost.
+    picks the smallest ``s`` in ``1..limit`` minimizing ``ceil(total_k_tiles / s)`` without
+    spilling past the ``num_multiprocessors * target_waves`` CTA budget.
     """
     block_m, block_n, block_k = (
         tile if isinstance(tile, tuple) else (tile.block_m, tile.block_n, tile.block_k)
@@ -368,19 +368,19 @@ def plan_split_k(
         return 1
 
     total_k_tiles = (k + block_k - 1) // block_k
-    limit = min(max_splits, total_k_tiles, max(1, k // min_k_per_split))
     num_mps = max(1, num_multiprocessors)
     base_ctas = batch * ((rows + block_m - 1) // block_m) * ((cols + block_n - 1) // block_n)
-    best_s, _ = _best_split_k(
-        base_ctas=base_ctas,
-        total_k_tiles=total_k_tiles,
-        limit=limit,
-        num_mps=num_mps,
-        target_waves=target_waves,
-        cost_scaled=WAVE_COST_SCALE,
-        pow2=pow2,
-    )
-    return best_s
+    max_for_wave = (num_mps * target_waves) // base_ctas
+    limit = min(max_splits, total_k_tiles, k // min_k_per_split, max_for_wave)
+    if limit <= 1:
+        return 1
+    if not pow2:
+        k_tiles_per_cta = (total_k_tiles + limit - 1) // limit
+        return (total_k_tiles + k_tiles_per_cta - 1) // k_tiles_per_cta
+    best_p = 1
+    while (best_p << 1) <= limit:
+        best_p <<= 1
+    return best_p
 
 
 def _splitk_tile_geometry(

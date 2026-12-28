@@ -364,8 +364,8 @@ def test_plan_split_k_wave_completion_and_bounds() -> None:
         )
         == 16
     )
-    # SM-wave tail smoothing: 256 base CTAs on 170 SMs with target_waves=4 splits past 2
-    # (512 % 170 = 2 tail) and is block_k-invariant across block_k=64 and block_k=128 at K=4096.
+    # Wave-capped pow2 sizing: 256 base CTAs on 170 SMs with target_waves=4 (680 CTA budget)
+    # caps at split_k=2 (512 <= 680) instead of spilling past target_waves (block_k-invariant).
     sk_bk64 = plan_split_k(
         (16, 1, 64),
         rows=16,
@@ -386,7 +386,67 @@ def test_plan_split_k_wave_completion_and_bounds() -> None:
         max_splits=8,
         pow2=True,
     )
-    assert sk_bk64 == sk_bk128 == 4
+    assert sk_bk64 == sk_bk128 == 2
+    # Partially full wave budgets (> 50% of target_waves * num_mps) never spill past target_waves.
+    assert (
+        plan_split_k((1, 1, 1), rows=1, cols=768, k=64, num_multiprocessors=32, target_waves=32)
+        == 1
+    )
+    assert (
+        plan_split_k((1, 1, 1), rows=1, cols=512, k=112, num_multiprocessors=170, target_waves=4)
+        == 1
+    )
+    assert (
+        plan_split_k(
+            (16, 32, 128), rows=8, cols=4096, k=4096, num_multiprocessors=170, target_waves=1
+        )
+        == 1
+    )
+    # Uneven K partition minimizes K-tiles/CTA with the smallest split_k inside the wave budget.
+    assert (
+        plan_split_k(
+            (32, 64, 128),
+            rows=1,
+            cols=704,
+            k=12416,
+            num_multiprocessors=170,
+            target_waves=1,
+            max_splits=16,
+        )
+        == 14
+    )
+    assert (
+        plan_split_k(
+            (1, 1, 1), rows=1, cols=1, k=4, num_multiprocessors=3, target_waves=1, max_splits=8
+        )
+        == 2
+    )
+    assert (
+        plan_split_k(
+            (1, 1, 1),
+            rows=1,
+            cols=1,
+            k=5,
+            num_multiprocessors=4,
+            target_waves=1,
+            max_splits=8,
+            pow2=True,
+        )
+        == 4
+    )
+    assert (
+        plan_split_k(
+            (1, 1, 1),
+            rows=1,
+            cols=1,
+            k=10,
+            num_multiprocessors=7,
+            target_waves=1,
+            max_splits=8,
+            pow2=True,
+        )
+        == 4
+    )
     # min_k_per_split and total_k_tiles cap split_k cleanly.
     assert (
         plan_split_k(
@@ -581,6 +641,16 @@ def test_schedule_planners_compile_single_frame_under_dynamic_inductor() -> None
             max_splits=16,
             pow2=True,
         )
+        sk2_exact = plan_split_k(
+            t1,
+            rows=1,
+            cols=cols,
+            k=k,
+            num_multiprocessors=170,
+            target_waves=1,
+            max_splits=16,
+            pow2=False,
+        )
         t3 = select_tile(sched_2t, rows=16, cols=cols, num_multiprocessors=32)
         t4, sk3 = select_splitk_tile(
             sched_2t,
@@ -591,7 +661,7 @@ def test_schedule_planners_compile_single_frame_under_dynamic_inductor() -> None
             max_splits=8,
             pow2=True,
         )
-        return x + (t1.block_m + t2.block_n + sk1 + sk2 + t3.block_m + t4.block_n + sk3)
+        return x + (t1.block_m + t2.block_n + sk1 + sk2 + sk2_exact + t3.block_m + t4.block_n + sk3)
 
     torch.compiler.reset()
     counter = CompileCounterWithBackend("inductor")

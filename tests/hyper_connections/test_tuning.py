@@ -227,14 +227,14 @@ def test_hc_prepare_occupancy_and_stream_alignment_invariants() -> None:
     assert m1_small_amd.up_block_h <= 4
     assert m1_small_amd.down_block_k == 1024
 
-    # AMD RDNA4 M=1 must still Split-K on standard rank=256 shapes (no collapse to split_k=1).
+    # AMD RDNA4 M=1 must still Split-K when rank fits inside the CU wave budget (no collapse to 1).
     for target, wgps in ((gfx1200, 28), (gfx1201, 32)):
-        m1_r256 = amd_backend.BACKEND.plan_m1(
+        m1_r128 = amd_backend.BACKEND.plan_m1(
             target,
-            HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
+            HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=128, n_down=132, total_rows=1),
             num_sms=wgps,
         )
-        assert m1_r256.split_k > 1
+        assert m1_r128.split_k > 1
 
     # Rows in 17..31 already pad to >= 32 under block_m=16, so block_m=32 stays eligible,
     # whereas rows <= 16 stay capped at block_m=16 to avoid 2x wasted M-padding.
@@ -562,10 +562,10 @@ def test_hc_m1_splitk_caps_warps_per_cu_to_hardware_limit() -> None:
     """Verify AMD RDNA4 M=1 Split-K targets 16w/CU (50% of 32) while NVIDIA targets 24w/SM."""
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     sm120 = AcceleratorTarget("cuda", "sm120")
-    inp = HcPrepareInputs(num_streams=4, hidden_dim=4096, rank=128, n_down=128, total_rows=1)
-    # Apples-to-apples at 64 compute units with a 2-warp m1_down tile (block_n=1, 128 base CTAs):
-    # - gfx1201 (32 WGPs = 64 CUs, 16w/CU): 8 waves/CU = 512 target CTAs -> split_k == 4
-    # - sm120   (64 SMs,           24w/SM): 12 waves/SM = 768 target CTAs -> split_k == 8
+    inp = HcPrepareInputs(num_streams=4, hidden_dim=4096, rank=96, n_down=96, total_rows=1)
+    # Apples-to-apples at 64 compute units with a 2-warp m1_down tile (block_n=1, 96 base CTAs):
+    # - gfx1201 (32 WGPs = 64 CUs, 16w/CU): 8 waves/CU = 512 CTA budget (512//96=5) -> split_k == 4
+    # - sm120   (64 SMs,           24w/SM): 12 waves/SM = 768 CTA budget (768//96=8) -> split_k == 8
     # (16w/SM on sm120 would have produced split_k == 4, proving 24 vs 16 discrimination.)
     assert amd_backend.BACKEND.plan_m1(gfx1201, inp, num_sms=32).split_k == 4
     sm120_2w = nv_backend.make_backend(
