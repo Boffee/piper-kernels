@@ -6,6 +6,7 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     resolve_compute_unit_count,
     resolve_last_level_cache_bytes,
+    resolve_max_warps_per_cu,
 )
 
 from .._planning import (
@@ -24,9 +25,8 @@ from ..contracts import (
 )
 from .tuning import AmdArchTuning, resolve_arch_tuning
 
-# Hardware wave32 budget (16 wave32/CU) and 32-warp single-tile ceiling (0 spills on RDNA4).
+# 32-warp single-tile ceiling (0 spills on RDNA4); parallel radix targets 50% CU wave32 occupancy.
 _AMD_RADIX_POLICY = RadixVendorPolicy(
-    target_warps_per_cu=16,
     single_tile_max_warps=32,
     cand_topk_mult=8,
     fused_score_hist_max_h=16,
@@ -135,6 +135,7 @@ class AmdSparseIndexerBackend:
             inputs,
             _AMD_RADIX_POLICY,
             eff_cus=max(32, resolve_compute_unit_count(target, num_sms)),
+            target_warps_per_cu=resolve_max_warps_per_cu(target) // 2,
         )
 
 

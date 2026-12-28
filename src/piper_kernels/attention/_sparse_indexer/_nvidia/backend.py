@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from piper_kernels._triton.targets import AcceleratorTarget, resolve_compute_unit_count
+from piper_kernels._triton.targets import (
+    AcceleratorTarget,
+    resolve_compute_unit_count,
+    resolve_max_warps_per_cu,
+)
 
 from .._planning import (
     RadixVendorPolicy,
@@ -21,9 +25,8 @@ from ..contracts import (
 )
 from .tuning import NvidiaArchTuning, resolve_arch_tuning
 
-# Hardware warp budget (48 warps/SM) and 16-warp single-tile ceiling (32w spills on sm120).
+# 16-warp single-tile ceiling (32w spills on sm120); target warps/SM derives from target hardware.
 _NVIDIA_RADIX_POLICY = RadixVendorPolicy(
-    target_warps_per_cu=48,
     single_tile_max_warps=16,
     cand_topk_mult=16,
     fused_score_hist_max_h=64,
@@ -127,6 +130,7 @@ class NvidiaSparseIndexerBackend:
             inputs,
             _NVIDIA_RADIX_POLICY,
             eff_cus=max(32, resolve_compute_unit_count(target, num_sms)),
+            target_warps_per_cu=resolve_max_warps_per_cu(target),
             use_pdl=target.supports_pdl,
         )
 

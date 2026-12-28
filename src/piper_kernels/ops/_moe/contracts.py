@@ -11,7 +11,7 @@ from piper_kernels._input_activations import (
     Activation,
     validate_activation_op_args,
 )
-from piper_kernels._triton.targets import AcceleratorTarget, resolve_last_level_cache_bytes
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 if TYPE_CHECKING:
@@ -39,9 +39,6 @@ SHARED_STAGES: frozenset[str] = frozenset(
 
 MAX_GRID_Y = 65535
 
-TRELLIS_SCRATCH_BYTES = 32 * 1024 * 1024
-TRELLIS_LARGE_SCRATCH_BYTES = 64 * 1024 * 1024
-TRELLIS_LARGE_LLC_MIN_BYTES = 96 * 1024 * 1024
 TRELLIS_GLUON_BLOCK_SIZES: tuple[int, ...] = (64, 128, 256)
 
 BATCH_BLOCK_M = 16
@@ -159,22 +156,6 @@ def expected_skewed_m_tiles(num_pairs: int, active_slots: int, block_m: int) -> 
 def clamp_batched_gemv_block_m(max_block_m: int, rows: int) -> int:
     """Clamp batched decode GEMV ``block_m`` to power-of-two capacity ``<= max_block_m``."""
     return min(max_block_m, 1 << (max(2, rows) - 1).bit_length())
-
-
-def resolve_trellis_scratch_bytes(
-    target: AcceleratorTarget | None = None,
-    *,
-    last_level_cache_bytes: int = 0,
-) -> int:
-    """Return INT8 scratch decode workspace budget sized to target LLC capacity."""
-    llc = (
-        resolve_last_level_cache_bytes(target, last_level_cache_bytes)
-        if target is not None
-        else max(0, last_level_cache_bytes)
-    )
-    if llc >= TRELLIS_LARGE_LLC_MIN_BYTES:
-        return TRELLIS_LARGE_SCRATCH_BYTES
-    return TRELLIS_SCRATCH_BYTES
 
 
 def select_moe_execution_regime(
@@ -930,9 +911,6 @@ __all__ = [
     "PREFILL_WORKSPACE_BYTES",
     "SHARED_STAGES",
     "TRELLIS_GLUON_BLOCK_SIZES",
-    "TRELLIS_LARGE_LLC_MIN_BYTES",
-    "TRELLIS_LARGE_SCRATCH_BYTES",
-    "TRELLIS_SCRATCH_BYTES",
     "WEIGHTED_REDUCE_BLOCK_N",
     "ChunkRoutingOperands",
     "CompileCallback",
@@ -979,7 +957,6 @@ __all__ = [
     "prefill_bytes_per_pair",
     "resolve_int8_vec_u32",
     "resolve_quantized_moe_regime",
-    "resolve_trellis_scratch_bytes",
     "select_bucket_num_warps",
     "select_int8_activate_schedule",
     "select_moe_execution_regime",

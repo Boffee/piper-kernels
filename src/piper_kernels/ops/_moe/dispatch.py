@@ -20,6 +20,7 @@ from piper_kernels._tuning import plan_split_k
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
+from piper_kernels.ops._linear.convrot.trellis.contracts import default_w8a8_scratch_budget
 from piper_kernels.weights._dispatch import is_slot_contiguous
 from piper_kernels.weights.trellis._decode.dispatch import decode_slots_int8_out
 from piper_kernels.weights.trellis._layout import uniform_3d_span_bytes
@@ -49,7 +50,6 @@ from .contracts import (
     max_bucket_tiles,
     prefill_bytes_per_pair,
     resolve_int8_vec_u32,
-    resolve_trellis_scratch_bytes,
     select_prefill_chunk_rows,
     select_unquantized_prefill_plan,
 )
@@ -398,8 +398,8 @@ def _run_prefill_int8_proj(  # noqa: PLR0913 - executes one INT8/Trellis prefill
         )
         return
 
-    scratch_bytes = resolve_trellis_scratch_bytes(
-        ctx.target, last_level_cache_bytes=device_last_level_cache_bytes(x_q.device)
+    scratch_bytes = default_w8a8_scratch_budget(
+        target=ctx.target, last_level_cache_bytes=device_last_level_cache_bytes(x_q.device)
     )
     slot_decoded_bytes = out_features * in_features
     if slot_decoded_bytes <= scratch_bytes:
