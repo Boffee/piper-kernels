@@ -1,8 +1,8 @@
-"""Pure-Python validation, wrapping, and reference helpers for ``prepare_for=`` ConvRot prep.
+"""Pure-Python validation and wrapping helpers for ``prepare_for=`` ConvRot prep.
 
-Keep this module strictly free of Triton imports so portable CPU, fake-tensor,
-and ``torch.compile`` paths can validate and wrap prepared activations without
-initializing GPU drivers.
+Strictly free of Triton imports and concrete weight-tensor subclasses so portable
+CPU, fake-tensor, and ``torch.compile`` paths can validate and wrap prepared
+activations without pulling GPU kernels or format implementations.
 """
 
 from __future__ import annotations
@@ -10,14 +10,11 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._validation import autocast_disabled, reject_autograd, require_strided
-from piper_kernels.weights._convrot._quantization import (
-    dynamic_quantize_rows,
+from piper_kernels._validation import reject_autograd, require_strided
+from piper_kernels.weights._convrot.validation import (
     validate_activation_scale,
+    validate_group_size,
 )
-from piper_kernels.weights._convrot._rotation import rotate_groups, validate_group_size
-from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
-from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight, is_slot_contiguous
 
 
@@ -153,27 +150,7 @@ def validate_prepare_for_weight(
         expected_in_features_label=expected_in_features_label,
     )
     if isinstance(prepare_for, QuantizedWeight):
-        if not isinstance(prepare_for, (ConvRotInt8Tensor, ConvRotTrellisTensor)):
-            raise TypeError(
-                f"{operator} prepare_for does not support quantized weight type "
-                f"{type(prepare_for).__name__}"
-            )
-        prepare_for._validate_storage_for_export()
-        if isinstance(prepare_for, ConvRotInt8Tensor):
-            reject_autograd(
-                prepare_for,
-                prepare_for.scale,
-                prepare_for.act_per_tensor_scale,
-                operator=operator,
-            )
-            return int(prepare_for.group_size), prepare_for.act_per_tensor_scale
-        reject_autograd(
-            prepare_for,
-            prepare_for.scale,
-            prepare_for.block_scales,
-            operator=operator,
-        )
-        return int(prepare_for.group_size), None
+        return prepare_for._convrot_prepare_spec(operator=operator)
     require_strided(prepare_for, name=f"{operator} prepare_for weight")
     if prepare_for.ndim == 3 and not is_slot_contiguous(prepare_for):
         raise ValueError(f"{operator} 3-D prepare_for weight must be contiguous per expert slot")
@@ -218,55 +195,6 @@ def wrap_prepared_activation(
         logical_dtype=logical_dtype,
         leading_shape=leading_shape,
         in_features=in_features,
-    )
-
-
-def prepare_activation_reference(
-    input: torch.Tensor,  # noqa: A002 - match linear/moe_ffn terminology
-    *,
-    group_size: int,
-    input_scale: torch.Tensor | None = None,
-    clone_unquantized: bool = False,
-) -> PreparedActivation:
-    """Portable FP32 PyTorch reference for ConvRot INT8 / unquantized ``prepare_for=`` snapshots."""
-    leading = tuple(input.shape[:-1])
-    in_features = input.shape[-1]
-    if group_size == 0:
-        return wrap_prepared_activation(
-            input,
-            logical_dtype=input.dtype,
-            leading_shape=leading,
-            in_features=in_features,
-            clone_unquantized=clone_unquantized,
-        )
-    if input.numel() == 0:
-        return wrap_prepared_activation(
-            torch.empty((*leading, in_features), dtype=torch.int8, device=input.device),
-            logical_dtype=input.dtype,
-            leading_shape=leading,
-            in_features=in_features,
-            group_size=group_size,
-            scale=torch.empty(leading, dtype=torch.float32, device=input.device),
-            input_scale_source=input_scale,
-        )
-    with autocast_disabled(input.device):
-        x_2d = input.reshape(-1, in_features)
-        rotated = rotate_groups(x_2d.to(torch.float32), group_size)
-        if input_scale is not None:
-            scale = input_scale.to(device=input.device, dtype=torch.float32).reshape(())
-            qdata = (rotated / scale).round().clamp(-128, 127).to(torch.int8)
-            row_scales = scale.expand(x_2d.shape[0]).contiguous()
-        else:
-            qdata, row_scales = dynamic_quantize_rows(rotated)
-            row_scales = row_scales.squeeze(-1).contiguous()
-    return wrap_prepared_activation(
-        qdata.reshape((*leading, in_features)).contiguous(),
-        logical_dtype=input.dtype,
-        leading_shape=leading,
-        in_features=in_features,
-        group_size=group_size,
-        scale=row_scales.reshape(leading).contiguous(),
-        input_scale_source=input_scale,
     )
 
 
@@ -319,7 +247,6 @@ def wrap_head_prepared_output(
 
 
 __all__ = [
-    "prepare_activation_reference",
     "validate_convrot_prep_args",
     "validate_head_prepare_for",
     "validate_prepare_for_weight",

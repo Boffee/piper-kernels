@@ -24,11 +24,11 @@ from piper_kernels._validation import (
     validate_nonnegative_int,
     validate_positive_finite_float,
 )
-from piper_kernels.weights._convrot._quantization import validate_activation_scale
-from piper_kernels.weights._convrot.int8._quantization import (
+from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8.validation import (
     validate_storage as validate_convrot_int8_storage,
 )
-from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.validation import validate_activation_scale
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
 
 type ResidualScaleMode = Literal["identity", "hc_sigmoid"]

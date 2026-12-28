@@ -29,16 +29,16 @@ from piper_kernels._validation import (
     tensors_may_overlap,
 )
 from piper_kernels._validation import reject_autograd as _reject_autograd
-from piper_kernels.weights._convrot._quantization import (
-    validate_activation_scale as validate_int8_activation_scale,
-)
-from piper_kernels.weights._convrot.int8._quantization import (
+from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8.validation import (
     validate_storage as validate_int8_storage,
 )
-from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._convrot.trellis.validation import (
     validate_storage as validate_trellis_storage,
+)
+from piper_kernels.weights._convrot.validation import (
+    validate_activation_scale as validate_int8_activation_scale,
 )
 from piper_kernels.weights._dispatch import (
     QuantizedWeight,

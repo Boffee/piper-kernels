@@ -8,7 +8,7 @@ from typing import Any, cast
 import torch
 
 from piper_kernels._validation import PrevalidationSlot
-from piper_kernels.weights._convrot.int8 import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from . import dispatch
 from .contracts import Conv3dOperands, Padding

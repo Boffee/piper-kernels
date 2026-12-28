@@ -1,5 +1,1 @@
-"""ConvRotInt8Tensor storage and conversion API."""
-
-from .tensor import ConvRotInt8Tensor
-
-__all__ = ["ConvRotInt8Tensor"]
+"""ConvRot INT8 weight format package; import ``tensor`` or ``validation`` directly."""

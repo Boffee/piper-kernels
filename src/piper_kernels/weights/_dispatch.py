@@ -980,6 +980,12 @@ class QuantizedWeight(torch.Tensor):
             f"{type(self).__name__} does not implement quantized storage export"
         )
 
+    def _convrot_prepare_spec(self, *, operator: str) -> tuple[int, torch.Tensor | None]:
+        """Validate this weight for ``prepare_for=`` and return ``(group_size, input_scale)``."""
+        raise TypeError(
+            f"{operator} prepare_for does not support quantized weight type {type(self).__name__}"
+        )
+
     @property
     def capabilities(self) -> WeightCapabilities:
         """Return meta-safe layout capabilities for this quantized weight instance."""

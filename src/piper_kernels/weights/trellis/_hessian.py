@@ -7,7 +7,8 @@ from dataclasses import dataclass
 import torch
 
 from piper_kernels._validation import validate_finite_float
-from piper_kernels.weights._convrot._rotation import rotate_groups, validate_group_size
+from piper_kernels.weights._convrot._rotation import rotate_groups
+from piper_kernels.weights._convrot.validation import validate_group_size
 
 from ._layout import resolve_block_size, validate_block_size
 

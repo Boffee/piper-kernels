@@ -13,15 +13,16 @@ from piper_kernels._validation import (
     in_fake_mode,
     is_fake_or_compiling,
     is_fake_tensor,
+    reject_autograd,
 )
-from piper_kernels.weights._convrot._quantization import (
+from piper_kernels.weights._convrot._quantization import dequantize_weight
+from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.validation import (
     SUPPORTED_LOGICAL_DTYPES,
-    dequantize_weight,
     validate_activation_scale,
+    validate_group_size,
     validate_hp_weight,
 )
-from piper_kernels.weights._convrot._rotation import validate_group_size
-from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import (
     GatherSlotSpan,
     QuantizedWeight,
@@ -571,6 +572,16 @@ class ConvRotTrellisTensor(QuantizedWeight):
             self._validate_3d_storage()
             return
         self._validate_2d_storage()
+
+    def _convrot_prepare_spec(self, *, operator: str) -> tuple[int, torch.Tensor | None]:
+        self._validate_storage_for_export()
+        reject_autograd(
+            self,
+            self.scale,
+            self.block_scales,
+            operator=operator,
+        )
+        return int(self.group_size), None
 
     @property
     def capabilities(self) -> WeightCapabilities:

@@ -29,11 +29,11 @@ from piper_kernels.ops._linear.validation import (
     is_convrot_trellis,
     validate_prepared_compatibility,
 )
-from piper_kernels.weights._convrot._quantization import validate_activation_scale
-from piper_kernels.weights._convrot.int8._quantization import validate_storage
+from piper_kernels.weights._convrot.int8.validation import validate_storage
 from piper_kernels.weights._convrot.trellis.validation import (
     validate_storage as validate_trellis_storage,
 )
+from piper_kernels.weights._convrot.validation import validate_activation_scale
 from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
 
 DEFAULT_CHUNK_ROWS = 4_096

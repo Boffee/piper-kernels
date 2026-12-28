@@ -18,10 +18,12 @@ from piper_kernels.ops._linear._common import (
     bind_linear_arguments,
     validate_linear_operands,
 )
-from piper_kernels.weights._convrot._quantization import validate_activation_scale
-from piper_kernels.weights._convrot._rotation import validate_group_size
-from piper_kernels.weights._convrot.int8._quantization import validate_storage
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8.validation import validate_storage
+from piper_kernels.weights._convrot.validation import (
+    validate_activation_scale,
+    validate_group_size,
+)
 from piper_kernels.weights._dispatch import require_untransposed
 
 _SUPPORTED_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)

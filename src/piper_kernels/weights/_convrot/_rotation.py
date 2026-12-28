@@ -1,5 +1,7 @@
 """Portable rotation primitives shared by ConvRot storage formats."""
 
+from __future__ import annotations
+
 import math
 
 import torch
@@ -7,18 +9,7 @@ import torch
 from piper_kernels._triton import runtime
 from piper_kernels._validation import is_fake_or_compiling
 from piper_kernels.weights._convrot.dispatch import rotate_input
-
-SUPPORTED_GROUP_SIZES = (16, 64, 256)
-
-
-def validate_group_size(group_size: int) -> int:
-    """Validate and concretize a regular block-Hadamard group size supported by ConvRot."""
-    if not isinstance(group_size, bool):
-        for supported in SUPPORTED_GROUP_SIZES:
-            if group_size == supported:
-                return supported
-    supported_list = ", ".join(map(str, SUPPORTED_GROUP_SIZES))
-    raise ValueError(f"ConvRot group size must be one of {supported_list}, got {group_size}")
+from piper_kernels.weights._convrot.validation import validate_group_size
 
 
 def _rotate_groups_butterfly(value: torch.Tensor, group_size: int) -> torch.Tensor:
@@ -68,3 +59,6 @@ def rotate_groups(value: torch.Tensor, group_size: int) -> torch.Tensor:
         rotate_input(flat, rotated, group_size, num_warps=4)
         return rotated.reshape(value.shape)
     return _rotate_groups_butterfly(value, group_size)
+
+
+__all__ = ["rotate_groups"]

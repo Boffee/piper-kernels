@@ -5,15 +5,14 @@ from typing import Any, ClassVar, Self, cast
 
 import torch
 
-from piper_kernels.weights._convrot._quantization import (
-    dequantize_weight,
+from piper_kernels._validation import reject_autograd
+from piper_kernels.weights._convrot._quantization import dequantize_weight
+from piper_kernels.weights._convrot.int8._quantization import quantize_weight
+from piper_kernels.weights._convrot.int8.validation import validate_storage
+from piper_kernels.weights._convrot.validation import (
     merge_act_per_tensor_scales,
     validate_activation_scale,
-)
-from piper_kernels.weights._convrot._rotation import validate_group_size
-from piper_kernels.weights._convrot.int8._quantization import (
-    quantize_weight,
-    validate_storage,
+    validate_group_size,
 )
 from piper_kernels.weights._dispatch import (
     QuantizedWeight,
@@ -222,6 +221,16 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         if self.ndim == 3 and self.act_per_tensor_scale is not None:
             raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
         validate_activation_scale(self.act_per_tensor_scale, self.device)
+
+    def _convrot_prepare_spec(self, *, operator: str) -> tuple[int, torch.Tensor | None]:
+        self._validate_storage_for_export()
+        reject_autograd(
+            self,
+            self.scale,
+            self.act_per_tensor_scale,
+            operator=operator,
+        )
+        return int(self.group_size), self.act_per_tensor_scale
 
     @property
     def capabilities(self) -> WeightCapabilities:

@@ -10,7 +10,7 @@ import torch
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._rms_norm.reference import rms_norm_reference
 from piper_kernels._rms_norm.validation import Norm
-from piper_kernels.weights._convrot._prepare import prepare_activation_reference
+from piper_kernels.weights._convrot.reference import prepare_activation_reference
 
 from .validation import validate_dynamic_conv_prepare_for
 

@@ -7,6 +7,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `weights._convrot`, `_input_activations`, and `tests/architecture` (de-hub `_prepare` & enforce
+  Triton-free validation seams): replaced concrete `ConvRotInt8Tensor`/`ConvRotTrellisTensor`
+  imports in `weights/_convrot/_prepare.py` with a private polymorphic
+  `QuantizedWeight._convrot_prepare_spec` hook; split pure ConvRot validation/reference helpers into
+  `weights/_convrot/validation.py`, `weights/_convrot/int8/validation.py`, and
+  `weights/_convrot/reference.py`; made `weights/_convrot/{int8,trellis}/__init__.py`
+  docstring-only and dropped the unused `GELU_TANH_*` kernel re-export from
+  `_input_activations/__init__.py` (cutting `_prepare` transitive reach 54 → 6 and repo propagation
+  cost `4.05%` → `3.77%`); and locked in CI guardrails (`test_triton_free_convrot_and_activation_seams`
+  plus exact `ROLE_IMPORT_RULES` for `validation`/`ops`).
 - `piper_kernels._tuning`, `ops._linear`, and `ops._moe`: capped L0 `plan_split_k` to the
   `num_multiprocessors * target_waves` CTA budget in closed-form `O(1)` / `O(log max_splits)`
   arithmetic (eliminating multi-wave Split-K spillover across uncalibrated callers and removing the

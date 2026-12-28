@@ -6,8 +6,8 @@ import torch
 
 from piper_kernels._triton import runtime
 from piper_kernels._validation import autocast_disabled
-from piper_kernels.weights._convrot._quantization import validate_hp_weight
 from piper_kernels.weights._convrot._rotation import rotate_groups
+from piper_kernels.weights._convrot.validation import validate_hp_weight
 
 from ._encoder.dispatch import EncodeTargets, encode_chunk, max_encode_chunk_rows
 from ._hessian import (
