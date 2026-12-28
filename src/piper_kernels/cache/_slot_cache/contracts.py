@@ -19,7 +19,7 @@ EWMA_SAMPLE_K = 32
 EWMA_QUERY_BUCKETS: tuple[int, ...] = (16, 64, 512)
 S3_FIFO_META_LEN = 11
 
-# Bidirectional slab-exchange geometry constants (64-word floor, 32-CTA DMA concurrency cap).
+# Bidirectional slab-exchange geometry constants (64-word floor, 32-CTA upper ceiling).
 TRANSFER_MIN_BLOCK_WORDS = 64
 TRANSFER_EXCHANGE_MAX_GRID = 32
 
@@ -73,6 +73,8 @@ class SlotCacheInputs:
     max_copies: int = 0
     max_slot_bytes: int = 4
     use_pdl: bool = False
+    has_host: bool = True
+    num_multiprocessors: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +107,7 @@ class SlotCacheTransferPlan:
 
     block_words: int
     num_warps: int
+    max_grid: int
     use_pdl: bool
 
 

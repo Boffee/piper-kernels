@@ -11,14 +11,13 @@ import torch
 import triton.language as tl
 
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 
 from . import kernels
 from .contracts import (
     EXCHANGE_PHASE_COMPLETE,
     EXCHANGE_PHASE_SUBMIT,
     EXCHANGE_PHASE_SYNC,
-    TRANSFER_EXCHANGE_MAX_GRID,
     ExchangeSlabOperands,
     SlotCacheBackend,
     SlotCacheInputs,
@@ -589,6 +588,7 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
     slab_chunks = []
     if do_wait:
         be = _select_backend(resolved_target, backend)
+        num_mps = device_multiprocessor_count(dev) if target is None else 0
         for chunk_start in range(0, n_total, 3):
             chunk = slabs[chunk_start : chunk_start + 3]
             chunk_plan = be.plan_transfer(
@@ -597,6 +597,8 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
                     max_copies=max_chunk_items,
                     max_slot_bytes=max(int(s.slot_bytes) for s in chunk),
                     use_pdl=(chunk_start == 0) and has_host,
+                    has_host=has_host,
+                    num_multiprocessors=num_mps,
                 ),
             )
             slab_args, total_tiles, slab_flags = _pack_exchange_slabs(
@@ -668,7 +670,7 @@ def launch_exchange_slabs(  # noqa: PLR0913 - validated bidirectional mailbox ex
                 total_tiles,
                 slab_flags,
             ) in slab_chunks:
-                grid_n = min(max(1, sub_len * total_tiles), TRANSFER_EXCHANGE_MAX_GRID)
+                grid_n = min(max(1, sub_len * total_tiles), chunk_plan.max_grid)
                 chunk_pdl = chunk_plan.use_pdl
                 chunk_pdl_opts: dict[str, object] = {"launch_pdl": True} if chunk_pdl else {}
                 kernels.slot_cache_exchange_slabs_u32_kernel[(grid_n,)](
