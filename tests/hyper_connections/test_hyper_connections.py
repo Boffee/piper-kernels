@@ -183,13 +183,13 @@ def _assert_int8_hc_launches(
         "hc_up_mix_int8_tc_kernel",
     ]
     if with_prologue:
-        if rows <= 128 and can_s1 and (rows > 1 or plan.use_pdl):
-            assert launches[:4] == tc_seq
-            assert "hc_prologue_kernel" not in launches
-        elif rows == 1 and not plan.use_pdl:
+        if rows == 1 and target.is_supported:
             expected_m1 = ["hc_prologue_kernel", *m1_seq]
             assert launches[: len(expected_m1)] == expected_m1
-        elif rows <= 128 and not can_s1:
+        elif rows <= plan.max_fused_rows and can_s1:
+            assert launches[:4] == tc_seq
+            assert "hc_prologue_kernel" not in launches
+        elif rows <= plan.max_fused_rows and not can_s1:
             assert "hc_gate_mix_kernel" in launches
         return
     if rows == 1 and target.is_supported:
@@ -1198,6 +1198,7 @@ def test_hc_prologue_standalone_parity(
         pytest.param((4, 4, 256, 64), _FP16, True, True, "silu", -0.5, id="dscale-fp16-tc-neg"),
         pytest.param((512, 4, 256, 64), _BF16, True, True, "silu", 0.0, id="dscale-bf16-pf-0"),
         pytest.param((512, 4, 256, 64), _FP16, True, True, "silu", 0.25, id="dscale-fp16-pf-q"),
+        pytest.param((544, 4, 256, 64), _BF16, True, True, "silu", None, id="prefill-m544-bf16"),
         pytest.param((4, 2, 32, 16), _BF16, True, True, "silu", 0.25, id="splitk1-bf16-silu"),
         pytest.param((4, 2, 32, 16), _BF16, True, True, None, 0.25, id="splitk1-bf16-noact"),
         pytest.param((4, 2, 32, 16), _FP16, True, True, "silu", 0.25, id="splitk1-fp16-silu"),
@@ -1666,10 +1667,15 @@ def test_hc_prepare_validation_and_cpu_rejection() -> None:
         _p((4, 4, 2048, 144), _BF16, (256, 16), "dense", True, "silu", None, id="m4-h2048-r144"),
         _p((32, 4, 512, 128), _FP16, (64, 64), "int8", True, "silu", None, id="m32-fp16-qinj"),
         _p((32, 4, 256, 80), _BF16, (64, 16), "dense", True, "silu", None, id="m32-r80-inj"),
+        _p((32, 4, 256, 80), _BF16, (64, 16), "int8", True, "silu", None, id="m32-r80-qinj"),
         _p((64, 4, 512, 128), _BF16, (64, 64), "dense", False, None, None, id="m64-bf16-tc"),
         _p((128, 4, 512, 256), _BF16, (64, 64), "dense", True, "silu", None, id="m128-bf16-tc"),
-        _p((288, 4, 256, 128), _BF16, (64, 64), "dense", True, "silu", None, id="prefill-m288"),
-        _p((288, 4, 256, 128), _BF16, (64, 64), "int8", False, "silu", None, id="prefill-qinj"),
+        _p((384, 4, 256, 128), _BF16, (64, 64), "dense", True, "silu", None, id="m384-bf16-tc"),
+        _p((512, 4, 256, 128), _BF16, (64, 64), "dense", True, "silu", None, id="m512-bf16-tc"),
+        _p((512, 4, 256, 128), _BF16, (64, 64), "int8", True, "silu", None, id="m512-qinj-tc"),
+        _p((544, 4, 256, 128), _BF16, (64, 64), "dense", True, "silu", None, id="prefill-m544"),
+        _p((544, 4, 256, 128), _BF16, (64, 64), "int8", False, "silu", None, id="prefill-qinj"),
+        _p((4, 6, 4096, 128), _BF16, (256, 64), "dense", True, "silu", None, id="m4-g6-h4096-loop"),
         _p((4, 4, 256, 64), _FP32, (64, 64), "dense-fp32", True, "silu", None, id="m4-fp32-tc"),
         _p((4, 4, 192, 64), _BF16, (64, 64), "dense", True, "silu", None, id="m4-h192-stage1"),
         _p((1, 4, 256, 64), _BF16, (64, 64), "dense", False, "silu", 0.25, id="dscale-m1"),
@@ -1714,7 +1720,7 @@ def test_hc_prepare_convrot_int8_parity_and_launch_paths(
         device,
         shape,
         down_gs=gs[0],
-        n_down=rank + (g if w[4] is not None and inj != "dense-fp32" else 0),
+        n_down=rank + (g if inj == "int8" else 0),
     )
 
 

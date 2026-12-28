@@ -83,7 +83,7 @@ def _install_hc_plan_capture(
         down_weight: Any,
         _up_weight: Any,
         *,
-        inject_weight: torch.Tensor | None = None,
+        inject_weight: torch.Tensor | hc_harness.ConvRotInt8Tensor | None = None,
         prologue: Any = None,
         backend: Any,
         **_kwargs: Any,
@@ -91,17 +91,24 @@ def _install_hc_plan_capture(
         total_rows = int(x.shape[0])
         num_streams, hidden_dim = int(x.shape[-2]), int(x.shape[-1])
         rank = int(down_weight.shape[0])
-        n_down = rank + (num_streams if inject_weight is not None else 0)
-        inp = HcPrepareInputs(
+        is_qinj = isinstance(inject_weight, hc_harness.ConvRotInt8Tensor)
+        tc_inp = HcPrepareInputs(
             num_streams=num_streams,
             hidden_dim=hidden_dim,
             rank=rank,
-            n_down=n_down,
+            n_down=rank + (num_streams if is_qinj else 0),
             total_rows=total_rows,
         )
-        tc_plan = backend.plan_int8_tc(target, inp, num_sms=num_sms)
-        if total_rows == 1 and not (prologue is not None and tc_plan.use_pdl):
-            captured.append(("int8_m1", backend.plan_int8_m1(target, inp, num_sms=num_sms)))
+        tc_plan = backend.plan_int8_tc(target, tc_inp, num_sms=num_sms)
+        if total_rows == 1:
+            m1_inp = HcPrepareInputs(
+                num_streams=num_streams,
+                hidden_dim=hidden_dim,
+                rank=rank,
+                n_down=rank + (num_streams if inject_weight is not None else 0),
+                total_rows=1,
+            )
+            captured.append(("int8_m1", backend.plan_int8_m1(target, m1_inp, num_sms=num_sms)))
         elif total_rows > tc_plan.max_fused_rows:
             captured.append(("int8_fallback", total_rows))
         else:
@@ -214,17 +221,25 @@ def _install_meta_hc_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
             if spec.with_norm_prologue
             else None
         )
+        inject_w: torch.Tensor | hc_harness.ConvRotInt8Tensor | None
+        if not spec.has_inject:
+            inject_w = None
+        elif spec.quant_inject:
+            inject_w = hc_harness.ConvRotInt8Tensor.from_quantized(
+                torch.empty((spec.num_streams, flat_dim), dtype=torch.int8, device=meta),
+                torch.empty((spec.num_streams,), dtype=torch.float32, device=meta),
+                group_size=256,
+                logical_dtype=dtype,
+            )
+        else:
+            inject_w = torch.empty((spec.num_streams, flat_dim), dtype=dtype, device=meta)
         return hc_harness.HcPrepareInt8Fixture(
             x=torch.empty((spec.rows, spec.num_streams, spec.hidden_dim), dtype=dtype, device=meta),
             down_weight=down_w,
             up_weight=up_w,
             down_bias=torch.empty((spec.rank,), dtype=dtype, device=meta),
             up_bias=torch.empty((flat_dim,), dtype=dtype, device=meta),
-            inject_weight=(
-                torch.empty((spec.num_streams, flat_dim), dtype=dtype, device=meta)
-                if spec.has_inject
-                else None
-            ),
+            inject_weight=inject_w,
             inject_bias=(
                 torch.empty((spec.num_streams,), dtype=dtype, device=meta)
                 if spec.has_inject
@@ -397,7 +412,7 @@ def test_hyper_connections_wave_schedule_spill_probes_are_kernel_scoped(
             # Forced max-split pass hits split_k=32 on every TC_DOWN spill spec (live + unaligned).
             assert sum(plan.split_k == 32 for _, plan in captured) >= len(captured) // 2
         elif stage_defn is amd_hc_stages.INT8_TC_DOWN:
-            # Forced max-split pass hits split_k=32 on both h=2048 specs (rows=16 and rows=64 on
+            # Forced max-split pass hits split_k=32 on both h=2048 specs (rows=16 and rows=128 on
             # 32-WGP gfx1201) and stream-aligned max (>= 16) on h=2560 (not divisible by 32*bk).
             assert sum(plan.split_k == 32 for _, plan in captured) >= 4
             assert sum(plan.split_k >= 16 for _, plan in captured) >= len(captured) // 2
@@ -545,7 +560,6 @@ def test_hyper_connections_wave_ring_rotates_weight_slot_for_bf16_and_int8(
             torch.zeros((1,), dtype=torch.float32),
             torch.full((r, flat_dim), 9, dtype=torch.int8),
             torch.zeros((1,), dtype=torch.float32),
-            torch.zeros((1,), dtype=torch.bfloat16),
             torch.zeros((split_k, m, r), dtype=torch.float32),
             torch.zeros((1,), dtype=torch.bfloat16),
             torch.zeros((m, r), dtype=torch.int8),

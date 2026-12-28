@@ -194,7 +194,7 @@ def build_tc_plan(
         num_multiprocessors=_wave_mps(arch.tc_up, eff_mps, eff_cus),
         predicate=_useful_block_m_predicate(arch.tc_up, rows=eff_rows),
     )
-    up_block_h = max(1, min(16, up_tile.block_n // block_g))
+    up_block_h = max(1, up_tile.block_n // block_g)
     up_block_r = min(up_tile.block_k, max(16, next_pow2(inputs.rank)))
     return HcPrepareTcPlan(
         max_fused_rows=arch.tc_max_rows.limit,
@@ -214,19 +214,16 @@ def build_tc_plan(
 
 
 def _int8_tc_down_predicate(
-    schedule: WaveSchedule[TileConfig], *, rows: int, rank: int, hidden_dim: int
+    schedule: WaveSchedule[TileConfig], *, rows: int, hidden_dim: int
 ) -> Callable[[TileConfig], bool] | None:
-    """Prefer tiles avoiding dead M-padding while satisfying ``rank % bn`` and ``hidden % bk``."""
+    """Prefer tiles avoiding dead M-padding while satisfying ``hidden_dim % block_k == 0``."""
     cap = _useful_block_m_cap(schedule, rows=rows)
     pool = tuple(e.config for e in schedule.tiles if cap is None or e.config.block_m <= cap)
-    req_nk = any(rank % t.block_n == 0 and hidden_dim % t.block_k == 0 for t in pool)
-    req_n = (not req_nk) and any(rank % t.block_n == 0 for t in pool)
-    if cap is None and not req_nk and not req_n:
+    req_k = any(hidden_dim % t.block_k == 0 for t in pool)
+    if cap is None and not req_k:
         return None
     return lambda t: (
-        (cap is None or t.block_m <= cap)
-        and (not (req_nk or req_n) or rank % t.block_n == 0)
-        and (not req_nk or hidden_dim % t.block_k == 0)
+        (cap is None or t.block_m <= cap) and (not req_k or hidden_dim % t.block_k == 0)
     )
 
 
@@ -247,9 +244,7 @@ def build_int8_tc_plan(
     eff_mps = resolve_multiprocessor_count(target, num_sms)
     eff_cus = resolve_compute_unit_count(target, num_sms)
 
-    pred = _int8_tc_down_predicate(
-        arch.int8_tc_down, rows=eff_rows, rank=inputs.rank, hidden_dim=inputs.hidden_dim
-    )
+    pred = _int8_tc_down_predicate(arch.int8_tc_down, rows=eff_rows, hidden_dim=inputs.hidden_dim)
     down_tile, raw_split_k = select_splitk_tile(
         arch.int8_tc_down,
         rows=eff_rows,
@@ -261,9 +256,7 @@ def build_int8_tc_plan(
         pow2=False,
         predicate=pred,
     )
-    # Whole-tile unquantized inject requires rank % down_block_n == 0, and single-stream
-    # INT32 Split-K requires hidden_dim % down_block_k == 0.
-    down_block_n = _divisible_pow2_tile(down_tile.block_n, dim=inputs.rank, min_val=16)
+    # Single-stream INT32 Split-K requires hidden_dim % down_block_k == 0.
     down_block_k = _divisible_pow2_tile(down_tile.block_k, dim=inputs.hidden_dim, min_val=64)
     split_k = snap_stream_aligned_split_k(
         raw_split_k,
@@ -280,13 +273,13 @@ def build_int8_tc_plan(
         num_multiprocessors=_wave_mps(arch.int8_tc_up, eff_mps, eff_cus),
         predicate=_useful_block_m_predicate(arch.int8_tc_up, rows=eff_rows),
     )
-    up_block_h = max(1, min(16, up_tile.block_n // block_g))
+    up_block_h = max(1, up_tile.block_n // block_g)
     up_block_r = min(up_tile.block_k, max(32, next_pow2(inputs.rank)))
     return HcPrepareTcPlan(
         max_fused_rows=arch.int8_tc_max_rows.limit,
         split_k=split_k,
         block_m=down_tile.block_m,
-        down_block_n=down_block_n,
+        down_block_n=down_tile.block_n,
         down_block_k=down_block_k,
         down_num_warps=down_tile.num_warps,
         down_num_stages=down_tile.num_stages,

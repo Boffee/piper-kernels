@@ -101,9 +101,9 @@ _KERNEL_SIGS: dict[Any, str] = {
         "out_ptr inj_out_ptr; i32: rank hidden_dim n_down sw_up_row; fp32: down_scale"
     ),
     hc_reduce_rot_quant_kernel: (
-        "*fp32: partials_ptr up_act_scale_ptr hs_ptr; *bf16: down_bias_ptr inj_bias_ptr "
-        "inj_out_ptr; *i8: hq_ptr; i32: total_rows rank num_streams n_down active_split_k; "
-        "fp32: down_scale"
+        "*fp32: partials_ptr inj_part_ptr up_act_scale_ptr hs_ptr; *bf16: down_bias_ptr "
+        "inj_bias_ptr inj_out_ptr; *i8: hq_ptr; i32: total_rows rank num_streams partials_stride "
+        "active_split_k; fp32: down_scale"
     ),
     hc_down_int8_m1_nvidia_kernel: (
         "*bf16: x_ptr winj_unquantized_ptr; *u32: wq_u32_ptr winj_q_u32_ptr; "
@@ -124,23 +124,51 @@ _KERNEL_SIGS: dict[Any, str] = {
         "*bf16: ub_ptr x_ptr out_ptr; i32: rank hidden_dim"
     ),
     hc_prep_int8_streams_kernel: (
-        "*bf16: x_ptr res_ptr res_scale_ptr nw_ptr y_norm_ptr; *fp32: act_scale_ptr xs_ptr; "
-        "*i8: xq_ptr; i32: total_rows num_streams hidden_dim sx_row sr_row srs_row snw_group "
-        "snw_d; fp32: eps weight_offset"
+        "*bf16: x_ptr res_ptr res_scale_ptr nw_ptr winj_ptr y_norm_ptr; "
+        "*fp32: act_scale_ptr xs_ptr inj_part_ptr; *i8: xq_ptr; "
+        "i32: total_rows num_streams hidden_dim sx_row sr_row srs_row snw_group snw_d sw_inj_row; "
+        "fp32: eps weight_offset"
     ),
     hc_down_int8_tc_kernel: (
         "*i8: xq_ptr wq_ptr winj_q_ptr; *fp32: xs_ptr ws_ptr winj_s_ptr partials_ptr; "
-        "*bf16: x_hp_ptr winj_unquantized_ptr; "
-        "i32: total_rows rank flat_dim n_down sx_hp_row sw_inj_row"
+        "i32: total_rows rank flat_dim partials_stride"
     ),
     hc_up_mix_int8_tc_kernel: (
         "*i8: hq_ptr wq_ptr; *fp32: hs_ptr ws_ptr; *bf16: x_ptr up_bias_ptr out_ptr; "
         "i32: total_rows rank hidden_dim sx_row"
     ),
 }
-_UP_MIX_PACKED_TC_ATTRS = {
-    (hc_up_mix_packed_tc_kernel.arg_names.index(n),): [["tt.divisibility", 16]]
-    for n in (
+
+
+def _ptr_div16_attrs(fn: Any, names: tuple[str, ...]) -> dict[Any, Any]:
+    return {(fn.arg_names.index(n),): [["tt.divisibility", 16]] for n in names}
+
+
+_DOWN_TC_ATTRS = _ptr_div16_attrs(
+    hc_down_tc_kernel,
+    (
+        "x_ptr",
+        "w_down_ptr",
+        "w_inj_ptr",
+        "partials_ptr",
+        "done_cnt_ptr",
+        "down_bias_ptr",
+        "inj_bias_ptr",
+        "h_act_ptr",
+        "inj_out_ptr",
+    ),
+)
+_DOWN_INT8_TC_ATTRS = _ptr_div16_attrs(
+    hc_down_int8_tc_kernel,
+    ("xq_ptr", "xs_ptr", "wq_ptr", "ws_ptr", "winj_q_ptr", "winj_s_ptr", "partials_ptr"),
+)
+_UP_MIX_INT8_TC_ATTRS = _ptr_div16_attrs(
+    hc_up_mix_int8_tc_kernel,
+    ("hq_ptr", "hs_ptr", "wq_ptr", "ws_ptr", "x_ptr", "up_bias_ptr", "out_ptr"),
+)
+_UP_MIX_PACKED_TC_ATTRS = _ptr_div16_attrs(
+    hc_up_mix_packed_tc_kernel,
+    (
         "h_act_ptr",
         "w_up_ptr",
         "x_ptr",
@@ -150,8 +178,8 @@ _UP_MIX_PACKED_TC_ATTRS = {
         "hidden_dim",
         "sx_row",
         "sw_up_row",
-    )
-}
+    ),
+)
 
 
 def _fill(value: object, names: str) -> dict[str, object]:
@@ -218,6 +246,7 @@ def _compile_reduce_rot_quant(
     warps: int,
     stages: int,
     *,
+    inj_from_prep: bool = False,
     hip_fences: bool = False,
 ) -> Any:
     consts = _flags(
@@ -225,6 +254,7 @@ def _compile_reduce_rot_quant(
         "has_static_scale",
         has_inj=has_inj,
         has_inj_bias=has_inj,
+        inj_from_prep=inj_from_prep,
         split_k=split_k,
         group_size=64,
         inv_sqrt_g=0.125,
@@ -557,6 +587,58 @@ def test_stream_and_hc_prologue_kernels_ttir_writes() -> None:
                 (["res_ptr"] if has_res else []) + (["y_ptr"] if apply_norm else []),
             )
 
+    # Verify hc_prep_int8_streams_kernel never marks read-only winj_ptr as mutated and only
+    # writes inj_part_ptr when has_unquantized_inj=True (covering both 2D and loop paths).
+    for g_dim, h_dim in ((4, 2048), (6, 4096)):
+        block_g = triton.next_power_of_2(g_dim)
+        px = torch.randn(2, g_dim, h_dim, device=dev, dtype=torch.bfloat16)
+        pwi = torch.randn(g_dim, g_dim * h_dim, device=dev, dtype=torch.bfloat16)
+        py = torch.empty_like(px)
+        pxq = torch.empty(2, g_dim * h_dim, device=dev, dtype=torch.int8)
+        pxs = torch.empty(2, g_dim, device=dev, dtype=torch.float32)
+        pip = torch.empty(2, g_dim, g_dim, device=dev, dtype=torch.float32)
+        for has_uinj in (False, True):
+            _assert_ttir_writes(
+                hc_prep_int8_streams_kernel,
+                {
+                    "x_ptr": px,
+                    "res_ptr": py,
+                    "res_scale_ptr": px,
+                    "nw_ptr": px,
+                    "act_scale_ptr": pxs,
+                    "winj_ptr": pwi if has_uinj else px,
+                    "y_norm_ptr": py,
+                    "xq_ptr": pxq,
+                    "xs_ptr": pxs,
+                    "inj_part_ptr": pip if has_uinj else pxs,
+                    "total_rows": 2,
+                    "num_streams": g_dim,
+                    "hidden_dim": h_dim,
+                    "sx_row": h_dim,
+                    "sr_row": h_dim,
+                    "srs_row": 1,
+                    "snw_group": 0,
+                    "snw_d": 1,
+                    "sw_inj_row": g_dim * h_dim if has_uinj else 0,
+                    "eps": 1e-6,
+                    "weight_offset": 0.0,
+                    "block_h": h_dim,
+                    "block_g": block_g,
+                    "group_size": 256,
+                    "inv_sqrt_g": 256**-0.5,
+                    **_fill(
+                        False,
+                        "has_residual has_residual_scale res_scale_hc_sigmoid has_norm "
+                        "has_norm_weight is_grouped_norm_weight has_norm_weight_offset "
+                        "write_y_norm has_static_scale use_pdl",
+                    ),
+                    "has_unquantized_inj": has_uinj,
+                    "accelerator_backend": "cuda",
+                    "use_warp32": True,
+                },
+                ["xq_ptr", "xs_ptr"] + (["inj_part_ptr"] if has_uinj else []),
+            )
+
 
 @pytest.mark.parametrize(
     ("target", "has_inj", "r_fits", "smoke"),
@@ -637,7 +719,7 @@ def test_hc_prepare_kernels_compile_zero_spills(
             sig = (
                 f"{dn_ptr}: x_ptr w_down_ptr w_inj_ptr down_bias_ptr inj_bias_ptr inj_out_ptr; "
                 f"{h_ptr}: h_act_ptr; {p_ty}: partials_ptr; {d_ty}: done_cnt_ptr; "
-                "i32: total_rows rank num_streams flat_dim n_down sx_row sw_down_row sw_inj_row; "
+                "i32: total_rows rank num_streams flat_dim sx_row sw_down_row sw_inj_row; "
                 "fp32: down_scale"
             )
             consts = _flags(
@@ -658,6 +740,7 @@ def test_hc_prepare_kernels_compile_zero_spills(
                 plan.down_num_warps,
                 plan.down_num_stages,
                 sig=sig,
+                attrs=_DOWN_TC_ATTRS if target.backend == "cuda" else None,
             )
 
         for tc_ptr, h_ptr, scale_h_fp32 in up_variants:
@@ -866,41 +949,46 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         accel, _hc_inputs(hidden_dim, 256, rows=total_rows), num_sms=num_sms
     )
     streams_bh = 2048 if (total_rows == 16 and hidden_dim <= 2048) else 4096
-    _compile(
-        hc_prep_int8_streams_kernel,
-        target,
-        _flags(
-            "has_residual has_residual_scale res_scale_hc_sigmoid has_norm has_norm_weight "
-            "is_grouped_norm_weight has_norm_weight_offset write_y_norm use_warp32",
-            "has_static_scale",
-            block_h=streams_bh,
-            group_size=64,
-            inv_sqrt_g=0.125,
-            accelerator_backend=accel.backend,
-            use_pdl=plan.use_pdl,
-        ),
-        8 if streams_bh <= 2048 else 16,
-        hip_fences=True,
-    )
-    k_per_split = _assert_split_k_aligned(plan, hidden_dim)
-    _compile(
-        hc_down_int8_tc_kernel,
-        target,
-        {
-            "inject_mode": 1,
-            "split_k": plan.split_k,
-            "block_m": plan.block_m,
-            "block_n": plan.down_block_n,
-            "block_k": plan.down_block_k,
-            "use_pdl": plan.use_pdl,
-            "num_streams": 4,
-            "hidden_dim": hidden_dim,
-            "one_shot": k_per_split == plan.down_block_k,
-        },
-        plan.down_num_warps,
-        plan.down_num_stages,
-        hip_fences=True,
-    )
+    for bg, bh in ((4, streams_bh), (8, 4096)) if streams_bh == 4096 else ((4, streams_bh),):
+        _compile(
+            hc_prep_int8_streams_kernel,
+            target,
+            _flags(
+                "has_residual has_residual_scale res_scale_hc_sigmoid has_norm has_norm_weight "
+                "is_grouped_norm_weight has_norm_weight_offset write_y_norm has_unquantized_inj "
+                "use_warp32",
+                "has_static_scale",
+                block_h=bh,
+                block_g=bg,
+                group_size=64,
+                inv_sqrt_g=0.125,
+                accelerator_backend=accel.backend,
+                use_pdl=plan.use_pdl,
+            ),
+            8 if bh <= 2048 else 16,
+            hip_fences=True,
+        )
+    _assert_split_k_aligned(plan, hidden_dim)
+    for has_quant_inj in (False, True):
+        _compile(
+            hc_down_int8_tc_kernel,
+            target,
+            {
+                "has_quant_inj": has_quant_inj,
+                "split_k": plan.split_k,
+                "block_m": plan.block_m,
+                "block_n": plan.down_block_n,
+                "block_k": plan.down_block_k,
+                "use_pdl": plan.use_pdl,
+                "num_streams": 4,
+                "hidden_dim": hidden_dim,
+                "pdl_prefetch_w0": plan.use_pdl and plan.down_num_stages == 1,
+            },
+            plan.down_num_warps,
+            plan.down_num_stages,
+            attrs=_DOWN_INT8_TC_ATTRS if target.backend == "cuda" else None,
+            hip_fences=True,
+        )
     _compile_reduce_rot_quant(
         target,
         True,
@@ -909,9 +997,10 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
         plan.use_pdl,
         plan.reduce_num_warps,
         plan.reduce_num_stages,
+        inj_from_prep=True,
         hip_fences=True,
     )
-    for r_fits in (True, False) if plan.up_block_r >= 256 else (False,):
+    for r_fits in (True, False):
         _compile(
             hc_up_mix_int8_tc_kernel,
             target,
@@ -927,6 +1016,7 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
             ),
             plan.up_num_warps,
             plan.up_num_stages,
+            attrs=_UP_MIX_INT8_TC_ATTRS if target.backend == "cuda" else None,
             hip_fences=True,
         )
 
@@ -951,7 +1041,7 @@ def test_hc_prepare_shipped_wave_tiles_compile_zero_spills(target: GPUTarget) ->
     tc_down_sig = (
         "*bf16: x_ptr w_down_ptr w_inj_ptr down_bias_ptr inj_bias_ptr inj_out_ptr h_act_ptr; "
         "*fp32: partials_ptr; *i32: done_cnt_ptr; "
-        "i32: total_rows rank num_streams flat_dim n_down sx_row sw_down_row sw_inj_row; "
+        "i32: total_rows rank num_streams flat_dim sx_row sw_down_row sw_inj_row; "
         "fp32: down_scale"
     )
     for entry in tbl.tc_down.tiles:
@@ -972,6 +1062,7 @@ def test_hc_prepare_shipped_wave_tiles_compile_zero_spills(target: GPUTarget) ->
                 cfg.num_warps,
                 cfg.num_stages,
                 sig=tc_down_sig,
+                attrs=_DOWN_TC_ATTRS if target.backend == "cuda" else None,
             )
 
     for entry in tbl.tc_up.tiles:
@@ -984,35 +1075,35 @@ def test_hc_prepare_shipped_wave_tiles_compile_zero_spills(target: GPUTarget) ->
                 f"{h_ptr}: h_act_ptr; {tc_ptr}: w_up_ptr x_ptr up_bias_ptr out_ptr; "
                 "i32: total_rows rank hidden_dim sx_row sw_up_row"
             )
-            _compile(
-                hc_up_mix_packed_tc_kernel,
-                target,
-                _flags(
-                    "has_up_bias",
-                    num_streams=4,
-                    block_g=4,
-                    scale_h_fp32=scale_h_fp32,
-                    r_fits=False,
-                    block_m=cfg.block_m,
-                    block_h=max(1, min(16, cfg.block_n // 4)),
-                    block_r=cfg.block_k,
-                    use_pdl=use_pdl,
-                ),
-                cfg.num_warps,
-                cfg.num_stages,
-                sig=sig,
-                attrs=_UP_MIX_PACKED_TC_ATTRS,
-            )
+            for r_fits in (True, False):
+                _compile(
+                    hc_up_mix_packed_tc_kernel,
+                    target,
+                    _flags(
+                        "has_up_bias",
+                        num_streams=4,
+                        block_g=4,
+                        scale_h_fp32=scale_h_fp32,
+                        r_fits=r_fits,
+                        block_m=cfg.block_m,
+                        block_h=max(1, cfg.block_n // 4),
+                        block_r=cfg.block_k,
+                        use_pdl=use_pdl,
+                    ),
+                    cfg.num_warps,
+                    cfg.num_stages,
+                    sig=sig,
+                    attrs=_UP_MIX_PACKED_TC_ATTRS,
+                )
 
     for entry in tbl.int8_tc_down.tiles:
         cfg = entry.config
         for split_k in (16, 32):
-            one_shot = (4 * 2048) // (split_k * cfg.block_k) == 1
             _compile(
                 hc_down_int8_tc_kernel,
                 target,
                 {
-                    "inject_mode": 1,
+                    "has_quant_inj": True,
                     "split_k": split_k,
                     "block_m": cfg.block_m,
                     "block_n": cfg.block_n,
@@ -1020,30 +1111,33 @@ def test_hc_prepare_shipped_wave_tiles_compile_zero_spills(target: GPUTarget) ->
                     "use_pdl": use_pdl,
                     "num_streams": 4,
                     "hidden_dim": 2048,
-                    "one_shot": one_shot,
+                    "pdl_prefetch_w0": use_pdl and cfg.num_stages == 1,
                 },
                 cfg.num_warps,
                 cfg.num_stages,
+                attrs=_DOWN_INT8_TC_ATTRS if target.backend == "cuda" else None,
                 hip_fences=True,
             )
 
     for entry in tbl.int8_tc_up.tiles:
         cfg = entry.config
-        for r_fits in (True, False) if cfg.block_k >= 256 else (False,):
-            _compile(
-                hc_up_mix_int8_tc_kernel,
-                target,
-                _flags(
-                    "has_up_bias",
-                    num_streams=4,
-                    block_g=4,
-                    r_fits=r_fits,
-                    block_m=cfg.block_m,
-                    block_h=max(1, min(16, cfg.block_n // 4)),
-                    block_r=cfg.block_k,
-                    use_pdl=use_pdl,
-                ),
-                cfg.num_warps,
-                cfg.num_stages,
-                hip_fences=True,
-            )
+        for g_dim in (2, 4, 8):
+            for r_fits in (True, False):
+                _compile(
+                    hc_up_mix_int8_tc_kernel,
+                    target,
+                    _flags(
+                        "has_up_bias",
+                        num_streams=g_dim,
+                        block_g=g_dim,
+                        r_fits=r_fits,
+                        block_m=cfg.block_m,
+                        block_h=max(1, cfg.block_n // g_dim),
+                        block_r=cfg.block_k,
+                        use_pdl=use_pdl,
+                    ),
+                    cfg.num_warps,
+                    cfg.num_stages,
+                    attrs=_UP_MIX_INT8_TC_ATTRS if target.backend == "cuda" else None,
+                    hip_fences=True,
+                )

@@ -61,8 +61,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "35864d6c",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -72,8 +72,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "35864d6c",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -83,8 +83,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "e02b2999",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -94,8 +94,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "35864d6c",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -105,8 +105,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "35864d6c",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -116,8 +116,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "35864d6c",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -127,8 +127,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "e02b2999",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -138,8 +138,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "35864d6c",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -149,8 +149,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "35864d6c",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -160,8 +160,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "35864d6c",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -171,38 +171,51 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "35864d6c",
-        "src_hash": "1e0ca0fb6683",
+        "git": "d840a6a1",
+        "src_hash": "ee8c7beb31fc",
         "zero_spill": true,
         "cuda_graph": true
       }
     },
-    "m1_down": {"block_m": 1, "block_n": 1, "block_k": 512, "num_warps": 2, "num_stages": 1},
+    "m1_down": {"block_m": 1, "block_n": 1, "block_k": 256, "num_stages": 1},
     "tc_up": {
       "tiles": [
-        {"config": {"block_m": 16, "block_n": 64, "block_k": 128, "num_stages": 1}, "wave_cost": 1.89, "cta_cost": 1.89},
-        {"config": {"block_m": 32, "block_n": 32, "block_k": 128, "num_stages": 1}, "wave_cost": 1.0, "cta_cost": 1.0}
+        {"config": {"block_m": 16, "block_n": 32, "block_k": 64}, "wave_cost": 1.0, "cta_cost": 1.32},
+        {"config": {"block_m": 16, "block_n": 128, "block_k": 64, "num_warps": 8}, "wave_cost": 3.88, "cta_cost": 3.88},
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 64}, "wave_cost": 1.12, "cta_cost": 1.72},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 64, "num_warps": 8, "num_stages": 3}, "wave_cost": 1.92, "cta_cost": 1.92},
+        {"config": {"block_m": 64, "block_n": 32, "block_k": 64, "num_warps": 8, "num_stages": 3}, "wave_cost": 1.29, "cta_cost": 1.29},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 64, "num_warps": 8}, "wave_cost": 2.14, "cta_cost": 2.28}
       ]
     },
     "tc_max_rows": {"limit": 512},
     "int8_m1_down": {"block_m": 1, "block_n": 8, "block_k": 512, "num_warps": 2},
-    "int8_m1_up": {"block_size": 16, "num_warps": 2, "num_stages": 2},
+    "int8_m1_up": {"block_size": 16, "num_warps": 4},
     "int8_tc_down": {
       "tiles": [
-        {"config": {"block_m": 16, "block_n": 16, "block_k": 128}, "wave_cost": 1.0, "cta_cost": 4.06, "split_slope": 0.006},
-        {"config": {"block_m": 16, "block_n": 32, "block_k": 256, "num_stages": 1}, "wave_cost": 1.44, "cta_cost": 3.39, "split_slope": 0.007},
-        {"config": {"block_m": 32, "block_n": 16, "block_k": 128, "num_stages": 1}, "wave_cost": 1.73, "cta_cost": 5.68, "split_slope": 0.002},
-        {"config": {"block_m": 32, "block_n": 32, "block_k": 128, "num_warps": 8}, "wave_cost": 2.0, "cta_cost": 4.53, "split_slope": 0.078}
+        {"config": {"block_m": 16, "block_n": 16, "block_k": 128, "num_stages": 1}, "wave_cost": 1.0, "cta_cost": 5.1, "split_slope": 0.0},
+        {"config": {"block_m": 16, "block_n": 64, "block_k": 128, "num_stages": 1}, "wave_cost": 2.5, "cta_cost": 9.78, "split_slope": 0.074},
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 128, "num_stages": 3}, "wave_cost": 2.58, "cta_cost": 3.01, "split_slope": 0.0},
+        {"config": {"block_m": 64, "block_n": 16, "block_k": 128, "num_stages": 1}, "wave_cost": 3.05, "cta_cost": 7.24, "split_slope": 0.02},
+        {"config": {"block_m": 64, "block_n": 32, "block_k": 128, "num_stages": 3}, "wave_cost": 3.7, "cta_cost": 3.75, "split_slope": 0.029},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 128, "num_stages": 1}, "wave_cost": 3.7, "cta_cost": 9.47, "split_slope": 0.017},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 128, "num_warps": 8, "num_stages": 3}, "wave_cost": 5.69, "cta_cost": 5.69, "split_slope": 0.075},
+        {"config": {"block_m": 128, "block_n": 32, "block_k": 128, "num_warps": 8, "num_stages": 3}, "wave_cost": 6.02, "cta_cost": 6.02, "split_slope": 0.109}
       ],
       "k_ref": 8192,
-      "split_fixed": 0.279
+      "split_fixed": 0.426
     },
     "int8_tc_up": {
       "tiles": [
-        {"config": {"block_m": 32, "block_n": 32, "block_k": 128, "num_stages": 1}, "wave_cost": 1.0, "cta_cost": 1.05}
+        {"config": {"block_m": 16, "block_n": 32, "block_k": 128, "num_stages": 1}, "wave_cost": 1.0, "cta_cost": 1.21},
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 128, "num_stages": 1}, "wave_cost": 1.01, "cta_cost": 1.01},
+        {"config": {"block_m": 32, "block_n": 128, "block_k": 128, "num_warps": 8}, "wave_cost": 4.04, "cta_cost": 4.49},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 64, "num_stages": 1}, "wave_cost": 2.13, "cta_cost": 2.13},
+        {"config": {"block_m": 128, "block_n": 32, "block_k": 128}, "wave_cost": 3.28, "cta_cost": 3.28},
+        {"config": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 3}, "wave_cost": 7.28, "cta_cost": 7.28}
       ]
     },
-    "int8_tc_max_rows": {"limit": 256},
+    "int8_tc_max_rows": {"limit": 512},
     "mhc_proj": {
       "traits": ["dtype", "block_size"],
       "entries": {
@@ -217,12 +230,15 @@
     "m1_up": {"block_size": 4, "num_warps": 4},
     "tc_down": {
       "tiles": [
-        {"config": {"block_m": 16, "block_n": 16, "block_k": 128}, "wave_cost": 1.0, "cta_cost": 3.08, "split_slope": 0.007},
-        {"config": {"block_m": 32, "block_n": 16, "block_k": 128}, "wave_cost": 1.39, "cta_cost": 3.1, "split_slope": 0.008},
-        {"config": {"block_m": 32, "block_n": 32, "block_k": 128, "num_warps": 8, "num_stages": 1}, "wave_cost": 2.03, "cta_cost": 4.59, "split_slope": 0.007}
+        {"config": {"block_m": 16, "block_n": 16, "block_k": 64, "num_stages": 1}, "wave_cost": 1.0, "cta_cost": 4.42, "split_slope": 0.005},
+        {"config": {"block_m": 16, "block_n": 32, "block_k": 128, "num_warps": 8, "num_stages": 1}, "wave_cost": 1.63, "cta_cost": 3.76, "split_slope": 0.01},
+        {"config": {"block_m": 32, "block_n": 16, "block_k": 64, "num_stages": 1}, "wave_cost": 1.61, "cta_cost": 4.68, "split_slope": 0.008},
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 128, "num_warps": 8, "num_stages": 3}, "wave_cost": 2.08, "cta_cost": 2.08, "split_slope": 0.004},
+        {"config": {"block_m": 64, "block_n": 16, "block_k": 128, "num_warps": 8, "num_stages": 3}, "wave_cost": 2.73, "cta_cost": 2.73, "split_slope": 0.012},
+        {"config": {"block_m": 64, "block_n": 32, "block_k": 128, "num_warps": 8, "num_stages": 3}, "wave_cost": 3.25, "cta_cost": 3.25, "split_slope": 0.045}
       ],
       "k_ref": 8192,
-      "split_fixed": 0.116
+      "split_fixed": 0.133
     }
   },
   "sm121": {
