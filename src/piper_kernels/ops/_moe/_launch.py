@@ -212,12 +212,20 @@ def resolve_int8_activate_plan(
     use_compact_map: bool,
     allow_pdl: bool,
     lds_only_fences: bool,
+    num_wgps: int = 0,
 ) -> Int8ActivatePlan:
     """Return shared runtime/offline launch options for ``moe_int8_activate_quant_kernel``."""
     single_tile, block_k, num_warps = select_int8_activate_schedule(intermediate_size)
     split_i = use_int8_activate_split(num_pairs, intermediate_size)
     use_warp32, num_warps, grid_x = (
-        warp32_launch_config(target, num_pairs, block_k, group_size, default_num_warps=num_warps)
+        warp32_launch_config(
+            target,
+            num_pairs,
+            block_k,
+            group_size,
+            default_num_warps=num_warps,
+            num_wgps=num_wgps,
+        )
         if group_size > 0
         else (False, num_warps, num_pairs)
     )

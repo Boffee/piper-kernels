@@ -11,6 +11,7 @@ import torch
 import triton
 
 from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._tuning import row_reduction_num_warps
 from piper_kernels._validation import in_fake_mode
 
 from .kernels import rms_norm_kernel
@@ -232,15 +233,7 @@ def _select_rms_norm_schedule(hidden_dim: int) -> tuple[bool, int, int]:
     if not single_pass:
         return False, _TWO_PASS_BLOCK_D, 4
     block_d = max(16, triton.next_power_of_2(hidden_dim))
-    if block_d <= 256:
-        num_warps = 2
-    elif block_d <= 1024:
-        num_warps = 4
-    elif block_d <= 4096:
-        num_warps = 8
-    else:
-        num_warps = 16
-    return True, block_d, num_warps
+    return True, block_d, row_reduction_num_warps(block_d)
 
 
 def _resolve_rms_norm_strides(

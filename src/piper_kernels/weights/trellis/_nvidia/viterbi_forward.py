@@ -46,11 +46,10 @@ from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.runtime import device_context, triton_version
 from piper_kernels._triton.targets import (
-    NVIDIA_CTA_RESERVED_SMEM_BYTES,
-    NVIDIA_WARP_REG_ALLOC_GRANULARITY,
     WARP_SIZE,
     AcceleratorTarget,
     device_multiprocessor_count,
+    nvidia_max_active_ctas_per_sm,
 )
 
 from .._layout import (
@@ -1340,14 +1339,17 @@ def _wave_ctas_for_index(specialization: _Specialization, index: int) -> int:
         return max(1, device_multiprocessor_count(index))
     kernel = _compiled_smem(specialization, index)
     props = torch.cuda.get_device_properties(index)
-    granularity = NVIDIA_WARP_REG_ALLOC_GRANULARITY
-    warp_registers = -(-kernel.n_regs * WARP_SIZE // granularity) * granularity
-    by_threads = props.max_threads_per_multi_processor // threads
-    by_registers = props.regs_per_multiprocessor // (warp_registers * (threads // WARP_SIZE))
-    by_shared = props.shared_memory_per_multiprocessor // (
-        kernel.metadata.shared + NVIDIA_CTA_RESERVED_SMEM_BYTES
+    target = AcceleratorTarget.from_device(torch.device("cuda", index))
+    max_ctas_per_sm = nvidia_max_active_ctas_per_sm(
+        target,
+        n_regs=int(getattr(kernel, "n_regs", 0) or 0),
+        shared_bytes=int(getattr(getattr(kernel, "metadata", None), "shared", 0) or 0),
+        num_warps=threads // WARP_SIZE,
+        regs_per_sm=int(getattr(props, "regs_per_multiprocessor", 0) or 0) or None,
+        max_threads_per_sm=props.max_threads_per_multi_processor,
+        smem_per_sm=props.shared_memory_per_multiprocessor,
     )
-    return props.multi_processor_count * min(by_threads, by_registers, by_shared)
+    return props.multi_processor_count * max_ctas_per_sm
 
 
 def _max_bucket_ctas(n: int, rows_per_cta: int) -> int:

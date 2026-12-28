@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton import targets as targets_mod
@@ -35,6 +36,7 @@ from piper_kernels._triton.targets import (
     device_last_level_cache_bytes,
     device_multiprocessor_count,
     hip_max_grid_x,
+    nvidia_max_active_ctas_per_sm,
     nvidia_single_cta_maxnreg,
     resolve_compute_unit_count,
     resolve_last_level_cache_bytes,
@@ -518,3 +520,128 @@ def test_rdna4_wave_grid_scales_period_by_target_and_live_wgps() -> None:
         rdna4_wave32_grid_x(1024, 1, target=AcceleratorTarget("cuda", "sm120"))
     with pytest.raises(ValueError, match="AMD HIP target"):
         dodge_rdna4_wave_cliff(1024, 1, target=AcceleratorTarget("cuda", "sm120"))
+
+
+def test_nvidia_max_active_ctas_per_sm() -> None:
+    sm86 = AcceleratorTarget("cuda", "sm86")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm80 = AcceleratorTarget("cuda", "sm80")
+
+    # Hardware max_blocks_per_sm caps tiny 1-warp kernels (48 warps/SM > 16 or 24 blocks/SM).
+    assert nvidia_max_active_ctas_per_sm(sm86, n_regs=16, shared_bytes=0, num_warps=1) == 16
+    assert nvidia_max_active_ctas_per_sm(sm120, n_regs=16, shared_bytes=0, num_warps=1) == 24
+    assert nvidia_max_active_ctas_per_sm(sm80, n_regs=16, shared_bytes=0, num_warps=1) == 32
+
+    # 4-subpartition register allocation: n_regs=64 -> 2048 regs/warp -> 8 warps/sub -> 32 warps/SM.
+    # For 4-warp CTAs -> 8 CTAs/SM; for n_regs=72 -> 2304 regs/warp -> 7 warps/sub -> 7 CTAs/SM.
+    assert nvidia_max_active_ctas_per_sm(sm120, n_regs=64, shared_bytes=0, num_warps=4) == 8
+    assert nvidia_max_active_ctas_per_sm(sm120, n_regs=72, shared_bytes=0, num_warps=4) == 7
+
+    # 128 B SMEM granularity + 1 KiB per-CTA reservation (matches cuOccupancy):
+    # 33,024 B aligns to 33,024 (+1,024 = 34,048 -> 3 CTAs/102,400 B);
+    # 33,025 B aligns to 33,152 (+1,024 = 34,176 -> 2 CTAs/102,400 B);
+    # 49,152 (+1,024 = 50,176 -> 2) vs 50,688 (+1,024 = 51,712 -> 1).
+    assert nvidia_max_active_ctas_per_sm(sm120, n_regs=32, shared_bytes=33_024, num_warps=4) == 3
+    assert nvidia_max_active_ctas_per_sm(sm120, n_regs=32, shared_bytes=33_025, num_warps=4) == 2
+    assert nvidia_max_active_ctas_per_sm(sm120, n_regs=32, shared_bytes=49_152, num_warps=4) == 2
+    assert nvidia_max_active_ctas_per_sm(sm120, n_regs=32, shared_bytes=50_688, num_warps=4) == 1
+
+    # Oversized SMEM / register demand still floors at 1 active CTA; invalid inputs fail closed.
+    assert nvidia_max_active_ctas_per_sm(sm120, n_regs=255, shared_bytes=98_304, num_warps=8) == 1
+    assert nvidia_max_active_ctas_per_sm(sm120, n_regs=0, shared_bytes=0, num_warps=8) == 6
+    with pytest.raises(ValueError, match="NVIDIA CUDA target"):
+        nvidia_max_active_ctas_per_sm(
+            AcceleratorTarget("hip", "gfx1201"), n_regs=32, shared_bytes=0, num_warps=4
+        )
+    with pytest.raises(ValueError, match="num_warps must be positive"):
+        nvidia_max_active_ctas_per_sm(sm120, n_regs=32, shared_bytes=0, num_warps=0)
+    with pytest.raises(ValueError, match="non-negative"):
+        nvidia_max_active_ctas_per_sm(sm120, n_regs=-1, shared_bytes=0, num_warps=4)
+    with pytest.raises(ValueError, match="non-negative"):
+        nvidia_max_active_ctas_per_sm(sm120, n_regs=32, shared_bytes=-1, num_warps=4)
+    with pytest.raises(ValueError, match="SM occupancy limits must be positive"):
+        nvidia_max_active_ctas_per_sm(
+            sm120, n_regs=32, shared_bytes=0, num_warps=4, max_threads_per_sm=0
+        )
+    with pytest.raises(ValueError, match="SM occupancy limits must be positive"):
+        nvidia_max_active_ctas_per_sm(sm120, n_regs=32, shared_bytes=0, num_warps=4, regs_per_sm=0)
+
+
+def test_device_property_probes_under_torch_compile() -> None:
+    """Verify device MP/LLC probes trace fullgraph=True with 0 dict-guard recompiles."""
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    counter = CompileCounterWithBackend("eager")
+
+    @torch.compile(backend=counter, fullgraph=True, dynamic=True)
+    def fn_cpu(x: torch.Tensor) -> torch.Tensor:
+        wgps = device_multiprocessor_count(x.device)
+        llc = device_last_level_cache_bytes(x.device)
+        _, _, grid_x = warp32_launch_config(
+            gfx1201, x.shape[0], 1024, 256, default_num_warps=4, num_wgps=wgps
+        )
+        return x + (wgps + llc + grid_x * 0)
+
+    torch.compiler.reset()
+    try:
+        out1 = fn_cpu(torch.ones((16, 4)))
+        out2 = fn_cpu(torch.ones((512, 4)))
+        assert counter.frame_count == 1
+        torch.testing.assert_close(out1, torch.ones((16, 4)))
+        torch.testing.assert_close(out2, torch.ones((512, 4)))
+
+        # On CPU-only hosts, verify compiling before eager cache dicts are populated installs no
+        # dict-missing guards on _SM_COUNT_CACHE / _LLC_BYTES_CACHE (live GPU coverage below).
+        if not torch.cuda.is_available():
+            synthetic_index = 125
+            targets_mod._SM_COUNT_CACHE.pop(synthetic_index, None)
+            targets_mod._LLC_BYTES_CACHE.pop(synthetic_index, None)
+            counter_idx = CompileCounterWithBackend("eager")
+
+            @torch.compile(backend=counter_idx, fullgraph=True, dynamic=True)
+            def fn_cuda_idx(x: torch.Tensor) -> torch.Tensor:
+                wgps = device_multiprocessor_count(synthetic_index)
+                llc = device_last_level_cache_bytes(synthetic_index)
+                return x + (wgps + llc)
+
+            a = fn_cuda_idx(torch.zeros((8,)))
+            targets_mod._SM_COUNT_CACHE[synthetic_index] = 28
+            targets_mod._LLC_BYTES_CACHE[synthetic_index] = 32 * 1024 * 1024
+            b = fn_cuda_idx(torch.zeros((16,)))
+            assert counter_idx.frame_count == 1
+            torch.testing.assert_close(a, torch.zeros((8,)))
+            torch.testing.assert_close(b, torch.zeros((16,)))
+    finally:
+        targets_mod._SM_COUNT_CACHE.pop(125, None)
+        targets_mod._LLC_BYTES_CACHE.pop(125, None)
+        torch.compiler.reset()
+
+
+@pytest.mark.gpu
+def test_device_property_probes_gpu_compile_before_eager() -> None:
+    """Verify live GPU device probes constant-fold under torch.compile with 1 frame."""
+    if not torch.cuda.is_available():
+        pytest.skip("GPU required")
+    device = torch.device("cuda", torch.cuda.current_device())
+    dev_idx = int(device.index)
+    expected_mps = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
+    targets_mod._SM_COUNT_CACHE.pop(dev_idx, None)
+    targets_mod._LLC_BYTES_CACHE.pop(dev_idx, None)
+    counter = CompileCounterWithBackend("eager")
+
+    @torch.compile(backend=counter, fullgraph=True, dynamic=True)
+    def fn_gpu(x: torch.Tensor) -> torch.Tensor:
+        wgps = device_multiprocessor_count(x.device)
+        llc = device_last_level_cache_bytes(x.device)
+        return x + float(wgps) + float(llc * 0)
+
+    torch.compiler.reset()
+    try:
+        a = fn_gpu(torch.zeros((8,), device=device))
+        assert device_multiprocessor_count(device) == expected_mps
+        _ = device_last_level_cache_bytes(device)
+        b = fn_gpu(torch.zeros((16,), device=device))
+        assert counter.frame_count == 1
+        torch.testing.assert_close(a, torch.full((8,), float(expected_mps), device=device))
+        torch.testing.assert_close(b, torch.full((16,), float(expected_mps), device=device))
+    finally:
+        torch.compiler.reset()

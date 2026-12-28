@@ -33,6 +33,7 @@ from piper_kernels._tuning import (
     parse_trait_key,
     plan_split_k,
     read_raw_tuning_tables,
+    row_reduction_num_warps,
     select_paired_tiles,
     select_splitk_tile,
     select_tile,
@@ -1213,3 +1214,33 @@ def test_tuning_schema_table_check_runs_on_validate_and_load(tmp_path: Path) -> 
     bad_wk_path.write_text(json.dumps(bad_wk_json), encoding="utf-8")
     with pytest.raises(ValueError, match=r"unknown field.*warps_k"):
         schema.load(bad_wk_path)
+
+
+def test_row_reduction_num_warps() -> None:
+    """Verify concrete warp ladder for single-read and dual-read row reductions."""
+    for elems, expected in (
+        (16, 2),
+        (128, 2),
+        (256, 2),
+        (257, 4),
+        (512, 4),
+        (1024, 4),
+        (1025, 8),
+        (2048, 8),
+        (4096, 8),
+        (4097, 16),
+        (8192, 16),
+    ):
+        assert row_reduction_num_warps(elems) == expected
+
+    for elems, expected in (
+        (16, 2),
+        (256, 2),
+        (512, 4),
+        (1024, 4),
+        (2048, 8),
+        (2049, 16),
+        (4096, 16),
+        (8192, 16),
+    ):
+        assert row_reduction_num_warps(elems, dual_read=True) == expected

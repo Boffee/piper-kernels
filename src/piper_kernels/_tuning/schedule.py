@@ -174,6 +174,22 @@ def clamp_pow2_block_size(
     return block_size
 
 
+def row_reduction_num_warps(block_elems: int, *, dual_read: bool = False) -> int:
+    """Return concrete warp count ``2..16`` for a single-pass row-reduction kernel.
+
+    Maps ``block_elems`` in ``<=256 -> 2``, ``<=1024 -> 4``, ``<=4096 -> 8``, ``>4096 -> 16``
+    (halving the 16-warp threshold to ``>2048`` when ``dual_read=True`` holds two live row
+    vectors in registers).
+    """
+    if block_elems <= 256:
+        return 2
+    if block_elems <= 1024:
+        return 4
+    if block_elems <= (2048 if dual_read else 4096):
+        return 8
+    return 16
+
+
 def _split_k_candidates(limit: int, total_k_tiles: int, *, pow2: bool) -> list[int]:
     if pow2:
         out: list[int] = []
@@ -595,6 +611,7 @@ __all__ = [
     "analytical_wave_cost",
     "clamp_pow2_block_size",
     "plan_split_k",
+    "row_reduction_num_warps",
     "select_paired_tiles",
     "select_splitk_tile",
     "select_tile",

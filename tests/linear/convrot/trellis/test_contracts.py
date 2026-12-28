@@ -32,8 +32,11 @@ from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.trellis._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nvidia_tuning
 from piper_kernels.ops._linear.convrot.trellis.contracts import (
+    TRELLIS_GEMM_SPLITK_MAX,
+    TRELLIS_GEMM_SPLITK_MAX_PART_BYTES,
     LinearPlanInputs,
     default_w8a8_scratch_budget,
+    gemm_max_split_k,
 )
 from piper_kernels.weights import ConvRotTrellisTensor
 from piper_kernels.weights.trellis import TrellisHessian
@@ -1162,3 +1165,81 @@ def test_gpu_uniform_2d_ffn_splitk_and_cudagraph() -> None:
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(out_cg, expected_cg, rtol=0, atol=0)
+
+
+def test_gemm_max_split_k_shared_budget_and_depth_caps() -> None:
+    """Verify shared GEMM Split-K ceiling honors partial-buffer budget and K-depth guards."""
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    inp = _plan_inp(sm120, rows=16, out_f=1024, in_f=8192, block_size=256)
+    # Calibrated schedule is capped by TRELLIS_GEMM_SPLITK_MAX and blocks_per_row.
+    assert (
+        gemm_max_split_k(
+            inp,
+            blocks_per_row=32,
+            weight_bytes=64 * 1024,
+            calibrated=True,
+            min_weight_bytes=256 * 1024,
+            min_k_per_split=1024,
+        )
+        == TRELLIS_GEMM_SPLITK_MAX
+    )
+    assert (
+        gemm_max_split_k(
+            inp,
+            blocks_per_row=1,
+            weight_bytes=8 * 1024 * 1024,
+            calibrated=True,
+            min_weight_bytes=256 * 1024,
+            min_k_per_split=1024,
+        )
+        == 1
+    )
+    # Large output matrix caps split_k by TRELLIS_GEMM_SPLITK_MAX_PART_BYTES.
+    wide = _plan_inp(sm120, rows=256, out_f=8192, in_f=8192, block_size=256)
+    expected_part_cap = TRELLIS_GEMM_SPLITK_MAX_PART_BYTES // (256 * 8192 * 4)
+    assert expected_part_cap == 2
+    assert (
+        gemm_max_split_k(
+            wide,
+            blocks_per_row=32,
+            weight_bytes=8 * 1024 * 1024,
+            calibrated=True,
+            min_weight_bytes=256 * 1024,
+            min_k_per_split=1024,
+        )
+        == expected_part_cap
+    )
+    # Uncalibrated schedule enforces min_weight_bytes and min_k_per_split guards.
+    assert (
+        gemm_max_split_k(
+            inp,
+            blocks_per_row=32,
+            weight_bytes=128 * 1024,
+            calibrated=False,
+            min_weight_bytes=256 * 1024,
+            min_k_per_split=1024,
+        )
+        == 1
+    )
+    assert (
+        gemm_max_split_k(
+            inp,
+            blocks_per_row=16,
+            weight_bytes=4 * 1024 * 1024,
+            calibrated=False,
+            min_weight_bytes=256 * 1024,
+            min_k_per_split=1024,
+        )
+        == 4
+    )
+    assert (
+        gemm_max_split_k(
+            inp,
+            blocks_per_row=7,
+            weight_bytes=4 * 1024 * 1024,
+            calibrated=False,
+            min_weight_bytes=256 * 1024,
+            min_k_per_split=1024,
+        )
+        == 1
+    )

@@ -21,7 +21,8 @@ from piper_kernels._triton.compiler import (
 )
 from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._tuning import row_reduction_num_warps
 from piper_kernels.weights._convrot.int8.dispatch import use_convrot_pdl
 
 from .kernels import dynamic_conv1d_kernel, dynamic_conv1d_row_kernel
@@ -56,15 +57,7 @@ def _select_row_schedule(
         # 2-chunk warp32 single-pass keeps H=4097..8192 (e.g. H=6656) at 0B rotation LDS & 0 spills.
         return True, 2, _WARP32_MAX_CHUNK, 16
     block_c = max(16, convrot_group_size, triton.next_power_of_2(channels))
-    if block_c <= 256:
-        num_warps = 2
-    elif block_c <= 1024:
-        num_warps = 4
-    elif block_c <= 2048:
-        num_warps = 8
-    else:
-        num_warps = 16
-    return True, 1, block_c, num_warps
+    return True, 1, block_c, row_reduction_num_warps(block_c, dual_read=True)
 
 
 def _group_shift_for(group_size: int) -> int:
@@ -86,6 +79,7 @@ def _plan_row_kernel(  # noqa: PLR0913 - shared launch and offline-compile plann
     has_norm_weight: bool,
     convrot_group_size: int,
     has_static_scale: bool,
+    num_wgps: int = 0,
 ) -> tuple[int, int, dict[str, object], dict[str, object]]:
     """Return ``(grid_x, num_warps, constexprs, compiler_options)`` for the fused row kernel."""
     single_pass, num_chunks, block_c, num_warps = _select_row_schedule(
@@ -96,7 +90,12 @@ def _plan_row_kernel(  # noqa: PLR0913 - shared launch and offline-compile plann
     )
     if convrot_group_size > 0:
         use_warp32, num_warps, grid_x_raw = warp32_launch_config(
-            target, total_tokens, block_c, convrot_group_size, default_num_warps=num_warps
+            target,
+            total_tokens,
+            block_c,
+            convrot_group_size,
+            default_num_warps=num_warps,
+            num_wgps=num_wgps,
         )
         grid_x = int(grid_x_raw)
     else:
@@ -255,6 +254,7 @@ def _launch_3d(  # noqa: PLR0913 - validated 3-D kernel launch arguments
             has_norm_weight=norm_weight is not None,
             convrot_group_size=convrot_group_size,
             has_static_scale=convrot_input_scale is not None,
+            num_wgps=device_multiprocessor_count(x.device),
         )
         assert out is not None
         scale_arg = qscale if qscale is not None else out

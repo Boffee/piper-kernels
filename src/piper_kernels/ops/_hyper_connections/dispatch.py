@@ -20,12 +20,11 @@ from piper_kernels._triton.runtime import (
     supports_device,
 )
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
-from piper_kernels._tuning import clamp_pow2_block_size
+from piper_kernels._tuning import clamp_pow2_block_size, row_reduction_num_warps
 from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from ._hc_int8_dispatch import apply_hc_prologue_standalone, run_hc_prepare_int8
-from ._planning import row_norm_warps
 from .contracts import (
     HC_PREPARE_MAX_STREAMS,
     MHC_RMS_PROJ_MAX_STREAMS,
@@ -781,7 +780,7 @@ def _collapse_leading_row_stride(
 
 def _select_norm_row_schedule(hidden_dim: int, *, dual_read: bool = False) -> tuple[int, int]:
     block_h = max(16, triton.next_power_of_2(hidden_dim))
-    return block_h, row_norm_warps(block_h, dual_read=dual_read)
+    return block_h, row_reduction_num_warps(block_h, dual_read=dual_read)
 
 
 def _apply_composed_rms_norm(

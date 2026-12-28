@@ -7,6 +7,22 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._tuning`, `piper_kernels._triton`, `piper_kernels._rms_norm`, `collectives`,
+  `weights`, `ops`, and `attention` (deduplication & live RDNA4 WGP threading): added
+  `row_reduction_num_warps` in `_tuning/schedule.py` replacing 5 duplicated single-pass row-warp
+  ladders across `_rms_norm`, `collectives._collectives`, `weights._convrot.int8`,
+  `ops._dynamic_conv`, and `ops._hyper_connections` (retiring `_select_fused_norm_warps` and
+  `row_norm_warps`); consolidated NVIDIA SM80–SM121 resident-CTA occupancy calculation into
+  `nvidia_max_active_ctas_per_sm` in `_triton/targets.py` (with 128 B SMEM granularity,
+  4-subpartition register rounding, and `max_blocks_per_cu` capping) for both
+  `attention/_trellis_kv/_nvidia/launch.py` and `weights/trellis/_nvidia/viterbi_forward.py`;
+  made `device_multiprocessor_count` and `device_last_level_cache_bytes` safe under
+  `torch.compile(fullgraph=True, dynamic=True)` without cache-dict recompiles; deduplicated
+  Trellis linear Split-K partial-buffer budgets and `gemm_max_split_k` into
+  `ops/_linear/convrot/trellis/contracts.py`; and threaded live `device_multiprocessor_count`
+  into remaining `warp32_launch_config` runtime callers (`ops/_dynamic_conv`,
+  `ops/_hyper_connections`, `ops/_moe`, and `weights/_convrot/int8`) while simplifying
+  grid-discarding checks to `supports_warp32_rotation`.
 - `piper_kernels._triton`, `cache._slot_cache`, `weights.trellis`, `ops`, and `attention`
   (hardware-derivation cleanup & `gfx1200` correctness fixes): consolidated NVIDIA SM register-file
   constants (`NVIDIA_SM_REGFILE_WORDS`, `NVIDIA_MAX_REGS_PER_THREAD`,

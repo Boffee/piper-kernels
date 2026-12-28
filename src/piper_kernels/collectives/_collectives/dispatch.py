@@ -10,6 +10,7 @@ import triton.language as tl
 
 from piper_kernels._rms_norm import rms_norm_impl, unpack_input_norm_launch_args
 from piper_kernels._triton.runtime import cdiv, device_context, launch_serialized_kernel
+from piper_kernels._tuning import row_reduction_num_warps
 
 from .kernels import (
     collective_all_reduce_fused_rows_kernel,
@@ -54,13 +55,7 @@ def _next_power_of_2(value: int) -> int:
 
 def _fused_row_block_and_warps(row_width: int) -> tuple[int, int]:
     block_k = max(128, _next_power_of_2(row_width))
-    if block_k <= 256:
-        return block_k, 2
-    if block_k <= 1024:
-        return block_k, 4
-    if block_k <= 4096:
-        return block_k, 8
-    return block_k, 16
+    return block_k, row_reduction_num_warps(block_k)
 
 
 def _personalized_sub_slot_bytes(

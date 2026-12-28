@@ -11,14 +11,8 @@ import torch
 
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import (
-    NVIDIA_CTA_RESERVED_SMEM_BYTES,
-    NVIDIA_SM_REGFILE_WORDS,
-    NVIDIA_WARP_REG_ALLOC_GRANULARITY,
-    WARP_SIZE,
     AcceleratorTarget,
-    resolve_max_blocks_per_cu,
-    resolve_max_warps_per_cu,
-    resolve_shared_mem_bytes_per_mp,
+    nvidia_max_active_ctas_per_sm,
 )
 
 from ..contracts import (
@@ -31,35 +25,6 @@ from ..kernels import trellis_kv_split_reduce_stage1_kernel
 from .kernels import trellis_kv_viterbi_encode_paged_nvidia_kernel
 
 _ENCODER_MAX_CTAS_PER_SM_CACHE: dict[tuple[object, ...], int] = {}
-
-
-def _nvidia_max_active_ctas_per_sm(
-    *,
-    n_regs: int,
-    shared_bytes: int,
-    num_warps: int,
-    regs_per_sm: int,
-    max_threads_per_sm: int,
-    smem_per_sm: int,
-    max_blocks_per_sm: int,
-) -> int:
-    """Compute exact SM80-SM121 resident CTAs/SM from compiled register & SMEM footprint."""
-    warps_cap = max(1, max_threads_per_sm // max(WARP_SIZE, num_warps * WARP_SIZE))
-    if n_regs > 0 and regs_per_sm > 0:
-        # SM80-SM121 allocate registers across 4 warp schedulers in 256-reg/warp (8/thread) units.
-        granularity = NVIDIA_WARP_REG_ALLOC_GRANULARITY
-        regs_per_warp = -(-(n_regs * WARP_SIZE) // granularity) * granularity
-        sub_warps = (regs_per_sm // 4) // max(granularity, regs_per_warp)
-        reg_cap = (4 * sub_warps) // max(1, num_warps)
-    else:
-        reg_cap = warps_cap
-    # CUDA CC 8.0-12.x drivers reserve 1 KB SMEM per resident CTA (matches cuOccupancy).
-    smem_cap = (
-        smem_per_sm // (shared_bytes + NVIDIA_CTA_RESERVED_SMEM_BYTES)
-        if (shared_bytes > 0 and smem_per_sm > 0)
-        else warps_cap
-    )
-    return max(1, min(max_blocks_per_sm, warps_cap, reg_cap, smem_cap))
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,24 +110,15 @@ def _resolve_persistent_grid(
             _ = compiled.run
             props = torch.cuda.get_device_properties(dev_idx)
             target = AcceleratorTarget.from_device(dev)
-            default_threads = resolve_max_warps_per_cu(target) * WARP_SIZE
-            default_smem = resolve_shared_mem_bytes_per_mp(target)
-            max_ctas_per_sm = _nvidia_max_active_ctas_per_sm(
+            max_ctas_per_sm = nvidia_max_active_ctas_per_sm(
+                target,
                 n_regs=int(getattr(compiled, "n_regs", 0) or 0),
                 shared_bytes=int(getattr(getattr(compiled, "metadata", None), "shared", 0) or 0),
                 num_warps=spec.num_warps,
-                regs_per_sm=int(
-                    getattr(props, "regs_per_multiprocessor", NVIDIA_SM_REGFILE_WORDS)
-                    or NVIDIA_SM_REGFILE_WORDS
-                ),
-                max_threads_per_sm=int(
-                    getattr(props, "max_threads_per_multi_processor", default_threads)
-                    or default_threads
-                ),
-                smem_per_sm=int(
-                    getattr(props, "shared_memory_per_multiprocessor", default_smem) or default_smem
-                ),
-                max_blocks_per_sm=resolve_max_blocks_per_cu(target),
+                regs_per_sm=int(getattr(props, "regs_per_multiprocessor", 0) or 0) or None,
+                max_threads_per_sm=int(getattr(props, "max_threads_per_multi_processor", 0) or 0)
+                or None,
+                smem_per_sm=int(getattr(props, "shared_memory_per_multiprocessor", 0) or 0) or None,
             )
             _ENCODER_MAX_CTAS_PER_SM_CACHE[cache_key] = max_ctas_per_sm
     if max_ctas_per_sm is None:
