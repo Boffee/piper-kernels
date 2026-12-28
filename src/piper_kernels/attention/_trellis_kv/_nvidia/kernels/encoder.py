@@ -10,6 +10,14 @@ from triton.experimental.gluon import language as gl
 
 from ...contracts import TRELLIS_KV_CODE_HASH_MULTIPLIER
 from ...kernels._window_bounds import _ID_SHARED
+from ...kernels.encoder import (
+    _next_valid_grp_base,
+    _pack_cost_idx_8,
+    _pack_pinned_costs_4,
+    _pack_pinned_pair,
+    _resolve_paged_token_slot,
+    _store_side_value,
+)
 from .isa import (
     dp4a_fix8_rnd,
     lds_f16_to_f32_if,
@@ -60,21 +68,6 @@ def _pack_4pair_bits_u32(a0, a1, a2, a3, bits: gl.constexpr):
         | (((a2 >> 16) & mask) << (5 * bits))
         | ((a3 & mask) << (6 * bits))
         | (((a3 >> 16) & mask) << (7 * bits))
-    )
-
-
-@gluon.jit
-def _pack_cost_idx_8(fc, ju):
-    c0, c1, c2, c3 = fc
-    return (
-        ((c0 & 0xFFFF) << 16) | ju,
-        (c0 & 0xFFFF0000) | ju,
-        ((c1 & 0xFFFF) << 16) | ju,
-        (c1 & 0xFFFF0000) | ju,
-        ((c2 & 0xFFFF) << 16) | ju,
-        (c2 & 0xFFFF0000) | ju,
-        ((c3 & 0xFFFF) << 16) | ju,
-        (c3 & 0xFFFF0000) | ju,
     )
 
 
@@ -332,6 +325,23 @@ def _viterbi_step_4pair(
 
 
 @gluon.jit
+def _group_token_lane(
+    g_tid,
+    w_grp: gl.constexpr,
+    pairs_per_grp: gl.constexpr,
+    toks_per_warp: gl.constexpr,
+):
+    """Map group thread ID ``g_tid`` to ``(sub_token_idx, active_lane_mask)``."""
+    lane = g_tid & 31
+    if pairs_per_grp == 1:
+        return lane & 1, ((g_tid < 2) if w_grp > 1 else (lane < 2))
+    g_warp = g_tid // 32
+    sub = (g_warp * toks_per_warp + (lane & (toks_per_warp - 1))) if w_grp > 1 else (lane & 7)
+    active = (lane < toks_per_warp) if w_grp > 1 else (lane < 8)
+    return sub, active
+
+
+@gluon.jit
 def _pass0_argmin_and_pin(
     ws_grp_base,
     o_addr0,
@@ -355,11 +365,11 @@ def _pass0_argmin_and_pin(
     s_idx: gl.constexpr = (
         (0, 1, 2, 3) if states_per_th == 4 else ((0, 1) if states_per_th == 2 else (0,))
     )
-    inf16: gl.constexpr = 0x7C00
 
     g_warp = g_tid // 32
     lane = g_tid & 31
     ju0 = j_base.to(gl.uint32)
+    sub0, active0 = _group_token_lane(g_tid, w_grp, pairs_per_grp, toks_per_warp)
 
     if pairs_per_grp == 1:
         cs_in = _load_q_states(o_addr0, 0, states_per_th)
@@ -369,15 +379,13 @@ def _pass0_argmin_and_pin(
             e0 = gl.minimum(e0, ((cs_in[s_i] & 0xFFFF) << 16) | (ju0 + s_i))
             e1 = gl.minimum(e1, (cs_in[s_i] & 0xFFFF0000) | (ju0 + s_i))
         mine = gl.where((lane & 1) == 0, redux_min_u32(e0), redux_min_u32(e1))
-        sub0 = lane & 1
-        active0 = (g_tid < 2) if w_grp > 1 else (lane < 2)
     else:
         sub_all = lane & 7
-        sub0 = (g_warp * toks_per_warp + (lane & (toks_per_warp - 1))) if w_grp > 1 else sub_all
-        active0 = (lane < toks_per_warp) if w_grp > 1 else (lane < 8)
-        es = _pack_cost_idx_8(lds_v4_u32(o_addr0, 0), ju0)
+        c0, c1, c2, c3 = lds_v4_u32(o_addr0, 0)
+        es = _pack_cost_idx_8(c0, c1, c2, c3, ju0)
         for s_i in gl.static_range(1, states_per_th):
-            ks = _pack_cost_idx_8(lds_v4_u32(o_addr0, s_i * 16), ju0 + s_i)
+            c0, c1, c2, c3 = lds_v4_u32(o_addr0, s_i * 16)
+            ks = _pack_cost_idx_8(c0, c1, c2, c3, ju0 + s_i)
             es = [gl.minimum(es[i], ks[i]) for i in (0, 1, 2, 3, 4, 5, 6, 7)]
         es = [redux_min_u32(e) for e in es]
         mine = es[7]
@@ -417,75 +425,28 @@ def _pass0_argmin_and_pin(
         _group_sync(grp_threads)
     else:
         jp_u = j_pin.to(gl.uint32)
-        if pairs_per_grp == 1:
-            jps = (shfl_idx_imm_u32(jp_u, 0), shfl_idx_imm_u32(jp_u, 1))
-        else:
-            jps = (
-                shfl_idx_imm_u32(jp_u, 0),
-                shfl_idx_imm_u32(jp_u, 1),
-                shfl_idx_imm_u32(jp_u, 2),
-                shfl_idx_imm_u32(jp_u, 3),
-                shfl_idx_imm_u32(jp_u, 4),
-                shfl_idx_imm_u32(jp_u, 5),
-                shfl_idx_imm_u32(jp_u, 6),
-                shfl_idx_imm_u32(jp_u, 7),
-            )
+        jps = (
+            (shfl_idx_imm_u32(jp_u, 0), shfl_idx_imm_u32(jp_u, 1))
+            if pairs_per_grp == 1
+            else [shfl_idx_imm_u32(jp_u, i) for i in (0, 1, 2, 3, 4, 5, 6, 7)]
+        )
 
     if pairs_per_grp == 1:
-        cs = [
-            gl.where((j_base + s_i).to(gl.uint32) == jps[0], 0, inf16).to(gl.uint32)
-            | (gl.where((j_base + s_i).to(gl.uint32) == jps[1], 0, inf16).to(gl.uint32) << 16)
-            for s_i in s_idx
-        ]
+        cs = [_pack_pinned_pair((j_base + s_i).to(gl.uint32), jps[0], jps[1]) for s_i in s_idx]
         _sts_1pair_states(o_addr0, cs, states_per_th)
     else:
         for s_i in gl.static_range(states_per_th):
-            ju_s = (j_base + s_i).to(gl.uint32)
-            c0 = gl.where(ju_s == jps[0], 0, inf16).to(gl.uint32) | (
-                gl.where(ju_s == jps[1], 0, inf16).to(gl.uint32) << 16
-            )
-            c1 = gl.where(ju_s == jps[2], 0, inf16).to(gl.uint32) | (
-                gl.where(ju_s == jps[3], 0, inf16).to(gl.uint32) << 16
-            )
-            c2 = gl.where(ju_s == jps[4], 0, inf16).to(gl.uint32) | (
-                gl.where(ju_s == jps[5], 0, inf16).to(gl.uint32) << 16
-            )
-            c3 = gl.where(ju_s == jps[6], 0, inf16).to(gl.uint32) | (
-                gl.where(ju_s == jps[7], 0, inf16).to(gl.uint32) << 16
-            )
+            c0, c1, c2, c3 = _pack_pinned_costs_4(
+                (j_base + s_i).to(gl.uint32),
+                jps[0], jps[1], jps[2], jps[3], jps[4], jps[5], jps[6], jps[7],
+            )  # fmt: skip
             sts_v4_u32(o_addr0, c0, c1, c2, c3, s_i * 16)
     _group_sync(grp_threads)
     return j_pin
 
 
-@gluon.jit
-def _store_side_value(
-    k_ptr,
-    v_ptr,
-    off,
-    k_val,
-    v_val,
-    active,
-    is_v,
-    fuse_kv: gl.constexpr,
-    groups_per_cta: gl.constexpr,
-):
-    """Store one K or V element (bitstream word or scale) under fused or single-side dispatch."""
-    if fuse_kv:
-        if groups_per_cta == 1:
-            if is_v:
-                gl.store(v_ptr + off, v_val, mask=active)
-            else:
-                gl.store(k_ptr + off, k_val, mask=active)
-        else:
-            gl.store(k_ptr + off, k_val, mask=active & (~is_v))
-            gl.store(v_ptr + off, v_val, mask=active & is_v)
-    else:
-        gl.store(k_ptr + off, k_val, mask=active)
-
-
 @gluon.jit(do_not_specialize=["grid_slots", "num_grps_per_side", "total_tokens"])
-def trellis_kv_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
+def trellis_kv_viterbi_encode_paged_nvidia_kernel(
     w_pairs_ptr,  # [(2,) num_grp8, D, 4] u32 (PAIRS_PER_GRP==1) or [(2,) num_grp8, D, 2] u64 (==4)
     q0_h2_ptr,  # [2048] uint32
     bp_u32_ptr,  # [grid_slots, T, BP_STEP_U32] uint32 (unused dummy when USE_SMEM_BP)
@@ -550,31 +511,28 @@ def trellis_kv_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi
     ws_grp_words: gl.constexpr = (
         max(ws_dp_words, t) if (use_smem_bp and pairs_per_grp == 1) else ws_dp_words
     )
-    bp_step_u32: gl.constexpr = (
-        ((cap // 8) if bp_mode == 0 else ((cap // 4) if bp_mode == 1 else (cap // 2)))
-        if pairs_per_grp == 1
-        else ((cap // 2) if bp_mode == 0 else (cap if bp_mode == 1 else cap * 2))
-    )
-    uniform_oob_skip: gl.constexpr = (groups_per_cta == 1) and (
-        (pairs_per_grp == 1) or (page_tok >= 8)
-    )
+    bp_step_u32: gl.constexpr = (cap * pairs_per_grp) >> (3 - bp_mode)
 
     cta_id = gl.program_id(0).to(gl.int64)
     total_grps = (2 * num_grps_per_side) if fuse_kv else num_grps_per_side
-    toks_per_page_blk = kv_heads * page_tok
 
-    # Fast uniform early-exit before SMEM codebook load for OOB guard pages in 1-shot SMEM-BP mode.
-    if use_smem_bp and uniform_oob_skip:
-        if cta_id >= total_grps:
-            return
-        early_side = (
-            (cta_id - num_grps_per_side) if (fuse_kv and (cta_id >= num_grps_per_side)) else cta_id
-        )
-        early_dst = gl.load(page_ids_ptr + (early_side * toks_per_grp) // toks_per_page_blk).to(
-            gl.int32
-        )
-        if (early_dst < 0) | (early_dst >= num_pool_pages):
-            return
+    # Skip sentinel/OOB waves in scalar registers before loading the 8 KB codebook into SMEM.
+    grp_base = _next_valid_grp_base(
+        cta_id * groups_per_cta,
+        grid_slots,
+        page_ids_ptr,
+        num_grps_per_side,
+        total_grps,
+        total_tokens,
+        num_pool_pages,
+        kv_heads,
+        groups_per_cta,
+        toks_per_grp,
+        page_tok,
+        fuse_kv,
+    )
+    if grp_base >= total_grps:
+        return
 
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [n_warps], [0])
     tid = gl.arange(0, threads, layout).to(gl.int32)
@@ -613,7 +571,6 @@ def trellis_kv_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi
     else:
         bp_dst = bp_u32_ptr + slot_id * (t * bp_step_u32)
 
-    grp_base = cta_id * groups_per_cta
     while grp_base < total_grps:
         grp_combined = (grp_base + g_in_cta.to(gl.int64)) if groups_per_cta > 1 else grp_base
         in_bounds_grp = grp_combined < total_grps
@@ -631,180 +588,165 @@ def trellis_kv_viterbi_encode_paged_nvidia_kernel(  # noqa: C901 - fused Viterbi
             is_v = is_value
             grp_side = safe_combined
 
-        run_grp = True
-        if uniform_oob_skip and (not use_smem_bp):
-            chk_dst = gl.load(page_ids_ptr + (grp_side * toks_per_grp) // toks_per_page_blk).to(
-                gl.int32
-            )
-            run_grp = (chk_dst >= 0) & (chk_dst < num_pool_pages)
+        if pairs_per_grp == 1:
+            _sts_1pair_states(o_addr0, (zero_u32,) * states_per_th, states_per_th)
+        else:
+            for s_i in gl.static_range(states_per_th):
+                sts_v4_u32(o_addr0, zero_u32, zero_u32, zero_u32, zero_u32, s_i * 16)
+        _group_sync(grp_threads)
 
-        if run_grp:
-            if pairs_per_grp == 1:
-                _sts_1pair_states(o_addr0, (zero_u32,) * states_per_th, states_per_th)
-            else:
-                for s_i in gl.static_range(states_per_th):
-                    sts_v4_u32(o_addr0, zero_u32, zero_u32, zero_u32, zero_u32, s_i * 16)
-            _group_sync(grp_threads)
+        w_side_off = gl.where(is_v, w_side_stride, 0) if fuse_kv else 0
+        grp8 = (grp_side >> 2) if pairs_per_grp == 1 else grp_side
+        w_grp_base = (
+            (w_pairs_ptr + w_side_off + grp8 * (t * 4) + (grp_side & 3))
+            if pairs_per_grp == 1
+            else (w_pairs_ptr + w_side_off + grp8 * (t * 2))
+        )
 
-            w_side_off = gl.where(is_v, w_side_stride, 0) if fuse_kv else 0
-            grp8 = (grp_side >> 2) if pairs_per_grp == 1 else grp_side
-            w_grp_base = (
-                (w_pairs_ptr + w_side_off + grp8 * (t * 4) + (grp_side & 3))
-                if pairs_per_grp == 1
-                else (w_pairs_ptr + w_side_off + grp8 * (t * 2))
-            )
+        j_pin = gl.zeros([threads], gl.int32, layout)
+        for pass_id in gl.static_range(2):
+            for step in range((2 * span) if pass_id == 0 else t):
+                t_src = (
+                    step if pass_id != 0 else ((step - span) if step >= span else (t - span + step))
+                )
+                if double_buf:
+                    in_phase = step & 1
+                    p_base = p_base0 + in_phase * phase_bytes
+                    o_addr = o_addr0 + (in_phase ^ 1) * phase_bytes
+                else:
+                    p_base = p_base0
+                    o_addr = o_addr0
+                write_bp = True if pass_id != 0 else (step >= span)
 
-            j_pin = gl.zeros([threads], gl.int32, layout)
-            for pass_id in gl.static_range(2):
-                for step in range((2 * span) if pass_id == 0 else t):
-                    t_src = (
-                        step
-                        if pass_id != 0
-                        else ((step - span) if step >= span else (t - span + step))
-                    )
-                    if double_buf:
-                        in_phase = step & 1
-                        p_base = p_base0 + in_phase * phase_bytes
-                        o_addr = o_addr0 + (in_phase ^ 1) * phase_bytes
-                    else:
-                        p_base = p_base0
-                        o_addr = o_addr0
-                    write_bp = True if pass_id != 0 else (step >= span)
-
-                    if pairs_per_grp == 1:
-                        _viterbi_step_1pair(
-                            gl.load(w_grp_base + t_src * 4), q_base, p_base, o_addr,
-                            bp_dst, t_src, g_tid, zero_u32, write_bp,
-                            na, states_per_th, share_p, q_stride_bytes, p_stride_bytes,
-                            bp_step_u32, bp_mode, double_buf, grp_threads, use_smem_bp,
-                        )  # fmt: skip
-                    else:
-                        w01 = gl.load(w_grp_base + t_src * 2 + 0)
-                        w23 = gl.load(w_grp_base + t_src * 2 + 1)
-                        _viterbi_step_4pair(
-                            w01.to(gl.uint32), (w01 >> 32).to(gl.uint32),
-                            w23.to(gl.uint32), (w23 >> 32).to(gl.uint32),
-                            q_base, p_base, o_addr, bp_dst, t_src, g_tid, zero_u32, write_bp,
-                            na, states_per_th, share_p, q_stride_bytes, p_stride_bytes,
-                            bp_step_u32, bp_mode, double_buf, grp_threads,
-                        )  # fmt: skip
-
-                if pass_id == 0:
-                    j_pin = _pass0_argmin_and_pin(
-                        ws_grp_base, o_addr0, bp_dst, g_tid, j_base,
-                        step_bits, m, span, grp_threads, states_per_th, pairs_per_grp,
-                        bp_step_u32, bp_mode, use_smem_bp,
+                if pairs_per_grp == 1:
+                    _viterbi_step_1pair(
+                        gl.load(w_grp_base + t_src * 4), q_base, p_base, o_addr,
+                        bp_dst, t_src, g_tid, zero_u32, write_bp,
+                        na, states_per_th, share_p, q_stride_bytes, p_stride_bytes,
+                        bp_step_u32, bp_mode, double_buf, grp_threads, use_smem_bp,
+                    )  # fmt: skip
+                else:
+                    w01 = gl.load(w_grp_base + t_src * 2 + 0)
+                    w23 = gl.load(w_grp_base + t_src * 2 + 1)
+                    _viterbi_step_4pair(
+                        w01.to(gl.uint32), (w01 >> 32).to(gl.uint32),
+                        w23.to(gl.uint32), (w23 >> 32).to(gl.uint32),
+                        q_base, p_base, o_addr, bp_dst, t_src, g_tid, zero_u32, write_bp,
+                        na, states_per_th, share_p, q_stride_bytes, p_stride_bytes,
+                        bp_step_u32, bp_mode, double_buf, grp_threads,
                     )  # fmt: skip
 
-            # Order Pass 1 step T-1 BP stores before traceback loads (and ws_grp_base reuse).
+            if pass_id == 0:
+                j_pin = _pass0_argmin_and_pin(
+                    ws_grp_base, o_addr0, bp_dst, g_tid, j_base,
+                    step_bits, m, span, grp_threads, states_per_th, pairs_per_grp,
+                    bp_step_u32, bp_mode, use_smem_bp,
+                )  # fmt: skip
+
+        # Order Pass 1 step T-1 BP stores before traceback loads (and ws_grp_base reuse).
+        _group_sync(grp_threads)
+
+        x_side_off = gl.where(is_v, x_rot_side_stride, 0) if fuse_kv else 0
+        if use_smem_bp and pairs_per_grp == 1:
+            # Cooperatively preload 2*T fp16 x_rot_t values (as T u32 pairs) into ws_smem.
+            # Keeps sequential fp32 reduction bit-exact without 256 serial L2 loads.
+            x_pair_u32_base = x_side_off + (grp8 >> 3) * (t * 32) + (grp8 & 7) * 4 + (grp_side & 3)
+            iters_x: gl.constexpr = t // grp_threads
+            for ci in gl.static_range(iters_x):
+                el = ci * grp_threads + g_tid
+                sts_u32(
+                    ws_grp_base + el * 4,
+                    gl.load(x_rot_t_ptr + x_pair_u32_base + el.to(gl.int64) * 32),
+                )
             _group_sync(grp_threads)
 
-            x_side_off = gl.where(is_v, x_rot_side_stride, 0) if fuse_kv else 0
+        sub, active_lane = _group_token_lane(g_tid, w_grp, pairs_per_grp, toks_per_warp)
+
+        tok_global = grp_side * toks_per_grp + sub.to(gl.int64)
+        active, safe_tok, dst_page64, h_kv, tok_in_page = _resolve_paged_token_slot(
+            tok_global,
+            in_bounds_grp & (tok_global < total_tokens),
+            active_lane,
+            page_ids_ptr,
+            num_pool_pages,
+            kv_heads,
+            page_tok,
+        )
+
+        rms_side_off = gl.where(is_v, x_rms_side_stride, 0) if fuse_kv else 0
+        bs_s0_use = gl.where(is_v, v_bs_s0, k_bs_s0) if fuse_kv else k_bs_s0
+        sc_s0_use = gl.where(is_v, v_sc_s0, k_sc_s0) if fuse_kv else k_sc_s0
+        bs_tok_base = dst_page64 * bs_s0_use + h_kv * (page_tok * wpb) + tok_in_page * wpb
+        sc_off = dst_page64 * sc_s0_use + h_kv * page_tok + tok_in_page
+        tok_in_grp8 = ((grp_side & 3) * 2 + sub) if pairs_per_grp == 1 else sub
+        x_grp_base = x_side_off + (grp8 >> 3) * (t * 64) + (grp8 & 7) * 8 + tok_in_grp8.to(gl.int64)
+
+        j = gl.where(active, j_pin, 0)
+        word_acc = zero_u32
+        xq = gl.zeros([threads], gl.float32, layout)
+        qq = gl.zeros([threads], gl.float32, layout)
+        bit_pos = 0
+        word_idx = 0
+
+        for elem in range(t):
+            t_fwd = t - 1 - elem
+            a = _load_bp_action(
+                bp_dst, t_fwd, j, active, sub, bp_step_u32, bp_mode, pairs_per_grp, use_smem_bp
+            )
+            st = (a << m) | j
+            q_val = (dp4a_fix8_rnd(st.to(gl.uint32) * _CODE_HASH_MUL) >> 8).to(
+                gl.float32
+            ) * inv_scale
             if use_smem_bp and pairs_per_grp == 1:
-                # Cooperatively preload 2*T fp16 x_rot_t values (as T u32 pairs) into ws_smem.
-                # Keeps sequential fp32 reduction bit-exact without 256 serial L2 loads.
-                x_pair_u32_base = (
-                    x_side_off + (grp8 >> 3) * (t * 32) + (grp8 & 7) * 4 + (grp_side & 3)
-                )
-                iters_x: gl.constexpr = t // grp_threads
-                for ci in gl.static_range(iters_x):
-                    el = ci * grp_threads + g_tid
-                    sts_u32(
-                        ws_grp_base + el * 4,
-                        gl.load(x_rot_t_ptr + x_pair_u32_base + el.to(gl.int64) * 32),
-                    )
-                _group_sync(grp_threads)
-
-            g_warp = g_tid // 32
-            lane = g_tid & 31
-            if pairs_per_grp == 1:
-                sub = lane & 1
-                active_lane = (g_tid < 2) if w_grp > 1 else (lane < 2)
+                x_val = lds_f16_to_f32_if(ws_grp_base + elem * 4 + sub * 2, active)
             else:
-                sub = (
-                    (g_warp * toks_per_warp + (lane & (toks_per_warp - 1)))
-                    if w_grp > 1
-                    else (lane & 7)
-                )
-                active_lane = (lane < toks_per_warp) if w_grp > 1 else (lane < 8)
-
-            tok_global = grp_side * toks_per_grp + sub.to(gl.int64)
-            in_tok = in_bounds_grp & (tok_global < total_tokens)
-            safe_tok = gl.where(in_tok, tok_global, 0)
-            page_local = safe_tok // toks_per_page_blk
-            rem = safe_tok % toks_per_page_blk
-            h_kv = rem // page_tok
-            tok_in_page = rem % page_tok
-            dst_page = gl.load(page_ids_ptr + page_local, mask=active_lane & in_tok, other=-1).to(
-                gl.int32
-            )
-            active = active_lane & in_tok & (dst_page >= 0) & (dst_page < num_pool_pages)
-            dst_page64 = gl.where(active, dst_page, 0).to(gl.int64)
-
-            rms_side_off = gl.where(is_v, x_rms_side_stride, 0) if fuse_kv else 0
-            bs_s0_use = gl.where(is_v, v_bs_s0, k_bs_s0) if fuse_kv else k_bs_s0
-            sc_s0_use = gl.where(is_v, v_sc_s0, k_sc_s0) if fuse_kv else k_sc_s0
-            bs_tok_base = dst_page64 * bs_s0_use + h_kv * (page_tok * wpb) + tok_in_page * wpb
-            sc_off = dst_page64 * sc_s0_use + h_kv * page_tok + tok_in_page
-            tok_in_grp8 = ((grp_side & 3) * 2 + sub) if pairs_per_grp == 1 else sub
-            x_grp_base = (
-                x_side_off + (grp8 >> 3) * (t * 64) + (grp8 & 7) * 8 + tok_in_grp8.to(gl.int64)
-            )
-
-            j = gl.where(active, j_pin, 0)
-            word_acc = zero_u32
-            xq = gl.zeros([threads], gl.float32, layout)
-            qq = gl.zeros([threads], gl.float32, layout)
-            bit_pos = 0
-            word_idx = 0
-
-            for elem in range(t):
-                t_fwd = t - 1 - elem
-                a = _load_bp_action(
-                    bp_dst, t_fwd, j, active, sub, bp_step_u32, bp_mode, pairs_per_grp, use_smem_bp
-                )
-                st = (a << m) | j
-                q_val = (dp4a_fix8_rnd(st.to(gl.uint32) * _CODE_HASH_MUL) >> 8).to(
+                x_val = gl.load(x_rot_t_ptr + x_grp_base + elem * 64, mask=active, other=0.0).to(
                     gl.float32
-                ) * inv_scale
-                if use_smem_bp and pairs_per_grp == 1:
-                    x_val = lds_f16_to_f32_if(ws_grp_base + elem * 4 + sub * 2, active)
-                else:
-                    x_val = gl.load(
-                        x_rot_t_ptr + x_grp_base + elem * 64, mask=active, other=0.0
-                    ).to(gl.float32)
-                xq = xq + x_val * q_val
-                qq = qq + q_val * q_val
+                )
+            xq = xq + x_val * q_val
+            qq = qq + q_val * q_val
 
-                sym = (st & k_mask).to(gl.uint32)
-                word_acc = word_acc | (sym << bit_pos)
-                next_bp = bit_pos + step_bits
-                if next_bp >= 32:
-                    _store_side_value(
-                        k_bs_ptr, v_bs_ptr, bs_tok_base + word_idx, word_acc, word_acc,
-                        active, is_v, fuse_kv, groups_per_cta,
-                    )  # fmt: skip
-                    word_idx = word_idx + 1
-                    rem_b = next_bp - 32
-                    word_acc = (sym >> (step_bits - rem_b)) if rem_b > 0 else zero_u32
-                    bit_pos = rem_b
-                else:
-                    bit_pos = next_bp
-                j = st >> step_bits
+            sym = (st & k_mask).to(gl.uint32)
+            word_acc = word_acc | (sym << bit_pos)
+            next_bp = bit_pos + step_bits
+            if next_bp >= 32:
+                _store_side_value(
+                    k_bs_ptr, v_bs_ptr, bs_tok_base + word_idx, word_acc, word_acc,
+                    active, is_v, fuse_kv, groups_per_cta,
+                )  # fmt: skip
+                word_idx = word_idx + 1
+                rem_b = next_bp - 32
+                word_acc = (sym >> (step_bits - rem_b)) if rem_b > 0 else zero_u32
+                bit_pos = rem_b
+            else:
+                bit_pos = next_bp
+            j = st >> step_bits
 
-            rms = gl.load(x_rms_ptr + rms_side_off + safe_tok, mask=active, other=0.0)
-            scale_eff = ((xq / gl.maximum(qq, 1e-8)) * inv_scale) * rms
-            k_scale_val = gl.maximum(scale_eff, 0.0) if ((not fuse_kv) and is_value) else scale_eff
-            v_scale_val = gl.maximum(scale_eff, 0.0)
-            _store_side_value(
-                k_sc_ptr, v_sc_ptr, sc_off, k_scale_val, v_scale_val,
-                active, is_v, fuse_kv, groups_per_cta,
-            )  # fmt: skip
+        rms = gl.load(x_rms_ptr + rms_side_off + safe_tok, mask=active, other=0.0)
+        scale_eff = ((xq / gl.maximum(qq, 1e-8)) * inv_scale) * rms
+        k_scale_val = gl.maximum(scale_eff, 0.0) if ((not fuse_kv) and is_value) else scale_eff
+        v_scale_val = gl.maximum(scale_eff, 0.0)
+        _store_side_value(
+            k_sc_ptr, v_sc_ptr, sc_off, k_scale_val, v_scale_val,
+            active, is_v, fuse_kv, groups_per_cta,
+        )  # fmt: skip
 
-            if w_grp > 1:
-                _group_sync(grp_threads)
-
-        grp_base += grid_slots
+        grp_base = _next_valid_grp_base(
+            grp_base + grid_slots,
+            grid_slots,
+            page_ids_ptr,
+            num_grps_per_side,
+            total_grps,
+            total_tokens,
+            num_pool_pages,
+            kv_heads,
+            groups_per_cta,
+            toks_per_grp,
+            page_tok,
+            fuse_kv,
+        )
+        if w_grp > 1 and (grp_base < total_grps):
+            _group_sync(grp_threads)
 
     # Keep shared buffers live across the persistent loop so Triton allocates disjoint SMEM.
     if use_smem_bp:

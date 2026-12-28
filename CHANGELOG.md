@@ -7,6 +7,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention.freeze_trellis_kv_pages_` (CUDA & ROCm): added unified scalar
+  pre-Viterbi sentinel `-1` and out-of-bounds (`>= num_pool_pages`) page early-exit across all
+  encoder tiers (`groups_per_cta` 1–4, `page_tokens` 4/16/32/64, fused and unfused K/V) on both
+  NVIDIA SM80–SM121 and AMD RDNA4 (`gfx1200`/`gfx1201`), eliminating 45–170× wasted work on
+  all-sentinel CUDA Graph steps and speeding up 1-valid/63-sentinel decode-padded freezes by
+  1.9–3.0× on RTX 5090 with zero host readbacks and zero all-valid regression; simplified both
+  vendor Viterbi encoders and deduplicated NVIDIA `bp_step_u32` / shared Gluon store helpers.
 - `cache._slot_cache`, `ops._linear.convrot.int8`, `ops._linear.convrot.trellis`,
   `ops._moe_router`, and `scripts/autotune` (AMD `gfx1201` autotune refresh & Split-K fixed-cost
   aggregation fix): fixed `scripts/autotune/_v2.py:build_wave_schedule` so NNLS `0.0`

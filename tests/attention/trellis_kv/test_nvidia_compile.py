@@ -131,6 +131,7 @@ def _build_small_n_encoder_cases() -> list[Any]:
         tier2_toks = max(ctas_smem * 170 + 8, (tier2_toks // 8) * 8)
         params.append(pytest.param(120, 128, bpw, 64, tier2_toks, True, id=f"sm120-l2_1p_k{bpw}"))
     params.append(pytest.param(120, 256, 4, 4, 64, False, id="sm120-smem_d256_k4_pt4_single"))
+    params.append(pytest.param(120, 128, 4, 4, 2048, True, id="sm120-l2_1p_d128_k4_pt4"))
     for arch, d, bpw, pt, toks, fuse in (
         (80, 256, 2, 64, 128, True),
         (80, 256, 4, 4, 128, False),
@@ -199,6 +200,9 @@ def _compile_encoder(  # noqa: PLR0913 - mirrors Gluon encoder compile matrix
     k = _nv_k.trellis_kv_viterbi_encode_paged_nvidia_kernel
     src = GluonASTSource(k, sig, constexprs=consts, attrs=_cs.div16_attrs(range(10)))
     opts: dict[str, object] = {"num_warps": (grps * thr) // 32}
+    maxnreg = _nv_t.encoder_maxnreg(pairs=pairs, states_per_th=st)
+    if maxnreg is not None:
+        opts["maxnreg"] = maxnreg
     return _assert_zero_spills(src, arch, opts, expect_ptx=(*_ENC_PTX, *extra_ptx))
 
 
@@ -359,6 +363,7 @@ _TRELLIS_ENCODER_FULL_CASES = (
     (128, 4, 64),
     (128, 5, 64),
     (128, 6, 64),
+    (128, 6, 4),
     (256, 4, 4),
     (256, 2, 64),
     (256, 4, 64),
@@ -371,7 +376,10 @@ _TRELLIS_ENCODER_SM8X = select_covering_cases(
 _TRELLIS_ENCODER_CASES = arch_covering_params(
     _TRELLIS_ENCODER_FULL_CASES,
     primary=120,
-    canaries=[(a, c) for a in (80, 89) for c in _TRELLIS_ENCODER_SM8X],
+    canaries=[
+        *((a, c) for a in (80, 89) for c in _TRELLIS_ENCODER_SM8X),
+        (80, (128, 5, 4)),
+    ],
     id_fn=lambda a, c: f"sm{a}-d{c[0]}-k{c[1]}-pt{c[2]}",
 )
 _TRELLIS_SMALL_N_CASES = _build_small_n_encoder_cases()

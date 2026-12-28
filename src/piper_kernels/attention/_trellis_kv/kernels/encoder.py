@@ -1,14 +1,17 @@
-"""Pure shared Triton GPU staging kernel for Trellis KV page freeze."""
+"""Pure shared Triton staging kernel and Gluon encoder helpers for Trellis KV page freeze."""
 
-# Triton JIT kernels use wide pointer signatures.
+# Triton/Gluon JIT kernels use wide pointer signatures.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false, reportUnboundVariable=false
 
 from __future__ import annotations
 
 import triton
 import triton.language as tl
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
 
 from ._primitives import _signed_hadamard_signs, _wht_inreg_rows
+from ._window_bounds import _log2_pow2
 
 
 @triton.jit
@@ -175,6 +178,179 @@ def trellis_kv_rht_uncentered_pack_kernel(
         cscale_val=cscale_val,
         scale_mult=scale_mult,
     )
+
+
+@gluon.jit
+def _page_span_has_valid(
+    page_ids_ptr,
+    p0_u32,
+    end_units_u32,
+    num_pool_pages,
+    kv_u32,
+    max_extra: gl.constexpr,
+):
+    """Return scalar ``True`` iff any page in ``[p0_u32, end_units_u32 // kv_u32]`` is valid."""
+    d0 = gl.load(page_ids_ptr + p0_u32.to(gl.int64)).to(gl.int32)
+    ok = (d0 >= 0) & (d0 < num_pool_pages)
+    if max_extra > 0:
+        for step in gl.static_range(1, max_extra + 1):
+            p_i = p0_u32 + step
+            if (~ok) & ((p_i * kv_u32) <= end_units_u32):
+                d_i = gl.load(page_ids_ptr + p_i.to(gl.int64)).to(gl.int32)
+                ok = (d_i >= 0) & (d_i < num_pool_pages)
+    return ok
+
+
+@gluon.jit
+def _next_valid_grp_base(
+    grp_base,
+    grid_slots,
+    page_ids_ptr,
+    num_grps_per_side,
+    total_grps,
+    total_tokens,
+    num_pool_pages,
+    kv_heads,
+    groups_per_cta: gl.constexpr,
+    toks_per_grp: gl.constexpr,
+    page_tok: gl.constexpr,
+    fuse_kv: gl.constexpr,
+):
+    """Advance scalar ``grp_base`` by ``grid_slots`` until a valid page is found or exhausted."""
+    cta_toks: gl.constexpr = groups_per_cta * toks_per_grp
+    log2_pt: gl.constexpr = _log2_pow2(page_tok)
+    # page_tok, toks_per_grp, and groups_per_cta are powers of 2 and total_tokens % page_tok == 0:
+    # - cta_toks <= page_tok: num_grps_per_side % groups_per_cta == 0, so a CTA never crosses the
+    #   K->V seam and stays inside one page_tok unit (max_extra == 0).
+    # - cta_toks > page_tok: grp_side0 * toks_per_grp is a multiple of page_tok, so at most
+    #   (cta_toks - 1) // page_tok extra page_tok units are spanned.
+    max_extra: gl.constexpr = (cta_toks - 1) // page_tok
+    can_straddle_seam: gl.constexpr = fuse_kv and (groups_per_cta > 1) and (cta_toks > page_tok)
+    zero64 = gl.zeros((), dtype=gl.int64)
+    num_side64 = zero64 + num_grps_per_side
+    kv_u32 = (gl.zeros((), dtype=gl.int32) + kv_heads).to(gl.uint32)
+    max_units_u32 = (((zero64 + total_tokens) - 1) >> log2_pt).to(gl.uint32)
+
+    searching = grp_base < total_grps
+    while searching:
+        grp_side0 = (
+            ((grp_base - num_side64) if (grp_base >= num_side64) else grp_base)
+            if fuse_kv
+            else grp_base
+        )
+        # p0 = (grp_side0 * toks_per_grp) // (kv_heads * page_tok) with one u32 division.
+        if toks_per_grp > page_tok:
+            page_units0 = (grp_side0 << _log2_pow2(toks_per_grp // page_tok)).to(gl.uint32)
+        else:
+            page_units0 = (grp_side0 >> _log2_pow2(page_tok // toks_per_grp)).to(gl.uint32)
+        p0_u32 = page_units0 // kv_u32
+        end_units_u32 = gl.minimum(page_units0 + max_extra, max_units_u32) if max_extra > 0 else 0
+        valid = _page_span_has_valid(
+            page_ids_ptr, p0_u32, end_units_u32, num_pool_pages, kv_u32, max_extra
+        )
+        if can_straddle_seam:  # noqa: SIM102 - guard runtime check behind constexpr
+            # At most one CTA per launch straddles the K->V seam; the V portion starts at page 0.
+            if (~valid) & (grp_base < num_side64) & ((grp_base + groups_per_cta) > num_side64):
+                v_grps = gl.minimum(grp_base + groups_per_cta, total_grps) - num_side64
+                end_v_u32 = gl.minimum(
+                    ((v_grps * toks_per_grp - 1) >> log2_pt).to(gl.uint32), max_units_u32
+                )
+                max_v_extra: gl.constexpr = ((groups_per_cta - 1) * toks_per_grp - 1) // page_tok
+                valid = _page_span_has_valid(
+                    page_ids_ptr,
+                    gl.zeros((), dtype=gl.uint32),
+                    end_v_u32,
+                    num_pool_pages,
+                    kv_u32,
+                    max_v_extra,
+                )
+        grp_base = gl.where(valid, grp_base, grp_base + grid_slots)
+        searching = (~valid) & (grp_base < total_grps)
+    return grp_base
+
+
+@gluon.jit
+def _pack_cost_idx_8(c0, c1, c2, c3, ju):
+    """Pack 4 ``half2`` state costs and state index ``ju`` into 8 ``(cost << 16) | ju`` keys."""
+    return (
+        ((c0 & 0xFFFF) << 16) | ju,
+        (c0 & 0xFFFF0000) | ju,
+        ((c1 & 0xFFFF) << 16) | ju,
+        (c1 & 0xFFFF0000) | ju,
+        ((c2 & 0xFFFF) << 16) | ju,
+        (c2 & 0xFFFF0000) | ju,
+        ((c3 & 0xFFFF) << 16) | ju,
+        (c3 & 0xFFFF0000) | ju,
+    )
+
+
+@gluon.jit
+def _pack_pinned_pair(j, jp0, jp1):
+    """Pack one ``half2`` pinned Pass-1 initial cost word (0 at pinned state, +inf elsewhere)."""
+    inf16: gl.constexpr = 0x7C00
+    return gl.where(j == jp0, 0, inf16).to(gl.uint32) | (
+        gl.where(j == jp1, 0, inf16).to(gl.uint32) << 16
+    )
+
+
+@gluon.jit
+def _pack_pinned_costs_4(j, jp0, jp1, jp2, jp3, jp4, jp5, jp6, jp7):
+    """Pack 4 ``half2`` pinned Pass-1 initial cost words for an 8-token Viterbi group."""
+    return (
+        _pack_pinned_pair(j, jp0, jp1),
+        _pack_pinned_pair(j, jp2, jp3),
+        _pack_pinned_pair(j, jp4, jp5),
+        _pack_pinned_pair(j, jp6, jp7),
+    )
+
+
+@gluon.jit
+def _resolve_paged_token_slot(
+    tok_global,
+    in_tok,
+    active_lane,
+    page_ids_ptr,
+    num_pool_pages,
+    kv_heads,
+    page_tok: gl.constexpr,
+):
+    """Resolve global token index to ``(active, safe_tok, dst_page64, h_kv, tok_in_page)``."""
+    safe_tok = gl.where(in_tok, tok_global, 0)
+    page_unit = (safe_tok >> _log2_pow2(page_tok)).to(gl.uint32)
+    kv_u32 = (gl.zeros((), dtype=gl.int32) + kv_heads).to(gl.uint32)
+    page_local = (page_unit // kv_u32).to(gl.int64)
+    h_kv = (page_unit % kv_u32).to(gl.int64)
+    tok_in_page = safe_tok & (page_tok - 1)
+    dst_page = gl.load(page_ids_ptr + page_local, mask=active_lane & in_tok, other=-1).to(gl.int32)
+    active = active_lane & in_tok & (dst_page >= 0) & (dst_page < num_pool_pages)
+    dst_page64 = gl.where(active, dst_page, 0).to(gl.int64)
+    return active, safe_tok, dst_page64, h_kv, tok_in_page
+
+
+@gluon.jit
+def _store_side_value(
+    k_ptr,
+    v_ptr,
+    off,
+    k_val,
+    v_val,
+    active,
+    is_v,
+    fuse_kv: gl.constexpr,
+    groups_per_cta: gl.constexpr = 1,
+):
+    """Store one K or V element (bitstream word or scale) under fused or single-side dispatch."""
+    if fuse_kv:
+        if groups_per_cta == 1:
+            if is_v:
+                gl.store(v_ptr + off, v_val, mask=active)
+            else:
+                gl.store(k_ptr + off, k_val, mask=active)
+        else:
+            gl.store(k_ptr + off, k_val, mask=active & (~is_v))
+            gl.store(v_ptr + off, v_val, mask=active & is_v)
+    else:
+        gl.store(k_ptr + off, k_val, mask=active)
 
 
 __all__ = ["trellis_kv_rht_uncentered_pack_kernel"]

@@ -10,6 +10,13 @@ from triton.experimental.gluon import language as gl
 
 from ...contracts import TRELLIS_KV_CODE_HASH_MULTIPLIER
 from ...kernels._window_bounds import _ID_SHARED
+from ...kernels.encoder import (
+    _next_valid_grp_base,
+    _pack_cost_idx_8,
+    _pack_pinned_costs_4,
+    _resolve_paged_token_slot,
+    _store_side_value,
+)
 
 _CODE_HASH_MUL = gl.constexpr(TRELLIS_KV_CODE_HASH_MULTIPLIER)
 
@@ -181,38 +188,6 @@ def _pack_4_costs_h2(b0, b1, b2, b3, b4, b5, b6, b7):
 
 
 @gluon.jit
-def _pack_cost_idx_8(c0, c1, c2, c3, ju):
-    return (
-        ((c0 & 0xFFFF) << 16) | ju,
-        (c0 & 0xFFFF0000) | ju,
-        ((c1 & 0xFFFF) << 16) | ju,
-        (c1 & 0xFFFF0000) | ju,
-        ((c2 & 0xFFFF) << 16) | ju,
-        (c2 & 0xFFFF0000) | ju,
-        ((c3 & 0xFFFF) << 16) | ju,
-        (c3 & 0xFFFF0000) | ju,
-    )
-
-
-@gluon.jit
-def _pack_pinned_costs_4(j, jp0, jp1, jp2, jp3, jp4, jp5, jp6, jp7):
-    inf16: gl.constexpr = 0x7C00
-    c0 = gl.where(j == jp0, 0, inf16).to(gl.uint32) | (
-        gl.where(j == jp1, 0, inf16).to(gl.uint32) << 16
-    )
-    c1 = gl.where(j == jp2, 0, inf16).to(gl.uint32) | (
-        gl.where(j == jp3, 0, inf16).to(gl.uint32) << 16
-    )
-    c2 = gl.where(j == jp4, 0, inf16).to(gl.uint32) | (
-        gl.where(j == jp5, 0, inf16).to(gl.uint32) << 16
-    )
-    c3 = gl.where(j == jp6, 0, inf16).to(gl.uint32) | (
-        gl.where(j == jp7, 0, inf16).to(gl.uint32) << 16
-    )
-    return c0, c1, c2, c3
-
-
-@gluon.jit
 def _swizzle_min_u32_4(a, b, c, d, mask_hex: gl.constexpr):
     return gl.inline_asm_elementwise(
         f"ds_swizzle_b32 $0, $4 offset:{mask_hex};\n\t"
@@ -288,32 +263,20 @@ def _load_bp_action_amd(
 
 
 @gluon.jit
-def _pack_8_2bits_u16(b0, b1, b2, b3, b4, b5, b6, b7):
+def _pack_8_bits(b0, b1, b2, b3, b4, b5, b6, b7, bits: gl.constexpr):
+    """Pack 8 backpointer actions of ``bits`` width (2 -> u16, 4 -> u32)."""
+    mask: gl.constexpr = (1 << bits) - 1
     out = (
-        (b0 & 3)
-        | ((b1 & 3) << 2)
-        | ((b2 & 3) << 4)
-        | ((b3 & 3) << 6)
-        | ((b4 & 3) << 8)
-        | ((b5 & 3) << 10)
-        | ((b6 & 3) << 12)
-        | ((b7 & 3) << 14)
+        (b0 & mask)
+        | ((b1 & mask) << bits)
+        | ((b2 & mask) << (2 * bits))
+        | ((b3 & mask) << (3 * bits))
+        | ((b4 & mask) << (4 * bits))
+        | ((b5 & mask) << (5 * bits))
+        | ((b6 & mask) << (6 * bits))
+        | ((b7 & mask) << (7 * bits))
     )
-    return out.to(gl.uint16)
-
-
-@gluon.jit
-def _pack_8_nibbles_u32(b0, b1, b2, b3, b4, b5, b6, b7):
-    return (
-        (b0 & 15)
-        | ((b1 & 15) << 4)
-        | ((b2 & 15) << 8)
-        | ((b3 & 15) << 12)
-        | ((b4 & 15) << 16)
-        | ((b5 & 15) << 20)
-        | ((b6 & 15) << 24)
-        | ((b7 & 15) << 28)
-    )
+    return out.to(gl.uint16) if bits == 2 else out
 
 
 @gluon.jit
@@ -359,14 +322,7 @@ def _viterbi_step_amd(
     if use_readlane:
         j = tid
         qa_cur, qb_cur = _lds_issue_q2(q_base_0, 0, q_stride_bytes)
-        b0 = gl.zeros([threads], gl.uint32, layout)
-        b1 = gl.zeros([threads], gl.uint32, layout)
-        b2 = gl.zeros([threads], gl.uint32, layout)
-        b3 = gl.zeros([threads], gl.uint32, layout)
-        b4 = gl.zeros([threads], gl.uint32, layout)
-        b5 = gl.zeros([threads], gl.uint32, layout)
-        b6 = gl.zeros([threads], gl.uint32, layout)
-        b7 = gl.zeros([threads], gl.uint32, layout)
+        b0, b1, b2, b3, b4, b5, b6, b7 = (gl.zeros([threads], gl.uint32, layout),) * 8
         for a0 in gl.static_range(0, na, 2):
             if a0 < na - 2:
                 qa_nxt, qb_nxt = _lds_issue_q2(
@@ -411,15 +367,7 @@ def _viterbi_step_amd(
             q_base = q_base_0 + s_i * (threads * 4)
             p_base = in_base + (p_off_0 + s_i * ((threads >> step_bits) * 16))
             o_addr = out_base + (o_off_0 + s_i * (threads * 16))
-
-            b0 = gl.zeros([threads], gl.uint32, layout)
-            b1 = gl.zeros([threads], gl.uint32, layout)
-            b2 = gl.zeros([threads], gl.uint32, layout)
-            b3 = gl.zeros([threads], gl.uint32, layout)
-            b4 = gl.zeros([threads], gl.uint32, layout)
-            b5 = gl.zeros([threads], gl.uint32, layout)
-            b6 = gl.zeros([threads], gl.uint32, layout)
-            b7 = gl.zeros([threads], gl.uint32, layout)
+            b0, b1, b2, b3, b4, b5, b6, b7 = (gl.zeros([threads], gl.uint32, layout),) * 8
 
             q_e, p01_e, p23_e = _lds_issue_qp(q_base, p_base, 0, 0)
             q_o, p01_o, p23_o = _lds_issue_qp(q_base, p_base, q_stride_bytes, p_stride_bytes)
@@ -476,9 +424,9 @@ def _viterbi_step_amd(
 
             if write_bp:
                 if bp_mode == 0:
-                    gl.store(bp_step_base + j, _pack_8_2bits_u16(b0, b1, b2, b3, b4, b5, b6, b7))
+                    gl.store(bp_step_base + j, _pack_8_bits(b0, b1, b2, b3, b4, b5, b6, b7, 2))
                 elif bp_mode == 1:
-                    gl.store(bp_step_base + j, _pack_8_nibbles_u32(b0, b1, b2, b3, b4, b5, b6, b7))
+                    gl.store(bp_step_base + j, _pack_8_bits(b0, b1, b2, b3, b4, b5, b6, b7, 4))
                 else:
                     bp_lo, bp_hi = _pack_8_bytes_u64(b0, b1, b2, b3, b4, b5, b6, b7)
                     gl.store(bp_step_base + j * 2 + 0, bp_lo)
@@ -492,6 +440,13 @@ def _viterbi_step_amd(
 
 
 @gluon.jit
+def _readlane_i32(val, lane_imm: gl.constexpr):
+    return gl.inline_asm(
+        f"v_readlane_b32 $0, $1, {lane_imm};", ("=s", "v"), [val], gl.int32, is_pure=True
+    )
+
+
+@gluon.jit(do_not_specialize=["grid_slots", "num_groups_per_side", "total_tokens"])
 def trellis_kv_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + traceback kernel
     w_pairs_u64_ptr,  # [(2,) num_groups, D, 2] uint64
     q0_h2_ptr,  # [2048] uint32
@@ -541,6 +496,26 @@ def trellis_kv_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + 
     phase_bytes: gl.constexpr = cap * 16
     bp_step_stride: gl.constexpr = cap * (2 if bp_mode == 2 else 1)
 
+    total_groups = (2 * num_groups_per_side) if fuse_kv else num_groups_per_side
+
+    # Skip sentinel/OOB waves in scalar registers before loading the 8 KB codebook into LDS.
+    grp_combined = _next_valid_grp_base(
+        cta_id,
+        grid_slots,
+        page_ids_ptr,
+        num_groups_per_side,
+        total_groups,
+        total_tokens,
+        num_pool_pages,
+        kv_heads,
+        1,
+        8,
+        page_tok,
+        fuse_kv,
+    )
+    if grp_combined >= total_groups:
+        return
+
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [w_grp], [0])
     tid = gl.arange(0, threads, layout).to(gl.int32)
     zero_u32 = gl.zeros([threads], gl.uint32, layout)
@@ -573,10 +548,7 @@ def trellis_kv_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + 
     sub_shift4 = (sub * 4).to(gl.uint32)
     sub_word = (sub >> 2).to(gl.int64)
     sub_shift8 = ((sub & 3) * 8).to(gl.uint32)
-    toks_per_page_blk = kv_heads * page_tok
 
-    total_groups = (2 * num_groups_per_side) if fuse_kv else num_groups_per_side
-    grp_combined = cta_id
     while grp_combined < total_groups:
         if fuse_kv:
             is_v = grp_combined >= num_groups_per_side
@@ -741,30 +713,9 @@ def trellis_kv_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + 
                     j_pin = ((a_tb << m) | j_pin) >> step_bits
 
                 if use_readlane:
-                    jp0 = gl.inline_asm(
-                        "v_readlane_b32 $0, $1, 0;", ("=s", "v"), [j_pin], gl.int32, is_pure=True
-                    )
-                    jp1 = gl.inline_asm(
-                        "v_readlane_b32 $0, $1, 1;", ("=s", "v"), [j_pin], gl.int32, is_pure=True
-                    )
-                    jp2 = gl.inline_asm(
-                        "v_readlane_b32 $0, $1, 2;", ("=s", "v"), [j_pin], gl.int32, is_pure=True
-                    )
-                    jp3 = gl.inline_asm(
-                        "v_readlane_b32 $0, $1, 3;", ("=s", "v"), [j_pin], gl.int32, is_pure=True
-                    )
-                    jp4 = gl.inline_asm(
-                        "v_readlane_b32 $0, $1, 4;", ("=s", "v"), [j_pin], gl.int32, is_pure=True
-                    )
-                    jp5 = gl.inline_asm(
-                        "v_readlane_b32 $0, $1, 5;", ("=s", "v"), [j_pin], gl.int32, is_pure=True
-                    )
-                    jp6 = gl.inline_asm(
-                        "v_readlane_b32 $0, $1, 6;", ("=s", "v"), [j_pin], gl.int32, is_pure=True
-                    )
-                    jp7 = gl.inline_asm(
-                        "v_readlane_b32 $0, $1, 7;", ("=s", "v"), [j_pin], gl.int32, is_pure=True
-                    )
+                    jp0, jp1, jp2, jp3, jp4, jp5, jp6, jp7 = [
+                        _readlane_i32(j_pin, lane_i) for lane_i in (0, 1, 2, 3, 4, 5, 6, 7)
+                    ]
                     c0_reg, c1_reg, c2_reg, c3_reg = _pack_pinned_costs_4(
                         tid, jp0, jp1, jp2, jp3, jp4, jp5, jp6, jp7
                     )
@@ -828,17 +779,15 @@ def trellis_kv_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + 
         _sync_global_bp_amd(threads, False)
 
         tok_global = grp_idx * 8 + sub.to(gl.int64)
-        in_tok = tok_global < total_tokens
-        safe_tok = gl.where(in_tok, tok_global, 0)
-        page_local = safe_tok // toks_per_page_blk
-        rem = safe_tok % toks_per_page_blk
-        h_kv = rem // page_tok
-        tok_in_page = rem % page_tok
-        dst_page = gl.load(page_ids_ptr + page_local, mask=active_lane & in_tok, other=-1).to(
-            gl.int32
+        active, safe_tok, dst_page64, h_kv, tok_in_page = _resolve_paged_token_slot(
+            tok_global,
+            tok_global < total_tokens,
+            active_lane,
+            page_ids_ptr,
+            num_pool_pages,
+            kv_heads,
+            page_tok,
         )
-        active = active_lane & in_tok & (dst_page >= 0) & (dst_page < num_pool_pages)
-        dst_page64 = gl.where(active, dst_page, 0).to(gl.int64)
 
         j = j_pin
         bs_s0_use = gl.where(is_v, v_bs_s0, k_bs_s0) if fuse_kv else k_bs_s0
@@ -889,13 +838,10 @@ def trellis_kv_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + 
             word_acc = word_acc | (sym << bit_pos)
             next_bp = bit_pos + step_bits
             if next_bp >= 32:
-                if fuse_kv:
-                    if is_v:
-                        gl.store(v_bs_ptr + bs_tok_base + word_idx, word_acc, mask=active)
-                    else:
-                        gl.store(k_bs_ptr + bs_tok_base + word_idx, word_acc, mask=active)
-                else:
-                    gl.store(k_bs_ptr + bs_tok_base + word_idx, word_acc, mask=active)
+                _store_side_value(
+                    k_bs_ptr, v_bs_ptr, bs_tok_base + word_idx, word_acc, word_acc,
+                    active, is_v, fuse_kv,
+                )  # fmt: skip
                 word_idx = word_idx + 1
                 rem_b = next_bp - 32
                 word_acc = (sym >> (step_bits - rem_b)) if rem_b > 0 else zero_u32
@@ -907,19 +853,28 @@ def trellis_kv_viterbi_encode_paged_amd_kernel(  # noqa: C901 - fused Viterbi + 
         sc_off = dst_page64 * sc_s0_use + h_kv * page_tok + tok_in_page
         rms = gl.load(x_rms_ptr + rms_side_off + safe_tok, mask=active, other=0.0)
         scale_eff = ((xq / gl.maximum(qq, 1e-8)) * inv_scale) * rms
-        if fuse_kv:
-            if is_v:
-                gl.store(v_sc_ptr + sc_off, gl.maximum(scale_eff, 0.0), mask=active)
-            else:
-                gl.store(k_sc_ptr + sc_off, scale_eff, mask=active)
-        else:
-            if is_value:
-                scale_eff = gl.maximum(scale_eff, 0.0)
-            gl.store(k_sc_ptr + sc_off, scale_eff, mask=active)
+        k_scale_val = gl.maximum(scale_eff, 0.0) if ((not fuse_kv) and is_value) else scale_eff
+        _store_side_value(
+            k_sc_ptr, v_sc_ptr, sc_off, k_scale_val, gl.maximum(scale_eff, 0.0),
+            active, is_v, fuse_kv,
+        )  # fmt: skip
 
-        if threads > 32 and (grp_combined + grid_slots < total_groups):
+        grp_combined = _next_valid_grp_base(
+            grp_combined + grid_slots,
+            grid_slots,
+            page_ids_ptr,
+            num_groups_per_side,
+            total_groups,
+            total_tokens,
+            num_pool_pages,
+            kv_heads,
+            1,
+            8,
+            page_tok,
+            fuse_kv,
+        )
+        if threads > 32 and (grp_combined < total_groups):
             gl.barrier()
-        grp_combined += grid_slots
 
     # Keep shared buffers live across the persistent loop so Triton allocates disjoint LDS.
     if not use_readlane:

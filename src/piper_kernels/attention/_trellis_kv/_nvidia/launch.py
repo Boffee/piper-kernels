@@ -45,6 +45,7 @@ class NvidiaEncoderLaunch:
     grid_slots: int
     num_warps: int
     num_sms: int = 1
+    maxnreg: int | None = None
 
 
 def _resolve_persistent_grid(
@@ -73,6 +74,7 @@ def _resolve_persistent_grid(
         spec.st,
         spec.pairs,
         spec.dbuf,
+        spec.maxnreg,
         fuse_kv,
         operands.is_value,
         operands.bs_s0 == 1,
@@ -159,6 +161,8 @@ def launch_viterbi_encode(
         "fuse_kv": fuse_kv,
         "num_warps": spec.num_warps,
     }
+    if spec.maxnreg is not None:
+        constexprs["maxnreg"] = spec.maxnreg
 
     with device_context(dev):
         eff_grid_ctas, eff_grid_slots = _resolve_persistent_grid(
