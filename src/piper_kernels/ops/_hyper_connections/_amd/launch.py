@@ -33,6 +33,7 @@ class AmdInt8M1Launch:
     up_block_r_u32: int
     up_num_warps: int
     up_num_stages: int
+    num_wgps: int = 0
 
 
 def launch_int8_m1(
@@ -52,10 +53,10 @@ def launch_int8_m1(
     block_g = triton.next_power_of_2(operands.num_streams)
     hip_opts = lds_only_fence_options(True)
     down_grid_x = rdna4_wave32_grid_x(
-        triton.cdiv(operands.n_down, spec.down_block_n), spec.down_num_warps
+        triton.cdiv(operands.n_down, spec.down_block_n), spec.down_num_warps, num_wgps=spec.num_wgps
     )
     up_grid_x = rdna4_wave32_grid_x(
-        triton.cdiv(operands.hidden_dim, spec.up_block_h), spec.up_num_warps
+        triton.cdiv(operands.hidden_dim, spec.up_block_h), spec.up_num_warps, num_wgps=spec.num_wgps
     )
 
     with device_context(device):

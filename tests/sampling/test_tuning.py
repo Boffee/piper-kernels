@@ -38,6 +38,13 @@ def test_compute_num_chunks_cu_scaling_defaults_and_clamping() -> None:
     # Small vocab clamps by MIN_CHUNK_ELEMS=2048; tiny batch clamps at MAX_VOCAB_CHUNKS=64.
     assert compute_num_chunks(sm120, num_rows=1, vocab_size=4096) == 2
     assert compute_num_chunks(sm120, num_rows=1, vocab_size=151_936) == MAX_VOCAB_CHUNKS
+    # Increasing stats_warps scales waves/CU inversely to maintain target warp occupancy.
+    assert (
+        compute_num_chunks(
+            gfx1201, num_rows=32, vocab_size=128_256, num_multiprocessors=32, stats_warps=8
+        )
+        == 4
+    )
 
 
 def test_production_plans_and_overrides_across_all_seven_canonical_gpus() -> None:
@@ -57,7 +64,12 @@ def test_production_plans_and_overrides_across_all_seven_canonical_gpus() -> Non
             plan.fallback_block_v,
             plan.fallback_warps,
         ) == (
-            compute_num_chunks(target, num_rows=inp.num_rows, vocab_size=inp.vocab_size),
+            compute_num_chunks(
+                target,
+                num_rows=inp.num_rows,
+                vocab_size=inp.vocab_size,
+                stats_warps=cfg.stats.num_warps,
+            ),
             cfg.stats.block_size,
             cfg.stats.num_warps,
             cfg.compact.block_size,
@@ -100,7 +112,14 @@ def test_production_plans_and_overrides_across_all_seven_canonical_gpus() -> Non
             fallback=BlockConfig(block_size=1024, num_warps=4),
         )
     )
-    assert nv_override.plan(sm120, inp) != nv_backend.BACKEND.plan(sm120, inp)
+    override_plan = nv_override.plan(sm120, inp)
+    prod_plan = nv_backend.BACKEND.plan(sm120, inp)
+    assert override_plan != prod_plan
+    # Doubling stats_warps from 4 to 8 halves target waves/CU (4 -> 2), scaling num_chunks down.
+    assert override_plan.num_chunks == compute_num_chunks(
+        sm120, num_rows=inp.num_rows, vocab_size=inp.vocab_size, stats_warps=8
+    )
+    assert override_plan.num_chunks < prod_plan.num_chunks
 
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     amd_base = amd_tuning.ARCH_TUNINGS["gfx1201"]

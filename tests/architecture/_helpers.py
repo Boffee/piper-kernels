@@ -86,6 +86,7 @@ ALLOWED_COMPOSITE_FEATURE_EDGES: frozenset[tuple[str, str]] = frozenset(
 SHARED_ARCH_PREDICATE_ATTRS: frozenset[str] = frozenset(
     {
         "is_known_architecture",
+        "max_blocks_per_cu",
         "max_shared_mem_bytes",
         "max_warps_per_cu",
         "resolve_tuning",

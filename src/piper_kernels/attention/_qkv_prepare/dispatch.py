@@ -14,14 +14,12 @@ from piper_kernels._triton.runtime import (
     device_multiprocessor_count,
     supports_device,
 )
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import MAX_GRID_DIM_Y, AcceleratorTarget
 
 from ._amd.backend import BACKEND as _AMD_VENDOR
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
 from .contracts import QKVPrepareOperands, QKVPreparePlan, next_power_of_2
 from .kernels import qkv_prepare_kernel
-
-_MAX_GRID_Y = 65535
 
 
 def _batch_seq_strides(tensor: torch.Tensor) -> tuple[int, int]:
@@ -159,7 +157,7 @@ def launch_prepare_attention_qkv(  # noqa: PLR0915 - flat stride unpacking for k
         else (0, 0, 0)
     )
 
-    tokens_per_cta = max(plan.tokens_per_cta, triton.cdiv(total_tokens, _MAX_GRID_Y))
+    tokens_per_cta = max(plan.tokens_per_cta, triton.cdiv(total_tokens, MAX_GRID_DIM_Y))
     grid = (total_heads, triton.cdiv(total_tokens, tokens_per_cta))
     launch_opts: dict[str, int | bool] = {"num_warps": plan.num_warps}
     if plan.use_pdl:

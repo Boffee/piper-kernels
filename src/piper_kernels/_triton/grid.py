@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import torch
 
-from ._amd.grid import rdna4_wave32_grid_x
-from .targets import AcceleratorTarget
+from ._amd.grid import dodge_rdna4_wave_cliff, rdna4_wave32_grid_x
+from .targets import MAX_GRID_DIM_Y, AcceleratorTarget
 
 _WARP32_GROUP_SIZES = (16, 64, 256)
 _WARP32_BLOCK_ELEMS = 256
@@ -14,8 +14,6 @@ _MAX_WARP32_ROW_CHUNKS = 8
 _MAX_WARP32_ROW_WIDTH = 8192
 
 _FUSED_ROW_MAX_WIDTH = 8192
-# CUDA caps gridDim.y at 65,535; keep larger block counts on gridDim.x.
-_MAX_GRID_DIM_Y = 65_535
 
 
 def select_block_grid(
@@ -33,7 +31,7 @@ def select_block_grid(
     batch, cols = tensor.shape[0], tensor.shape[1]
     col_blocks = (cols + cols_per_program - 1) // cols_per_program
     cols_inner = int(
-        col_blocks > 1 and blocks <= _MAX_GRID_DIM_Y and tensor.stride(2) > tensor.stride(1)
+        col_blocks > 1 and blocks <= MAX_GRID_DIM_Y and tensor.stride(2) > tensor.stride(1)
     )
     grid = (col_blocks, blocks, batch) if cols_inner else (blocks, col_blocks, batch)
     return grid, cols_inner
@@ -92,12 +90,17 @@ def warp32_launch_config(
     group_size: int,
     *,
     default_num_warps: int,
+    num_wgps: int = 0,
 ) -> tuple[bool, int, int | torch.SymInt]:
     """Resolve ``(use_warp32, num_warps, grid_x)`` for 1-CTA/row warp32 launches."""
     if not supports_warp32_rotation(target, block_size, group_size):
         return False, default_num_warps, rows
     num_warps = warp32_num_warps(block_size)
-    grid_x = rdna4_wave32_grid_x(rows, num_warps) if target.is_amd_hip else rows
+    grid_x = (
+        rdna4_wave32_grid_x(rows, num_warps, target=target, num_wgps=num_wgps)
+        if target.is_amd_hip
+        else rows
+    )
     return True, num_warps, grid_x
 
 
@@ -119,6 +122,7 @@ def can_fuse_all_reduce_rows(
 
 __all__ = [
     "can_fuse_all_reduce_rows",
+    "dodge_rdna4_wave_cliff",
     "rdna4_wave32_grid_x",
     "select_block_grid",
     "supports_warp32_rotation",

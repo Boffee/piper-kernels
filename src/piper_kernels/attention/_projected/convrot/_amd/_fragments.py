@@ -37,8 +37,6 @@ from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
 TILE_ROWS = 64
 GLUON_BLOCK_M = 2 * TILE_ROWS
 GLUON_BLOCK_K = 64
-GLUON_ACCUMULATOR_SEED = 0x155555
-GLUON_ACCUMULATOR_SEED_MIN_K = 4096
 
 # ---------------------------------------------------------------------------
 # RDNA4 wave32 4x2 (128x128x64) Gluon layouts
@@ -101,8 +99,6 @@ POST_EXCHANGE_HALF_LAYOUT = gl.constexpr(
 )
 GL_BLOCK_M = gl.constexpr(GLUON_BLOCK_M)
 GL_BLOCK_K = gl.constexpr(GLUON_BLOCK_K)
-_GL_SEED = gl.constexpr(GLUON_ACCUMULATOR_SEED)
-_GL_SEED_MIN_K = gl.constexpr(GLUON_ACCUMULATOR_SEED_MIN_K)
 
 DO_NOT_SPECIALIZE = (
     "logical_sequence_length",
@@ -159,7 +155,7 @@ def _project_int8_tile(
     logical_sequence_length,
     input_features: gl.constexpr,
     mask_rows: gl.constexpr,
-    use_accumulator_seed: gl.constexpr = True,
+    accumulator_seed: gl.constexpr = 0,
 ):
     """Project 128x128 INT8 tiles through two K64 LDS stages using 4x2 wave32 WMMA."""
     input_shared = gl.allocate_shared_memory(gl.int8, [128, 64], _INPUT_SHARED_LAYOUT)
@@ -177,9 +173,8 @@ def _project_int8_tile(
     )
     weight_offsets = weight_columns[None, :] * input_features + weight_k[:, None]
 
-    use_seed: gl.constexpr = use_accumulator_seed and input_features >= _GL_SEED_MIN_K
-    if use_seed:
-        accumulator = gl.full([128, 128], _GL_SEED, gl.int32, layout=_WMMA_4X2_LAYOUT)
+    if accumulator_seed != 0:
+        accumulator = gl.full([128, 128], accumulator_seed, gl.int32, layout=_WMMA_4X2_LAYOUT)
     else:
         accumulator = gl.zeros([128, 128], gl.int32, layout=_WMMA_4X2_LAYOUT)
 
@@ -208,8 +203,8 @@ def _project_int8_tile(
         weight_shared.load(_WEIGHT_DOT_LAYOUT),
         accumulator,
     )
-    if use_seed:
-        accumulator = accumulator - _GL_SEED
+    if accumulator_seed != 0:
+        accumulator = accumulator - accumulator_seed
     return accumulator
 
 
@@ -419,7 +414,7 @@ def project_dequantized_halves(
     apply_rmsnorm_flag: gl.constexpr,
     mask_rows: gl.constexpr,
     group_m: gl.constexpr,
-    use_accumulator_seed: gl.constexpr = True,
+    accumulator_seed: gl.constexpr = 0,
 ):
     """Run the 128x128 GEMM, split top/bot K64 halves, and return dequantized FP32 tiles."""
     local_row_block, column_block = _resolve_tile_ids(group_m, num_row_blocks, heads, head_dim)
@@ -446,7 +441,7 @@ def project_dequantized_halves(
         logical_sequence_length,
         input_features,
         mask_rows,
-        use_accumulator_seed=use_accumulator_seed,
+        accumulator_seed=accumulator_seed,
     )
     acc_top, acc_bot = _split_top_bot_logical(accumulator)
     half_top, half_bot = _dequantize_halves(

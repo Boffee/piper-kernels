@@ -20,7 +20,11 @@ from piper_kernels._triton.compiler import (
     default_triton_compile,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import WARP_SIZE
+from piper_kernels._triton.targets import (
+    MAX_GRID_DIM_Y,
+    AcceleratorTarget,
+    hip_max_grid_x,
+)
 from piper_kernels.weights.trellis._amd import gemm_w8a8_compiler_options
 from piper_kernels.weights.trellis._layout import (
     Trellis3DSlotMeta,
@@ -30,7 +34,6 @@ from piper_kernels.weights.trellis._layout import (
 
 from .._launch import alloc_fused_splitk_scratch, compile_gluon, opt_ptr
 from ..contracts import (
-    MAX_GRID_Y,
     MoECompileInputs,
     TrellisDownFusedOperands,
     TrellisGluonOperands,
@@ -57,14 +60,6 @@ from .kernels import (
 _MODE_SHORT, _MODE_LDS, _MODE_GENERAL = 0, 1, 2
 
 
-_HIP_MAX_WORKITEMS_X = 0xFFFF_FFFF
-
-
-def hip_max_grid_x(num_warps: int) -> int:
-    """Return the safe HIP ``gridDim.x`` block cap for ``num_warps`` warps/CTA."""
-    return _HIP_MAX_WORKITEMS_X // (num_warps * WARP_SIZE)
-
-
 @dataclass(frozen=True, slots=True)
 class AmdTrellisGemvLaunch:
     """Resolved AMD RDNA4 INT8 ``v_dot4_i32_i8`` W8A8 MoE GEMV launch spec."""
@@ -78,6 +73,7 @@ class AmdTrellisGemvLaunch:
     is_down: bool = False
     batched: bool = False
     grid_n: int = 0
+    num_wgps: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +82,7 @@ class AmdTrellisUpSwigluLaunch:
 
     coop_grid_pad_ctas: int = 4
     grid_n: int = 0
+    num_wgps: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +93,7 @@ class AmdTrellisDownFusedLaunch:
     unroll_k: int = 1
     use_coop: bool = False
     coop_grid_pad_ctas: int = 4
+    num_wgps: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,14 +111,27 @@ class AmdTrellisGluonLaunch:
 
 
 def resolve_trellis_batched_grid_n(
-    out_features: int, block_n: int, grid_tiles: int, num_warps: int, *, pad_ctas: int = 4
+    out_features: int,
+    block_n: int,
+    grid_tiles: int,
+    num_warps: int,
+    *,
+    pad_ctas: int = 4,
+    target: AcceleratorTarget | None = None,
+    num_wgps: int = 0,
 ) -> int:
-    """Resolve batched multi-warp ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
+    """Resolve batched multi-warp ``grid_x``, dodging RDNA4 full-chip wave stall cliffs."""
     tile_waves = max(1, grid_tiles) * num_warps
     cand = dodge_rdna4_wave_cliff(
-        cdiv(out_features, block_n), tile_waves, pad_ctas=max(1, cdiv(16, tile_waves))
+        cdiv(out_features, block_n),
+        tile_waves,
+        pad_ctas=max(1, cdiv(16, tile_waves)),
+        target=target,
+        num_wgps=num_wgps,
     )
-    return dodge_rdna4_wave_cliff(cand, num_warps, pad_ctas=pad_ctas)
+    return dodge_rdna4_wave_cliff(
+        cand, num_warps, pad_ctas=pad_ctas, target=target, num_wgps=num_wgps
+    )
 
 
 def resolve_trellis_up_swiglu_grid_n(
@@ -129,21 +140,37 @@ def resolve_trellis_up_swiglu_grid_n(
     *,
     cta_n: int = M1_UP_LDS_WARPS,
     pad_ctas: int = 4,
+    target: AcceleratorTarget | None = None,
+    num_wgps: int = 0,
 ) -> int:
-    """Resolve 4-warp LDS ``up_proj`` ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
+    """Resolve 4-warp LDS ``up_proj`` ``grid_x``, dodging RDNA4 full-chip wave stall cliffs."""
     pair_waves = max(1, num_pairs) * M1_UP_LDS_WARPS
     cand = dodge_rdna4_wave_cliff(
-        cdiv(inter_size, cta_n), pair_waves, pad_ctas=max(1, cdiv(16, pair_waves))
+        cdiv(inter_size, cta_n),
+        pair_waves,
+        pad_ctas=max(1, cdiv(16, pair_waves)),
+        target=target,
+        num_wgps=num_wgps,
     )
-    return dodge_rdna4_wave_cliff(cand, M1_UP_LDS_WARPS, pad_ctas=pad_ctas)
+    return dodge_rdna4_wave_cliff(
+        cand, M1_UP_LDS_WARPS, pad_ctas=pad_ctas, target=target, num_wgps=num_wgps
+    )
 
 
-def resolve_trellis_down_fused_coop_grid_n(out_features: int, *, pad_ctas: int = 4) -> int:
-    """Resolve cooperative 4-warp x 4-row ``grid_x``, dodging gfx1201's 2048-wave stall cliffs."""
+def resolve_trellis_down_fused_coop_grid_n(
+    out_features: int,
+    *,
+    pad_ctas: int = 4,
+    target: AcceleratorTarget | None = None,
+    num_wgps: int = 0,
+) -> int:
+    """Resolve cooperative 4-warp x 4-row ``grid_x``, dodging RDNA4 wave stall cliffs."""
     return dodge_rdna4_wave_cliff(
         cdiv(out_features, FUSED_DOWN_COOP_ROWS_PER_CTA),
         FUSED_DOWN_COOP_WARPS_K,
         pad_ctas=pad_ctas,
+        target=target,
+        num_wgps=num_wgps,
     )
 
 
@@ -298,7 +325,7 @@ def _can_launch_batched_fast(
     grid_tiles: int,
     bs_bytes: int,
 ) -> bool:
-    if spec.kind == "1w" or grid_tiles > MAX_GRID_Y or bs_bytes < 4:
+    if spec.kind == "1w" or grid_tiles > MAX_GRID_DIM_Y or bs_bytes < 4:
         return False
     return not (bs == 256 and not _qdata_align8_ok(qdata, bs_bytes))
 
@@ -325,15 +352,20 @@ def _launch_trellis_batched(
         need_c = need_c or bscales.stride(0) % 4 != 0 or bscales.data_ptr() % 4 != 0
     if need_c:
         bscales = bscales.contiguous()
+    dev = x_q.device
     grid_n = (
         spec.grid_n
         if (not is_splitk and spec.grid_n > 0)
         else resolve_trellis_batched_grid_n(
-            operands.out_features, bn, grid_tiles, nw, pad_ctas=spec.coop_grid_pad_ctas
+            operands.out_features,
+            bn,
+            grid_tiles,
+            nw,
+            pad_ctas=spec.coop_grid_pad_ctas,
+            num_wgps=spec.num_wgps,
         )
     )
     grid = (grid_n, grid_tiles, operands.split_k) if is_splitk else (grid_n, grid_tiles)
-    dev = x_q.device
     with device_context(dev):
         partial, done_cnt = alloc_fused_splitk_scratch(
             dev,
@@ -374,19 +406,24 @@ def _launch_m1_up_lds(
     rpw: int,
     pad_ctas: int,
     grid_n: int = 0,
+    num_wgps: int = 0,
 ) -> None:
     r, w = operands.routing, operands.weight
     if min(out_features, r.num_pairs, operands.num_slots) <= 0:
         return
     bpr = w.block_scales.shape[2]
     x_q, bscales = _prepare_m1_up_lds_inputs(operands.x_q, w.block_scales, bpr)
-    grid_y = min(r.num_pairs, MAX_GRID_Y)
+    grid_y = min(r.num_pairs, MAX_GRID_DIM_Y)
     grid_z = triton.cdiv(r.num_pairs, grid_y)
     resolved_grid_n = (
         grid_n
         if grid_n > 0
         else resolve_trellis_up_swiglu_grid_n(
-            out_features, grid_y * grid_z, cta_n=M1_UP_LDS_WARPS * rpw, pad_ctas=pad_ctas
+            out_features,
+            grid_y * grid_z,
+            cta_n=M1_UP_LDS_WARPS * rpw,
+            pad_ctas=pad_ctas,
+            num_wgps=num_wgps,
         )
     )
     if isinstance(operands, TrellisUpSwigluOperands):
@@ -443,6 +480,7 @@ def launch_trellis_proj(operands: TrellisProjLaunchOperands, *, spec: AmdTrellis
                 rpw=spec.block_n // M1_UP_LDS_WARPS,
                 pad_ctas=spec.coop_grid_pad_ctas,
                 grid_n=spec.grid_n,
+                num_wgps=spec.num_wgps,
             )
             return
         grid_tiles = r.num_pairs
@@ -495,6 +533,7 @@ def launch_trellis_up_swiglu(
         rpw=1,
         pad_ctas=spec.coop_grid_pad_ctas,
         grid_n=spec.grid_n,
+        num_wgps=spec.num_wgps,
     )
 
 
@@ -533,16 +572,18 @@ def launch_trellis_down_fused(
     )  # fmt: skip
     if use_coop:
         grid_n = resolve_trellis_down_fused_coop_grid_n(
-            operands.out_features, pad_ctas=spec.coop_grid_pad_ctas
+            operands.out_features, pad_ctas=spec.coop_grid_pad_ctas, num_wgps=spec.num_wgps
         )
         with device_context(x_q.device):
             moe_trellis_int8_dot4_down_fused_coop_amd_kernel[(grid_n, operands.output.shape[0])](
                 *head, *tail, **const, **opts
             )
         return
-    # Dodge gfx1201's dispatch stall cliff near multiples of 2048 wave32 CTAs;
+    # Dodge RDNA4's dispatch stall cliff near full-chip wave multiples;
     # extra CTAs immediately return on `n0 >= out_features`.
-    grid_n = dodge_rdna4_wave_cliff(operands.out_features, spec.num_warps, pad_ctas=16)
+    grid_n = dodge_rdna4_wave_cliff(
+        operands.out_features, spec.num_warps, pad_ctas=16, num_wgps=spec.num_wgps
+    )
     with device_context(x_q.device):
         moe_trellis_int8_dot4_down_fused_amd_kernel[(grid_n, operands.output.shape[0])](
             *head, bpr, *tail, **const, **opts
@@ -748,7 +789,6 @@ __all__ = [
     "compile_trellis_gemv",
     "compile_trellis_gluon",
     "compile_trellis_up_swiglu",
-    "hip_max_grid_x",
     "launch_trellis_down_fused",
     "launch_trellis_gluon",
     "launch_trellis_proj",

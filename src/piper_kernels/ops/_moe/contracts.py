@@ -37,8 +37,6 @@ SHARED_STAGES: frozenset[str] = frozenset(
     }
 )
 
-MAX_GRID_Y = 65535
-
 TRELLIS_GLUON_BLOCK_SIZES: tuple[int, ...] = (64, 128, 256)
 
 BATCH_BLOCK_M = 16
@@ -903,7 +901,6 @@ __all__ = [
     "BATCH_BLOCK_M",
     "BUCKET_MAX_PAIRS",
     "INT8_ACTIVATE_SPLIT_REDUCE_BLOCK",
-    "MAX_GRID_Y",
     "PREFILL_BUCKET_BLOCK_P",
     "PREFILL_BUCKET_NUM_WARPS",
     "PREFILL_BUCKET_SCAN_BLOCK_S",

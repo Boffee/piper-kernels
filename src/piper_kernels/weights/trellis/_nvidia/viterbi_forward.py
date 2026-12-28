@@ -45,7 +45,14 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.runtime import device_context, triton_version
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import (
+    NVIDIA_CTA_RESERVED_SMEM_BYTES,
+    NVIDIA_WARP_REG_ALLOC_GRANULARITY,
+    WARP_SIZE,
+    AcceleratorTarget,
+    device_multiprocessor_count,
+    nvidia_single_cta_maxnreg,
+)
 
 from .._layout import (
     BLOCK_SCALE_MASK,
@@ -68,7 +75,6 @@ if (
 
 FP16_SCALE = 0.03125
 """Exact 2^-5 multiplier for normalized weights and decoded INT8 codes in FP16."""
-_RESERVED_SHARED = 1024
 SHARED_NEED = 64 * 1024
 """Opt-in shared memory per CTA of the largest kernel (64 KiB; reduction reuses inactive SMEM)."""
 
@@ -1353,11 +1359,6 @@ def _supports_index(index: int) -> bool:
     return _supports_properties((props.major, props.minor), props.shared_memory_per_block_optin)
 
 
-@functools.cache
-def _num_sms(index: int) -> int:
-    return int(torch.cuda.get_device_properties(index).multi_processor_count)
-
-
 def _index(device: torch.device) -> int:
     return torch.cuda.current_device() if device.index is None else device.index
 
@@ -1392,7 +1393,7 @@ def _compile_args(
         "pairs": pairs,
         "cost_only": cost_only,
         "has_warmup": has_warmup,
-        "num_warps": threads // 32,
+        "num_warps": threads // WARP_SIZE,
     }
     if m_steps > 0:
         args["m_steps"] = m_steps
@@ -1422,14 +1423,15 @@ def _compiled_smem(specialization: _Specialization, index: int) -> CompiledKerne
 def _wave_ctas_for_index(specialization: _Specialization, index: int) -> int:
     _, _, m_steps, threads, _, _, _ = specialization
     if m_steps > 0:
-        return _num_sms(index)
+        return max(1, device_multiprocessor_count(index))
     kernel = _compiled_smem(specialization, index)
     props = torch.cuda.get_device_properties(index)
-    warp_registers = -(-kernel.n_regs * 32 // 256) * 256
+    granularity = NVIDIA_WARP_REG_ALLOC_GRANULARITY
+    warp_registers = -(-kernel.n_regs * WARP_SIZE // granularity) * granularity
     by_threads = props.max_threads_per_multi_processor // threads
-    by_registers = props.regs_per_multiprocessor // (warp_registers * threads // 32)
+    by_registers = props.regs_per_multiprocessor // (warp_registers * (threads // WARP_SIZE))
     by_shared = props.shared_memory_per_multiprocessor // (
-        kernel.metadata.shared + _RESERVED_SHARED
+        kernel.metadata.shared + NVIDIA_CTA_RESERVED_SMEM_BYTES
     )
     return props.multi_processor_count * min(by_threads, by_registers, by_shared)
 
@@ -1551,7 +1553,7 @@ def _launch_forward(
             assert ws is not None
             grid = min(nb_ctas, num_sms)
             if threads <= 512:
-                kwargs["maxnreg"] = min(255, 65536 // threads)
+                kwargs["maxnreg"] = nvidia_single_cta_maxnreg(threads // WARP_SIZE)
             trellis_viterbi_forward_butterfly_nvidia_kernel[(grid,)](
                 w0_packed, w1_packed, mb_cta, active_ctas, start_pair, out_pair, bp_pair, ws,
                 nb_pairs, cta_offset, nb_ctas, grid, length, constrained, write_bp_from, **kwargs,
@@ -1587,7 +1589,7 @@ def _run_walk(
     bp_width = (cap >> 1) if bp_pack2 else cap
     bp_dtype = _bp_dtype(bp_bytes_per_elem)
     has_warmup = (not cost_only) and (write_bp_from > 0)
-    num_sms = _num_sms(_index(device))
+    num_sms = max(1, device_multiprocessor_count(device))
     slot_to_row, row_to_slot, mb_cta, active_ctas, total_ctas = _bucket_pack_rows(
         scale_codes, rows_per_cta
     )
@@ -1744,7 +1746,7 @@ def run_viterbi(
         return torch.empty(0, trace_steps, dtype=torch.int64, device=device)
 
     threads, pairs_per_cta, m_steps = _select_schedule(
-        state_bits, step_bits, n, _num_sms(_index(device)), cost_only=cost_only
+        state_bits, step_bits, n, max(1, device_multiprocessor_count(device)), cost_only=cost_only
     )
     return _run_walk(
         w_norm_h, scale_codes, overlap, state_bits, step_bits, threads, pairs_per_cta,

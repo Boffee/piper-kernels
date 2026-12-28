@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 import torch
 from _accelerators import ensure_convrot_int8_linear_ops, mock_rocm_target, rdna4_available
-from _triton_inspection import capture_triton_launches
+from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import SparsePiperConfig
@@ -891,3 +891,57 @@ def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_and_rotary():
         assert torch.isfinite(q_out[1]).all()
         assert torch.isfinite(k_out[1]).all()
         assert torch.isfinite(v_out[1]).all()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not rdna4_available(), reason="requires Linux RDNA4 ROCm")
+def test_amd_gluon_accumulator_seed_gates_on_target_and_grid_size():
+    """Verify gfx1201 seeds full-grid K>=4096 Gluon launches; gfx1200 and small grids stay 0."""
+    torch.manual_seed(929)
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    gfx1200 = AcceleratorTarget("hip", "gfx1200")
+    width, head_dim = 4096, 128
+
+    def _run(seq: int, heads: int, target: AcceleratorTarget):
+        qdata = torch.randint(-64, 64, (1, seq, width), device="cuda", dtype=torch.int8)
+        scale = torch.rand((1, seq), device="cuda") * 0.01 + 0.001
+        w = torch.randint(-64, 64, (heads * head_dim, width), device="cuda", dtype=torch.int8)
+        ws = torch.rand((heads * head_dim, 1), device="cuda") * 0.01 + 0.001
+        out = _filled_outputs("value", "cuda", batch=1, heads=heads, storage=seq, head_dim=head_dim)
+        operands = contracts.SparseValueOperands(
+            input_qdata=qdata,
+            input_scale=scale,
+            weight_qdata=w,
+            weight_scale=ws,
+            block_lengths=None,
+            out=out,
+            bias=None,
+        )
+        with capture_triton_launch_metadata() as records:
+            amd_backend.BACKEND.project_value(operands, target=target)
+        assert len(records) == 1
+        assert records[0]["name"] == "int8_piper_project_value_amd_kernel"
+        return out, records[0]["function"]
+
+    # Full grid (seq=512 -> 4 row blocks * 16 col blocks = 64 tiles >= 64):
+    # gfx1201 compiles with accumulator_seed=0x155555, gfx1200 stays unseeded (0), bit-exact output.
+    q_full = torch.randint(-64, 64, (1, 512, width), device="cuda", dtype=torch.int8)
+    s_full = torch.rand((1, 512), device="cuda") * 0.01 + 0.001
+    w_full = torch.randint(-64, 64, (16 * head_dim, width), device="cuda", dtype=torch.int8)
+    ws_full = torch.rand((16 * head_dim, 1), device="cuda") * 0.01 + 0.001
+    out_1201 = _filled_outputs("value", "cuda", batch=1, heads=16, storage=512, head_dim=head_dim)
+    out_1200 = _filled_outputs("value", "cuda", batch=1, heads=16, storage=512, head_dim=head_dim)
+    base_full = contracts.SparseValueOperands(q_full, s_full, w_full, ws_full, None, out_1201, None)
+    with capture_triton_launch_metadata() as rec_1201:
+        amd_backend.BACKEND.project_value(base_full, target=gfx1201)
+    with capture_triton_launch_metadata() as rec_1200:
+        amd_backend.BACKEND.project_value(replace(base_full, out=out_1200), target=gfx1200)
+    assert rec_1201[0]["function"] != rec_1200[0]["function"]
+    for a, b in zip(out_1201, out_1200, strict=True):
+        assert torch.equal(a, b)
+
+    # Small grid (seq=128 -> 1 row block * 4 col blocks = 4 tiles < 64):
+    # both gfx1201 and gfx1200 share the exact same unseeded (accumulator_seed=0) specialization.
+    _, fn_small_1201 = _run(128, 4, gfx1201)
+    _, fn_small_1200 = _run(128, 4, gfx1200)
+    assert fn_small_1201 == fn_small_1200

@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Protocol
 
 from piper_kernels._triton.targets import (
-    WARP_SIZE,
     AcceleratorTarget,
+    nvidia_single_cta_maxnreg,
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import BlockConfig
@@ -46,7 +46,6 @@ def _resolve_query_tile(num_requested: int) -> tuple[int, bool]:
     return EWMA_QUERY_BUCKETS[-1], True
 
 
-_SM_REGFILE_WORDS = 65_536
 # Target ~64 KiB of in-flight PCIe transfers (Little's Law at ~1-1.5 us RTT across PCIe 4.0/5.0)
 # while leaving 75% of SMs/WGPs free for concurrent compute on large slabs (up to 50% for
 # sub-16 KiB pages until small items batch within a CTA).
@@ -71,9 +70,7 @@ def _transfer_max_grid(
 
 
 def _single_cta_maxnreg(num_warps: int, cap: int | None) -> int | None:
-    if cap is None:
-        return None
-    return min(cap, _SM_REGFILE_WORDS // (num_warps * WARP_SIZE))
+    return None if cap is None else nvidia_single_cta_maxnreg(num_warps, cap=cap)
 
 
 def build_ewma_plan(

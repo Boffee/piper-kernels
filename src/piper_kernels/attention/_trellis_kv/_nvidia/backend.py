@@ -7,13 +7,16 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from piper_kernels._triton.runtime import device_multiprocessor_count
 from piper_kernels._triton.targets import (
+    NVIDIA_CTA_RESERVED_SMEM_BYTES,
     WARP_SIZE,
     AcceleratorTarget,
     device_last_level_cache_bytes,
+    device_multiprocessor_count,
     resolve_max_shared_mem_bytes,
+    resolve_max_warps_per_mp,
     resolve_multiprocessor_count,
+    resolve_shared_mem_bytes_per_mp,
 )
 from piper_kernels._tuning import TileConfig
 
@@ -69,9 +72,6 @@ _STAGE1_MIN_SPLIT_K = 64
 _STAGE1_CHUNK_S = 32
 _STAGE1_WARPS = 4
 _STAGE1_MAX_ROWS_DIV = 2
-# Uncalibrated fallback occupancy targets (ignored when calibrated 2-term k_ref is present).
-_FROZEN_FALLBACK_WARPS_PER_SM = 8
-_TAIL_FALLBACK_WARPS_PER_SM = 8
 # Blackwell PDL epilogue wave ceiling: enable PDL while reduce grid stays <= 4 SM waves.
 _PDL_EPILOGUE_WAVE_MULT = 4
 # Persistent Viterbi 4-pair floor: use 1-pair only when 4-pair leaves SMs idle (<1 CTA/SM).
@@ -139,7 +139,7 @@ def _build_pdl_kwargs(
         {
             "pdl_launch_dependents": True,
             "pdl_max_grid_x": 0,
-            # Keep 0-SMEM warp32 prep in the >=16 KB SMEM carveout tier (32 CTAs/SM * 512 B)
+            # Keep 0-SMEM warp32 prep in a nonzero SMEM carveout tier (512 B/CTA)
             # so SM12x PDL chains into decode/live_tail avoid a ~3.2 us L1/SMEM carveout flush.
             "min_shared_mem": 512,
         }
@@ -189,11 +189,13 @@ class NvidiaBackend:
         arch = self._resolve_arch(target)
         sms = resolve_multiprocessor_count(target, num_sms)
         smem_cap = resolve_max_shared_mem_bytes(target)
+        smem_per_sm = resolve_shared_mem_bytes_per_mp(target)
         l2_budget_bytes = target_encoder_l2_budget_bytes(target, llc_bytes)
         return self._plan_encoder(
             arch,
             sms,
             smem_cap=smem_cap,
+            smem_per_sm=smem_per_sm,
             l2_budget_bytes=l2_budget_bytes,
             bpw=bpw,
             head_dim=head_dim,
@@ -228,6 +230,7 @@ class NvidiaBackend:
         num_sms: int,
         *,
         smem_cap: int,
+        smem_per_sm: int,
         l2_budget_bytes: int,
         bpw: int,
         head_dim: int,
@@ -276,8 +279,8 @@ class NvidiaBackend:
             total_grps = (2 * num_grps_per_side) if fuse_kv else num_grps_per_side
             needed_ctas = max(1, cdiv(total_grps, grps))
             smem_bytes = smem_bytes_for_persistent_encoder(bpw, grps, dbuf, pairs=pairs)
-            # smem_cap is per-block opt-in (SM_SMEM - 1 KB); driver reserves 1 KB/CTA.
-            smem_ctas = max(1, (smem_cap + 1024) // (smem_bytes + 1024))
+            # Driver reserves NVIDIA_CTA_RESERVED_SMEM_BYTES per resident CTA (matches cuOccupancy).
+            smem_ctas = max(1, smem_per_sm // (smem_bytes + NVIDIA_CTA_RESERVED_SMEM_BYTES))
             bp_bytes_per_grp = head_dim * bp_step_u32 * 4
             l2_ctas = max(1, l2_budget_bytes // max(1, sms * bp_bytes_per_grp * grps))
             ctas_per_sm = max(1, min(smem_ctas, l2_ctas))
@@ -324,6 +327,7 @@ class NvidiaBackend:
             sms,
             inputs,
             pdl_supported=target.supports_pdl,
+            fallback_warps_per_sm=resolve_max_warps_per_mp(target) // 6,
         )
 
     def plan_attention(self, device: torch.device, inputs: AttentionInputs) -> AttentionPlan:
@@ -338,6 +342,7 @@ class NvidiaBackend:
         inp: AttentionInputs,
         *,
         pdl_supported: bool,
+        fallback_warps_per_sm: int,
     ) -> AttentionPlan:
         sms = max(1, num_sms)
         frozen_schedule = arch.frozen_d256 if inp.head_dim == 256 else arch.frozen_d128
@@ -353,8 +358,8 @@ class NvidiaBackend:
             num_mps=sms,
             decode_max_splits=NVIDIA_DECODE_MAX_SPLITS,
             prefill_max_splits=NVIDIA_PREFILL_MAX_SPLITS,
-            frozen_target_warps_per_mp=_FROZEN_FALLBACK_WARPS_PER_SM,
-            tail_target_warps_per_mp=_TAIL_FALLBACK_WARPS_PER_SM,
+            frozen_target_warps_per_mp=fallback_warps_per_sm,
+            tail_target_warps_per_mp=fallback_warps_per_sm,
         )
         fg = prep.frozen
         eff_split_k = prep.eff_split_k

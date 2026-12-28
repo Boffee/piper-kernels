@@ -62,6 +62,24 @@ _MIN_SHARED_MEM_BYTES_BY_BACKEND: Mapping[str, int] = MappingProxyType(
         "hip": min(_MAX_SHARED_MEM_BYTES[arch] for arch in SUPPORTED_AMD_ARCHITECTURES),
     }
 )
+# Physical shared memory / LDS capacity per multiprocessor (SM on CUDA, WGP on RDNA4).
+_MAX_SHARED_MEM_BYTES_PER_MP: Mapping[str, int] = MappingProxyType(
+    {
+        "sm80": 167_936,
+        "sm86": 102_400,
+        "sm89": 102_400,
+        "sm120": 102_400,
+        "sm121": 102_400,
+        "gfx1200": 131_072,
+        "gfx1201": 131_072,
+    }
+)
+_MIN_SHARED_MEM_BYTES_PER_MP_BY_BACKEND: Mapping[str, int] = MappingProxyType(
+    {
+        "cuda": min(_MAX_SHARED_MEM_BYTES_PER_MP[arch] for arch in SUPPORTED_NVIDIA_ARCHITECTURES),
+        "hip": min(_MAX_SHARED_MEM_BYTES_PER_MP[arch] for arch in SUPPORTED_AMD_ARCHITECTURES),
+    }
+)
 # Physical resident warp/wave32 slots per compute unit (SM on CUDA, CU = half-WGP on RDNA4).
 _MAX_WARPS_PER_CU: Mapping[str, int] = MappingProxyType(
     {
@@ -80,7 +98,37 @@ _MIN_WARPS_PER_CU_BY_BACKEND: Mapping[str, int] = MappingProxyType(
         "hip": min(_MAX_WARPS_PER_CU[arch] for arch in SUPPORTED_AMD_ARCHITECTURES),
     }
 )
+# Physical resident CTA / workgroup slots per compute unit (SM on CUDA, CU = half-WGP on RDNA4).
+_MAX_BLOCKS_PER_CU: Mapping[str, int] = MappingProxyType(
+    {
+        "sm80": 32,
+        "sm86": 16,
+        "sm89": 24,
+        "sm120": 24,
+        "sm121": 24,
+        "gfx1200": 16,
+        "gfx1201": 16,
+    }
+)
+_MIN_BLOCKS_PER_CU_BY_BACKEND: Mapping[str, int] = MappingProxyType(
+    {
+        "cuda": min(_MAX_BLOCKS_PER_CU[arch] for arch in SUPPORTED_NVIDIA_ARCHITECTURES),
+        "hip": min(_MAX_BLOCKS_PER_CU[arch] for arch in SUPPORTED_AMD_ARCHITECTURES),
+    }
+)
 WARP_SIZE = 32
+
+# Hardware grid-dimension ceilings (CUDA caps gridDim.x at 2^31-1 and gridDim.y at 65,535;
+# HIP caps total work-items along X at 2^32-1 and gridDim.y at 65,535).
+MAX_GRID_DIM_Y = 65_535
+CUDA_MAX_GRID_X = 0x7FFF_FFFF
+HIP_MAX_WORKITEMS_X = 0xFFFF_FFFF
+
+# NVIDIA SM80-SM121 per-SM register file & CTA SMEM reservation facts.
+NVIDIA_SM_REGFILE_WORDS = 65_536
+NVIDIA_MAX_REGS_PER_THREAD = 255
+NVIDIA_WARP_REG_ALLOC_GRANULARITY = 256
+NVIDIA_CTA_RESERVED_SMEM_BYTES = 1024
 
 
 def _normalize_architecture(architecture: object | None) -> str | None:
@@ -212,6 +260,13 @@ class AcceleratorTarget:
         return _MAX_WARPS_PER_CU[self.architecture]
 
     @property
+    def max_blocks_per_cu(self) -> int | None:
+        """Return physical CTA / workgroup capacity per compute unit (SM on CUDA, CU on RDNA4)."""
+        if not self.is_known_architecture or self.architecture is None:
+            return None
+        return _MAX_BLOCKS_PER_CU[self.architecture]
+
+    @property
     def warp_size(self) -> int | None:
         """Return hardware warp / wave32 lane width for known targets, or ``None``."""
         if not self.is_known_architecture:
@@ -231,6 +286,24 @@ def resolve_max_shared_mem_bytes(target: AcceleratorTarget) -> int:
     raise ValueError(f"Unsupported accelerator target for shared memory query: {target!r}")
 
 
+def resolve_shared_mem_bytes_per_mp(target: AcceleratorTarget) -> int:
+    """Return physical shared memory / LDS capacity per multiprocessor (SM/WGP) in bytes."""
+    if target.is_known_architecture and target.architecture is not None:
+        return _MAX_SHARED_MEM_BYTES_PER_MP[target.architecture]
+    if (
+        target.architecture is None
+        and (fallback := _MIN_SHARED_MEM_BYTES_PER_MP_BY_BACKEND.get(target.backend)) is not None
+    ):
+        return fallback
+    raise ValueError(f"Unsupported accelerator target for shared memory query: {target!r}")
+
+
+def _cus_per_multiprocessor(target: AcceleratorTarget) -> int:
+    if (cus := target.cus_per_multiprocessor) is not None:
+        return cus
+    return 2 if target.is_amd_hip else 1
+
+
 def resolve_max_warps_per_cu(target: AcceleratorTarget) -> int:
     """Return physical warp / wave32 capacity per compute unit for ``target``."""
     if (warps := target.max_warps_per_cu) is not None:
@@ -241,6 +314,50 @@ def resolve_max_warps_per_cu(target: AcceleratorTarget) -> int:
     ):
         return fallback
     raise ValueError(f"Unsupported accelerator target for warp capacity query: {target!r}")
+
+
+def resolve_max_warps_per_mp(target: AcceleratorTarget) -> int:
+    """Return physical warp / wave32 capacity per multiprocessor (SM on CUDA, WGP on RDNA4)."""
+    return resolve_max_warps_per_cu(target) * _cus_per_multiprocessor(target)
+
+
+def resolve_max_blocks_per_cu(target: AcceleratorTarget) -> int:
+    """Return physical CTA / workgroup capacity per compute unit for ``target``."""
+    if (blocks := target.max_blocks_per_cu) is not None:
+        return blocks
+    if (
+        target.architecture is None
+        and (fallback := _MIN_BLOCKS_PER_CU_BY_BACKEND.get(target.backend)) is not None
+    ):
+        return fallback
+    raise ValueError(f"Unsupported accelerator target for block capacity query: {target!r}")
+
+
+def hip_max_grid_x(num_warps: int) -> int:
+    """Return the safe HIP ``gridDim.x`` block cap for ``num_warps`` wave32s/CTA."""
+    if num_warps <= 0:
+        raise ValueError(f"num_warps must be positive, got {num_warps}")
+    return HIP_MAX_WORKITEMS_X // (num_warps * WARP_SIZE)
+
+
+def nvidia_single_cta_maxnreg(
+    num_warps: int,
+    *,
+    cap: int = NVIDIA_MAX_REGS_PER_THREAD,
+) -> int:
+    """Return the single-CTA register-per-thread cap fitting one NVIDIA SM register file.
+
+    Accounts for SM80-SM121's 4 warp-scheduler sub-partitions and 256-register-per-warp
+    allocation granularity so both power-of-2 and non-power-of-2 warp counts fit cleanly.
+    """
+    if num_warps <= 0:
+        raise ValueError(f"num_warps must be positive, got {num_warps}")
+    warps_per_sub = (num_warps + 3) // 4
+    sub_regs = NVIDIA_SM_REGFILE_WORDS // 4
+    regs_per_warp = (
+        (sub_regs // warps_per_sub) // NVIDIA_WARP_REG_ALLOC_GRANULARITY
+    ) * NVIDIA_WARP_REG_ALLOC_GRANULARITY
+    return min(cap, regs_per_warp // WARP_SIZE)
 
 
 def resolve_warp_size(target: AcceleratorTarget) -> int:
@@ -261,7 +378,7 @@ def resolve_multiprocessor_count(target: AcceleratorTarget, count: int = 0) -> i
 
 def resolve_compute_unit_count(target: AcceleratorTarget, count: int = 0) -> int:
     """Return physical compute units: SMs on NVIDIA CUDA, CUs (2 per WGP) on AMD RDNA4."""
-    return resolve_multiprocessor_count(target, count) * (target.cus_per_multiprocessor or 1)
+    return resolve_multiprocessor_count(target, count) * _cus_per_multiprocessor(target)
 
 
 def resolve_last_level_cache_bytes(target: AcceleratorTarget, cache_bytes: int = 0) -> int:

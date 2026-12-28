@@ -174,7 +174,14 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
             amd_spec.up_block_r_u32,
             amd_spec.up_num_warps,
             amd_spec.up_num_stages,
-        ) == (8, 4, 2048, 8, 1, 8, 64, 1, 1)
+            amd_spec.num_wgps,
+        ) == (8, 4, 2048, 8, 1, 8, 64, 1, 1, target.default_multiprocessor_count)
+        int8_m1_live: Any = amd_backend.BACKEND.plan_int8_m1(
+            target,
+            HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),
+            num_sms=wgps,
+        ).spec
+        assert int8_m1_live.num_wgps == wgps
         assert not hasattr(amd_spec, "use_pdl")
 
         int8_tc = amd_backend.BACKEND.plan_int8_tc(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from functools import partial
 
-from piper_kernels._triton.targets import resolve_multiprocessor_count
+from piper_kernels._triton.targets import resolve_max_warps_per_cu, resolve_multiprocessor_count
 from piper_kernels._tuning import WarpTileConfig, plan_split_k, select_splitk_tile
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
@@ -33,12 +33,10 @@ from .tuning import (
 )
 
 # Fixed NVIDIA kernel ABI and mechanical Split-K safety bounds (shared across SM80..SM121).
-_GEMV_TARGET_WARPS_PER_SM = 24
 _GEMV_MAX_WARPS_K = 16
 _GEMV_SPLITK_MAX = 4
 _GEMV_MAX_PART_BYTES = 32 * 1024 * 1024
 _GEMV_MIN_K_GROUPS_PER_SPLIT = 4
-_GEMM_SPLITK_TARGET_WARPS_PER_SM = 16
 _GEMM_SPLITK_MAX = 8
 _GEMM_SPLITK_MAX_PART_BYTES = 16 * 1024 * 1024
 _GEMM_MIN_K_PER_SPLIT = 1024
@@ -76,7 +74,8 @@ def _select_gemv_launch(
 
     cfg = arch.gemv.select(block_size=inp.block_size)
     sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
-    target_warps = sms * _GEMV_TARGET_WARPS_PER_SM
+    gemv_target_warps_per_sm = resolve_max_warps_per_cu(inp.target) // 2
+    target_warps = sms * gemv_target_warps_per_sm
 
     # Keep rows_per_warp=4 only when 1-warp CTAs fill >= 2/3 of the SM warp target (rpw=4 with
     # warps_k>1 spills on 4-proj multi-GEMV); rpw=2 holds down to 1/2 target and pairs cleanly
@@ -116,7 +115,7 @@ def _select_gemv_launch(
             cols=inp.out_features,
             k=k_groups,
             num_multiprocessors=sms,
-            target_waves=max(1, _GEMV_TARGET_WARPS_PER_SM // num_warps),
+            target_waves=max(1, gemv_target_warps_per_sm // num_warps),
             min_k_per_split=_GEMV_MIN_K_GROUPS_PER_SPLIT,
             max_splits=max_sk_safe,
             pow2=True,
@@ -209,7 +208,7 @@ def _select_gemm_launch(
         cols=inp.out_features,
         k=inp.in_features,
         num_multiprocessors=sms,
-        target_warps_per_mp=_GEMM_SPLITK_TARGET_WARPS_PER_SM,
+        target_warps_per_mp=resolve_max_warps_per_cu(inp.target) // 3,
         max_splits=lambda t: max_sk if t.block_m <= GEMM_SPLITK_MAX_BLOCK_M else 1,
         pow2=True,
         predicate=_tile_fits_i32,
