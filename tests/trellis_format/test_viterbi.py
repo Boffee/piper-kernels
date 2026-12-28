@@ -1,12 +1,21 @@
 """Tests for the Trellis v4 (V=2, L=18) FP16x2 Gluon persistent Viterbi forward."""
 
-from types import ModuleType
-
 import pytest
 import torch
 
 from piper_kernels._triton.targets import device_multiprocessor_count
 from piper_kernels.weights.trellis import TrellisLayout
+from piper_kernels.weights.trellis._encoder.dispatch import (
+    run_viterbi,
+    supports_encoder_device,
+)
+from piper_kernels.weights.trellis._nvidia.backend import (
+    FP16_SCALE,
+    SHARED_NEED,
+    select_viterbi_schedule,
+    supports_viterbi_properties,
+    viterbi_geometry,
+)
 from piper_kernels.weights.trellis._reference import compute_code_numerator_pairs
 
 _nvidia = pytest.mark.skipif(
@@ -38,14 +47,6 @@ _SPECS: dict[str, tuple[int, int]] = {
 _BATCH = 29
 
 
-def _gluon() -> ModuleType:
-    from piper_kernels.weights.trellis._nvidia import (  # noqa: PLC0415
-        viterbi_forward as _gluon_forward,
-    )
-
-    return _gluon_forward
-
-
 def _pytorch_viterbi_v2_fp16(
     state_bits: int,
     step_bits: int,
@@ -56,13 +57,12 @@ def _pytorch_viterbi_v2_fp16(
     cost_only: bool = False,
 ) -> torch.Tensor:
     """Pure-PyTorch FP16 V=2 chained-FMA Viterbi oracle matching Trellis v4 Fix8+Rnd."""
-    fp16_scale = _gluon().FP16_SCALE
     n, length, _ = w_norm_h.shape
     device = w_norm_h.device
     n0, n1 = compute_code_numerator_pairs(torch.arange(1 << state_bits, device=device))
     mb = (scale_codes.to(torch.int32) & 63)[:, None]
-    q0 = (((n0[None, :] * mb + 128) >> 8).float() * fp16_scale).to(torch.float16)
-    q1 = (((n1[None, :] * mb + 128) >> 8).float() * fp16_scale).to(torch.float16)
+    q0 = (((n0[None, :] * mb + 128) >> 8).float() * FP16_SCALE).to(torch.float16)
+    q1 = (((n1[None, :] * mb + 128) >> 8).float() * FP16_SCALE).to(torch.float16)
     out_bits = state_bits - step_bits
     if overlap is None:
         costs = torch.zeros((n, 1 << out_bits), dtype=torch.float16, device=device)
@@ -105,10 +105,9 @@ def _walk_fp16_fma_cost(
 
 
 def _make_inputs(length: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
-    fp16_scale = _gluon().FP16_SCALE
     gen = torch.Generator(device="cuda").manual_seed(seed)
     w = torch.randn(_BATCH, length, 2, generator=gen, device="cuda") * 2.5
-    w_norm_h = (w.clamp(-256.0, 256.0) * fp16_scale).to(torch.float16)
+    w_norm_h = (w.clamp(-256.0, 256.0) * FP16_SCALE).to(torch.float16)
     mb_choices = torch.tensor([12, 24, 40, 63], dtype=torch.uint8, device="cuda")
     scale_codes = mb_choices[torch.arange(_BATCH, device="cuda") % 4]
     return w_norm_h, scale_codes
@@ -118,13 +117,12 @@ def _make_inputs(length: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
 @_nvidia
 @pytest.mark.parametrize("name", list(_SPECS))
 def test_viterbi_coarse_cost_only_matches_oracle(name: str) -> None:
-    gluon = _gluon()
-    if not gluon.supports_device(torch.device("cuda")):
+    if not supports_encoder_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     step_bits, length = _SPECS[name]
     state_bits = 10 if step_bits <= 9 else 12
     w_norm_h, scale_codes = _make_inputs(length, seed=100 + list(_SPECS).index(name))
-    got = gluon.run_viterbi(state_bits, step_bits, w_norm_h, scale_codes, cost_only=True)
+    got = run_viterbi(state_bits, step_bits, w_norm_h, scale_codes, cost_only=True)
     expected = _pytorch_viterbi_v2_fp16(
         state_bits, step_bits, w_norm_h, scale_codes, None, cost_only=True
     )
@@ -152,14 +150,13 @@ def test_viterbi_coarse_cost_only_matches_oracle(name: str) -> None:
 )
 def test_viterbi_large_batch_matches_small_batch(step_bits: int) -> None:
     """Exercise wide-CTA (PAIRS=4/8/16), SMEM butterfly, and 2-level SMEM regimes bit-exactly."""
-    gluon = _gluon()
-    if not gluon.supports_device(torch.device("cuda")):
+    if not supports_encoder_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     gen = torch.Generator(device="cuda").manual_seed(999 + step_bits)
     # Large enough to hit max_pairs (P=4 k=2..3, P=8 k=4..8, P=16 k=9..12) on 170-SM SM120.
     large_n = 16384
     length = 5 if step_bits <= 4 else 2
-    w_base = (torch.randn(16, length, 2, generator=gen, device="cuda") * 2.5 * gluon.FP16_SCALE).to(
+    w_base = (torch.randn(16, length, 2, generator=gen, device="cuda") * 2.5 * FP16_SCALE).to(
         torch.float16
     )
     mb_base = torch.tensor([12, 24, 40, 63], dtype=torch.uint8, device="cuda").repeat(4)
@@ -171,27 +168,27 @@ def test_viterbi_large_batch_matches_small_batch(step_bits: int) -> None:
     mb_big = mb_base.repeat(large_n // 16).contiguous()
     ov_big = ov_base.repeat(large_n // 16).contiguous()
 
-    _, pairs_big, _ = gluon._select_schedule(
+    _, pairs_big, _ = select_viterbi_schedule(
         18, step_bits, large_n, device_multiprocessor_count(w_big.device), cost_only=False
     )
-    assert pairs_big == gluon._geometry(18, step_bits)[1]
+    assert pairs_big == viterbi_geometry(18, step_bits)[1]
 
     expected_cost = _pytorch_viterbi_v2_fp16(18, step_bits, w_base, mb_base, None, cost_only=True)
-    got_cost = gluon.run_viterbi(18, step_bits, w_big, mb_big, cost_only=True)
-    ref_cost = gluon.run_viterbi(18, step_bits, w_base, mb_base, cost_only=True)
+    got_cost = run_viterbi(18, step_bits, w_big, mb_big, cost_only=True)
+    ref_cost = run_viterbi(18, step_bits, w_base, mb_base, cost_only=True)
     assert torch.equal(ref_cost, expected_cost)
     assert torch.equal(got_cost, ref_cost.repeat(large_n // 16))
 
     # Exercise unconstrained, constrained (t=0 +inf unreachable states), and warmup paths.
-    got_free = gluon.run_viterbi(18, step_bits, w_big, mb_big, cost_only=False)
-    ref_free = gluon.run_viterbi(18, step_bits, w_base, mb_base, cost_only=False)
+    got_free = run_viterbi(18, step_bits, w_big, mb_big, cost_only=False)
+    ref_free = run_viterbi(18, step_bits, w_base, mb_base, cost_only=False)
     assert torch.equal(got_free, ref_free.repeat(large_n // 16, 1))
 
-    got_ov = gluon.run_viterbi(18, step_bits, w_big, mb_big, ov_big, cost_only=False)
+    got_ov = run_viterbi(18, step_bits, w_big, mb_big, ov_big, cost_only=False)
     ref_ov = _pytorch_viterbi_v2_fp16(18, step_bits, w_base, mb_base, ov_base, cost_only=False)
     assert torch.equal(got_ov, ref_ov.repeat(large_n // 16, 1))
 
-    got_warm = gluon.run_viterbi(18, step_bits, w_big, mb_big, cost_only=False, write_bp_from=1)
+    got_warm = run_viterbi(18, step_bits, w_big, mb_big, cost_only=False, write_bp_from=1)
     assert torch.equal(got_warm, ref_free[:, 1:].repeat(large_n // 16, 1))
 
 
@@ -200,8 +197,7 @@ def test_viterbi_large_batch_matches_small_batch(step_bits: int) -> None:
 @pytest.mark.parametrize("constrained", [False, True], ids=["free", "overlap"])
 @pytest.mark.parametrize("name", list(_SPECS))
 def test_viterbi_l18_walks_match_oracle(name: str, constrained: bool) -> None:
-    gluon = _gluon()
-    if not gluon.supports_device(torch.device("cuda")):
+    if not supports_encoder_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     step_bits, length = _SPECS[name]
     seed = 200 + 2 * list(_SPECS).index(name) + int(constrained)
@@ -213,17 +209,17 @@ def test_viterbi_l18_walks_match_oracle(name: str, constrained: bool) -> None:
         else None
     )
 
-    got = gluon.run_viterbi(18, step_bits, w_norm_h, scale_codes, overlap, cost_only=False)
+    got = run_viterbi(18, step_bits, w_norm_h, scale_codes, overlap, cost_only=False)
     expected = _pytorch_viterbi_v2_fp16(
         18, step_bits, w_norm_h, scale_codes, overlap, cost_only=False
     )
 
     n0, n1 = compute_code_numerator_pairs(torch.arange(1 << 18, device="cuda"))
     mb = (scale_codes.to(torch.int32) & 63)[:, None]
-    q0_got = (((n0[got] * mb + 128) >> 8).float() * gluon.FP16_SCALE).to(torch.float16)
-    q1_got = (((n1[got] * mb + 128) >> 8).float() * gluon.FP16_SCALE).to(torch.float16)
-    q0_exp = (((n0[expected] * mb + 128) >> 8).float() * gluon.FP16_SCALE).to(torch.float16)
-    q1_exp = (((n1[expected] * mb + 128) >> 8).float() * gluon.FP16_SCALE).to(torch.float16)
+    q0_got = (((n0[got] * mb + 128) >> 8).float() * FP16_SCALE).to(torch.float16)
+    q1_got = (((n1[got] * mb + 128) >> 8).float() * FP16_SCALE).to(torch.float16)
+    q0_exp = (((n0[expected] * mb + 128) >> 8).float() * FP16_SCALE).to(torch.float16)
+    q1_exp = (((n1[expected] * mb + 128) >> 8).float() * FP16_SCALE).to(torch.float16)
 
     # Walk achieves bit-exact optimal chained-FMA FP16 cost across all rows.
     assert torch.equal(
@@ -250,7 +246,7 @@ def test_viterbi_l18_walks_match_oracle(name: str, constrained: bool) -> None:
         assert torch.equal(got[:, -1] & ((1 << (18 - step_bits)) - 1), overlap)
     else:
         half = length // 2
-        partial = gluon.run_viterbi(
+        partial = run_viterbi(
             18, step_bits, w_norm_h, scale_codes, None, cost_only=False, write_bp_from=half
         )
         assert partial.shape == (_BATCH, length - half)
@@ -258,12 +254,11 @@ def test_viterbi_l18_walks_match_oracle(name: str, constrained: bool) -> None:
 
 
 def test_persistent_forward_scope() -> None:
-    gluon = _gluon()
-    assert not gluon.supports_device(torch.device("cpu"))
-    assert gluon._supports_properties((12, 0), gluon.SHARED_NEED)
-    assert gluon._supports_properties((8, 0), 163 * 1024)
-    assert not gluon._supports_properties((7, 5), 163 * 1024)
-    assert not gluon._supports_properties((8, 6), gluon.SHARED_NEED - 1)
+    assert not supports_encoder_device(torch.device("cpu"))
+    assert supports_viterbi_properties((12, 0), SHARED_NEED)
+    assert supports_viterbi_properties((8, 0), 163 * 1024)
+    assert not supports_viterbi_properties((7, 5), 163 * 1024)
+    assert not supports_viterbi_properties((8, 6), SHARED_NEED - 1)
 
 
 @pytest.mark.gpu
@@ -271,15 +266,14 @@ def test_persistent_forward_scope() -> None:
 @pytest.mark.parametrize("step_bits", [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
 def test_viterbi_schedule_tiers_match_oracle_bit_exact(step_bits: int) -> None:
     """Small (P=1), medium (P=2), and standard (P=4) schedules match the oracle bit-exactly."""
-    gluon = _gluon()
-    if not gluon.supports_device(torch.device("cuda")):
+    if not supports_encoder_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     gen = torch.Generator(device="cuda").manual_seed(400 + step_bits)
     base_n = 63
     length = 5 if step_bits <= 4 else 3
-    w_base = (
-        torch.randn(base_n, length, 2, generator=gen, device="cuda") * 2.5 * gluon.FP16_SCALE
-    ).to(torch.float16)
+    w_base = (torch.randn(base_n, length, 2, generator=gen, device="cuda") * 2.5 * FP16_SCALE).to(
+        torch.float16
+    )
     # Cover every valid m_b in 1..63 to exercise sparse + multi-CTA bucket scatter.
     mb_base = torch.arange(1, base_n + 1, device="cuda", dtype=torch.uint8)
     cap = 1 << (18 - step_bits)
@@ -287,12 +281,12 @@ def test_viterbi_schedule_tiers_match_oracle_bit_exact(step_bits: int) -> None:
     ov_base[0] = cap - 1
 
     expected = _pytorch_viterbi_v2_fp16(18, step_bits, w_base, mb_base, ov_base, cost_only=False)
-    # Exercise real _select_schedule tiers: P=1 (63 rows), P=2 (441 rows), P=4 / >1024 hist (1134).
+    # Exercise real select_viterbi_schedule tiers: P=1 (63 rows), P=2 (441), P=4 / >1024 hist.
     for reps in (1, 7, 18):
         w_rep = w_base.repeat(reps, 1, 1).contiguous()
         mb_rep = mb_base.repeat(reps).contiguous()
         ov_rep = ov_base.repeat(reps).contiguous()
-        got = gluon.run_viterbi(18, step_bits, w_rep, mb_rep, ov_rep, cost_only=False)
+        got = run_viterbi(18, step_bits, w_rep, mb_rep, ov_rep, cost_only=False)
         assert torch.equal(got, expected.repeat(reps, 1))
 
 
@@ -303,33 +297,20 @@ def test_viterbi_schedule_tiers_match_oracle_bit_exact(step_bits: int) -> None:
 )
 def test_viterbi_multibatch_and_large_hist_match_single_batch(step_bits: int) -> None:
     """Exercise multi-CTA histogram (N>1024) and multi-batch (c0>0) direct row traceback."""
-    gluon = _gluon()
-    if not gluon.supports_device(torch.device("cuda")):
+    if not supports_encoder_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     gen = torch.Generator(device="cuda").manual_seed(700 + step_bits)
     n_rows = 1100
     length = 11 if step_bits <= 3 else 12
-    w_norm_h = (
-        torch.randn(n_rows, length, 2, generator=gen, device="cuda") * 2.0 * gluon.FP16_SCALE
-    ).to(torch.float16)
+    w_norm_h = (torch.randn(n_rows, length, 2, generator=gen, device="cuda") * 2.0 * FP16_SCALE).to(
+        torch.float16
+    )
     scale_codes = torch.randint(1, 64, (n_rows,), generator=gen, device="cuda", dtype=torch.uint8)
     overlap = torch.randint(0, 1 << (18 - step_bits), (n_rows,), generator=gen, device="cuda")
 
-    threads, pairs, m_steps = gluon._select_schedule(
-        18, step_bits, n_rows, device_multiprocessor_count(w_norm_h.device)
-    )
     for ov in (None, overlap):
-        ref_single = gluon.run_viterbi(18, step_bits, w_norm_h, scale_codes, ov)
-        got_multi = gluon._run_walk(
-            w_norm_h,
-            scale_codes,
-            ov,
-            18,
-            step_bits,
-            threads,
-            pairs,
-            m_steps,
-            0,
-            max_backpointer_bytes=1 << 16,
+        ref_single = run_viterbi(18, step_bits, w_norm_h, scale_codes, ov)
+        got_multi = run_viterbi(
+            18, step_bits, w_norm_h, scale_codes, ov, max_backpointer_bytes=1 << 16
         )
         assert torch.equal(got_multi, ref_single)

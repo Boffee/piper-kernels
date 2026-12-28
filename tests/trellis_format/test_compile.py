@@ -1,7 +1,5 @@
 """Compile coverage for Trellis v4 decode and encode kernels across target families."""
 
-from types import ModuleType
-
 import pytest
 from _compile_matrix import arch_covering_params
 from _compile_resources import (
@@ -12,11 +10,20 @@ from _compile_resources import (
 )
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
-from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels.weights.trellis._decode.kernels import (
     trellis_decode_int8_kernel,
     trellis_decode_slots_int8_kernel,
+)
+from piper_kernels.weights.trellis._encoder.kernels import (
+    trellis_encode_estimate_scales_kernel,
+    trellis_encode_pack_states_kernel,
+    trellis_encode_refit_scale_kernel,
+    trellis_encode_score_multipliers_kernel,
+)
+from piper_kernels.weights.trellis._nvidia._compile import (
+    viterbi_forward_compile_source,
+    viterbi_utility_compile_sources,
 )
 
 _ROW_OFFSET_MODES = (
@@ -210,21 +217,11 @@ _NVIDIA_PRIMARY_TARGETS = [cuda_target(architecture) for architecture in (80, 89
 _NVIDIA_SM86_CANARY = cuda_target(86)
 
 
-def _gluon_forward() -> ModuleType:
-    from piper_kernels.weights.trellis._nvidia import viterbi_forward  # noqa: PLC0415
-
-    return viterbi_forward
-
-
 def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
-    from piper_kernels.weights.trellis._encoder import kernels  # noqa: PLC0415
-
-    viterbi_forward = _gluon_forward()
-
     return [
         (
             ASTSource(
-                kernels.trellis_encode_estimate_scales_kernel,
+                trellis_encode_estimate_scales_kernel,
                 {
                     "w_ptr": "*fp32",
                     "out_scale_ptr": "*fp32",
@@ -239,7 +236,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
         ),
         (
             ASTSource(
-                kernels.trellis_encode_score_multipliers_kernel,
+                trellis_encode_score_multipliers_kernel,
                 {
                     "w_ptr": "*fp32",
                     "sc_ptr": "*fp32",
@@ -255,7 +252,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
         ),
         (
             ASTSource(
-                kernels.trellis_encode_refit_scale_kernel,
+                trellis_encode_refit_scale_kernel,
                 {
                     "w_ptr": "*fp32",
                     "states_ptr": "*i64",
@@ -273,7 +270,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
         ),
         (
             ASTSource(
-                kernels.trellis_encode_pack_states_kernel,
+                trellis_encode_pack_states_kernel,
                 {
                     "states_ptr": "*i64",
                     "dst_ptr": "*u8",
@@ -293,7 +290,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
         ),
         (
             ASTSource(
-                kernels.trellis_encode_pack_states_kernel,
+                trellis_encode_pack_states_kernel,
                 {
                     "states_ptr": "*i64",
                     "dst_ptr": "*u8",
@@ -311,93 +308,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
             ),
             {"num_warps": 4},
         ),
-        (
-            ASTSource(
-                viterbi_forward.trellis_viterbi_bucket_hist_nvidia_kernel,
-                {"scale_codes_ptr": "*u8", "counts_ptr": "*i32", "n": "i32"},
-                constexprs={"block": 1024},
-            ),
-            {"num_warps": 4},
-        ),
-        (
-            ASTSource(
-                viterbi_forward.trellis_viterbi_bucket_plan_nvidia_kernel,
-                {
-                    "counts_ptr": "*i32",
-                    "bin_slot_base_ptr": "*i32",
-                    "bin_cursor_ptr": "*i32",
-                    "active_ctas_ptr": "*i32",
-                },
-                constexprs={"rows_per_cta": 32},
-            ),
-            {"num_warps": 2},
-        ),
-        (
-            ASTSource(
-                viterbi_forward.trellis_viterbi_bucket_scatter_nvidia_kernel,
-                {
-                    "scale_codes_ptr": "*u8",
-                    "counts_ptr": "*i32",
-                    "bin_slot_base_ptr": "*i32",
-                    "bin_cursor_ptr": "*i32",
-                    "slot_to_row_ptr": "*i32",
-                    "row_to_slot_ptr": "*i32",
-                    "mb_cta_ptr": "*i32",
-                    "n": "i32",
-                },
-                constexprs={"rows_per_cta": 32, "block": 256},
-            ),
-            {"num_warps": 4},
-        ),
-        (
-            ASTSource(
-                viterbi_forward.trellis_viterbi_pack_pairs_nvidia_kernel,
-                {
-                    "w_u32_ptr": "*u32",
-                    "slot_to_row_ptr": "*i32",
-                    "active_ctas_ptr": "*i32",
-                    "w0_packed_ptr": "*u32",
-                    "w1_packed_ptr": "*u32",
-                    "batch_pairs": "i32",
-                    "length": "i32",
-                    "slot_offset": "i32",
-                },
-                constexprs={"pairs_per_cta": 16, "block_p": 128},
-            ),
-            {"num_warps": 4},
-        ),
-        (
-            ASTSource(
-                viterbi_forward.trellis_viterbi_traceback_nvidia_kernel,
-                {
-                    "bp_pair_ptr": "*u8",
-                    "slot_to_row_ptr": "*i32",
-                    "row_to_slot_ptr": "*i32",
-                    "active_ctas_ptr": "*i32",
-                    "out_pair_ptr": "*u32",
-                    "overlap_ptr": "*i64",
-                    "states_ptr": "*i64",
-                    "batch": "i32",
-                    "num_pairs": "i32",
-                    "trace_steps": "i32",
-                    "write_bp_from": "i32",
-                    "slot_offset": "i32",
-                    "nb_slots": "i32",
-                },
-                constexprs={
-                    "rows_per_cta": 8,
-                    "state_bits": 18,
-                    "step_bits": 2,
-                    "m_steps": 4,
-                    "bp_width": 1 << 15,
-                    "bp_bytes": 1,
-                    "bp_pack2": True,
-                    "block": 64,
-                    "has_overlap": True,
-                },
-            ),
-            {"num_warps": 2},
-        ),
+        *viterbi_utility_compile_sources(),
     ]
 
 
@@ -461,48 +372,11 @@ _VITERBI_BUTTERFLY_CASES = _viterbi_covering_cases((2, 3, 4, 5, 6, 7), canary_k=
 def test_viterbi_butterfly_kernel_compiles_zero_spills(
     target: GPUTarget, step_bits: int, has_warmup: bool
 ) -> None:
-    viterbi_forward = _gluon_forward()
-
-    threads, pairs = viterbi_forward._geometry(18, step_bits)
-    m_steps = viterbi_forward._butterfly_steps(18, step_bits, pairs)
-    assert m_steps > 0
-    bp_sig = {1: "*u8", 2: "*u16", 4: "*u32"}[viterbi_forward._bp_bytes(step_bits)]
-    signature = {
-        "w0_pair_ptr": "*u32",
-        "w1_pair_ptr": "*u32",
-        "mb_cta_ptr": "*i32",
-        "active_ctas_ptr": "*i32",
-        "start_pair_ptr": "*i32",
-        "out_ptr": "*u32",
-        "bp_pair_ptr": bp_sig,
-        "ws_ptr": "*u32",
-        "num_pairs": "i32",
-        "cta_offset": "i32",
-        "total_ctas": "i32",
-        "grid_size": "i32",
-        "length": "i32",
-        "constrained": "i32",
-        "write_bp_from": "i32",
-    }
-    options: dict[str, object] = {
-        "num_warps": threads // 32,
-        "maxnreg": min(255, 65536 // threads),
-    }
-    source = GluonASTSource(
-        viterbi_forward.trellis_viterbi_forward_butterfly_nvidia_kernel,
-        signature,
-        constexprs={
-            "state_bits": 18,
-            "step_bits": step_bits,
-            "m_steps": m_steps,
-            "threads": threads,
-            "pairs": pairs,
-            "cost_only": False,
-            "has_warmup": has_warmup,
-        },
+    source, options, shared_limit = viterbi_forward_compile_source(
+        step_bits, has_warmup=has_warmup, butterfly=True
     )
     compiled = compile_and_assert_zero_spills(source, target, options)
-    assert compiled.metadata.shared <= viterbi_forward.SHARED_NEED
+    assert compiled.metadata.shared <= shared_limit
 
 
 _VITERBI_SMEM_CASES = _viterbi_covering_cases((8, 9, 10, 11, 12), canary_k=10)
@@ -512,37 +386,8 @@ _VITERBI_SMEM_CASES = _viterbi_covering_cases((8, 9, 10, 11, 12), canary_k=10)
 def test_viterbi_smem_kernel_compiles_zero_spills(
     target: GPUTarget, step_bits: int, has_warmup: bool
 ) -> None:
-    viterbi_forward = _gluon_forward()
-
-    threads, pairs = viterbi_forward._geometry(18, step_bits)
-    assert viterbi_forward._butterfly_steps(18, step_bits, pairs) == 0
-    bp_sig = {1: "*u8", 2: "*u16", 4: "*u32"}[viterbi_forward._bp_bytes(step_bits)]
-    signature = {
-        "w0_pair_ptr": "*u32",
-        "w1_pair_ptr": "*u32",
-        "mb_cta_ptr": "*i32",
-        "active_ctas_ptr": "*i32",
-        "start_pair_ptr": "*i32",
-        "out_ptr": "*u32",
-        "bp_pair_ptr": bp_sig,
-        "num_pairs": "i32",
-        "cta_offset": "i32",
-        "length": "i32",
-        "constrained": "i32",
-        "write_bp_from": "i32",
-    }
-    options: dict[str, object] = {"num_warps": threads // 32}
-    source = GluonASTSource(
-        viterbi_forward.trellis_viterbi_forward_smem_nvidia_kernel,
-        signature,
-        constexprs={
-            "state_bits": 18,
-            "step_bits": step_bits,
-            "threads": threads,
-            "pairs": pairs,
-            "cost_only": False,
-            "has_warmup": has_warmup,
-        },
+    source, options, shared_limit = viterbi_forward_compile_source(
+        step_bits, has_warmup=has_warmup, butterfly=False
     )
     compiled = compile_and_assert_zero_spills(source, target, options)
-    assert compiled.metadata.shared <= viterbi_forward.SHARED_NEED
+    assert compiled.metadata.shared <= shared_limit

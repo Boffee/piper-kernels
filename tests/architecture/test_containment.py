@@ -25,7 +25,6 @@ from ._helpers import (
     ZERO_INTERNAL_DEP_MODULES,
     all_imports_matching,
     assert_exact_allowlist,
-    assert_per_file_ratchet,
     build_src_module_graph,
     callable_name,
     device_context_lines,
@@ -37,7 +36,6 @@ from ._helpers import (
     iter_python_files,
     parse_file_ast,
     parse_source_ast,
-    per_file_ratchet_violations,
     private_feature_target,
     read_text,
     resolve_src_import_targets,
@@ -138,17 +136,6 @@ _BLESSED_BENCHMARK_SUBMODULES: frozenset[tuple[str, str]] = frozenset(
 _BLESSED_TEST_ROLE_SEAMS: frozenset[str] = frozenset(
     {"contracts", "dispatch", "ops", "_reference", "reference", "validation"}
 )
-
-# Remaining whitebox private-plumbing imports in tests/ (exempting canonical role seams,
-# Layer 0 / layout facades, vendor tuning/backend, and compile seams in test_*compile*.py).
-TEST_PRIVATE_IMPORT_MAX: dict[str, int] = {
-    "tests/attention/piper_attention/test_triton.py": 1,
-    "tests/trellis_format/test_compile.py": 1,
-    "tests/trellis_format/test_viterbi.py": 1,
-}
-
-# Legacy private-global monkeypatch ceilings in tests/ (zero-allowlist enforced).
-TEST_PRIVATE_MONKEYPATCH_MAX: dict[str, int] = {}
 
 _MONKEYPATCH_TOKEN_RE = re.compile(r"\b(?:setattr|delattr|patch)\b")
 _AST_IMPORT_RE = re.compile(r"\bast\b")
@@ -818,13 +805,13 @@ _VENDOR_DEVICE_GATE_MODULES: frozenset[str] = frozenset(
 _SHARED_VENDOR_DISPATCH_MODULES: frozenset[str] = frozenset(
     {
         "src/piper_kernels/ops/_linear/dispatch.py",
-        "src/piper_kernels/weights/trellis/_decode/dispatch.py",
     }
 )
 # Non-4-role vendor-door dispatchers that own _nvidia/ and _amd/ backends (strict router-only rule).
 _VENDOR_DOOR_DISPATCH_MODULES: frozenset[str] = frozenset(
     {
         "src/piper_kernels/weights/_convrot/int8/dispatch.py",
+        "src/piper_kernels/weights/trellis/_decode/dispatch.py",
     }
 )
 _VENDOR_ROUTER_FN_PREFIXES: tuple[str, ...] = ("select_", "_select_", "resolve_", "_resolve_")
@@ -1056,7 +1043,7 @@ def test_no_always_compile_in_tests() -> None:
     )
 
 
-def test_benchmark_private_import_ratchet() -> None:
+def test_no_unblessed_benchmark_private_imports() -> None:
     """Keep benchmarks strictly decoupled from private piper_kernels internals."""
     actual = {
         path.relative_to(REPO_ROOT).as_posix(): count
@@ -1069,26 +1056,22 @@ def test_benchmark_private_import_ratchet() -> None:
     )
 
 
-def test_test_private_import_ratchet() -> None:
-    """Bound whitebox coupling to private plumbing in tests/ (exempting blessed test seams)."""
+def test_no_unblessed_test_private_imports() -> None:
+    """Keep tests strictly decoupled from unblessed private plumbing."""
     actual = {
         path.relative_to(REPO_ROOT).as_posix(): count
         for path in iter_python_files(TESTS_ROOT)
         if (count := _count_private_piper_imports(path, exempt_test_contracts=True)) > 0
     }
-    assert_per_file_ratchet(
-        actual,
-        TEST_PRIVATE_IMPORT_MAX,
-        label="TEST_PRIVATE_IMPORT_MAX",
-        guidance=(
-            "import public APIs, canonical role seams (contracts/validation/reference/"
-            "dispatch/ops), Layer 0/layout facades, or vendor tuning/backend"
-        ),
+    assert not actual, (
+        "Tests must import public APIs, canonical role seams (contracts/validation/reference/"
+        "dispatch/ops), Layer 0/layout facades, vendor tuning/backend, or compile seams in "
+        f"test_*compile*.py: {actual}"
     )
 
 
-def test_private_monkeypatch_ratchet() -> None:
-    """Block new private-global monkeypatches across tests/."""
+def test_no_private_monkeypatches_in_tests() -> None:
+    """Block all private-global monkeypatches across tests/."""
     actual: dict[str, int] = {}
     for path in iter_python_files(TESTS_ROOT):
         if path.is_relative_to(ARCHITECTURE_TESTS_DIR):
@@ -1099,11 +1082,9 @@ def test_private_monkeypatch_ratchet() -> None:
         count = _count_private_monkeypatches_in_source(source, str(path))
         if count > 0:
             actual[path.relative_to(REPO_ROOT).as_posix()] = count
-    assert_per_file_ratchet(
-        actual,
-        TEST_PRIVATE_MONKEYPATCH_MAX,
-        label="TEST_PRIVATE_MONKEYPATCH_MAX",
-        guidance="test observable contracts or use dependency injection",
+    assert not actual, (
+        "Private-global monkeypatches are disallowed in tests/ "
+        f"(test observable contracts or use dependency injection): {actual}"
     )
 
 
@@ -1248,5 +1229,4 @@ def test_containment_detectors_catch_violations() -> None:
     assert inline_import_hits(
         inline_src, allow_dispatch_vendor_backend=True, allow_lazy_compile_hooks=True
     ) == [(4, "._nvidia.kernels")]
-    assert per_file_ratchet_violations({"a.py": 3}, {"a.py": 2}, label="L", guidance="G")
     assert exact_allowlist_violations({"a", "b"}, frozenset({"a"}), label="S", guidance="G")

@@ -24,7 +24,7 @@ from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 
 from ... import _pipeline as output_pipeline
-from .. import _output as _projection_output
+from .._output import prepare_chunk_projector
 from .._validation import resolve_head_dim
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
@@ -600,7 +600,7 @@ def _prepare_output_chunk_projector(
     backend: LinearBackend,
     residual_add: ResidualAdd | None = None,
 ) -> tuple[ChunkProjector, tuple[torch.Tensor, ...]]:
-    return _projection_output.prepare_chunk_projector(
+    return prepare_chunk_projector(
         sequence_length,
         query_chunk_rows,
         operands.weight_qdata,
@@ -807,6 +807,7 @@ __all__ = [
     "launch_query_projection_range",
     "launch_value_projection",
     "prepare_attention_context",
+    "prepare_chunk_projector",
     "prepare_dense_attention_context",
     "require_output_backend",
     "require_projection_backend",

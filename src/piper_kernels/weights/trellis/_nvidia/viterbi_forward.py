@@ -51,7 +51,6 @@ from piper_kernels._triton.targets import (
     WARP_SIZE,
     AcceleratorTarget,
     device_multiprocessor_count,
-    nvidia_single_cta_maxnreg,
 )
 
 from .._layout import (
@@ -61,6 +60,18 @@ from .._layout import (
     HASH_MULTIPLIER_0,
     HASH_MULTIPLIER_1,
     VECTOR_DIM,
+)
+from .backend import (
+    BUCKET_HIST_BLOCK,
+    BUCKET_SCATTER_BLOCK,
+    FP16_SCALE,
+    PACK_W_BLOCK,
+    SHARED_NEED,
+    TRACEBACK_SEQUENCES,
+    select_viterbi_schedule,
+    supports_viterbi_properties,
+    viterbi_bp_bytes,
+    viterbi_forward_compile_args,
 )
 
 if (
@@ -73,37 +84,15 @@ if (
 ):
     raise AssertionError("NVIDIA persistent Viterbi hardcodes Trellis v4 V=2 Fix8+Rnd constants")
 
-FP16_SCALE = 0.03125
-"""Exact 2^-5 multiplier for normalized weights and decoded INT8 codes in FP16."""
-SHARED_NEED = 64 * 1024
-"""Opt-in shared memory per CTA of the largest kernel (64 KiB; reduction reuses inactive SMEM)."""
-
 _IDENTITY = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
 
 _MIN_TRITON = (3, 9)
 _TRITON_VERSION = triton_version()
 _BACKPOINTER_BYTES = 1 << 32
-_TRACEBACK_SEQUENCES = 64
-_SMEM_MAX_CAP_PAIRS = (64 * 1024) // 8  # 8192: 2 phases * CAP * PAIRS * 4B <= 64 KiB.
+_SMEM_MAX_CAP_PAIRS = SHARED_NEED // 8  # 8192: 2 phases * CAP * PAIRS * 4B <= 64 KiB.
 _MAX_MB_BINS = 64
 _MAX_MB_BINS_TL = tl.constexpr(_MAX_MB_BINS)
 _BLOCK_SCALE_MASK_TL = tl.constexpr(BLOCK_SCALE_MASK)
-_BUCKET_SCATTER_BLOCK = 256
-_PACK_W_BLOCK = 128
-
-
-@gluon.constexpr_function
-def _butterfly_steps(state_bits: int, step_bits: int, pairs: int) -> int:
-    """Steps fused inside SMEM per outer butterfly tile (0 = pure SMEM, no global ping-pong)."""
-    out_bits = state_bits - step_bits
-    if ((1 << out_bits) * pairs) <= _SMEM_MAX_CAP_PAIRS:
-        return 0
-    if step_bits >= 5:
-        return 1
-    m = (8 + step_bits - 1) // step_bits
-    while m * step_bits >= out_bits or ((1 << (m * step_bits)) * pairs) > _SMEM_MAX_CAP_PAIRS:
-        m -= 1
-    return m if m >= 1 else 1
 
 
 @gluon.constexpr_function
@@ -121,58 +110,6 @@ def _butterfly_groups(
     max_outer = 1 << (out_bits - tile_bits)
     limit = min(max_smem_g, max_warps, max_outer)
     return 1 << (limit.bit_length() - 1)
-
-
-@gluon.constexpr_function
-def _geometry(state_bits: int, step_bits: int) -> tuple[int, int]:
-    """Large-batch ``(threads, max_pairs_per_cta)`` for ``(L, K)`` (power-of-2 pairs)."""
-    cap_bits = state_bits - step_bits
-    if cap_bits >= 15:
-        return (512, 4)
-    if cap_bits >= 11:
-        return (512, 8)
-    if cap_bits == 10:
-        return (256, 8)
-    if cap_bits >= 8:
-        return (256, 16)
-    if cap_bits == 7 or (cap_bits == 6 and step_bits >= 10):
-        return (128, 16)
-    return (32 if cap_bits == 0 else 64, 16)
-
-
-def _threads_for_schedule(state_bits: int, step_bits: int, pairs: int) -> int:
-    """Zero-spill CTA thread count for ``(L, K, pairs)``."""
-    if _butterfly_steps(state_bits, step_bits, pairs) > 0:
-        return 512
-    if state_bits != 18 or pairs >= 8:
-        return _geometry(state_bits, step_bits)[0]
-    if pairs == 4 and step_bits >= 9:
-        return 512
-    return 1024
-
-
-def _select_schedule(
-    state_bits: int,
-    step_bits: int,
-    num_rows: int,
-    num_sms: int,
-    *,
-    cost_only: bool = False,
-) -> tuple[int, int, int]:
-    """Choose ``(threads, pairs_per_cta, m_steps)`` balancing decode reuse against SM occupancy."""
-    max_pairs = _geometry(state_bits, step_bits)[1]
-    min_waves = 2 if _butterfly_steps(state_bits, step_bits, max_pairs) > 0 else 3
-    if state_bits == 18 and not cost_only and num_rows <= 2 * max(1, num_sms - 16):
-        # Leave small headroom for m_b-bucket rounding so 1-wave small/medium batches stay 1-wave.
-        pairs = 1
-    elif state_bits == 18 and not cost_only and num_rows <= 4 * max(1, num_sms - 12):
-        pairs = 2
-    elif max_pairs > 4 and num_rows >= 2 * max_pairs * min_waves * num_sms:
-        pairs = max_pairs
-    else:
-        pairs = min(4, max_pairs)
-    threads = _threads_for_schedule(state_bits, step_bits, pairs)
-    return threads, pairs, _butterfly_steps(state_bits, step_bits, pairs)
 
 
 @gluon.constexpr_function
@@ -1348,15 +1285,12 @@ def trellis_viterbi_traceback_nvidia_kernel(
         j = state >> step_bits
 
 
-def _supports_properties(capability: tuple[int, int], shared_optin: int) -> bool:
-    """Whether an NVIDIA GPU with these properties runs the persistent forward kernels."""
-    return capability >= (8, 0) and shared_optin >= SHARED_NEED
-
-
 @functools.cache
 def _supports_index(index: int) -> bool:
     props = torch.cuda.get_device_properties(index)
-    return _supports_properties((props.major, props.minor), props.shared_memory_per_block_optin)
+    return supports_viterbi_properties(
+        (props.major, props.minor), props.shared_memory_per_block_optin
+    )
 
 
 def _index(device: torch.device) -> int:
@@ -1377,29 +1311,6 @@ def supports_device(device: torch.device) -> bool:
 type _Specialization = tuple[int, int, int, int, int, bool, bool]
 
 
-def _compile_args(
-    state_bits: int,
-    step_bits: int,
-    m_steps: int,
-    threads: int,
-    pairs: int,
-    cost_only: bool,
-    has_warmup: bool,
-) -> dict[str, int | bool]:
-    args: dict[str, int | bool] = {
-        "state_bits": state_bits,
-        "step_bits": step_bits,
-        "threads": threads,
-        "pairs": pairs,
-        "cost_only": cost_only,
-        "has_warmup": has_warmup,
-        "num_warps": threads // WARP_SIZE,
-    }
-    if m_steps > 0:
-        args["m_steps"] = m_steps
-    return args
-
-
 def _bp_dtype(bp_bytes: int) -> torch.dtype:
     return {1: torch.uint8, 2: torch.uint16, 4: torch.uint32}[bp_bytes]
 
@@ -1408,11 +1319,14 @@ def _bp_dtype(bp_bytes: int) -> torch.dtype:
 def _compiled_smem(specialization: _Specialization, index: int) -> CompiledKernel:
     state_bits, step_bits, m_steps, threads, pairs, cost_only, has_warmup = specialization
     u32, i32 = torch.uint32, torch.int32
-    bp_dtype = _bp_dtype(_bp_bytes(step_bits))
+    bp_dtype = _bp_dtype(viterbi_bp_bytes(step_bits))
+    constexprs, options = viterbi_forward_compile_args(
+        state_bits, step_bits, m_steps, threads, pairs, cost_only=cost_only, has_warmup=has_warmup
+    )
     with torch.cuda.device(index):
         kernel = trellis_viterbi_forward_smem_nvidia_kernel.warmup(
             u32, u32, i32, i32, i32, u32, bp_dtype, 1, 0, 1, 0, 0, grid=(1,),
-            **_compile_args(state_bits, step_bits, m_steps, threads, pairs, cost_only, has_warmup),
+            **constexprs, **options,
         )  # fmt: skip
         # Private: n_regs is populated only once the CUDA module handle is initialized.
         kernel._init_handles()
@@ -1462,8 +1376,8 @@ def _bucket_pack_rows(
         row_to_slot = torch.empty(n, dtype=torch.int32, device=device)
         mb_cta = torch.empty(max_ctas, dtype=torch.int32, device=device)
 
-        trellis_viterbi_bucket_hist_nvidia_kernel[(triton.cdiv(n, 1024),)](
-            codes, counts, n, block=1024, num_warps=4
+        trellis_viterbi_bucket_hist_nvidia_kernel[(triton.cdiv(n, BUCKET_HIST_BLOCK),)](
+            codes, counts, n, block=BUCKET_HIST_BLOCK, num_warps=4
         )
         trellis_viterbi_bucket_plan_nvidia_kernel[(1,)](
             counts,
@@ -1473,7 +1387,7 @@ def _bucket_pack_rows(
             rows_per_cta=rows_per_cta,
             num_warps=2,
         )
-        trellis_viterbi_bucket_scatter_nvidia_kernel[(triton.cdiv(n, _BUCKET_SCATTER_BLOCK),)](
+        trellis_viterbi_bucket_scatter_nvidia_kernel[(triton.cdiv(n, BUCKET_SCATTER_BLOCK),)](
             codes,
             counts,
             bin_slot_base,
@@ -1483,7 +1397,7 @@ def _bucket_pack_rows(
             mb_cta,
             n,
             rows_per_cta=rows_per_cta,
-            block=_BUCKET_SCATTER_BLOCK,
+            block=BUCKET_SCATTER_BLOCK,
             num_warps=4,
         )
 
@@ -1503,7 +1417,7 @@ def _pack_w_pairs(
     slot_offset: int,
 ) -> None:
     """Pack ``w_u32 [N, T]`` into pre-allocated ``[T, batch_pairs]`` uint32 (``half2``) grids."""
-    grid = (length, triton.cdiv(batch_pairs, _PACK_W_BLOCK))
+    grid = (length, triton.cdiv(batch_pairs, PACK_W_BLOCK))
     with device_context(w_u32.device):
         trellis_viterbi_pack_pairs_nvidia_kernel[grid](
             w_u32,
@@ -1515,7 +1429,7 @@ def _pack_w_pairs(
             length,
             slot_offset,
             pairs_per_cta=pairs_per_cta,
-            block_p=_PACK_W_BLOCK,
+            block_p=PACK_W_BLOCK,
             num_warps=4,
         )
 
@@ -1545,15 +1459,20 @@ def _launch_forward(
     has_warmup: bool,
     num_sms: int,
 ) -> None:
-    kwargs = _compile_args(
-        state_bits, step_bits, m_steps, threads, pairs_per_cta, cost_only, has_warmup
+    constexprs, options = viterbi_forward_compile_args(
+        state_bits,
+        step_bits,
+        m_steps,
+        threads,
+        pairs_per_cta,
+        cost_only=cost_only,
+        has_warmup=has_warmup,
     )
+    kwargs = {**constexprs, **options}
     with device_context(w0_packed.device):
         if m_steps > 0:
             assert ws is not None
             grid = min(nb_ctas, num_sms)
-            if threads <= 512:
-                kwargs["maxnreg"] = nvidia_single_cta_maxnreg(threads // WARP_SIZE)
             trellis_viterbi_forward_butterfly_nvidia_kernel[(grid,)](
                 w0_packed, w1_packed, mb_cta, active_ctas, start_pair, out_pair, bp_pair, ws,
                 nb_pairs, cta_offset, nb_ctas, grid, length, constrained, write_bp_from, **kwargs,
@@ -1584,7 +1503,7 @@ def _run_walk(
     trace_steps = length - write_bp_from
     rows_per_cta = 2 * pairs_per_cta
     cap = 1 << (state_bits - step_bits)
-    bp_bytes_per_elem = _bp_bytes(step_bits)
+    bp_bytes_per_elem = viterbi_bp_bytes(step_bits)
     bp_pack2 = _bp_pack2(step_bits)
     bp_width = (cap >> 1) if bp_pack2 else cap
     bp_dtype = _bp_dtype(bp_bytes_per_elem)
@@ -1687,7 +1606,7 @@ def _run_walk(
                 pairs_per_cta=pairs_per_cta, cost_only=False, has_warmup=has_warmup,
                 num_sms=num_sms,
             )  # fmt: skip
-            trellis_viterbi_traceback_nvidia_kernel[(triton.cdiv(nb_slots, _TRACEBACK_SEQUENCES),)](
+            trellis_viterbi_traceback_nvidia_kernel[(triton.cdiv(nb_slots, TRACEBACK_SEQUENCES),)](
                 bp_pair,
                 slot_to_row,
                 row_to_slot,
@@ -1708,7 +1627,7 @@ def _run_walk(
                 bp_width=bp_width,
                 bp_bytes=bp_bytes_per_elem,
                 bp_pack2=bp_pack2,
-                block=_TRACEBACK_SEQUENCES,
+                block=TRACEBACK_SEQUENCES,
                 has_overlap=overlap_c is not None,
                 num_warps=2,
             )
@@ -1724,6 +1643,7 @@ def run_viterbi(
     *,
     cost_only: bool = False,
     write_bp_from: int = 0,
+    max_backpointer_bytes: int = _BACKPOINTER_BYTES,
 ) -> torch.Tensor:
     """Run constant-stride FP16x2 V=2 Viterbi over ``w_norm_h [N, T, 2]`` and ``scale_codes [N]``.
 
@@ -1745,18 +1665,17 @@ def run_viterbi(
             return torch.empty(0, dtype=torch.float16, device=device)
         return torch.empty(0, trace_steps, dtype=torch.int64, device=device)
 
-    threads, pairs_per_cta, m_steps = _select_schedule(
+    threads, pairs_per_cta, m_steps = select_viterbi_schedule(
         state_bits, step_bits, n, max(1, device_multiprocessor_count(device)), cost_only=cost_only
     )
     return _run_walk(
         w_norm_h, scale_codes, overlap, state_bits, step_bits, threads, pairs_per_cta,
-        m_steps, write_bp_from, cost_only=cost_only,
+        m_steps, write_bp_from, cost_only=cost_only, max_backpointer_bytes=max_backpointer_bytes,
     )  # fmt: skip
 
 
 __all__ = [
     "FP16_SCALE",
-    "SHARED_NEED",
     "run_viterbi",
     "supports_device",
     "trellis_viterbi_bucket_hist_nvidia_kernel",

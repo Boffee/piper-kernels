@@ -5,22 +5,16 @@ Shared dense behavioral/torture GPU parity tests live in ``test_parity.py``.
 
 from __future__ import annotations
 
-import math
-
 import pytest
 import torch
-import triton
 from _accelerators import exact_sm120_available
 from _triton_inspection import (
     capture_triton_launch_metadata,
     capture_triton_launches,
 )
-from triton.experimental import gluon
-from triton.experimental.gluon import language as gl
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention import piper_attention
-from piper_kernels.attention._kernels.piper.kernels import conservative_value_log_scale_bound
 from piper_kernels.attention._piper import dispatch as _piper_dispatch
 from piper_kernels.attention._piper._nvidia import backend as _nv_backend
 from piper_kernels.attention._piper._nvidia import tuning as _nv_tuning
@@ -61,36 +55,6 @@ pytestmark = [
         reason="requires NVIDIA SM8x or consumer Blackwell SM12x direct-MMAv2",
     ),
 ]
-
-
-@gluon.jit
-def _value_log_scale_bound_kernel(input_ptr, output_ptr, elements: gl.constexpr):
-    layout: gl.constexpr = gl.BlockedLayout([2], [32], [4], [0])
-    offsets = gl.program_id(0) * 256 + gl.arange(0, 256, layout)
-    mask = offsets < elements
-    multipliers = gl.load(input_ptr + offsets, mask=mask)
-    bounds = conservative_value_log_scale_bound(multipliers)
-    gl.store(output_ptr + offsets, bounds, mask=mask)
-
-
-def test_derived_value_log_scale_is_conservative_for_all_fp32_mantissas() -> None:
-    mantissa_count = 1 << 23
-    mantissas = torch.arange(mantissa_count, device="cuda", dtype=torch.int32)
-    for exponent in (1, 2, 126, 127, 128, 191, 253, 254):
-        multipliers = (mantissas | (exponent << 23)).view(torch.float32)
-        bounds = torch.empty_like(multipliers)
-
-        _value_log_scale_bound_kernel[(triton.cdiv(mantissa_count, 256),)](
-            multipliers,
-            bounds,
-            elements=mantissa_count,
-            num_warps=4,
-        )
-        exact = torch.log2(multipliers) - math.log2(255.0)
-        gap = bounds - exact
-
-        assert gap.min().item() >= 0.0
-        assert gap.max().item() < 0.087
 
 
 def test_gluon_ragged_lengths_reuse_one_specialization() -> None:

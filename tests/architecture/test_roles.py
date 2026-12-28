@@ -286,7 +286,7 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         allow_own_extra_private=True,
         allow_three_role_child_contracts=True,
         contracts_mode="any",
-        parent_shared=frozenset({"_validation", "_output"}),
+        parent_shared=frozenset({"_validation"}),
         external_exact=_OPS_VAL_EXT
         | {
             "piper_kernels.weights._convrot._prepare",
@@ -1116,6 +1116,14 @@ def test_l0_jit_modules_are_pure_gpu_compute() -> None:
             '__all__ = ["v"]\n',
             {"piper_kernels.weights._convrot._rotation"},
             "weights._convrot._rotation",
+        ),
+        (
+            "validation",
+            "attention/_projected/convrot/int8_piper",
+            None,
+            '__all__ = ["v"]\n',
+            {"piper_kernels.attention._projected.convrot._output"},
+            "_output",
         ),
         (
             "ops",

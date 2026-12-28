@@ -38,8 +38,11 @@ from piper_kernels.attention._validation import (
 from piper_kernels.ops._linear._common import validate_bias_dtype
 from piper_kernels.weights._convrot.validation import validate_activation_scale
 
-from .. import _output as projection_output
-from .._validation import validate_projection_inputs, validate_qk_projection_inputs
+from .._validation import (
+    validate_output_projection,
+    validate_projection_inputs,
+    validate_qk_projection_inputs,
+)
 from .contracts import HEAD_DIM_VALUES, KeyOutput, QueryOutput, SparseOutputOperands, ValueOutput
 
 
@@ -587,7 +590,7 @@ def validate_sparse_output_operands(  # noqa: PLR0912
         device=operands.key.device,
     )
     validate_activation_scale(operands.output_input_scale, operands.key.device)
-    projection_output.validate_output_projection(
+    validate_output_projection(
         operands.weight_qdata,
         operands.weight_scale,
         operands.bias,
@@ -650,6 +653,7 @@ __all__ = [
     "validate_optional_block_lengths",
     "validate_optional_gate_projection",
     "validate_output_metadata",
+    "validate_output_projection",
     "validate_query_inputs",
     "validate_query_range",
     "validate_sparse_output_operands",

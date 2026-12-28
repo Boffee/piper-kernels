@@ -64,13 +64,11 @@ Exact manifest enforced by `REGISTERED_CUSTOM_OPS` in [`test_containment.py`](te
 
 `piper_kernels::cache_build_wave_map_`, `piper_kernels::cache_exchange_slabs_`, `piper_kernels::cache_plan_fetch_`, `piper_kernels::cache_plan_s3_fifo_fetch_`, `piper_kernels::cache_plan_s3_fifo_put_`, `piper_kernels::cache_plan_waves_`, `piper_kernels::candidate_selector`, `piper_kernels::causal_conv1d`, `piper_kernels::convrot_int8_add_`, `piper_kernels::convrot_int8_addmm_`, `piper_kernels::convrot_int8_conv3d`, `piper_kernels::convrot_int8_ffn`, `piper_kernels::convrot_int8_ffn_update_`, `piper_kernels::convrot_int8_linear`, `piper_kernels::convrot_int8_linear_prepared`, `piper_kernels::convrot_int8_linear_projections`, `piper_kernels::convrot_int8_piper_project_key`, `piper_kernels::convrot_int8_piper_project_value`, `piper_kernels::convrot_int8_piper_projected_query_attention_output`, `piper_kernels::convrot_int8_piper_projected_query_attention_residual_add_`, `piper_kernels::convrot_int8_prepare_input`, `piper_kernels::convrot_trellis_linear`, `piper_kernels::convrot_trellis_linear_projections`, `piper_kernels::gated_delta_net`, `piper_kernels::grouped_dynamic_conv1d`, `piper_kernels::grouped_dynamic_conv1d_residual_`, `piper_kernels::hc_prepare`, `piper_kernels::linear_projections`, `piper_kernels::moe_ffn`, `piper_kernels::moe_ffn_`, `piper_kernels::moe_router`, `piper_kernels::piper_attention`, `piper_kernels::prepare_attention_qkv`, `piper_kernels::ring_kv_attention`, `piper_kernels::sparse_indexer_topk`, `piper_kernels::sparse_piper_attention`, `piper_kernels::speculative_verify`, `piper_kernels::top_k_top_p_sample`, `piper_kernels::trellis_attention`, `piper_kernels::trellis_kv_freeze_pages_`, `piper_kernels::vocab_topk`
 
-## Enforced Guardrails & Legacy Ratchets
+## Enforced Guardrails & Positive Manifests
 
-Zero-allowlist CI checks (enforced in [`tests/architecture/`](tests/architecture/)): 0 internal import cycles, 0 unreachable symbols, 0 pure pass-through callables, concrete behavioral inheritance depth ≤ 1, and 0 private `@runtime_checkable` protocols.
+Zero-allowlist CI checks (enforced in [`tests/architecture/`](tests/architecture/)): 0 internal import cycles, 0 unreachable symbols, 0 pure pass-through callables, concrete behavioral inheritance depth ≤ 1, 0 private `@runtime_checkable` protocols, 0 unblessed private-plumbing imports in `tests/` or `benchmarks/`, and 0 private-global monkeypatches in `tests/`.
 
-Active legacy ratchets in [`test_containment.py`](tests/architecture/test_containment.py) (stale or resolved entries fail CI):
+Exact positive manifests in [`test_containment.py`](tests/architecture/test_containment.py) (stale or undocumented entries fail CI):
 
 - **Constructor host-readback helpers (2):** `src/piper_kernels/attention/_piper/_budget.py:_normalize_head_keep_ratios`, `src/piper_kernels/cache/_cache.py:_validate_initial_ids`
 - **Triton `always_compile` allowlist (1):** `tests/_nvidia_resources.py`
-- **Test private-import ceilings (3 files, 3 total):** exact per-file ratchets in `TEST_PRIVATE_IMPORT_MAX`
-- **Test private-monkeypatch ceilings (0 files, 0 total):** exact per-file ratchets in `TEST_PRIVATE_MONKEYPATCH_MAX`

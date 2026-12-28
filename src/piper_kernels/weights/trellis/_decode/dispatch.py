@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import triton
 
@@ -21,13 +23,22 @@ _BLOCKS_PER_PROGRAM = 4
 _DEFAULT_DECODE_WARPS = 2
 
 
+def _select_decode_backend(
+    target: AcceleratorTarget,
+) -> Callable[[AcceleratorTarget], tuple[bool, bool, int]] | None:
+    if target.is_nvidia_cuda:
+        return _nvidia_backend.decode_stream_flags
+    if target.is_amd_hip:
+        return _amd_backend.decode_stream_flags
+    return None
+
+
 def decode_stream_flags(target: AcceleratorTarget) -> tuple[bool, bool, int]:
     """Return ``(use_dp4a, use_rdna4_dot4, num_warps)``."""
-    if target.is_nvidia_cuda:
-        return _nvidia_backend.decode_stream_flags(target)
-    if target.is_amd_hip:
-        return _amd_backend.decode_stream_flags(target)
-    return (False, False, _DEFAULT_DECODE_WARPS)
+    resolver = _select_decode_backend(target)
+    if resolver is None:
+        return (False, False, _DEFAULT_DECODE_WARPS)
+    return resolver(target)
 
 
 def _decode_launch_flags(

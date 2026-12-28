@@ -673,7 +673,7 @@ def test_sparse_output_uses_operations_and_preserves_output_views(monkeypatch, d
     value = torch.linspace(-1, 1, 2 * seq * 128).reshape(2, seq, 128).to(dtype)
     weight, scale, bias = _int8_weight(7, 128)
     assert (
-        validation.projection_output.validate_output_projection(
+        validation.validate_output_projection(
             weight,
             scale,
             bias,
@@ -685,7 +685,7 @@ def test_sparse_output_uses_operations_and_preserves_output_views(monkeypatch, d
         )
         == 7
     )
-    project, prepared = validation.projection_output.prepare_chunk_projector(
+    project, prepared = dispatch.prepare_chunk_projector(
         seq, 64, weight, scale, bias, 16, backend=backend
     )
     backing = torch.full((2, seq, 9), -999, dtype=dtype)
