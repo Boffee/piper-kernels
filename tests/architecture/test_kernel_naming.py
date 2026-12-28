@@ -18,7 +18,6 @@ from ._helpers import (
     parse_literal_all,
     read_text,
 )
-from .test_archetypes import FOUR_ROLE_FEATURES
 
 KERNEL_PREFIXES_BY_OWNER: dict[str, tuple[str, ...]] = {
     "_residual": ("residual_",),
@@ -134,8 +133,7 @@ def _check_kernel_file_rules(
 ) -> list[str]:
     issues: list[str] = []
     parts = rel_posix.split("/")
-    in_four_role = any(rel_posix.startswith(feat + "/") for feat in FOUR_ROLE_FEATURES)
-    if in_four_role and len(parts) >= 2 and parts[-2] == "kernels":
+    if len(parts) >= 2 and parts[-2] == "kernels":
         filename = parts[-1]
         if filename == "__init__.py":
             if kernel_names or jit_helpers:

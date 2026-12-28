@@ -170,7 +170,9 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
     "weights/trellis": ("weight_format", frozenset({"_amd", "_decode", "_encoder", "_nvidia"})),
     "weights/trellis/_amd": ("weight_vendor_toolbox", frozenset()),
     "weights/trellis/_decode": ("weight_format", frozenset()),
-    "weights/trellis/_encoder": ("weight_format", frozenset()),
+    "weights/trellis/_encoder": ("weight_format", frozenset({"_nvidia"})),
+    "weights/trellis/_encoder/_nvidia": ("weight_vendor_toolbox", frozenset({"kernels"})),
+    "weights/trellis/_encoder/_nvidia/kernels": ("weight_format", frozenset()),
     "weights/trellis/_nvidia": ("weight_vendor_toolbox", frozenset()),
 }
 _ROOT_EXACT_FILES: frozenset[str] = frozenset(
@@ -258,9 +260,7 @@ def _check_four_role_dir(directory: Path, feat_rel: str, feat_path: Path) -> lis
     )
 
 
-def _check_l0_toolbox_files(
-    directory: Path, rel: str, archetype: str, files: set[str]
-) -> list[str]:
+def _check_l0_toolbox_files(rel: str, archetype: str, files: set[str]) -> list[str]:
     issues: list[str] = []
     if bad := sorted(f for f in files if not f.endswith(".py")):
         issues.append(f"{archetype}: unexpected non-Python files {bad}")
@@ -274,28 +274,11 @@ def _check_l0_toolbox_files(
             and ("nvidia" in stem.lower() or "amd" in stem.lower())
         ):
             issues.append(f"{archetype}: flat vendor filename {name!r} at _triton/ root")
-    if archetype == "l0_vendor_toolbox" and (directory / "__init__.py").is_file():
-        issues.extend(
-            vendor_init_docstring_only_violations(
-                read_text(directory / "__init__.py"), f"{rel}/__init__.py"
-            )
-        )
     return issues
 
 
-def _check_non_feature_archetype_dir(
-    directory: Path, rel: str, archetype: str, expected_subdirs: frozenset[str]
-) -> list[str]:
-    subdirs, files = _dir_entries(directory)
+def _check_non_feature_files(rel: str, archetype: str, files: set[str]) -> list[str]:
     issues: list[str] = []
-    if subdirs != expected_subdirs:
-        issues.append(
-            f"{archetype}: subdirectories {sorted(subdirs)} != expected {sorted(expected_subdirs)}"
-        )
-    if "__init__.py" not in files:
-        issues.append(f"{archetype}: missing __init__.py")
-    if "tuning.py" in files or "tuning.json" in files:
-        issues.append(f"{archetype}: tuned package must be registered in FOUR_ROLE_FEATURES")
     if archetype in _EXACT_ARCHETYPE_FILES:
         expected = _EXACT_ARCHETYPE_FILES[archetype]
         if files != expected:
@@ -311,9 +294,32 @@ def _check_non_feature_archetype_dir(
         if bad := sorted(files - _L0_ROLE_ALLOWED_FILES):
             issues.append(f"l0_role_toolbox: unexpected files {bad}")
     elif archetype in ("l0_toolbox", "l0_vendor_toolbox"):
-        issues.extend(_check_l0_toolbox_files(directory, rel, archetype, files))
+        issues.extend(_check_l0_toolbox_files(rel, archetype, files))
     elif bad := sorted(f for f in files if f != "README.md" and not f.endswith(".py")):
         issues.append(f"{archetype}: unexpected files {bad}")
+    return issues
+
+
+def _check_non_feature_archetype_dir(
+    directory: Path, rel: str, archetype: str, expected_subdirs: frozenset[str]
+) -> list[str]:
+    subdirs, files = _dir_entries(directory)
+    issues: list[str] = []
+    if subdirs != expected_subdirs:
+        issues.append(
+            f"{archetype}: subdirectories {sorted(subdirs)} != expected {sorted(expected_subdirs)}"
+        )
+    if "__init__.py" not in files:
+        issues.append(f"{archetype}: missing __init__.py")
+    elif archetype.endswith("_vendor_toolbox"):
+        issues.extend(
+            vendor_init_docstring_only_violations(
+                read_text(directory / "__init__.py"), f"{rel}/__init__.py"
+            )
+        )
+    if "tuning.py" in files or "tuning.json" in files:
+        issues.append(f"{archetype}: tuned package must be registered in FOUR_ROLE_FEATURES")
+    issues.extend(_check_non_feature_files(rel, archetype, files))
     return issues
 
 
@@ -382,12 +388,11 @@ def test_archetype_layout_detectors_catch_regressions(tmp_path: Path) -> None:
     assert any("not both" in m for m in nv_issues)
     unregistered_tuned = tmp_path / "rogue_vendor"
     unregistered_tuned.mkdir()
-    (unregistered_tuned / "__init__.py").write_text("", encoding="utf-8")
+    (unregistered_tuned / "__init__.py").write_text("from . import backend\n", encoding="utf-8")
     (unregistered_tuned / "tuning.py").write_text("", encoding="utf-8")
-    assert any(
-        "FOUR_ROLE_FEATURES" in m
-        for m in _check_non_feature_archetype_dir(
-            unregistered_tuned, "weights/trellis/_amd", "weight_vendor_toolbox", frozenset()
-        )
+    rogue_issues = _check_non_feature_archetype_dir(
+        unregistered_tuned, "weights/trellis/_amd", "weight_vendor_toolbox", frozenset()
     )
+    assert any("FOUR_ROLE_FEATURES" in m for m in rogue_issues)
+    assert any("docstring-only" in m for m in rogue_issues)
     assert vendor_init_docstring_only_violations("from . import backend\n")

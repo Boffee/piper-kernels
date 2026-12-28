@@ -20,7 +20,7 @@ from piper_kernels._triton.compiler import (
 )
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
 from piper_kernels.weights.trellis._layout import uniform_bpb
-from piper_kernels.weights.trellis._nvidia import gemm_w8a8_launch_opts
+from piper_kernels.weights.trellis._nvidia.gemm_w8a8 import gemm_w8a8_launch_opts
 
 from ..contracts import MAX_MULTI_GEMV_PROJS, TrellisMultiGemvOperands
 from .kernels import (

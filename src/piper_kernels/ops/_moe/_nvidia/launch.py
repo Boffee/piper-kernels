@@ -20,7 +20,7 @@ from piper_kernels._triton.compiler import (
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import CUDA_MAX_GRID_X, MAX_GRID_DIM_Y
 from piper_kernels.weights.trellis._layout import resolve_trellis_3d_slot_meta, trellis_slot_align
-from piper_kernels.weights.trellis._nvidia import gemm_w8a8_launch_opts
+from piper_kernels.weights.trellis._nvidia.gemm_w8a8 import gemm_w8a8_launch_opts
 
 from .._launch import alloc_fused_splitk_scratch, compile_gluon, opt_ptr
 from ..contracts import (

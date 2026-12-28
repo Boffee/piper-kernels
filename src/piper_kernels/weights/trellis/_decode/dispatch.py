@@ -14,9 +14,9 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._dispatch import is_slot_contiguous
 
-from .. import _amd as _amd_backend
-from .. import _nvidia as _nvidia_backend
+from .._amd import backend as _amd_backend
 from .._layout import resolve_trellis_3d_slot_meta, validate_uniform_trellis_row_bytes
+from .._nvidia import backend as _nvidia_backend
 from .kernels import trellis_decode_int8_kernel, trellis_decode_slots_int8_kernel
 
 _BLOCKS_PER_PROGRAM = 4

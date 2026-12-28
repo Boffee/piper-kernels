@@ -20,7 +20,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from .._amd import packed32_u24_dot4_2states_4w_int8
+from .._amd.backend import packed32_u24_dot4_2states_4w_int8
 from .._layout import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
@@ -29,7 +29,7 @@ from .._layout import (
     HASH_MULTIPLIER_1,
     STATE_MASK,
 )
-from .._nvidia import dp4a_signed_byte_sum_i32, packed32_dp4a_2states_4w_int8
+from .._nvidia.backend import dp4a_signed_byte_sum_i32, packed32_dp4a_2states_4w_int8
 
 _HASH_MULTIPLIER_0 = tl.constexpr(HASH_MULTIPLIER_0)
 _HASH_MULTIPLIER_1 = tl.constexpr(HASH_MULTIPLIER_1)

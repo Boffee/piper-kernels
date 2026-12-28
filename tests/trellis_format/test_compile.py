@@ -15,15 +15,15 @@ from piper_kernels.weights.trellis._decode.kernels import (
     trellis_decode_int8_kernel,
     trellis_decode_slots_int8_kernel,
 )
+from piper_kernels.weights.trellis._encoder._nvidia._compile import (
+    viterbi_forward_compile_source,
+    viterbi_utility_compile_sources,
+)
 from piper_kernels.weights.trellis._encoder.kernels import (
     trellis_encode_estimate_scales_kernel,
     trellis_encode_pack_states_kernel,
     trellis_encode_refit_scale_kernel,
     trellis_encode_score_multipliers_kernel,
-)
-from piper_kernels.weights.trellis._nvidia._compile import (
-    viterbi_forward_compile_source,
-    viterbi_utility_compile_sources,
 )
 
 _ROW_OFFSET_MODES = (
