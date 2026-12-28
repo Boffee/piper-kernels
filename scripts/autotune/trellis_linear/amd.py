@@ -9,11 +9,13 @@ from functools import cache
 import torch
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels._triton.targets import (
+from piper_kernels._triton._amd.accumulator_seed import (
     GFX1201_INT8_ACCUMULATOR_SEED,
+    gfx1201_int8_accumulator_seed,
+)
+from piper_kernels._triton.targets import (
     AcceleratorTarget,
     device_multiprocessor_count,
-    gfx1201_int8_accumulator_seed,
 )
 from piper_kernels._tuning import (
     DispatchThreshold,

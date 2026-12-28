@@ -7,6 +7,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._triton`, `weights._convrot.int8`, `attention._ring_kv`, `ops._dynamic_conv`,
+  and `tests/architecture` (vendor-wall & L0 leftovers): relocated `GFX1201_INT8_ACCUMULATOR_SEED*`
+  and `gfx1201_int8_accumulator_seed` from `_triton/targets.py` into
+  `_triton/_amd/accumulator_seed.py` (inlining unused `int8_accumulator_seed_for_width`); made
+  `lds_only_fence_options` accept `bool | AcceleratorTarget` (fail-closed `TypeError` on invalid
+  types) plus `allow=`, retiring `attention/_ring_kv/dispatch.py` and
+  `ops/_dynamic_conv/dispatch.py` from `_SHARED_VENDOR_DISPATCH_MODULES`; consolidated all 14
+  inline vendor checks in `weights/_convrot/int8/dispatch.py` behind frozen
+  `NvidiaBackend`/`AmdBackend` singletons (`BACKEND`) and one `_select_vendor_backend` door
+  (shrinking `_SHARED_VENDOR_DISPATCH_MODULES` from 5 → 2); and tightened CI containment rules
+  (banning AMD-only accumulator-seed helpers/constants outside `_amd/` everywhere including
+  `_triton/`, and adding `weights/_convrot/int8/_{amd,nvidia}/backend.py` to Triton-free seams).
 - `piper_kernels.cache` (`cache_exchange_slabs_`): auto-derive `SlotCacheTransferPlan.max_grid`
   from live GPU multiprocessor count, transfer mode, and effective tile bytes instead of
   hardcoding `32` CTAs across all GPUs—capping large host-backed slabs to `<= 25%` of live

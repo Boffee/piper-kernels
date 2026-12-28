@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from piper_kernels._triton import amd_compiler_workarounds
+from piper_kernels._triton.targets import AcceleratorTarget
 
 _PINNED_LOAD_BARRIER = "  call void @llvm.amdgcn.sched.barrier(i32 1), !dbg !7\n"
 _STAGE_BARRIER = "  call void @llvm.amdgcn.sched.barrier(i32 0)\n"
@@ -83,6 +84,16 @@ def test_lds_only_fence_options_respects_request_flag() -> None:
         else {}
     )
     assert amd_compiler_workarounds.lds_only_fence_options(True) == expected
+    assert amd_compiler_workarounds.lds_only_fence_options(True, allow=False) == {}
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    assert amd_compiler_workarounds.lds_only_fence_options(gfx1201) == expected
+    assert amd_compiler_workarounds.lds_only_fence_options(gfx1201, allow=False) == {}
+    assert amd_compiler_workarounds.lds_only_fence_options(sm120) == {}
+    assert amd_compiler_workarounds.lds_only_fence_options(AcceleratorTarget("cpu")) == {}
+    for bad in ("cuda", SimpleNamespace(backend="cuda", arch=120)):
+        with pytest.raises(TypeError, match="bool or AcceleratorTarget"):
+            amd_compiler_workarounds.lds_only_fence_options(bad)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

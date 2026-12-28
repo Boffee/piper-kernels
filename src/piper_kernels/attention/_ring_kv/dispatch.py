@@ -350,7 +350,7 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
                 block_s=sched.reduce_block_s,
                 head_dim=head_dim,
                 num_warps=reduce_num_warps,
-                **lds_only_fence_options(target.is_amd_hip),
+                **lds_only_fence_options(target),
                 **epilogue_kwargs,
             )
     if epilogue is not None:
@@ -441,6 +441,7 @@ def compile_ring_kv_split_reduce_kernel(  # noqa: PLR0913 - offline compile prob
     fp_ptr = TRITON_FLOAT_POINTER_TYPES[float_dtype]
     sinks_ptr = TRITON_FLOAT_POINTER_TYPES[sinks_dtype]
     gate_ptr = TRITON_FLOAT_POINTER_TYPES[float_dtype if gate_dtype is None else gate_dtype]
+    accel = AcceleratorTarget.from_compiler_target(target)
     epilogue = plan_convrot_head_epilogue(
         batch=1,
         seq_q=1,
@@ -448,7 +449,7 @@ def compile_ring_kv_split_reduce_kernel(  # noqa: PLR0913 - offline compile prob
         head_dim=head_dim,
         group_size=convrot_group_size,
         has_input_scale=has_static_scale,
-        target=AcceleratorTarget.from_compiler_target(target),
+        target=accel,
         use_last_cta=use_last_cta_quant,
     )
     if convrot_group_size > 0 and not epilogue.use_fused:
@@ -489,7 +490,7 @@ def compile_ring_kv_split_reduce_kernel(  # noqa: PLR0913 - offline compile prob
     return compile_fn(
         src,
         target,
-        {"num_warps": num_warps, **lds_only_fence_options(target.backend == "hip")},
+        {"num_warps": num_warps, **lds_only_fence_options(accel)},
     )
 
 

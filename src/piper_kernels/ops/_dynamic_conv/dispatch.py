@@ -105,7 +105,7 @@ def _plan_row_kernel(  # noqa: PLR0913 - shared launch and offline-compile plann
     reloads_global = (
         (not single_pass) and needs_first_pass and (has_residual or convrot_group_size == 0)
     )
-    compiler_options = lds_only_fence_options(target.is_amd_hip and not reloads_global)
+    compiler_options = lds_only_fence_options(target, allow=not reloads_global)
     constexprs: dict[str, object] = {
         "block_c": block_c,
         "static_k": kernel_size if kernel_size <= _MAX_STATIC_K else 0,

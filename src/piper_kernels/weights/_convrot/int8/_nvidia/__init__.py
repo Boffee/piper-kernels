@@ -1,1 +1,1 @@
-"""NVIDIA target capability predicates for ConvRot INT8 weight kernels."""
+"""NVIDIA target capability backend for ConvRot INT8 weight kernels."""

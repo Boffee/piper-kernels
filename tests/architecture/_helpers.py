@@ -95,8 +95,10 @@ SHARED_ARCH_PREDICATE_ATTRS: frozenset[str] = frozenset(
 )
 AMD_ONLY_ARCH_HELPERS: frozenset[str] = frozenset(
     {
+        "GFX1201_INT8_ACCUMULATOR_SEED",
+        "GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION",
+        "GFX1201_MIN_FULL_GRID_TILES",
         "gfx1201_int8_accumulator_seed",
-        "int8_accumulator_seed_for_width",
     }
 )
 VENDOR_PREDICATE_ATTRS: frozenset[str] = frozenset({"is_amd_hip", "is_nvidia_cuda"})
@@ -200,12 +202,20 @@ def shared_arch_predicate_hits(
     if not any(name in source for name in names):
         return []
     tree = parse_source_ast(source, filename)
-    return sorted(
-        (node.lineno, node.attr if isinstance(node, ast.Attribute) else node.id)
-        for node in ast.walk(tree)
-        if (isinstance(node, ast.Attribute) and node.attr in names)
-        or (include_bare_names and isinstance(node, ast.Name) and node.id in names)
-    )
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in names:
+            hits.append((node.lineno, node.attr))
+        elif include_bare_names:
+            if isinstance(node, ast.Name) and node.id in names:
+                hits.append((node.lineno, node.id))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+                hits.append((node.lineno, node.name))
+            elif isinstance(node, ast.ImportFrom):
+                hits.extend(
+                    (node.lineno, alias.name) for alias in node.names if alias.name in names
+                )
+    return sorted(hits)
 
 
 def _is_cuda_backend_compare(node: ast.Compare) -> bool:

@@ -23,7 +23,8 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
+from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import Activation, linear_projections
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference

@@ -8,10 +8,13 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from piper_kernels._triton import targets as targets_mod
-from piper_kernels._triton.targets import (
+from piper_kernels._triton._amd.accumulator_seed import (
     GFX1201_INT8_ACCUMULATOR_SEED,
     GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION,
     GFX1201_MIN_FULL_GRID_TILES,
+    gfx1201_int8_accumulator_seed,
+)
+from piper_kernels._triton.targets import (
     INT8_MAX_REDUCTION_WIDTH,
     SUPPORTED_AMD_ARCHITECTURES,
     SUPPORTED_NVIDIA_ARCHITECTURES,
@@ -19,8 +22,6 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     device_last_level_cache_bytes,
     device_multiprocessor_count,
-    gfx1201_int8_accumulator_seed,
-    int8_accumulator_seed_for_width,
     resolve_compute_unit_count,
     resolve_last_level_cache_bytes,
     resolve_max_shared_mem_bytes,
@@ -207,18 +208,6 @@ def test_gfx1201_int8_accumulator_seed_thresholds() -> None:
     sm120 = AcceleratorTarget(backend="cuda", architecture="sm120")
     max_safe_k = (2**31 - 1 - GFX1201_INT8_ACCUMULATOR_SEED) // (128 * 128)
 
-    assert (
-        int8_accumulator_seed_for_width(
-            GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION, 32, min_tiles=32
-        )
-        == GFX1201_INT8_ACCUMULATOR_SEED
-    )
-    assert (
-        int8_accumulator_seed_for_width(
-            GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION, 31, min_tiles=32
-        )
-        == 0
-    )
     assert (
         gfx1201_int8_accumulator_seed(
             gfx1201, GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION, GFX1201_MIN_FULL_GRID_TILES

@@ -12,8 +12,9 @@ import triton
 
 from piper_kernels._input_activations import DEFAULT_SWIGLU_ACTIVATION
 from piper_kernels._triton import amd_compiler_workarounds
+from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import AcceleratorTarget, gfx1201_int8_accumulator_seed
+from piper_kernels._triton.targets import AcceleratorTarget
 
 from .._launch import launch_int8_gemm
 from ..contracts import (
