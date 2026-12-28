@@ -7,6 +7,20 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops.hc_prepare` (ConvRot INT8 & BF16/FP16 small/medium-batch TC kernels,
+  `sm120` autotune, and `ops/_hyper_connections` dispatch split): moved unquantized
+  `inject_weight` projection out of `hc_down_int8_tc_kernel` into Stage 1
+  (`hc_prep_int8_streams_kernel` -> `hc_reduce_rot_quant_kernel`) so Stage 2 stays purely INT8;
+  unified both `hc_down_tc_kernel` and `hc_down_int8_tc_kernel` onto single-loop dedicated
+  `pid_n` inject tiles (restoring `cp.async` pipelining and eliminating mixed-pointer register
+  bloat and spills), fixed `r_i64 < rank_i64` divisibility propagation and PDL cold-weight
+  prefetching in `hc_up_mix_int8_tc_kernel` / `hc_down_int8_tc_kernel`, unified `M=1` prologue
+  dispatch onto the dedicated vendor GEMV path across all GPUs (**1.15x** faster `M=1 + norm`
+  on RTX 5090), unlocked wider TC tiles and `num_stages=3`, and refreshed `sm120` (72/72 `FRESH`,
+  lifting `int8_tc_max_rows` from `256` to `512`) for **1.15–1.44x** faster 81-layer cold-DRAM
+  RTX 5090 `hc_prepare` across `M=128..512` (up to **1.88x** with quantized `inject_weight`,
+  **1.17x** on BF16 at `M=32`); split `stream_combine` / `stream_step` dispatch into
+  `_stream_dispatch.py` and moved standalone prologue orchestration into `dispatch.py`.
 - `piper_kernels.attention.freeze_trellis_kv_pages_` (CUDA & ROCm): added unified scalar
   pre-Viterbi sentinel `-1` and out-of-bounds (`>= num_pool_pages`) page early-exit across all
   encoder tiers (`groups_per_cta` 1–4, `page_tokens` 4/16/32/64, fused and unfused K/V) on both

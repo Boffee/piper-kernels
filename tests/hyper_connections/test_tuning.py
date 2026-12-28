@@ -199,7 +199,7 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
 
 
 def test_hc_prepare_occupancy_and_stream_alignment_invariants() -> None:
-    """Verify M=1 occupancy clamping, stream-aligned Split-K, and rank % block_n invariants."""
+    """Verify M=1 occupancy clamping, stream-aligned Split-K, and non-divisible-rank planning."""
     sm86 = AcceleratorTarget(backend="cuda", architecture="sm86")
     sm120 = AcceleratorTarget(backend="cuda", architecture="sm120")
     gfx1200 = AcceleratorTarget(backend="hip", architecture="gfx1200")
@@ -271,36 +271,46 @@ def test_hc_prepare_occupancy_and_stream_alignment_invariants() -> None:
     ).spec
     assert (m1_amd_g8.up_block_r_u32, m1_amd_g8.up_num_warps, m1_amd_g8.up_block_h) == (128, 2, 2)
 
-    # Stream count scaling keeps packed gh = block_g * up_block_h within [16, 64] on AMD TC.
-    for streams in (1, 2, 4, 6, 8):
-        tc_g = amd_backend.BACKEND.plan_tc(
-            gfx1201,
-            HcPrepareInputs(
-                num_streams=streams,
-                hidden_dim=2048,
-                rank=256,
-                n_down=256 + streams,
-                total_rows=16,
-            ),
-            num_sms=32,
-        )
-        block_g = 1 << (streams - 1).bit_length() if streams > 1 else 1
-        assert 1 <= tc_g.up_block_h <= 16
-        assert 16 <= block_g * tc_g.up_block_h <= 64
-
-    # Non-32-divisible rank (e.g. rank=80, 144) must step down_block_n to 16 for whole-tile inject.
-    for target, sms in ((sm120, 170), (gfx1201, 32)):
+    # Stream count scaling keeps packed gh = block_g * up_block_h within schedule bounds.
+    for target, sms, max_gh in ((gfx1201, 32, 64), (sm120, 170, 128)):
         be = amd_backend.BACKEND if target.is_amd_hip else nv_backend.BACKEND
+        for streams in (1, 2, 4, 6, 8):
+            tc_g = be.plan_tc(
+                target,
+                HcPrepareInputs(
+                    num_streams=streams,
+                    hidden_dim=2048,
+                    rank=256,
+                    n_down=256 + streams,
+                    total_rows=16,
+                ),
+                num_sms=sms,
+            )
+            block_g = 1 << (streams - 1).bit_length() if streams > 1 else 1
+            assert tc_g.up_block_h >= 1
+            assert 16 <= block_g * tc_g.up_block_h <= max_gh
+
+    # Non-32-divisible rank (e.g. rank=80, 144) stays eligible for block_n=32 without forcing
+    # down_block_n down to 16 (hc_down_int8_tc_kernel uses dedicated inject tiles).
+    bn32_sched = WaveSchedule(
+        tiles=(WaveTile(TileConfig(32, 32, 128, 4, 2), wave_cost=1.0),),
+    )
+    be_bn32_nv = nv_backend.make_backend(
+        replace(nv_tuning.ARCH_TUNINGS["sm120"], int8_tc_down=bn32_sched)
+    )
+    be_bn32_amd = amd_backend.make_backend(
+        replace(amd_tuning.ARCH_TUNINGS["gfx1201"], int8_tc_down=bn32_sched)
+    )
+    for target, sms, be in ((sm120, 170, be_bn32_nv), (gfx1201, 32, be_bn32_amd)):
         for rank in (80, 144):
             plan = be.plan_int8_tc(
                 target,
                 HcPrepareInputs(
-                    num_streams=4, hidden_dim=2048, rank=rank, n_down=rank + 4, total_rows=32
+                    num_streams=4, hidden_dim=2048, rank=rank, n_down=rank, total_rows=32
                 ),
                 num_sms=sms,
             )
-            assert rank % plan.down_block_n == 0
-            assert plan.down_block_n == 16
+            assert plan.down_block_n == 32
 
     # Stream-aligned Split-K invariant holds across all GPUs, rows, and hidden_dims.
     for target, sms in ((sm86, 80), (sm120, 170), (gfx1200, 28), (gfx1201, 32)):

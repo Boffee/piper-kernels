@@ -32,11 +32,11 @@ def _check_int8_m1_down_warps(cfg: TileConfig, arch: str | None) -> None:
         )
 
 
-def _check_tc_up_tile(cfg: TileConfig, arch: str | None) -> None:
-    if cfg.block_m * cfg.block_n > 1024:
+def _check_tc_tile_area(cfg: TileConfig, arch: str | None) -> None:
+    if cfg.block_m * cfg.block_n > 4096:
         raise ValueError(
-            f"{arch or 'nvidia'}: tc_up block_m * block_n ({cfg.block_m * cfg.block_n}) "
-            "must be <= 1024 to fit the SM8x/SM12x fused gate+stream register budget"
+            f"{arch or 'nvidia'}: TC tile block_m * block_n ({cfg.block_m * cfg.block_n}) "
+            "must be <= 4096 to fit the SM8x/SM12x zero-spill register budget"
         )
 
 
@@ -73,26 +73,25 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
             num_warps_values=(2, 4),
             num_stages_values=(1, 2),
         ),
-        # Minimum 4 warps fills all 4 SM8x/SM12x warp schedulers (SMSPs) on Tensor Core MMA;
-        # block_k=128 (256 B = 2 cache lines) minimizes K-loop overhead across Split-K depths
-        # (clamped to 64 automatically by _planning.py when flat_dim < 512).
+        # Minimum 4 warps fills all 4 SM8x/SM12x warp schedulers (SMSPs) on Tensor Core MMA.
+        # Keep block_n <= 32 on BF16/FP16 down_proj (small rank N, in-kernel serial Split-K reduce).
         "tc_down": WaveScheduleSpec(
             tile=TileSpec(
-                block_m_values=(16, 32),
+                block_m_values=(16, 32, 64),
                 block_n_values=(16, 32),
-                block_k_values=(128,),
+                block_k_values=(64, 128),
                 num_warps_values=(4, 8),
-                num_stages_values=(1, 2),
+                num_stages_values=(1, 2, 3),
             )
         ),
         "tc_up": WaveScheduleSpec(
             tile=TileSpec(
-                block_m_values=(16, 32),
-                block_n_values=(32, 64),
-                block_k_values=(128,),
+                block_m_values=(16, 32, 64),
+                block_n_values=(32, 64, 128),
+                block_k_values=(64, 128),
                 num_warps_values=(4, 8),
-                num_stages_values=(1, 2),
-                extra_check=_check_tc_up_tile,
+                num_stages_values=(1, 2, 3),
+                extra_check=_check_tc_tile_area,
             )
         ),
         "tc_max_rows": ThresholdSpec(
@@ -116,20 +115,21 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
         ),
         "int8_tc_down": WaveScheduleSpec(
             tile=TileSpec(
-                block_m_values=(16, 32),
-                block_n_values=(16, 32),
-                block_k_values=(128, 256),
+                block_m_values=(16, 32, 64, 128),
+                block_n_values=(16, 32, 64),
+                block_k_values=(64, 128, 256),
                 num_warps_values=(4, 8),
-                num_stages_values=(1, 2),
+                num_stages_values=(1, 2, 3),
+                extra_check=_check_tc_tile_area,
             )
         ),
         "int8_tc_up": WaveScheduleSpec(
             tile=TileSpec(
-                block_m_values=(16, 32),
-                block_n_values=(32, 64),
-                block_k_values=(128, 256),
+                block_m_values=(16, 32, 64, 128),
+                block_n_values=(32, 64, 128),
+                block_k_values=(64, 128, 256),
                 num_warps_values=(4, 8),
-                num_stages_values=(1, 2),
+                num_stages_values=(1, 2, 3),
             )
         ),
         "int8_tc_max_rows": ThresholdSpec(

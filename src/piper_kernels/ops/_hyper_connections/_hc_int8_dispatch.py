@@ -15,14 +15,12 @@ import triton
 from piper_kernels._rms_norm import (
     collapse_1d_elem_stride,
     collapse_2d_row_stride,
-    collapse_outer_dims_with_residual,
 )
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import warp32_launch_config
-from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
-from piper_kernels._tuning import row_reduction_num_warps
-from piper_kernels._validation import autocast_disabled, in_fake_mode
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from .contracts import (
@@ -36,11 +34,9 @@ from .contracts import (
 from .kernels import (
     hc_down_int8_tc_kernel,
     hc_prep_int8_streams_kernel,
-    hc_prologue_kernel,
     hc_reduce_rot_quant_kernel,
     hc_up_mix_int8_tc_kernel,
 )
-from .reference import hc_prologue_reference
 from .validation import HcPrologue
 
 
@@ -49,11 +45,8 @@ def _same_static_scale(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
 
 
 def _resolve_inject_mode(
-    x: torch.Tensor,
     down_weight: ConvRotInt8Tensor,
     inject_weight: torch.Tensor | None,
-    *,
-    allow_fp32_unquantized: bool,
 ) -> tuple[int, bool]:
     """Return ``(inject_mode, external_inj)``: 0=none, 1=unquantized fused, 2=ConvRot INT8 fused."""
     if inject_weight is None:
@@ -64,10 +57,7 @@ def _resolve_inject_mode(
         ):
             return 2, False
         return 0, True
-    unquantized_dtype_ok = allow_fp32_unquantized or (
-        x.dtype in (torch.float16, torch.bfloat16) and inject_weight.dtype is x.dtype
-    )
-    if unquantized_dtype_ok and inject_weight.stride(1) == 1:
+    if inject_weight.stride(1) == 1:
         return 1, False
     return 0, True
 
@@ -266,168 +256,6 @@ def _optional_elem_stride(tensor: torch.Tensor | None) -> int | torch.SymInt | N
     return collapse_1d_elem_stride(tensor)
 
 
-_PROLOGUE_SINGLE_PASS_MAX_DIM = 8192
-_PROLOGUE_TWO_PASS_BLOCK_D = 1024
-
-
-def _select_prologue_schedule(hidden_dim: int) -> tuple[bool, int, int]:
-    if hidden_dim > _PROLOGUE_SINGLE_PASS_MAX_DIM:
-        return False, _PROLOGUE_TWO_PASS_BLOCK_D, 4
-    block_d = max(16, triton.next_power_of_2(hidden_dim))
-    return True, block_d, row_reduction_num_warps(block_d)
-
-
-def _can_launch_hc_prologue(x: torch.Tensor, prologue: HcPrologue) -> bool:
-    hidden_dim = x.shape[-1]
-    if isinstance(hidden_dim, torch.SymInt) or hidden_dim <= 0 or x.stride(-1) != 1:
-        return False
-    residual = prologue.residual
-    residual_scale = prologue.residual_scale
-    if residual is not None and residual.stride(-1) != 1:
-        return False
-    if residual_scale is not None:
-        assert residual is not None
-        return (
-            collapse_outer_dims_with_residual(residual, None, None) is not None
-            and collapse_2d_row_stride(x) is not None
-            and collapse_1d_elem_stride(residual_scale) is not None
-        )
-    return collapse_outer_dims_with_residual(x, None, residual) is not None
-
-
-def _launch_hc_prologue_triton(
-    x: torch.Tensor,
-    prologue: HcPrologue,
-    *,
-    is_compiling: bool,
-) -> torch.Tensor:
-    residual = prologue.residual
-    residual_scale = prologue.residual_scale
-    norm = prologue.norm
-    weight = None if norm is None else norm._weight
-    apply_norm = norm is not None
-    out_shape = residual.shape if residual is not None else x.shape
-
-    if residual_scale is not None:
-        assert residual is not None
-        collapsed = collapse_outer_dims_with_residual(residual, None, None)
-        assert collapsed is not None
-        total_rows, is_2d_strided, n1, n2, sr0, sr1, sr2, *_ = collapsed
-        sx_tok = collapse_2d_row_stride(x)
-        assert sx_tok is not None
-        sx0: int | torch.SymInt = 0
-        sx1: int | torch.SymInt = 0
-        sx2: int | torch.SymInt = sx_tok
-    else:
-        collapsed = collapse_outer_dims_with_residual(x, None, residual)
-        assert collapsed is not None
-        total_rows, is_2d_strided, n1, n2, sx0, sx1, sx2, sr0, sr1, sr2, *_ = collapsed
-
-    if weight is not None and weight.ndim == 2:
-        num_groups: int | torch.SymInt = weight.shape[0]
-        sw_group: int | torch.SymInt = weight.stride(0)
-        sw: int | torch.SymInt = weight.stride(1)
-    else:
-        num_groups = (
-            residual.shape[-2] if (residual_scale is not None and residual is not None) else 1
-        )
-        sw_group = 0
-        sw = weight.stride(0) if weight is not None else 0
-
-    srs_row = collapse_1d_elem_stride(residual_scale) if residual_scale is not None else 0
-    assert srs_row is not None
-
-    hidden_dim = int(x.shape[-1])
-    if not apply_norm:
-        assert residual is not None
-        output = residual
-    else:
-        output = torch.empty(out_shape, dtype=x.dtype, device=x.device)
-    single_pass, block_d, num_warps = _select_prologue_schedule(hidden_dim)
-    eps = 1e-6 if norm is None else norm._eps_value
-    weight_offset = 0.0 if norm is None else norm._weight_offset_value
-    has_weight = weight is not None
-    has_weight_offset = has_weight and (
-        is_compiling or isinstance(weight_offset, torch.SymFloat) or weight_offset != 0.0
-    )
-    with device_context(x.device):
-        hc_prologue_kernel[(total_rows,)](
-            x,
-            residual if residual is not None else output,
-            residual_scale if residual_scale is not None else x,
-            weight if weight is not None else x,
-            output,
-            hidden_dim,
-            num_groups,
-            n1,
-            n2,
-            sx0,
-            sx1,
-            sx2,
-            sr0,
-            sr1,
-            sr2,
-            srs_row,
-            sw_group,
-            sw,
-            hidden_dim,
-            eps,
-            weight_offset,
-            is_2d_strided=is_2d_strided,
-            has_residual=residual is not None,
-            has_residual_scale=residual_scale is not None,
-            res_scale_hc_sigmoid=prologue.residual_scale_mode == "hc_sigmoid",
-            has_weight=has_weight,
-            is_grouped_weight=weight is not None and weight.ndim == 2,
-            has_weight_offset=has_weight_offset,
-            single_pass=single_pass,
-            block_d=block_d,
-            apply_norm=apply_norm,
-            num_warps=num_warps,
-        )
-    return output
-
-
-def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch.Tensor:
-    """Materialize ``residual`` / per-stream ``rms_norm`` prologue outside ConvRot INT8 Stage 1."""
-    residual = prologue.residual
-    apply_norm = prologue.norm is not None
-    out_shape = residual.shape if residual is not None else x.shape
-
-    all_tensors = (x, *prologue.tensors())
-    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
-    is_empty = x.numel() == 0 or (residual is not None and residual.numel() == 0)
-    if (x.device.type == "meta" or is_empty) and not needs_grad:
-        if not apply_norm and residual is not None:
-            return residual
-        return torch.empty(out_shape, dtype=x.dtype, device=x.device)
-
-    is_compiling = torch.compiler.is_compiling()
-    is_standalone_fake = (not is_compiling) and in_fake_mode(all_tensors)
-    triton_ok = (
-        (x.device.type == "cuda")
-        and (not needs_grad)
-        and (not is_standalone_fake)
-        and (is_compiling or supports_device(x.device))
-    )
-    if triton_ok and not is_compiling:
-        triton_ok = not any(t.is_neg() or t.is_conj() for t in all_tensors)
-    if triton_ok:
-        if is_compiling:
-            x = torch.resolve_neg(torch.resolve_conj(x))
-            prologue = prologue.resolve_neg_conj()
-        if _can_launch_hc_prologue(x, prologue):
-            return _launch_hc_prologue_triton(x, prologue, is_compiling=is_compiling)
-
-    return hc_prologue_reference(
-        x,
-        residual=prologue.residual,
-        residual_scale=prologue.residual_scale,
-        residual_scale_mode=prologue.residual_scale_mode,
-        norm=prologue.norm,
-    )
-
-
 def _resolve_stream_stage1_strides(
     x: torch.Tensor,
     *,
@@ -514,9 +342,7 @@ def _launch_int8_m1(  # noqa: PLR0913
         if (inject_mode == 2 and isinstance(inject_weight, ConvRotInt8Tensor))
         else None
     )
-    sw_inj_row = (
-        int(inject_weight.stride(0)) if inject_mode == 1 and inject_weight is not None else 0
-    )
+    sw_inj_row = inject_weight.stride(0) if inject_mode == 1 and inject_weight is not None else 0
     down_act_scale = (
         down_weight.act_per_tensor_scale if down_weight.act_per_tensor_scale is not None else down_s
     )
@@ -599,8 +425,12 @@ def _launch_int8_tc(  # noqa: PLR0913
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     device = x.device
     flat_dim = num_streams * hidden_dim
+    has_unquantized_inj = inject_mode == 1
+    has_quant_inj = inject_mode == 2
     has_fused_inj = inject_mode != 0
-    n_down = rank + (num_streams if has_fused_inj else 0)
+    # Unquantized inject runs in Stage 1 (while stream activations are in registers), keeping
+    # Stage 2 purely INT8 with n_down == rank (zero padded extra N-tile).
+    n_down = rank + (num_streams if has_quant_inj else 0)
 
     sx_row_s1, sr_row, srs_row, snw_group, snw_d, sx_up = stream_strides
     residual = None if prologue is None else prologue.residual
@@ -614,7 +444,15 @@ def _launch_int8_tc(  # noqa: PLR0913
 
     x_q = torch.empty((total_rows, flat_dim), dtype=torch.int8, device=device)
     x_scale = torch.empty((total_rows, num_streams), dtype=torch.float32, device=device)
-    partials = torch.empty((plan.split_k, total_rows, n_down), dtype=torch.float32, device=device)
+    partials_stride = triton.cdiv(n_down, 16) * 16
+    partials = torch.empty(
+        (plan.split_k, total_rows, partials_stride), dtype=torch.float32, device=device
+    )
+    inj_part = (
+        torch.empty((total_rows, num_streams, num_streams), dtype=torch.float32, device=device)
+        if has_unquantized_inj
+        else partials
+    )
     hq = torch.empty((total_rows, rank), dtype=torch.int8, device=device)
     hs = torch.empty((total_rows,), dtype=torch.float32, device=device)
     branch_in = torch.empty((*leading_shape, hidden_dim), dtype=x.dtype, device=device)
@@ -630,11 +468,10 @@ def _launch_int8_tc(  # noqa: PLR0913
 
     down_s, up_s = down_weight.scale.view(-1), up_weight.scale.view(-1)
     q_inj = (
-        inject_weight
-        if (inject_mode == 2 and isinstance(inject_weight, ConvRotInt8Tensor))
-        else None
+        inject_weight if (has_quant_inj and isinstance(inject_weight, ConvRotInt8Tensor)) else None
     )
     block_g_up = triton.next_power_of_2(num_streams)
+    block_g_inj = max(2, block_g_up)
     pdl_opts: dict[str, object] = {"launch_pdl": True} if plan.use_pdl else {}
     hip_opts = lds_only_fence_options(plan.lds_only_fences)
 
@@ -647,20 +484,15 @@ def _launch_int8_tc(  # noqa: PLR0913
         default_num_warps=plan.prep_default_warps,
         num_wgps=device_multiprocessor_count(device),
     )
-    # Pass branch_in (already mutated) for unused writeable pointers so Dynamo's direct
-    # Triton wrapper never falsely marks read-only inputs as mutated.
+    # Pass branch_in / partials (already mutated) for unused writeable pointers so Dynamo's
+    # direct Triton wrapper never falsely marks read-only inputs as mutated.
     has_norm_weight_offset = norm_weight is not None and (
         torch.compiler.is_compiling()
         or isinstance(norm_weight_offset, torch.SymFloat)
         or norm_weight_offset != 0.0
     )
-    k_per_split = (
-        ((flat_dim + plan.split_k - 1) // plan.split_k + plan.down_block_k - 1)
-        // plan.down_block_k
-        * plan.down_block_k
-    )
-    down_one_shot = k_per_split == plan.down_block_k
     reduce_split_k = triton.next_power_of_2(plan.split_k)
+    sw_inj_row = inject_weight.stride(0) if has_unquantized_inj and inject_weight is not None else 0
 
     with device_context(device):
         hc_prep_int8_streams_kernel[(prep_grid_x,)](
@@ -671,9 +503,11 @@ def _launch_int8_tc(  # noqa: PLR0913
             down_weight.act_per_tensor_scale
             if down_weight.act_per_tensor_scale is not None
             else x_scale,
+            inject_weight if has_unquantized_inj and inject_weight is not None else x,
             x_for_up if has_norm else branch_in,
             x_q,
             x_scale,
+            inj_part,
             total_rows,
             num_streams,
             hidden_dim,
@@ -682,9 +516,11 @@ def _launch_int8_tc(  # noqa: PLR0913
             srs_row,
             snw_group,
             snw_d,
+            sw_inj_row,
             norm_eps,
             norm_weight_offset,
             block_h=block_h_prep,
+            block_g=block_g_inj,
             group_size=down_weight.group_size,
             inv_sqrt_g=down_weight.group_size**-0.5,
             has_residual=residual is not None,
@@ -696,6 +532,7 @@ def _launch_int8_tc(  # noqa: PLR0913
             has_norm_weight_offset=has_norm_weight_offset,
             write_y_norm=has_norm,
             has_static_scale=down_weight.act_per_tensor_scale is not None,
+            has_unquantized_inj=has_unquantized_inj,
             accelerator_backend=target.backend,
             use_warp32=use_warp32,
             use_pdl=plan.use_pdl,
@@ -703,9 +540,12 @@ def _launch_int8_tc(  # noqa: PLR0913
             **hip_opts,
             **pdl_opts,
         )
+        down_n_tiles = triton.cdiv(rank, plan.down_block_n) + (
+            triton.cdiv(num_streams, plan.down_block_n) if has_quant_inj else 0
+        )
         hc_down_int8_tc_kernel[
             (
-                triton.cdiv(n_down, plan.down_block_n),
+                down_n_tiles,
                 triton.cdiv(total_rows, plan.block_m),
                 plan.split_k,
             )
@@ -714,18 +554,14 @@ def _launch_int8_tc(  # noqa: PLR0913
             x_scale,
             down_weight.qdata,
             down_s,
-            x_for_up,
-            inject_weight if inject_mode == 1 else x_for_up,
             q_inj.qdata if q_inj is not None else down_weight.qdata,
             q_inj.scale.view(-1) if q_inj is not None else down_s,
             partials,
             total_rows,
             rank,
             flat_dim,
-            n_down,
-            sx_up,
-            int(inject_weight.stride(0)) if inject_mode == 1 and inject_weight is not None else 0,
-            inject_mode=inject_mode,
+            partials_stride,
+            has_quant_inj=has_quant_inj,
             split_k=plan.split_k,
             block_m=plan.block_m,
             block_n=plan.down_block_n,
@@ -733,7 +569,7 @@ def _launch_int8_tc(  # noqa: PLR0913
             use_pdl=plan.use_pdl,
             num_streams=num_streams,
             hidden_dim=hidden_dim,
-            one_shot=down_one_shot,
+            pdl_prefetch_w0=plan.use_pdl and plan.down_num_stages == 1,
             num_warps=plan.down_num_warps,
             num_stages=plan.down_num_stages,
             **hip_opts,
@@ -741,6 +577,7 @@ def _launch_int8_tc(  # noqa: PLR0913
         )
         hc_reduce_rot_quant_kernel[(total_rows,)](
             partials,
+            inj_part,
             down_bias if down_bias is not None else x_for_up,
             inject_bias if inject_bias is not None else x_for_up,
             up_weight.act_per_tensor_scale if up_weight.act_per_tensor_scale is not None else up_s,
@@ -750,19 +587,20 @@ def _launch_int8_tc(  # noqa: PLR0913
             total_rows,
             rank,
             num_streams,
-            n_down,
+            partials_stride,
             plan.split_k,
             down_scale,
             use_silu=use_silu,
             has_down_bias=down_bias is not None,
             has_inj=has_fused_inj,
             has_inj_bias=inject_bias is not None,
+            inj_from_prep=has_unquantized_inj,
             has_static_scale=up_weight.act_per_tensor_scale is not None,
             split_k=reduce_split_k,
             group_size=up_weight.group_size,
             inv_sqrt_g=1.0 / math.sqrt(up_weight.group_size),
             block_r=plan.reduce_block_n,
-            block_g=max(2, block_g_up),
+            block_g=block_g_inj,
             accelerator_backend=target.backend,
             use_pdl=plan.use_pdl,
             num_warps=plan.reduce_num_warps,
@@ -823,6 +661,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
     use_silu: bool,
     down_scale: float | None = None,
     gate_mix_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    apply_prologue_fn: Callable[[torch.Tensor, HcPrologue], torch.Tensor],
     prologue: HcPrologue | None,
     target: AcceleratorTarget,
     backend: HyperConnectionsBackend,
@@ -836,7 +675,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
     concrete_rows: int | None = None if is_dynamic else int(total_rows)
 
     def _materialize_streams() -> torch.Tensor:
-        return x if prologue is None else apply_hc_prologue_standalone(x, prologue)
+        return x if prologue is None else apply_prologue_fn(x, prologue)
 
     if not _layout_supports_fused_int8(
         stream_source, down_weight, down_bias=down_bias, up_bias=up_bias, inject_bias=inject_bias
@@ -856,18 +695,15 @@ def run_hc_prepare_int8(  # noqa: PLR0913
 
     num_streams, hidden_dim = int(stream_source.shape[-2]), int(stream_source.shape[-1])
     rank = int(down_weight.shape[0])
-    inject_mode, external_inj = _resolve_inject_mode(
-        stream_source, down_weight, inject_weight, allow_fp32_unquantized=False
-    )
-    has_fused_inj = inject_mode != 0
-    n_down = rank + (num_streams if has_fused_inj else 0)
+    inject_mode, external_inj = _resolve_inject_mode(down_weight, inject_weight)
+    n_down_tc = rank + (num_streams if inject_mode == 2 else 0)
     plan = backend.plan_int8_tc(
         target,
         HcPrepareInputs(
             num_streams=num_streams,
             hidden_dim=hidden_dim,
             rank=rank,
-            n_down=n_down,
+            n_down=n_down_tc,
             total_rows=concrete_rows,
         ),
         num_sms=0 if is_dynamic else device_multiprocessor_count(device),
@@ -881,18 +717,11 @@ def run_hc_prepare_int8(  # noqa: PLR0913
         prologue=prologue,
     )
 
-    # 1. Single-token decode (M=1):
-    #    - With prologue on PDL-enabled GPUs and eligible Stage 1, run the 4-kernel fused TC path.
-    #    - Otherwise use the dedicated M=1 vendor path (NVIDIA dp4a / AMD RDNA4 2-kernel v_dot4).
+    # 1. Single-token decode (M=1): uniformly use the dedicated M=1 vendor GEMV path
+    #    (NVIDIA dp4a / AMD RDNA4 2-kernel v_dot4) after optional standalone prologue.
     is_static_m1 = not isinstance(total_rows, torch.SymInt) and int(total_rows) == 1
-    prefer_fused_prologue_m1 = (
-        prologue is not None and plan.use_pdl and (stream_strides is not None)
-    )
-    if is_static_m1 and not prefer_fused_prologue_m1:
-        m1_inject_mode, m1_external_inj = _resolve_inject_mode(
-            stream_source, down_weight, inject_weight, allow_fp32_unquantized=True
-        )
-        m1_n_down = rank + (num_streams if m1_inject_mode != 0 else 0)
+    if is_static_m1:
+        m1_n_down = rank + (num_streams if inject_mode != 0 else 0)
         m1_plan = backend.plan_int8_m1(
             target,
             HcPrepareInputs(
@@ -918,8 +747,8 @@ def run_hc_prepare_int8(  # noqa: PLR0913
                 inject_bias=inject_bias,
                 use_silu=use_silu,
                 down_scale=1.0 if down_scale is None else down_scale,
-                inject_mode=m1_inject_mode,
-                external_inj=m1_external_inj,
+                inject_mode=inject_mode,
+                external_inj=external_inj,
                 m1_plan_launch=m1_plan.launch,
             )
 
@@ -966,6 +795,5 @@ def run_hc_prepare_int8(  # noqa: PLR0913
 
 
 __all__ = [
-    "apply_hc_prologue_standalone",
     "run_hc_prepare_int8",
 ]

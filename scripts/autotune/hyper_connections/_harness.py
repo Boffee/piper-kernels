@@ -67,7 +67,6 @@ from ..engine import (
     unaligned_spills,
 )
 from ._calib import (
-    CALIB_DOWN_SPLIT_K,
     CALIB_FLAT_DIM,
     CALIB_NUM_STREAMS,
     CALIB_UP_TARGET_WAVES,
@@ -94,6 +93,7 @@ class HcPrepareWorkloadSpec:
     hidden_dim: int
     rank: int
     has_inject: bool = False
+    quant_inject: bool = False
     with_norm_prologue: bool = False
     dtype: torch.dtype = torch.bfloat16
 
@@ -120,7 +120,7 @@ class HcPrepareInt8Fixture:
     up_weight: ConvRotInt8Tensor
     down_bias: torch.Tensor
     up_bias: torch.Tensor
-    inject_weight: torch.Tensor | None
+    inject_weight: torch.Tensor | ConvRotInt8Tensor | None
     inject_bias: torch.Tensor | None
     prologue: HcPrologue | None
 
@@ -155,13 +155,21 @@ TC_DOWN_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
 )
 
 TC_UP_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
-    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
-    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
+    HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=64, has_inject=False),
+    HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=128, has_inject=False),
+    HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
     HcPrepareWorkloadSpec(
-        rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True, dtype=torch.float16
+        rows=64, num_streams=4, hidden_dim=2048, rank=64, has_inject=False, dtype=torch.float16
     ),
     HcPrepareWorkloadSpec(
-        rows=16, num_streams=4, hidden_dim=2048, rank=512, has_inject=False, dtype=torch.float16
+        rows=64, num_streams=4, hidden_dim=2048, rank=128, has_inject=False, dtype=torch.float16
+    ),
+    HcPrepareWorkloadSpec(
+        rows=64, num_streams=4, hidden_dim=2048, rank=256, has_inject=True, dtype=torch.float16
+    ),
+    HcPrepareWorkloadSpec(
+        rows=64, num_streams=4, hidden_dim=2048, rank=512, has_inject=False, dtype=torch.float16
     ),
 )
 
@@ -173,21 +181,34 @@ INT8_M1_WORKLOADS: tuple[HcPrepareWorkloadSpec, ...] = (
 
 INT8_M1_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
-    HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2560, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(
+        rows=1, num_streams=4, hidden_dim=2560, rank=256, has_inject=True, quant_inject=True
+    ),
     HcPrepareWorkloadSpec(rows=1, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
 )
 
 INT8_TC_DOWN_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
     HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
-    HcPrepareWorkloadSpec(rows=32, num_streams=4, hidden_dim=2560, rank=256, has_inject=True),
-    HcPrepareWorkloadSpec(rows=64, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(
+        rows=32, num_streams=4, hidden_dim=2560, rank=256, has_inject=True, quant_inject=True
+    ),
+    HcPrepareWorkloadSpec(
+        rows=128, num_streams=4, hidden_dim=2048, rank=256, has_inject=True, quant_inject=True
+    ),
 )
 
-# Covers both rank=256 (r_fits=True one-shot) and rank=512 (r_fits=False looped) under unaligned
-# compilation; hc_up_mix_int8_tc_kernel marks total_rows do_not_specialize so rows=16 suffices.
+# Covers r_fits=True across every block_k in (64, 128, 256) (rank=64/128/256) and r_fits=False
+# (rank=512) across G in (2, 4, 8); rows=128 exercises up to block_m=128 tiles.
 INT8_TC_UP_SPILL_SPECS: tuple[HcPrepareWorkloadSpec, ...] = (
-    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
-    HcPrepareWorkloadSpec(rows=16, num_streams=4, hidden_dim=2048, rank=512, has_inject=False),
+    HcPrepareWorkloadSpec(rows=128, num_streams=2, hidden_dim=2048, rank=64, has_inject=False),
+    HcPrepareWorkloadSpec(rows=128, num_streams=4, hidden_dim=2048, rank=64, has_inject=False),
+    HcPrepareWorkloadSpec(rows=128, num_streams=8, hidden_dim=2048, rank=64, has_inject=False),
+    HcPrepareWorkloadSpec(rows=128, num_streams=2, hidden_dim=2048, rank=128, has_inject=False),
+    HcPrepareWorkloadSpec(rows=128, num_streams=4, hidden_dim=2048, rank=128, has_inject=False),
+    HcPrepareWorkloadSpec(rows=128, num_streams=8, hidden_dim=2048, rank=128, has_inject=False),
+    HcPrepareWorkloadSpec(rows=128, num_streams=2, hidden_dim=2048, rank=512, has_inject=False),
+    HcPrepareWorkloadSpec(rows=128, num_streams=4, hidden_dim=2048, rank=256, has_inject=True),
+    HcPrepareWorkloadSpec(rows=128, num_streams=8, hidden_dim=2048, rank=512, has_inject=False),
 )
 
 
@@ -196,19 +217,31 @@ def _probe_kernel_spills(
     probes: Sequence[Callable[[], object]],
     *,
     kernels: Sequence[object],
+    keep_ptr_div16: bool = False,
     widen_i64: Sequence[str] | None = None,
 ) -> int:
     """Return max live + unaligned spills across ``probes`` matching CI's zero-scratch contract."""
     live = all_launched_spills(target, probes, kernels=kernels, include_amd_sgpr=False)
     if widen_i64 is None:
         unaligned = (
-            unaligned_spills(target, probe, kernels=kernels, include_amd_sgpr=False)
+            unaligned_spills(
+                target,
+                probe,
+                kernels=kernels,
+                keep_ptr_div16=keep_ptr_div16,
+                include_amd_sgpr=False,
+            )
             for probe in probes
         )
     else:
         unaligned = (
             unaligned_spills(
-                target, probe, kernels=kernels, widen_i64=widen_i64, include_amd_sgpr=False
+                target,
+                probe,
+                kernels=kernels,
+                keep_ptr_div16=keep_ptr_div16,
+                widen_i64=widen_i64,
+                include_amd_sgpr=False,
             )
             for probe in probes
         )
@@ -281,6 +314,17 @@ def make_hc_prepare_int8_fixture(
     up_w = ConvRotInt8Tensor.from_quantized(
         up_q, up_s, group_size=up_group_size(spec.rank), logical_dtype=spec.dtype
     )
+    inject_w: torch.Tensor | ConvRotInt8Tensor | None = inj_w
+    if spec.has_inject and spec.quant_inject:
+        inj_q = torch.randint(
+            -64, 65, (spec.num_streams, flat_dim), generator=gen, dtype=torch.int8
+        ).to(dev)
+        inj_s = torch.full(
+            (spec.num_streams,), 0.01 / (flat_dim**0.5), dtype=torch.float32, device=dev
+        )
+        inject_w = ConvRotInt8Tensor.from_quantized(
+            inj_q, inj_s, group_size=256, logical_dtype=spec.dtype
+        )
     prologue = (
         HcPrologue(
             residual=None,
@@ -297,7 +341,7 @@ def make_hc_prepare_int8_fixture(
         up_weight=up_w,
         down_bias=down_b,
         up_bias=up_b,
-        inject_weight=inj_w,
+        inject_weight=inject_w,
         inject_bias=inj_b,
         prologue=prologue,
     )
@@ -453,16 +497,18 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
     if is_up:
         m_tiles, d1_tiles = zero_tail_grid(eff_cus * CALIB_UP_TARGET_WAVES, max_dim1_tiles=256)
         calib_dim0, calib_dim1 = m_tiles * max_bm, d1_tiles * (max_bn // CALIB_NUM_STREAMS)
+        sat_split_k = 1
     else:
-        # Down kernels launch CALIB_DOWN_SPLIT_K (16) K-splits -> exact 16 full waves/CU.
+        # Screen down tiles in the realistic low-wave regime (split_k=1 for BF16/FP16,
+        # split_k=CALIB_NUM_STREAMS=4 for INT8 per-stream scale alignment) so 16-wave occupancy
+        # bias never selects low-stage tiles that stall at M <= 512.
+        sat_split_k = CALIB_NUM_STREAMS if is_int8 else 1
         m_tiles, d1_tiles = zero_tail_grid(eff_cus, max_dim1_tiles=16)
         calib_dim0, calib_dim1 = m_tiles * max_bm, d1_tiles * max_bn
 
     @cache
     def _calib_tensors() -> tuple[Any, ...]:
-        return make_calib(
-            dev, calib_dim0, calib_dim1, seed_base + 1, CALIB_FLAT_DIM, CALIB_DOWN_SPLIT_K
-        )
+        return make_calib(dev, calib_dim0, calib_dim1, seed_base + 1, CALIB_FLAT_DIM, sat_split_k)
 
     @cache
     def _make_be(cfg: TileConfig, *, force_max_splitk: bool = False) -> HyperConnectionsBackend:
@@ -507,7 +553,9 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
         probes = [
             partial(run_spill_fixture, fix, be) for be in backends for fix in _spill_fixtures()
         ]
-        return _probe_kernel_spills(target, probes, kernels=(spill_kernel,))
+        return _probe_kernel_spills(
+            target, probes, kernels=(spill_kernel,), keep_ptr_div16=target.is_nvidia_cuda
+        )
 
     ring = (
         ColdWeightRing(dev, dtype=torch.int8 if is_int8 else torch.bfloat16)
@@ -582,9 +630,7 @@ def _build_wave_harness[FixtureT](  # noqa: PLR0913
 
     return StageHarness(
         runners=lambda _shape: (
-            lambda cfg: _run_with_views(
-                *_sat_bundle(), cfg, split_k=CALIB_DOWN_SPLIT_K, run_reduce=False
-            )
+            lambda cfg: _run_with_views(*_sat_bundle(), cfg, split_k=sat_split_k, run_reduce=False)
         ),
         spills=spills,
         calibrate=make_wave_calibrator(
@@ -809,7 +855,7 @@ def register_shared_stages(
                 make_backend=make_backend,
                 stage_field=field,
                 max_rows_field="int8_tc_max_rows" if is_int8 else "tc_max_rows",
-                min_fused_rows=32 if is_up else 64,
+                min_fused_rows=128 if is_int8 else 64,
                 is_int8=is_int8,
                 is_up=is_up,
                 make_calib=make_calib,

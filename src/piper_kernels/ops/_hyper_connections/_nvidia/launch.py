@@ -98,6 +98,7 @@ def launch_int8_m1(
         )
         hc_reduce_rot_quant_kernel[(1,)](
             partials,
+            partials,
             operands.down_bias if operands.down_bias is not None else operands.x_flat,
             operands.inject_bias if operands.inject_bias is not None else operands.x_flat,
             operands.up_act_scale,
@@ -114,6 +115,7 @@ def launch_int8_m1(
             has_down_bias=operands.down_bias is not None,
             has_inj=operands.inject_mode != 0,
             has_inj_bias=operands.inject_bias is not None,
+            inj_from_prep=False,
             has_static_scale=operands.up_has_static_scale,
             split_k=spec.reduce_split_k,
             group_size=operands.up_group_size,

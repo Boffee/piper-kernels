@@ -25,10 +25,9 @@ CALIB_HIDDEN_DIM = 2048
 CALIB_FLAT_DIM = CALIB_NUM_STREAMS * CALIB_HIDDEN_DIM
 CALIB_DOWN_MAX_RANK = 256
 CALIB_UP_RANK = 256
-# Tournament screening runs down kernels at split_k=16 (16 full waves/CU) and up kernels at
-# 32 full waves/CU so ~2 us hardware timer ticks stay below 2% quantization; post-tournament
-# 2-term roofline & NNLS Split-K calibration probes explicit (base_ctas, split_k, k) points.
-CALIB_DOWN_SPLIT_K = 16
+# Tournament screening runs down kernels in the low-wave regime (split_k=1 for BF16/FP16,
+# split_k=CALIB_NUM_STREAMS for INT8 per-stream scale alignment) and up kernels at 32 full
+# waves/CU; ColdWeightRing batching keeps CUDA-Graph durations well above hardware timer ticks.
 CALIB_UP_TARGET_WAVES = 32
 
 
@@ -66,7 +65,7 @@ def make_tc_down_calib_tensors(
     *,
     seed: int,
     flat_dim: int = CALIB_FLAT_DIM,
-    split_k: int = CALIB_DOWN_SPLIT_K,
+    split_k: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Allocate deterministic tensors for direct Split-K ``hc_down_tc_kernel`` calibration."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -97,7 +96,7 @@ def run_tc_down_calib(
     target: AcceleratorTarget,
     cfg: TileConfig,
     *,
-    split_k: int = CALIB_DOWN_SPLIT_K,
+    split_k: int = 1,
 ) -> torch.Tensor:
     """Launch ``hc_down_tc_kernel`` with fused inject (``has_inj=True``) at ``split_k``."""
     x, w, b, partials, done_cnt, h_act = tensors
@@ -123,7 +122,6 @@ def run_tc_down_calib(
             calib_rank,
             CALIB_NUM_STREAMS,
             flat_dim,
-            calib_rank,
             flat_dim,
             w.stride(0),
             w.stride(0),
@@ -206,9 +204,8 @@ def make_int8_tc_down_calib_tensors(
     *,
     seed: int,
     flat_dim: int = CALIB_FLAT_DIM,
-    split_k: int = CALIB_DOWN_SPLIT_K,
+    split_k: int = CALIB_NUM_STREAMS,
 ) -> tuple[
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -224,12 +221,12 @@ def make_int8_tc_down_calib_tensors(
     x_s = torch.full((calib_m, CALIB_NUM_STREAMS), 0.01, dtype=torch.float32, device=dev)
     w_q = torch.randint(-64, 65, (calib_rank, flat_dim), generator=gen, dtype=torch.int8).to(dev)
     w_s = torch.full((calib_rank,), 0.01 / (flat_dim**0.5), dtype=torch.float32, device=dev)
-    x_hp = torch.empty((1,), dtype=torch.bfloat16, device=dev)
-    partials = torch.empty((split_k, calib_m, calib_rank), dtype=torch.float32, device=dev)
+    partials_stride = triton.cdiv(calib_rank, 16) * 16
+    partials = torch.empty((split_k, calib_m, partials_stride), dtype=torch.float32, device=dev)
     down_b = (torch.randn((calib_rank,), generator=gen) * 0.05).to(device=dev, dtype=torch.bfloat16)
     hq = torch.empty((calib_m, calib_rank), dtype=torch.int8, device=dev)
     hs = torch.empty((calib_m,), dtype=torch.float32, device=dev)
-    return x_q, x_s, w_q, w_s, x_hp, partials, down_b, hq, hs
+    return x_q, x_s, w_q, w_s, partials, down_b, hq, hs
 
 
 def run_int8_tc_down_calib(
@@ -242,17 +239,17 @@ def run_int8_tc_down_calib(
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
-        torch.Tensor,
     ],
     target: AcceleratorTarget,
     cfg: TileConfig,
     *,
-    split_k: int = CALIB_DOWN_SPLIT_K,
+    split_k: int = CALIB_NUM_STREAMS,
     run_reduce: bool = False,
 ) -> torch.Tensor:
-    """Launch ``hc_down_int8_tc_kernel`` (and optional Stage-2 reduce) at ``split_k``."""
-    x_q, x_s, w_q, w_s, x_hp, partials, down_b, hq, hs = tensors
-    calib_m, calib_rank = int(partials.shape[1]), int(partials.shape[2])
+    """Launch ``hc_down_int8_tc_kernel`` (and optional Stage-3 reduce) at ``split_k``."""
+    x_q, x_s, w_q, w_s, partials, down_b, hq, hs = tensors
+    calib_m, calib_rank = int(hq.shape[0]), int(hq.shape[1])
+    partials_stride = int(partials.shape[2])
     flat_dim = int(w_q.shape[1])
     if flat_dim % CALIB_NUM_STREAMS != 0:
         raise ValueError(
@@ -271,18 +268,14 @@ def run_int8_tc_down_calib(
             x_s,
             w_q,
             w_s,
-            x_hp,
-            x_hp,
             w_q,
             w_s,
             partials,
             calib_m,
             calib_rank,
             flat_dim,
-            calib_rank,
-            flat_dim,
-            flat_dim,
-            inject_mode=1,
+            partials_stride,
+            has_quant_inj=False,
             split_k=split_k,
             block_m=cfg.block_m,
             block_n=cfg.block_n,
@@ -290,7 +283,6 @@ def run_int8_tc_down_calib(
             use_pdl=False,
             num_streams=CALIB_NUM_STREAMS,
             hidden_dim=hidden_dim,
-            one_shot=False,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
             **hip_opts,
@@ -301,6 +293,7 @@ def run_int8_tc_down_calib(
             reduce_split_k = triton.next_power_of_2(split_k)
             hc_reduce_rot_quant_kernel[(calib_m,)](
                 partials,
+                partials,
                 down_b,
                 down_b,
                 hs,
@@ -310,13 +303,14 @@ def run_int8_tc_down_calib(
                 calib_m,
                 calib_rank,
                 CALIB_NUM_STREAMS,
-                calib_rank,
+                partials_stride,
                 split_k,
                 1.0,
                 use_silu=True,
                 has_down_bias=True,
                 has_inj=False,
                 has_inj_bias=False,
+                inj_from_prep=False,
                 has_static_scale=False,
                 split_k=reduce_split_k,
                 group_size=group_size,
@@ -409,7 +403,6 @@ def run_int8_tc_up_calib(
 
 __all__ = [
     "CALIB_DOWN_MAX_RANK",
-    "CALIB_DOWN_SPLIT_K",
     "CALIB_FLAT_DIM",
     "CALIB_HIDDEN_DIM",
     "CALIB_NUM_STREAMS",
