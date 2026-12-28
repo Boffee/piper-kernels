@@ -14,6 +14,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._triton.primitives import gdc_launch_dependents
+
 
 @triton.jit
 def _ring_wrap(idx, ring_size, pow2_ring: tl.constexpr):
@@ -52,46 +54,6 @@ def _resolve_conv_slot(
 
 
 @triton.jit
-def _load_virtual_1d_f32(
-    v_idx,
-    b,
-    slot,
-    valid_slot,
-    state_len,
-    ring_pos,
-    ring_size,
-    offs_c,
-    c_mask,
-    state_ptr,
-    stride_sb,
-    stride_st,
-    stride_sc,
-    x_ptr,
-    stride_xb,
-    stride_xt,
-    stride_xc,
-    has_state: tl.constexpr,
-    pow2_ring: tl.constexpr,
-    block_c: tl.constexpr,
-):
-    if v_idx < state_len:
-        if has_state and valid_slot:
-            state_t = _ring_wrap(ring_pos - state_len + v_idx, ring_size, pow2_ring=pow2_ring)
-            return tl.load(
-                state_ptr + slot * stride_sb + state_t * stride_st + offs_c * stride_sc,
-                mask=c_mask,
-                other=0.0,
-            ).to(tl.float32)
-        return tl.zeros([block_c], dtype=tl.float32)
-    x_idx = v_idx - state_len
-    return tl.load(
-        x_ptr + b * stride_xb + x_idx * stride_xt + offs_c * stride_xc,
-        mask=c_mask,
-        other=0.0,
-    ).to(tl.float32)
-
-
-@triton.jit
 def _load_virtual_2d_f32(
     offs_t,
     tile_t_start,
@@ -115,6 +77,8 @@ def _load_virtual_2d_f32(
     stride_xc,
     has_state: tl.constexpr,
     pow2_ring: tl.constexpr,
+    block_t: tl.constexpr,
+    block_c: tl.constexpr,
 ):
     if tile_t_start + tap_shift >= state_len:
         # Fast interior tile: every tap position lies inside x.
@@ -124,6 +88,22 @@ def _load_virtual_2d_f32(
             mask=mask_2d & (x_idx[:, None] >= 0) & (x_idx[:, None] < seq_len),
             other=0.0,
         ).to(tl.float32)
+
+    if tile_t_start + tap_shift + block_t <= state_len:
+        # Pure-state tile (e.g., decode V=1 or dilated early taps): skip x loads altogether.
+        if has_state and valid_slot:
+            state_t = _ring_wrap(
+                ring_pos - state_len + offs_t + tap_shift, ring_size, pow2_ring=pow2_ring
+            )
+            return tl.load(
+                state_ptr
+                + slot * stride_sb
+                + state_t[:, None] * stride_st
+                + offs_c[None, :] * stride_sc,
+                mask=mask_2d,
+                other=0.0,
+            ).to(tl.float32)
+        return tl.zeros([block_t, block_c], dtype=tl.float32)
 
     v_idx = offs_t + tap_shift
     x_idx = v_idx - state_len
@@ -146,6 +126,96 @@ def _load_virtual_2d_f32(
         ).to(tl.float32)
         tok = tl.where(is_s[:, None], s_tok, tok)
     return tok
+
+
+@triton.jit
+def _eval_conv1d_2d_tile(
+    x_ptr,
+    w_ptr,
+    bias_ptr,
+    state_ptr,
+    y_ptr,
+    b,
+    slot,
+    valid_slot,
+    ring_pos,
+    tile_t_start,
+    offs_t,
+    offs_c,
+    c_mask,
+    mask_2d,
+    seq_len,
+    kernel_size,
+    dilation,
+    state_len,
+    ring_size,
+    stride_xb,
+    stride_xt,
+    stride_xc,
+    stride_wc,
+    stride_wk,
+    stride_bias,
+    stride_sb,
+    stride_st,
+    stride_sc,
+    stride_yb,
+    stride_yt,
+    stride_yc,
+    has_bias: tl.constexpr,
+    apply_silu: tl.constexpr,
+    has_state: tl.constexpr,
+    pow2_ring: tl.constexpr,
+    block_t: tl.constexpr,
+    block_c: tl.constexpr,
+):
+    """Evaluate one 2D ``[block_t, block_c]`` depthwise causal conv1d tile and store ``y``."""
+    if has_bias:
+        bias_vals = tl.load(bias_ptr + offs_c * stride_bias, mask=c_mask, other=0.0).to(tl.float32)
+        acc = tl.broadcast_to(bias_vals[None, :], (block_t, block_c))
+    else:
+        acc = tl.zeros([block_t, block_c], dtype=tl.float32)
+
+    for tap in range(kernel_size):
+        w_val = tl.load(
+            w_ptr + offs_c * stride_wc + tap * stride_wk,
+            mask=c_mask,
+            other=0.0,
+        ).to(tl.float32)
+        tok = _load_virtual_2d_f32(
+            offs_t,
+            tile_t_start,
+            tap * dilation,
+            b,
+            slot,
+            valid_slot,
+            state_len,
+            ring_pos,
+            ring_size,
+            seq_len,
+            offs_c,
+            mask_2d,
+            state_ptr,
+            stride_sb,
+            stride_st,
+            stride_sc,
+            x_ptr,
+            stride_xb,
+            stride_xt,
+            stride_xc,
+            has_state=has_state,
+            pow2_ring=pow2_ring,
+            block_t=block_t,
+            block_c=block_c,
+        )
+        acc += tok * w_val[None, :]
+
+    if apply_silu:
+        acc = acc * tl.sigmoid(acc)
+    tl.store(
+        y_ptr + b * stride_yb + offs_t[:, None] * stride_yt + offs_c[None, :] * stride_yc,
+        acc.to(y_ptr.dtype.element_ty),
+        mask=mask_2d,
+    )
 
 
 @triton.jit
@@ -232,13 +302,21 @@ def causal_conv1d_step_kernel(
     pow2_ring: tl.constexpr,
     has_state_indices: tl.constexpr,
     commit_x: tl.constexpr,
+    block_t: tl.constexpr,
     block_c: tl.constexpr,
+    use_pdl: tl.constexpr = False,
 ):
-    """Single-CTA decode, speculative verify, and in-place circular ring update kernel."""
+    """Single-CTA 2D-tiled decode, speculative verify, and vectorized ring-commit kernel."""
+    # Signal dependent grid (e.g., gdn_recurrent_kernel) immediately so it can preload cold-DRAM
+    # state concurrently while conv1d computes y_ptr; its gdc_wait() barriers on our exit.
+    gdc_launch_dependents(use_pdl)
+
     b = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1).to(tl.int64)
+    offs_t = tl.arange(0, block_t).to(tl.int64)
     offs_c = pid_c * block_c + tl.arange(0, block_c).to(tl.int64)
     c_mask = offs_c < channels
+    mask_2d = (offs_t < seq_len)[:, None] & c_mask[None, :]
 
     slot, valid_slot, ring_pos = _resolve_conv_slot(
         b,
@@ -251,73 +329,73 @@ def causal_conv1d_step_kernel(
         has_state_indices=has_state_indices,
     )
 
-    bias_vals = (
-        tl.load(bias_ptr + offs_c * stride_bias, mask=c_mask, other=0.0).to(tl.float32)
-        if has_bias
-        else tl.zeros([block_c], dtype=tl.float32)
+    _eval_conv1d_2d_tile(
+        x_ptr,
+        w_ptr,
+        bias_ptr,
+        state_ptr,
+        y_ptr,
+        b,
+        slot,
+        valid_slot,
+        ring_pos,
+        0,
+        offs_t,
+        offs_c,
+        c_mask,
+        mask_2d,
+        seq_len,
+        kernel_size,
+        dilation,
+        state_len,
+        ring_size,
+        stride_xb,
+        stride_xt,
+        stride_xc,
+        stride_wc,
+        stride_wk,
+        stride_bias,
+        stride_sb,
+        stride_st,
+        stride_sc,
+        stride_yb,
+        stride_yt,
+        stride_yc,
+        has_bias=has_bias,
+        apply_silu=apply_silu,
+        has_state=has_state,
+        pow2_ring=pow2_ring,
+        block_t=block_t,
+        block_c=block_c,
     )
 
-    # Read conv_state strictly read-only while producing all seq_len outputs.
-    for t in range(seq_len):
-        acc = bias_vals
-        for tap in range(kernel_size):
-            w_val = tl.load(
-                w_ptr + offs_c * stride_wc + tap * stride_wk,
-                mask=c_mask,
+    if has_state and commit_x:  # noqa: SIM102 - keep constexpr guard outer
+        if valid_slot:
+            # Since seq_len <= block_t and k_write <= min(seq_len, ring_size), every active row
+            # maps to a distinct ring slot so the entire commit completes in one vectorized store.
+            # When block_t > 1, Triton splits offs_t across warps; barrier before in-place ring
+            # writes so tight rings (ring_size < state_len + seq_len) cannot race peer-warp reads.
+            if block_t > 1:
+                tl.debug_barrier()
+            max_prefix = tl.maximum(state_len, ring_size - state_len)
+            k_write = tl.where(seq_len <= max_prefix, seq_len, state_len)
+            start_j = seq_len - k_write
+            j = start_j + offs_t
+            w_mask = (offs_t < k_write)[:, None] & c_mask[None, :]
+            dst_t = _ring_wrap(ring_pos + j, ring_size, pow2_ring=pow2_ring)
+            tok_raw = tl.load(
+                x_ptr + b * stride_xb + j[:, None] * stride_xt + offs_c[None, :] * stride_xc,
+                mask=w_mask,
                 other=0.0,
-            ).to(tl.float32)
-            tok = _load_virtual_1d_f32(
-                t + tap * dilation,
-                b,
-                slot,
-                valid_slot,
-                state_len,
-                ring_pos,
-                ring_size,
-                offs_c,
-                c_mask,
-                state_ptr,
-                stride_sb,
-                stride_st,
-                stride_sc,
-                x_ptr,
-                stride_xb,
-                stride_xt,
-                stride_xc,
-                has_state=has_state,
-                pow2_ring=pow2_ring,
-                block_c=block_c,
             )
-            acc += w_val * tok
-        if apply_silu:
-            acc = acc * tl.sigmoid(acc)
-        tl.store(
-            y_ptr + b * stride_yb + t * stride_yt + offs_c * stride_yc,
-            acc.to(y_ptr.dtype.element_ty),
-            mask=c_mask,
-        )
-
-    if has_state and commit_x:
-        _commit_conv_state(
-            b,
-            slot,
-            valid_slot,
-            state_len,
-            ring_pos,
-            ring_size,
-            seq_len,
-            offs_c,
-            c_mask,
-            state_ptr,
-            stride_sb,
-            stride_st,
-            stride_sc,
-            x_ptr,
-            stride_xb,
-            stride_xt,
-            stride_xc,
-            pow2_ring=pow2_ring,
-        )
+            tl.store(
+                state_ptr
+                + slot * stride_sb
+                + dst_t[:, None] * stride_st
+                + offs_c[None, :] * stride_sc,
+                tok_raw,
+                mask=w_mask,
+            )
 
 
 @triton.jit
@@ -367,10 +445,11 @@ def causal_conv1d_prefill_kernel(
     b = (pid_cb // num_c_tiles).to(tl.int64)
     pid_t = tl.program_id(1).to(tl.int64)
 
-    offs_t = pid_t * block_t + tl.arange(0, block_t).to(tl.int64)
+    tile_t_start = pid_t * block_t
+    offs_t = tile_t_start + tl.arange(0, block_t).to(tl.int64)
     offs_c = pid_c * block_c + tl.arange(0, block_c).to(tl.int64)
-    mask_2d = (offs_t < seq_len)[:, None] & (offs_c < channels)[None, :]
     c_mask = offs_c < channels
+    mask_2d = (offs_t < seq_len)[:, None] & c_mask[None, :]
 
     slot, valid_slot, ring_pos = _resolve_conv_slot(
         b,
@@ -383,51 +462,44 @@ def causal_conv1d_prefill_kernel(
         has_state_indices=has_state_indices,
     )
 
-    if has_bias:
-        bias_vals = tl.load(bias_ptr + offs_c * stride_bias, mask=c_mask, other=0.0).to(tl.float32)
-        acc = tl.broadcast_to(bias_vals[None, :], (block_t, block_c))
-    else:
-        acc = tl.zeros([block_t, block_c], dtype=tl.float32)
-
-    tile_t_start = pid_t * block_t
-    for tap in range(kernel_size):
-        w_val = tl.load(
-            w_ptr + offs_c * stride_wc + tap * stride_wk,
-            mask=c_mask,
-            other=0.0,
-        ).to(tl.float32)
-        tok = _load_virtual_2d_f32(
-            offs_t,
-            tile_t_start,
-            tap * dilation,
-            b,
-            slot,
-            valid_slot,
-            state_len,
-            ring_pos,
-            ring_size,
-            seq_len,
-            offs_c,
-            mask_2d,
-            state_ptr,
-            stride_sb,
-            stride_st,
-            stride_sc,
-            x_ptr,
-            stride_xb,
-            stride_xt,
-            stride_xc,
-            has_state=has_state,
-            pow2_ring=pow2_ring,
-        )
-        acc += tok * w_val[None, :]
-
-    if apply_silu:
-        acc = acc * tl.sigmoid(acc)
-    tl.store(
-        y_ptr + b * stride_yb + offs_t[:, None] * stride_yt + offs_c[None, :] * stride_yc,
-        acc.to(y_ptr.dtype.element_ty),
-        mask=mask_2d,
+    _eval_conv1d_2d_tile(
+        x_ptr,
+        w_ptr,
+        bias_ptr,
+        state_ptr,
+        y_ptr,
+        b,
+        slot,
+        valid_slot,
+        ring_pos,
+        tile_t_start,
+        offs_t,
+        offs_c,
+        c_mask,
+        mask_2d,
+        seq_len,
+        kernel_size,
+        dilation,
+        state_len,
+        ring_size,
+        stride_xb,
+        stride_xt,
+        stride_xc,
+        stride_wc,
+        stride_wk,
+        stride_bias,
+        stride_sb,
+        stride_st,
+        stride_sc,
+        stride_yb,
+        stride_yt,
+        stride_yc,
+        has_bias=has_bias,
+        apply_silu=apply_silu,
+        has_state=has_state,
+        pow2_ring=pow2_ring,
+        block_t=block_t,
+        block_c=block_c,
     )
 
 

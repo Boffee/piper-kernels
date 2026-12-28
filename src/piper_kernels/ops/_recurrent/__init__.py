@@ -6,7 +6,7 @@
 - ``_nvidia/`` & ``_amd/``: per-GPU declarative ``tuning.json`` tables and 1-shot planners
 - ``dispatch.py``: shared host scratch allocation, vendor routing, and ``device_context`` launches
 - ``reference.py``: exact FP32 PyTorch reference implementations
-- ``kernels/``: pure Triton JIT conv1d, recurrent GDN, chunked GDN, and gate compute kernels
+- ``kernels/``: Triton/Gluon JIT conv1d, recurrent GDN, chunked GDN, and gate compute kernels
 """
 
 from __future__ import annotations

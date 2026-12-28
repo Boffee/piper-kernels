@@ -8,7 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from .gdn_recurrent import _apply_rms_norm_gate, _eval_beta_f32, _eval_decay_f32
+from .gates import _apply_rms_norm_gate, _eval_beta_f32, _eval_decay_f32
 
 
 @triton.jit

@@ -10,9 +10,7 @@ from piper_kernels._triton.targets import SUPPORTED_NVIDIA_ARCHITECTURES, Accele
 from piper_kernels._tuning import (
     BlockConfig,
     BlockSpec,
-    DispatchThreshold,
     LeafConfig,
-    ThresholdSpec,
     TileConfig,
     TileSpec,
     TraitTable,
@@ -24,7 +22,6 @@ from piper_kernels._tuning import (
 from ..contracts import (
     GDN_CHUNK_DTYPES,
     GDN_CHUNK_HEAD_DIMS,
-    GDN_CHUNK_MIN_SEQ_LEN,
     GDN_CHUNK_PRECISION_DTYPES,
     GDN_CHUNK_SIZE,
     GDN_RECURRENT_HEAD_DIMS,
@@ -38,7 +35,6 @@ class NvidiaArchTuning:
     conv1d_step: BlockConfig
     conv1d_prefill: TileConfig
     gdn_recurrent: TraitTable[BlockConfig]
-    split_v_norm_max_seq_len: DispatchThreshold
     gdn_chunk_wy: TraitTable[BlockConfig]
     gdn_chunk_scan: TraitTable[BlockConfig]
     gdn_chunk_output: TraitTable[TileConfig]
@@ -47,13 +43,14 @@ class NvidiaArchTuning:
 def _check_recurrent_entry(key: tuple[TraitValue, ...], cfg: LeafConfig, _arch: str | None) -> None:
     assert isinstance(cfg, BlockConfig)
     (head_dim,) = key
-    if head_dim == 128 and cfg.block_size > 32:
+    if head_dim == 256 and cfg.block_size > 32:
         raise ValueError(
-            f"gdn_recurrent[head_dim=128] requires block_size <= 32 on NVIDIA, got {cfg.block_size}"
+            f"gdn_recurrent[head_dim=256] requires block_size <= 32 on NVIDIA, got {cfg.block_size}"
         )
-    if head_dim == 256 and cfg.block_size > 16:
+    if cfg.block_size < 128 and cfg.num_warps > 8:
         raise ValueError(
-            f"gdn_recurrent[head_dim=256] requires block_size <= 16 on NVIDIA, got {cfg.block_size}"
+            f"gdn_recurrent[block_size={cfg.block_size}] requires num_warps <= 8, "
+            f"got {cfg.num_warps}"
         )
 
 
@@ -114,14 +111,10 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
             traits=("head_dim",),
             keys=tuple((hd,) for hd in GDN_RECURRENT_HEAD_DIMS),
             leaf=BlockSpec(
-                block_size_values=(16, 32, 64),
-                num_warps_values=(2, 4, 8),
+                block_size_values=(16, 32, 64, 128),
+                num_warps_values=(2, 4, 8, 16),
             ),
             key_check=_check_recurrent_entry,
-        ),
-        "split_v_norm_max_seq_len": ThresholdSpec(
-            min_limit=0,
-            max_limit=GDN_CHUNK_MIN_SEQ_LEN - 1,
         ),
         "gdn_chunk_wy": TraitTableSpec(
             traits=("dtype",),

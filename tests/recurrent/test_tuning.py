@@ -11,7 +11,7 @@ from piper_kernels._triton.targets import (
     SUPPORTED_NVIDIA_ARCHITECTURES,
     AcceleratorTarget,
 )
-from piper_kernels._tuning import BlockConfig, DispatchThreshold, TileConfig, TraitTable
+from piper_kernels._tuning import BlockConfig, TileConfig, TraitTable
 from piper_kernels.ops._recurrent._amd import backend as amd_backend
 from piper_kernels.ops._recurrent._amd import tuning as amd_tuning
 from piper_kernels.ops._recurrent._nvidia import backend as nv_backend
@@ -38,22 +38,25 @@ def test_conv1d_production_plans_across_all_canonical_targets(backend_kind: str,
     """Verify occupancy-clamped V2 causal_conv1d plans across all 7 canonical GPUs."""
     target = AcceleratorTarget(backend_kind, arch)
     be = nv_backend.BACKEND if backend_kind == "cuda" else amd_backend.BACKEND
-    # Narrow B=1, C=256 steps step block_c down to 64 (2w) to boost occupancy.
-    narrow = be.plan_conv1d(target, CausalConv1dInputs(channels=256, seq_len=4, batch=1))
+    # Narrow B=1, C=64 steps block_c to 64 (2w) to avoid idle warps; C>=128 keeps tuned 128 (4w).
+    narrow = be.plan_conv1d(target, CausalConv1dInputs(channels=64, seq_len=4, batch=1))
+    is_sm12x = arch in ("sm120", "sm121")
     assert (narrow.block_c, narrow.step_warps, narrow.prefill_block_t, narrow.prefill_warps) == (
         64,
         2,
         16,
-        4,
+        2 if is_sm12x else 4,
     )
-    # High-CTA B=16, C=4096 prefill saturates all 7 GPUs and keeps full 128-channel tiles.
+    mid = be.plan_conv1d(target, CausalConv1dInputs(channels=256, seq_len=4, batch=1))
+    assert (mid.block_c, mid.step_warps) == (128, 4)
+    # High-CTA B=16, C=4096 prefill saturates all 7 GPUs and keeps tuned prefill tiles.
     wide = be.plan_conv1d(target, CausalConv1dInputs(channels=4096, seq_len=132, batch=16))
     assert wide == CausalConv1dPlan(
         block_c=128,
         step_warps=4,
-        prefill_block_c=128,
+        prefill_block_c=64 if is_sm12x else 128,
         prefill_block_t=16,
-        prefill_warps=4,
+        prefill_warps=2 if is_sm12x else 4,
     )
 
 
@@ -74,30 +77,14 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
     )
     assert rec_64 == GdnRecurrentPlan(block_v=64, num_warps=4, lds_only_fences=True)
     assert rec_128 == GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
-    assert rec_256 == GdnRecurrentPlan(block_v=32, num_warps=4, lds_only_fences=True)
+    assert rec_256 == GdnRecurrentPlan(block_v=32, num_warps=8, lds_only_fences=True)
 
-    # Split-V RMSNorm stays active up to RDNA4's tuned limit (8 on gfx1201 / inherited gfx1200).
-    for seq_len in (1, 4, 8):
-        s_norm = be.plan_gdn_recurrent(
-            target,
-            GdnRecurrentInputs(
-                block_k=128, d_v=128, has_rms_norm=True, seq_len=seq_len, parallel_heads=32
-            ),
-        )
-        assert s_norm.fuse_norm_split_v is True
-        assert s_norm.lds_only_fences is True
-    s_norm_16 = be.plan_gdn_recurrent(
-        target,
-        GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=16, parallel_heads=32),
-    )
-    assert s_norm_16.fuse_norm_split_v is False
-
-    # d_v == 32 keeps full warp width (block_v=32 -> inline norm, never split).
+    # d_v == 32 keeps full warp width (block_v=32 -> inline norm).
     rec_v32 = be.plan_gdn_recurrent(
-        target, GdnRecurrentInputs(block_k=128, d_v=32, has_rms_norm=True, parallel_heads=1)
+        target, GdnRecurrentInputs(block_k=128, d_v=32, parallel_heads=1)
     )
     assert rec_v32.block_v == 32
-    assert rec_v32.fuse_norm_split_v is False
+    assert rec_v32.lds_only_fences is True
 
     # Chunked GDN prefill plans across BF16, FP16, and FP32.
     dtypes_16: tuple[GdnDtypeKey, ...] = ("bfloat16", "float16")
@@ -149,52 +136,65 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
 
 @pytest.mark.parametrize("arch", ["sm80", "sm86", "sm89", "sm120", "sm121"])
 def test_gdn_nvidia_production_plans(arch: str) -> None:
-    """Verify NVIDIA V2 recurrent occupancy clamping, split-V threshold, and chunked schedules."""
+    """Verify NVIDIA V2 recurrent occupancy clamping and chunked schedules."""
     target = AcceleratorTarget("cuda", arch)
     be = nv_backend.BACKEND
     is_sm12x = arch in ("sm120", "sm121")
 
-    # High-batch bk=64, d_v=64 keeps tuned block_v; low-batch steps down for occupancy.
+    # High-batch bk=64, d_v=64 keeps tuned block_v with maxnreg=None; low-batch steps down and
+    # lifts ptxas register throttling (maxnreg=255) once all CTAs fit concurrently.
+    expected_w64 = 8 if arch in ("sm80", "sm120", "sm121") else 4
     hi_64 = be.plan_gdn_recurrent(
         target,
-        GdnRecurrentInputs(block_k=64, d_v=64, has_rms_norm=True, seq_len=1, parallel_heads=192),
+        GdnRecurrentInputs(block_k=64, d_v=64, parallel_heads=768),
     )
     assert hi_64 == GdnRecurrentPlan(
         block_v=64,
-        num_warps=8 if (arch == "sm80" or is_sm12x) else 4,
+        num_warps=expected_w64,
         lds_only_fences=False,
+        maxnreg=None,
+        use_pdl=is_sm12x,
     )
     lo_64 = be.plan_gdn_recurrent(
         target,
-        GdnRecurrentInputs(block_k=64, d_v=64, has_rms_norm=True, seq_len=1, parallel_heads=24),
+        GdnRecurrentInputs(block_k=64, d_v=64, parallel_heads=24),
         num_sms=170,
     )
-    assert lo_64.block_v == 16
-    assert lo_64.num_warps == (8 if (arch == "sm80" or is_sm12x) else 4)
-    assert lo_64.fuse_norm_split_v is False
+    assert lo_64 == GdnRecurrentPlan(
+        block_v=16,
+        num_warps=expected_w64,
+        lds_only_fences=False,
+        maxnreg=255,
+        use_pdl=is_sm12x,
+    )
 
-    # bk=128, d_v=128 on sm12x: parallel rms_norm_triton wins (split_v_norm_max_seq_len=0).
-    nv_128_m1 = be.plan_gdn_recurrent(
+    # bk=128, d_v=128 on sm12x: low batch unthrottles maxnreg=255; high batch leaves maxnreg=None.
+    nv_128 = be.plan_gdn_recurrent(
         target,
-        GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=1, parallel_heads=32),
+        GdnRecurrentInputs(block_k=128, d_v=128, parallel_heads=32),
         num_sms=170,
     )
-    nv_128_mt = be.plan_gdn_recurrent(
-        target,
-        GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=4, parallel_heads=32),
-        num_sms=170,
-    )
-    assert nv_128_m1.fuse_norm_split_v is False
-    assert nv_128_mt.fuse_norm_split_v is False
+    assert nv_128.lds_only_fences is False
+    assert nv_128.maxnreg == 255
     if is_sm12x:
-        assert (nv_128_m1.block_v, nv_128_m1.num_warps) == (32, 4)
+        assert (nv_128.block_v, nv_128.num_warps) == (32, 4)
+    nv_128_hi = be.plan_gdn_recurrent(
+        target,
+        GdnRecurrentInputs(block_k=128, d_v=128, parallel_heads=256),
+        num_sms=170,
+    )
+    assert nv_128_hi.maxnreg is None
 
-    # bk=256 and small d_v<=32 stay bounded by cfg.block_size (never forced above 16).
+    # bk=256 and small d_v<=32 stay bounded by cfg.block_size.
     nv_256 = be.plan_gdn_recurrent(
-        target, GdnRecurrentInputs(block_k=256, d_v=128, parallel_heads=32)
+        target, GdnRecurrentInputs(block_k=256, d_v=128, parallel_heads=32), num_sms=170
     )
     assert nv_256 == GdnRecurrentPlan(
-        block_v=16, num_warps=8 if arch == "sm80" else 4, lds_only_fences=False
+        block_v=16,
+        num_warps=8 if arch == "sm80" else 4,
+        lds_only_fences=False,
+        maxnreg=255,
+        use_pdl=is_sm12x,
     )
     assert (
         be.plan_gdn_recurrent(
@@ -235,7 +235,6 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
                 (128,): BlockConfig(block_size=16, num_warps=2),
             },
         ),
-        split_v_norm_max_seq_len=DispatchThreshold(limit=8),
         gdn_chunk_output=TraitTable(
             traits=("dtype",),
             entries={
@@ -253,8 +252,8 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     )
     assert alt_nv_be.plan_gdn_recurrent(
         sm120,
-        GdnRecurrentInputs(block_k=128, d_v=128, has_rms_norm=True, seq_len=4, parallel_heads=32),
-    ) == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=False, fuse_norm_split_v=True)
+        GdnRecurrentInputs(block_k=128, d_v=128, parallel_heads=32),
+    ) == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=False, maxnreg=255, use_pdl=True)
     assert alt_nv_be.plan_gdn_chunk(
         sm120, GdnChunkInputs(dtype="bfloat16", block_k=128, d_v=128)
     ) != nv_backend.BACKEND.plan_gdn_chunk(
@@ -272,23 +271,13 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
                 (64,): BlockConfig(block_size=128, num_warps=16),
             },
         ),
-        split_v_norm_max_seq_len=DispatchThreshold(limit=0),
     )
     amd_tuning.validate_tuning(alt_amd, arch="gfx1201")
     alt_amd_be = amd_backend.make_backend(alt_amd)
-    assert (
-        alt_amd_be.plan_gdn_recurrent(
-            gfx1201,
-            GdnRecurrentInputs(
-                block_k=128, d_v=128, has_rms_norm=True, seq_len=1, parallel_heads=32
-            ),
-        ).fuse_norm_split_v
-        is False
-    )
-    # Clamping block_size=128, num_warps=16 down to block_v < 128 caps warps at 8 on RDNA4.
+    # Clamping block_size=128, num_warps=16 down to block_v < 128 caps warps at 8.
     clamped_amd = alt_amd_be.plan_gdn_recurrent(
         gfx1201,
-        GdnRecurrentInputs(block_k=64, d_v=64, has_rms_norm=True, seq_len=1, parallel_heads=64),
+        GdnRecurrentInputs(block_k=64, d_v=64, parallel_heads=64),
     )
     assert clamped_amd.block_v == 64
     assert clamped_amd.num_warps == 8
@@ -326,20 +315,24 @@ def test_unsupported_targets_and_invalid_tunings_raise() -> None:
                     traits=("head_dim",),
                     entries={
                         **base_nv.gdn_recurrent.entries,
-                        (256,): BlockConfig(block_size=32, num_warps=4),
+                        (256,): BlockConfig(block_size=64, num_warps=4),
                     },
                 ),
             ),
             arch="sm120",
         )
-    with pytest.raises(ValueError, match="split_v_norm_max_seq_len"):
+    with pytest.raises(ValueError, match="requires num_warps <= 8"):
         nv_tuning.validate_tuning(
-            replace(base_nv, split_v_norm_max_seq_len=DispatchThreshold(limit=20)),
-            arch="sm120",
-        )
-    with pytest.raises(ValueError, match="split_v_norm_max_seq_len"):
-        nv_tuning.validate_tuning(
-            replace(base_nv, split_v_norm_max_seq_len=DispatchThreshold(limit=None)),
+            replace(
+                base_nv,
+                gdn_recurrent=TraitTable(
+                    traits=("head_dim",),
+                    entries={
+                        **base_nv.gdn_recurrent.entries,
+                        (64,): BlockConfig(block_size=64, num_warps=16),
+                    },
+                ),
+            ),
             arch="sm120",
         )
     for bad_dt, bad_cfg in (

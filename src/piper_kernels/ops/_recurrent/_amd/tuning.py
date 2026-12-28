@@ -10,9 +10,7 @@ from piper_kernels._triton.targets import SUPPORTED_AMD_ARCHITECTURES, Accelerat
 from piper_kernels._tuning import (
     BlockConfig,
     BlockSpec,
-    DispatchThreshold,
     LeafConfig,
-    ThresholdSpec,
     TileConfig,
     TileSpec,
     TraitTable,
@@ -24,7 +22,6 @@ from piper_kernels._tuning import (
 from ..contracts import (
     GDN_CHUNK_DTYPES,
     GDN_CHUNK_HEAD_DIMS,
-    GDN_CHUNK_MIN_SEQ_LEN,
     GDN_CHUNK_PRECISION_DTYPES,
     GDN_CHUNK_SIZE,
     GDN_RECURRENT_HEAD_DIMS,
@@ -38,7 +35,6 @@ class AmdArchTuning:
     conv1d_step: BlockConfig
     conv1d_prefill: TileConfig
     gdn_recurrent: TraitTable[BlockConfig]
-    split_v_norm_max_seq_len: DispatchThreshold
     gdn_chunk_wy: TraitTable[BlockConfig]
     gdn_chunk_scan: TraitTable[BlockConfig]
     gdn_chunk_output: TraitTable[TileConfig]
@@ -116,10 +112,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
                 num_warps_values=(2, 4, 8, 16),
             ),
             key_check=_check_recurrent_entry,
-        ),
-        "split_v_norm_max_seq_len": ThresholdSpec(
-            min_limit=0,
-            max_limit=GDN_CHUNK_MIN_SEQ_LEN - 1,
         ),
         "gdn_chunk_wy": TraitTableSpec(
             traits=("dtype",),

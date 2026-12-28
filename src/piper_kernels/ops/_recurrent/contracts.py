@@ -12,7 +12,6 @@ SHARED_STAGES: frozenset[str] = frozenset(
         "conv1d_step",
         "conv1d_prefill",
         "gdn_recurrent",
-        "split_v_norm_max_seq_len",
         "gdn_chunk_wy",
         "gdn_chunk_scan",
         "gdn_chunk_output",
@@ -25,7 +24,6 @@ GDN_CHUNK_SIZE = 64
 GDN_CHUNK_MIN_SEQ_LEN = 20
 GDN_CHUNK_MAX_DK = 128
 GDN_RECURRENT_MAX_DK = 256
-GDN_FUSED_CONV_MAX_K = 4
 
 # Fixed launch constants for untuned chunked prefill utility kernels (prepare_qk, solve_tril).
 GDN_CHUNK_PREP_BLOCK_T = 16
@@ -67,8 +65,6 @@ class GdnRecurrentInputs:
 
     block_k: int
     d_v: int
-    has_rms_norm: bool = False
-    seq_len: int = 1
     parallel_heads: int = 1
 
 
@@ -79,7 +75,8 @@ class GdnRecurrentPlan:
     block_v: int
     num_warps: int
     lds_only_fences: bool = False
-    fuse_norm_split_v: bool = False
+    maxnreg: int | None = None
+    use_pdl: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +143,6 @@ __all__ = [
     "GDN_CHUNK_PREP_WARPS",
     "GDN_CHUNK_SIZE",
     "GDN_CHUNK_TRIL_WARPS",
-    "GDN_FUSED_CONV_MAX_K",
     "GDN_RECURRENT_HEAD_DIMS",
     "GDN_RECURRENT_MAX_DK",
     "SHARED_STAGES",

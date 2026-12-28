@@ -7,7 +7,6 @@
       "traits": ["head_dim"],
       "entries": {"head_dim=64": {"block_size": 64, "num_warps": 8}, "head_dim=128": {"block_size": 16, "num_warps": 4}, "head_dim=256": {"block_size": 16, "num_warps": 8}}
     },
-    "split_v_norm_max_seq_len": {"limit": 0},
     "gdn_chunk_wy": {
       "traits": ["dtype"],
       "entries": {"dtype=float32": {"block_size": 64, "num_warps": 4}, "dtype=bfloat16": {"block_size": 64, "num_warps": 8}}
@@ -59,8 +58,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "7e2946f7",
-        "src_hash": "4f22b7c3ff3e",
+        "git": "3ae2695f",
+        "src_hash": "418c2d55d16e",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -70,8 +69,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "7e2946f7",
-        "src_hash": "4f22b7c3ff3e",
+        "git": "3ae2695f",
+        "src_hash": "418c2d55d16e",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -81,19 +80,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "7e2946f7",
-        "src_hash": "4f22b7c3ff3e",
-        "zero_spill": true,
-        "cuda_graph": true
-      },
-      "split_v_norm_max_seq_len": {
-        "source": "autotuned",
-        "gpu": "NVIDIA GeForce RTX 5090",
-        "arch": "sm120",
-        "torch": "2.15.0+cu132",
-        "triton": "3.9.0",
-        "git": "9a1fdf05",
-        "src_hash": "4f22b7c3ff3e",
+        "git": "3ae2695f",
+        "src_hash": "418c2d55d16e",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -103,8 +91,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "7e2946f7",
-        "src_hash": "4f22b7c3ff3e",
+        "git": "3ae2695f",
+        "src_hash": "418c2d55d16e",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -114,8 +102,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "7e2946f7",
-        "src_hash": "4f22b7c3ff3e",
+        "git": "3ae2695f",
+        "src_hash": "418c2d55d16e",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -125,8 +113,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "7e2946f7",
-        "src_hash": "4f22b7c3ff3e",
+        "git": "3ae2695f",
+        "src_hash": "418c2d55d16e",
         "zero_spill": true,
         "cuda_graph": true
       }
@@ -135,7 +123,6 @@
       "traits": ["head_dim"],
       "entries": {"head_dim=64": {"block_size": 64, "num_warps": 8}, "head_dim=128": {"block_size": 32, "num_warps": 4}, "head_dim=256": {"block_size": 16, "num_warps": 4}}
     },
-    "split_v_norm_max_seq_len": {"limit": 0},
     "gdn_chunk_scan": {
       "traits": ["dtype", "head_dim"],
       "entries": {
@@ -149,12 +136,12 @@
       "traits": ["dtype"],
       "entries": {
         "dtype=float32": {"block_m": 64, "block_n": 64, "block_k": 64, "num_stages": 1},
-        "dtype=bfloat16": {"block_m": 64, "block_n": 128, "block_k": 32, "num_warps": 8, "variant": "pre_decay_q"},
+        "dtype=bfloat16": {"block_m": 64, "block_n": 128, "block_k": 32, "num_warps": 8, "num_stages": 3, "variant": "pre_decay_q"},
         "dtype=float16": {"block_m": 64, "block_n": 64, "block_k": 32, "num_warps": 8, "num_stages": 3}
       }
     },
     "conv1d_step": {"block_size": 128, "num_warps": 4},
-    "conv1d_prefill": {"block_m": 16, "block_n": 128, "num_stages": 1},
+    "conv1d_prefill": {"block_m": 16, "block_n": 64, "num_warps": 2, "num_stages": 1},
     "gdn_chunk_wy": {
       "traits": ["dtype"],
       "entries": {"dtype=float32": {"block_size": 64, "num_warps": 4}, "dtype=bfloat16": {"block_size": 64, "num_warps": 8}}

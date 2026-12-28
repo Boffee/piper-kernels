@@ -73,10 +73,6 @@ _ALLOWED_DISPATCH_THRESHOLDS: dict[tuple[str, str], str] = {
         "ops/_moe_router",
         "fused_simt_max_rows",
     ): "Single-launch O(M*E*H) fused SIMT vs 2-stage O(E*H) Split-K TC crossover",
-    (
-        "ops/_recurrent",
-        "split_v_norm_max_seq_len",
-    ): "Serial last-CTA split-V RMSNorm epilogue vs parallel rms_norm_triton launch crossover",
 }
 
 _KNOB_NAME_RE = re.compile(

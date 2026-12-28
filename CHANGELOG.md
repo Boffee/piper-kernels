@@ -7,6 +7,26 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops.gated_delta_net` & `piper_kernels.ops.causal_conv1d` (cross-vendor wave32 Gluon
+  recurrent kernel, 2D tiled `conv1d_step`, conv→GDN PDL, low-occupancy `maxnreg`, & `ops/_recurrent`
+  simplification): replaced pure-Triton `gdn_recurrent_kernel` with a cross-vendor wave32 Gluon
+  kernel (`warps_per_cta = [1, num_warps]`) eliminating inner-loop cross-warp barriers on K-reductions;
+  unified `causal_conv1d_step_kernel` onto the 2D `[block_t, block_c]` tiled engine with pure-state
+  fast loading and vectorized ring commits; wired Blackwell PDL (`gdc_launch_dependents` / `gdc_wait`)
+  between `causal_conv1d_step_kernel` and `gdn_recurrent_kernel` so `conv1d` overlaps with cold-DRAM
+  state loads; lifted NVIDIA `ptxas` register throttling (`nvidia_single_cta_maxnreg`) whenever the
+  entire launched grid fits concurrently at 128 regs/thread; removed inline `conv1d` (always routing
+  `conv_weight` through `launch_causal_conv1d`) and `fuse_norm_split_v` /
+  `recurrent.split_v_norm_max_seq_len` across NVIDIA and AMD with zero public API or `custom_op`
+  schema changes; decomposed `ops/_recurrent` into `kernels/gates.py`, `_conv1d_dispatch.py`, and
+  `_gdn_chunk_dispatch.py` (~475 net production LOC removed); and refreshed all 6 `sm120` `recurrent.*`
+  stages (71/71 `FRESH`; `gfx1201` `gdn_recurrent` updated to zero-spill `head_dim=256 -> (32, 8)`
+  and marked `manual` pending ROCm autotuning). Cold-L2 CUDA Graph RTX 5090 speedups with `conv_weight`:
+  **1.03–1.65x** on `B=1` `V=4..15` (`B=1 V=4` FP32 GDN: `8.95 -> 8.71 us`, `B=1 V=8` FP32 GDN:
+  `12.91 -> 10.89 us`, `B=1 V=15` FP16 GDN: `23.60 -> 14.48 us`, `B=1 V=4..15` FP32 GDP:
+  `14.10 -> 10.00 us` / `45.17 -> 27.31 us`; no-conv `B=1`: **0.99–1.58x**), **1.21–1.84x** on
+  `B=2..16` FP16 GDN, and **1.51–1.71x** on batched `B=64/96` (`B=64 V=4`: `167.9 -> 102.8 us`,
+  `B=64 V=8`: `256.0 -> 149.4 us`, `B=64 V=16`: `430.1 -> 269.6 us`, `B=96 V=4`: `247.8 -> 163.8 us`).
 - `piper_kernels._tuning` & `scripts/autotune` (adaptive threshold boundary discovery &
   `DispatchThreshold(limit: int | None)`): removed manual `ThresholdSpec.candidate_limits` probe
   grids and artificial `max_limit` ceilings on pure performance crossovers (keeping `max_limit`

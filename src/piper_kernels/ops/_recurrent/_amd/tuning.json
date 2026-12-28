@@ -1,7 +1,7 @@
 {
   "gfx1201": {
     "provenance": {
-      "source": "autotuned",
+      "source": "manual",
       "conv1d_step": {
         "source": "autotuned",
         "gpu": "AMD Radeon RX 9070 XT",
@@ -25,15 +25,7 @@
         "cuda_graph": true
       },
       "gdn_recurrent": {
-        "source": "autotuned",
-        "gpu": "AMD Radeon RX 9070 XT",
-        "arch": "gfx1201",
-        "torch": "2.15.0+rocm10.2.0",
-        "triton": "3.9.0",
-        "git": "34ef2713",
-        "src_hash": "33deb221e15a",
-        "zero_spill": true,
-        "cuda_graph": true
+        "source": "manual"
       },
       "gdn_chunk_wy": {
         "source": "autotuned",
@@ -67,22 +59,11 @@
         "src_hash": "33deb221e15a",
         "zero_spill": true,
         "cuda_graph": true
-      },
-      "split_v_norm_max_seq_len": {
-        "source": "autotuned",
-        "gpu": "AMD Radeon RX 9070 XT",
-        "arch": "gfx1201",
-        "torch": "2.15.0+rocm10.2.0",
-        "triton": "3.9.0",
-        "git": "34ef2713",
-        "src_hash": "6d95e432f714",
-        "zero_spill": true,
-        "cuda_graph": true
       }
     },
     "gdn_recurrent": {
       "traits": ["head_dim"],
-      "entries": {"head_dim=64": {"block_size": 64, "num_warps": 4}, "head_dim=128": {"block_size": 64, "num_warps": 8}, "head_dim=256": {"block_size": 32, "num_warps": 4}}
+      "entries": {"head_dim=64": {"block_size": 64, "num_warps": 4}, "head_dim=128": {"block_size": 64, "num_warps": 8}, "head_dim=256": {"block_size": 32, "num_warps": 8}}
     },
     "gdn_chunk_output": {
       "traits": ["dtype"],
@@ -106,8 +87,7 @@
         "dtype=bfloat16,head_dim=64": {"block_size": 16, "num_warps": 4},
         "dtype=bfloat16,head_dim=128": {"block_size": 16, "num_warps": 4}
       }
-    },
-    "split_v_norm_max_seq_len": {"limit": 8}
+    }
   },
   "gfx1200": {
     "inherits": "gfx1201",

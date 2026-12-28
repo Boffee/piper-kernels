@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from piper_kernels._triton.targets import AcceleratorTarget, resolve_compute_unit_count
+from dataclasses import replace
+
+from piper_kernels._triton.targets import (
+    NVIDIA_SM_REGFILE_WORDS,
+    WARP_SIZE,
+    AcceleratorTarget,
+    nvidia_single_cta_maxnreg,
+    resolve_compute_unit_count,
+)
 
 from .._planning import build_conv1d_plan, build_gdn_chunk_plan, build_gdn_recurrent_plan
 from ..contracts import (
@@ -55,14 +63,26 @@ class NvidiaRecurrentBackend:
     ) -> GdnRecurrentPlan:
         """Resolve zero-spill recurrent GDN decode schedule for ``target``."""
         arch = self._resolve_arch(target)
-        return build_gdn_recurrent_plan(
+        eff_cus = resolve_compute_unit_count(target, num_sms)
+        plan = build_gdn_recurrent_plan(
             arch.gdn_recurrent,
-            arch.split_v_norm_max_seq_len,
             inputs,
-            eff_cus=resolve_compute_unit_count(target, num_sms),
+            eff_cus=eff_cus,
             min_block_v=_NVIDIA_MIN_RECURRENT_BLOCK_V,
             lds_only_fences=False,
         )
+        # When the entire grid already fits concurrently at 128 regs/thread (16 warps/SM),
+        # lift ptxas's occupancy throttling so low-batch decode/verify keeps full single-CTA ILP.
+        total_ctas = max(1, inputs.parallel_heads) * (
+            (max(1, inputs.d_v) + plan.block_v - 1) // plan.block_v
+        )
+        warps_per_sm_at_128r = NVIDIA_SM_REGFILE_WORDS // (128 * WARP_SIZE)
+        maxnreg = (
+            nvidia_single_cta_maxnreg(plan.num_warps)
+            if total_ctas * plan.num_warps <= warps_per_sm_at_128r * eff_cus
+            else None
+        )
+        return replace(plan, maxnreg=maxnreg, use_pdl=target.supports_pdl)
 
     def plan_gdn_chunk(
         self,
