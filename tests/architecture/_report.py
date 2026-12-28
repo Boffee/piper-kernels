@@ -23,8 +23,6 @@ from .test_archetypes import FOUR_ROLE_EXTRA_PRIVATE_FILES, FOUR_ROLE_FEATURES, 
 from .test_containment import (
     CONSTRUCTOR_TENSOR_INIT_HELPERS,
     REGISTERED_CUSTOM_OPS,
-    TEST_PRIVATE_IMPORT_MAX,
-    TEST_PRIVATE_MONKEYPATCH_MAX,
     TRITON_ALWAYS_COMPILE_ALLOWLIST,
     find_import_cycles,
 )
@@ -250,7 +248,7 @@ def _render_domain_table(direct_edges: dict[str, set[str]]) -> list[str]:
     return lines
 
 
-def _render_features_and_ratchets() -> list[str]:
+def _render_features_and_guardrails() -> list[str]:
     four_role_items: list[str] = []
     for feat in sorted(FOUR_ROLE_FEATURES):
         extras = sorted(FOUR_ROLE_EXTRA_PRIVATE_FILES.get(feat, ()))
@@ -293,25 +291,22 @@ def _render_features_and_ratchets() -> list[str]:
         "",
         ", ".join(custom_ops),
         "",
-        "## Enforced Guardrails & Legacy Ratchets",
+        "## Enforced Guardrails & Positive Manifests",
         "",
         "Zero-allowlist CI checks (enforced in [`tests/architecture/`](tests/architecture/)): "
         "0 internal import cycles, 0 unreachable symbols, 0 pure pass-through callables, "
-        "concrete behavioral inheritance depth ≤ 1, and 0 private `@runtime_checkable` protocols.",
+        "concrete behavioral inheritance depth ≤ 1, 0 private `@runtime_checkable` protocols, "
+        "0 unblessed private-plumbing imports in `tests/` or `benchmarks/`, and "
+        "0 private-global monkeypatches in `tests/`.",
         "",
-        "Active legacy ratchets in [`test_containment.py`](tests/architecture/test_containment.py) "
-        "(stale or resolved entries fail CI):",
+        "Exact positive manifests in "
+        "[`test_containment.py`](tests/architecture/test_containment.py) "
+        "(stale or undocumented entries fail CI):",
         "",
         f"- **Constructor host-readback helpers ({len(ctor_helpers)}):** "
         f"{', '.join(ctor_helpers) or 'none'}",
         f"- **Triton `always_compile` allowlist ({len(always_compile)}):** "
         f"{', '.join(always_compile) or 'none'}",
-        f"- **Test private-import ceilings ({len(TEST_PRIVATE_IMPORT_MAX)} files, "
-        f"{sum(TEST_PRIVATE_IMPORT_MAX.values())} total):** exact per-file ratchets in "
-        "`TEST_PRIVATE_IMPORT_MAX`",
-        f"- **Test private-monkeypatch ceilings ({len(TEST_PRIVATE_MONKEYPATCH_MAX)} files, "
-        f"{sum(TEST_PRIVATE_MONKEYPATCH_MAX.values())} total):** exact per-file ratchets in "
-        "`TEST_PRIVATE_MONKEYPATCH_MAX`",
     ]
 
 
@@ -344,7 +339,7 @@ def render_architecture_doc() -> str:
         "",
         *_render_domain_table(direct_edges),
         "",
-        *_render_features_and_ratchets(),
+        *_render_features_and_guardrails(),
         "",
     ]
     return "\n".join(lines)
@@ -362,12 +357,7 @@ def _format_scorecard(
     max_internal_hops: int,
 ) -> list[str]:
     compile_only, ref_only, other_test_only = test_only_buckets
-    ratchet_files = (
-        len(CONSTRUCTOR_TENSOR_INIT_HELPERS)
-        + len(TRITON_ALWAYS_COMPILE_ALLOWLIST)
-        + len(TEST_PRIVATE_IMPORT_MAX)
-        + len(TEST_PRIVATE_MONKEYPATCH_MAX)
-    )
+    manifest_entries = len(CONSTRUCTOR_TENSOR_INIT_HELPERS) + len(TRITON_ALWAYS_COMPILE_ALLOWLIST)
     rows = [
         ("Internal import cycles", str(cycle_count), "0", "OK" if cycle_count == 0 else "FAIL"),
         (
@@ -410,10 +400,10 @@ def _format_scorecard(
             "INFO",
         ),
         (
-            "Active legacy ratchet entries",
-            str(ratchet_files),
-            "0",
-            "OK" if ratchet_files == 0 else "DEBT",
+            "Positive guardrail manifests",
+            str(manifest_entries),
+            "exact",
+            "OK",
         ),
     ]
     return [

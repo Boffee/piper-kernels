@@ -46,7 +46,7 @@ from .._layout import (
     VECTOR_DIM,
     TrellisLayout,
 )
-from .._nvidia import FP16_SCALE, run_viterbi
+from .._nvidia import FP16_SCALE, run_viterbi, supports_encoder_device
 from .._reference import compute_code_numerators
 from .kernels import (
     trellis_encode_estimate_scales_kernel,
@@ -671,4 +671,6 @@ __all__ = [
     "encode_chunk",
     "max_encode_chunk_rows",
     "pack_states_into",
+    "run_viterbi",
+    "supports_encoder_device",
 ]

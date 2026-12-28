@@ -5,10 +5,8 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._residual import ResidualAdd
-from piper_kernels.ops._linear._common import validate_bias_dtype
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 from piper_kernels.weights._convrot.int8 import dispatch as convrot_int8_dispatch
-from piper_kernels.weights._convrot.int8.validation import validate_storage
 
 from .._pipeline import ChunkProjector
 
@@ -24,40 +22,6 @@ def _view_gate_2d(gate_chunk: torch.Tensor, head_dim: int) -> tuple[torch.Tensor
     if gate_chunk.stride(2) == 1 and (heads == 1 or gate_chunk.stride(1) == head_dim):
         return gate_chunk.view(rows, heads * head_dim), 1
     return gate_chunk.reshape(rows, heads * head_dim).contiguous(), 1
-
-
-def validate_output_projection(
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: torch.Tensor | None,
-    group_size: int,
-    *,
-    input_features: int,
-    device: torch.device,
-    output_dtype: torch.dtype,
-    name: str,
-) -> int:
-    """Check shared projection metadata and return its output width without tensor work."""
-    validate_storage(weight_qdata, weight_scale, group_size, output_dtype)
-    output_features = weight_qdata.shape[0]
-    if weight_qdata.shape[1] != input_features or output_features < 1:
-        raise ValueError(f"{name} projection weight must consume all attention heads")
-    if weight_qdata.device != device:
-        raise ValueError(f"{name} projection operands must share a device")
-    if bias is not None:
-        validate_bias_dtype(bias, name)
-        if (
-            bias.shape != (output_features,)
-            or bias.device != device
-            or bias.layout is not torch.strided
-            or not bias.is_contiguous()
-        ):
-            raise ValueError(f"{name} bias must be contiguous with one value per output feature")
-    if torch.is_grad_enabled() and (
-        weight_scale.requires_grad or (bias is not None and bias.requires_grad)
-    ):
-        raise RuntimeError(f"{name} projection is inference-only and does not support autograd")
-    return output_features
 
 
 def prepare_chunk_projector(
@@ -159,4 +123,4 @@ def prepare_chunk_projector(
     return project_chunk, retained
 
 
-__all__ = ["prepare_chunk_projector", "validate_output_projection"]
+__all__ = ["prepare_chunk_projector"]

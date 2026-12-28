@@ -1,5 +1,6 @@
-"""Offline compilation checks for sparse Piper routing, scoring, summary, and traversal kernels."""
+"""Offline compile checks for sparse Piper routing, scoring, summary, and shared Gluon helpers."""
 
+import math
 import re
 
 import pytest
@@ -19,7 +20,10 @@ from triton.experimental.gluon._runtime import GluonASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._kernels.piper.kernels import tile_offset
+from piper_kernels.attention._kernels.piper.kernels import (
+    conservative_value_log_scale_bound,
+    tile_offset,
+)
 from piper_kernels.attention._piper._amd import backend as amd_backend
 from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper.contracts import MinmaxScoreInputs
@@ -277,7 +281,7 @@ def test_block_summary_compiles_for_rdna4(head_dim, query_summary, mean_pool_sum
     )
 
 
-# --- Shared Gluon tile-offset traversal compile and parity tests ---
+# --- Shared Gluon tile-offset and value-scale primitive compile and parity tests ---
 
 
 @gluon.jit
@@ -355,3 +359,52 @@ def test_tile_offset_traverses_sparse_prefix_and_dense_suffix(distributed, route
         rtol=0,
         atol=0,
     )
+
+
+@gluon.jit
+def _value_log_scale_bound_kernel(input_ptr, output_ptr, elements: gl.constexpr):
+    layout: gl.constexpr = gl.BlockedLayout([2], [32], [4], [0])
+    offsets = gl.program_id(0) * 256 + gl.arange(0, 256, layout)
+    mask = offsets < elements
+    multipliers = gl.load(input_ptr + offsets, mask=mask)
+    bounds = conservative_value_log_scale_bound(multipliers)
+    gl.store(output_ptr + offsets, bounds, mask=mask)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [cuda_target(120), pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP)],
+)
+def test_value_log_scale_bound_compiles_for_both_backends(target) -> None:
+    compiled = triton.compile(
+        GluonASTSource(
+            _value_log_scale_bound_kernel,
+            {"input_ptr": "*fp32", "output_ptr": "*fp32"},
+            constexprs={"elements": 256},
+        ),
+        target=target,
+        options={"num_warps": 4},
+    )
+    assert "tt.store" in compiled.asm["ttgir"]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a Triton GPU")
+def test_derived_value_log_scale_is_conservative_for_all_fp32_mantissas() -> None:
+    mantissa_count = 1 << 23
+    mantissas = torch.arange(mantissa_count, device="cuda", dtype=torch.int32)
+    for exponent in (1, 2, 126, 127, 128, 191, 253, 254):
+        multipliers = (mantissas | (exponent << 23)).view(torch.float32)
+        bounds = torch.empty_like(multipliers)
+
+        _value_log_scale_bound_kernel[(triton.cdiv(mantissa_count, 256),)](
+            multipliers,
+            bounds,
+            elements=mantissa_count,
+            num_warps=4,
+        )
+        exact = torch.log2(multipliers) - math.log2(255.0)
+        gap = bounds - exact
+
+        assert gap.min().item() >= 0.0
+        assert gap.max().item() < 0.087

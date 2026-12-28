@@ -1,4 +1,4 @@
-"""Shared Q/K/V projection and transform metadata validation for ConvRot INT8 attention."""
+"""Shared Q/K/V/output projection and transform metadata validation for ConvRot INT8 attention."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import torch
 
 from piper_kernels._validation import validate_positive_finite_float
 from piper_kernels.ops._linear._common import validate_bias_dtype
+from piper_kernels.weights._convrot.int8.validation import validate_storage
 
 _SUPPORTED_NORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -135,8 +136,43 @@ def validate_qk_projection_inputs(  # noqa: PLR0913
     return batch, sequence_length, heads
 
 
+def validate_output_projection(
+    weight_qdata: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    group_size: int,
+    *,
+    input_features: int,
+    device: torch.device,
+    output_dtype: torch.dtype,
+    name: str,
+) -> int:
+    """Check shared projection metadata and return its output width without tensor work."""
+    validate_storage(weight_qdata, weight_scale, group_size, output_dtype)
+    output_features = weight_qdata.shape[0]
+    if weight_qdata.shape[1] != input_features or output_features < 1:
+        raise ValueError(f"{name} projection weight must consume all attention heads")
+    if weight_qdata.device != device:
+        raise ValueError(f"{name} projection operands must share a device")
+    if bias is not None:
+        validate_bias_dtype(bias, name)
+        if (
+            bias.shape != (output_features,)
+            or bias.device != device
+            or bias.layout is not torch.strided
+            or not bias.is_contiguous()
+        ):
+            raise ValueError(f"{name} bias must be contiguous with one value per output feature")
+    if torch.is_grad_enabled() and (
+        weight_scale.requires_grad or (bias is not None and bias.requires_grad)
+    ):
+        raise RuntimeError(f"{name} projection is inference-only and does not support autograd")
+    return output_features
+
+
 __all__ = [
     "resolve_head_dim",
+    "validate_output_projection",
     "validate_projection_inputs",
     "validate_qk_projection_inputs",
     "validate_qk_transform_inputs",

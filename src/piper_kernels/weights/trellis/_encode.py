@@ -9,7 +9,12 @@ from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights._convrot.validation import validate_hp_weight
 
-from ._encoder.dispatch import EncodeTargets, encode_chunk, max_encode_chunk_rows
+from ._encoder.dispatch import (
+    EncodeTargets,
+    encode_chunk,
+    max_encode_chunk_rows,
+    supports_encoder_device,
+)
 from ._hessian import (
     TrellisHessian,
     factorize_rotated_hessian,
@@ -22,7 +27,6 @@ from ._layout import (
     resolve_code_bits_widths,
     validate_block_size,
 )
-from ._nvidia import supports_encoder_device
 
 _INT32_MAX = (1 << 31) - 1
 
