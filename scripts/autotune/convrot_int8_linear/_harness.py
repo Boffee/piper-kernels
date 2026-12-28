@@ -15,7 +15,6 @@ from piper_kernels.ops._linear.convrot.int8.contracts import (
     GemmOperands,
     Int8LinearBackend,
     LinearExecutionPlan,
-    select_int8_split_k,
 )
 
 from .._v2 import make_wave_calibrator
@@ -94,13 +93,23 @@ def build_gemm_spill_probe(
     spill_seed_base: int = 700,
 ) -> Callable[[object, TileConfig], int]:
     """Build a shared zero-spill probe (including Split-K) for ConvRot INT8 GEMM tiles."""
-    resolved_sms = device_multiprocessor_count(dev) if num_sms is None else num_sms
-    # Match runtime _try_launch_splitk (device_multiprocessor_count) when on a real GPU.
-    splitk_sms = device_multiprocessor_count(dev) or resolved_sms
+    # Match runtime backend Split-K sizing (device_multiprocessor_count) when on a real GPU.
+    splitk_sms = device_multiprocessor_count(dev) or num_sms
 
     @cache
-    def resolve_plan(cfg: TileConfig, in_features: int) -> LinearExecutionPlan:
-        return make_backend_for_cfg(cfg).select_execution_plan(target, in_features=in_features)
+    def resolve_plan(
+        cfg: TileConfig,
+        in_features: int,
+        rows: int | None = None,
+        out_features: int | None = None,
+    ) -> LinearExecutionPlan:
+        return make_backend_for_cfg(cfg).select_execution_plan(
+            target,
+            in_features=in_features,
+            rows=rows,
+            out_features=out_features,
+            num_sms=splitk_sms,
+        )
 
     @cache
     def _spill_fixture(m: int, n: int, k: int) -> PreparedLinearFixture:
@@ -116,7 +125,7 @@ def build_gemm_spill_probe(
         probes: list[Callable[[], object]] = []
         for m, n, k in mnks:
             fix = _spill_fixture(m, n, k)
-            plan = resolve_plan(cfg, k)
+            plan = resolve_plan(cfg, k, rows=m, out_features=n)
             for ops in (fix.operands, fix.bias_operands):
                 probes.append(
                     lambda f=fix, o=ops, p=plan, b=be: b.launch_prepared_linear(
@@ -129,21 +138,7 @@ def build_gemm_spill_probe(
         be = make_backend_for_cfg(cfg)
         mnks, check_splitk = spill_probe_shapes(cfg)
         probes = _launch_probes(be, cfg, mnks)
-        if (
-            check_splitk
-            and cfg.group_size_m == 0
-            and select_int8_split_k(
-                splitk_sms,
-                rows=1,
-                out_features=512,
-                in_features=16384,
-                block_m=cfg.block_m,
-                block_n=cfg.block_n,
-                block_k=cfg.block_k,
-                group_m=0,
-            )
-            > 1
-        ):
+        if check_splitk and resolve_plan(cfg, 16384, rows=1, out_features=512).gemm_split_k > 1:
             probes.extend(_launch_probes(be, cfg, ((1, 512, 16384),)))
         return all_launched_spills(target, probes)
 

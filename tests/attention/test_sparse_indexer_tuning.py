@@ -518,3 +518,45 @@ def test_validate_tuning_and_unsupported_target_rejection() -> None:
         amd_backend.BACKEND.plan_radix(
             unsupported, SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=64, top_k=16)
         )
+
+    # Single-K-tile INT8 workloads (k_blocks <= block_k) must not enable q_subs K-reuse.
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    sm120_arch = nv_tuning.ARCH_TUNINGS["sm120"]
+    be_bk128 = nv_backend.make_backend(
+        replace(
+            sm120_arch,
+            score=TraitTable(
+                traits=("dtype",),
+                entries={
+                    **sm120_arch.score.entries,
+                    ("int8",): TileConfig(64, 128, 64, num_warps=4, num_stages=2),
+                },
+            ),
+        )
+    )
+    single_k_tile = be_bk128.plan_score(
+        sm120,
+        SparseIndexerScoreInputs(q_chunk=64, k_blocks=128, h_idx=4, d_idx=128, is_int8=True),
+        num_sms=1,
+    )
+    assert single_k_tile.block_k == 128
+    assert single_k_tile.q_subs == 1
+    multi_k_tile = be_bk128.plan_score(
+        sm120,
+        SparseIndexerScoreInputs(q_chunk=64, k_blocks=256, h_idx=4, d_idx=128, is_int8=True),
+        num_sms=1,
+    )
+    assert multi_k_tile.q_subs > 1
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    amd_single_k = amd_backend.BACKEND.plan_score(
+        gfx1201,
+        SparseIndexerScoreInputs(q_chunk=64, k_blocks=64, h_idx=4, d_idx=128, is_int8=True),
+        num_sms=1,
+    )
+    assert amd_single_k.q_subs == 1
+    amd_multi_k = amd_backend.BACKEND.plan_score(
+        gfx1201,
+        SparseIndexerScoreInputs(q_chunk=64, k_blocks=128, h_idx=4, d_idx=128, is_int8=True),
+        num_sms=1,
+    )
+    assert amd_multi_k.q_subs > 1

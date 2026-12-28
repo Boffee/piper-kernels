@@ -8,6 +8,7 @@ from typing import Protocol
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
     resolve_compute_unit_count,
+    resolve_max_warps_per_cu,
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import (
@@ -32,10 +33,15 @@ from .contracts import (
     snap_stream_aligned_split_k,
 )
 
-# DRAM latency-hiding warp density target for memory-bound M=1 GEMV and small-batch Split-K TC.
-_TARGET_WARPS_PER_CU = 24
+# Target 50% physical CU warp occupancy for DRAM latency hiding, capped at 24 warps/CU
+# (24 warps/SM on NVIDIA 48-64w SMs; 16 wave32/CU on AMD RDNA4 32-wave CUs).
+_TARGET_WARPS_PER_CU_CAP = 24
 _M1_MAX_SPLIT_K = 16
 _TC_MAX_SPLIT_K = 32
+
+
+def _target_warps_per_cu(target: AcceleratorTarget) -> int:
+    return min(_TARGET_WARPS_PER_CU_CAP, resolve_max_warps_per_cu(target) // 2)
 
 
 class HyperConnectionsArchTable(Protocol):
@@ -131,7 +137,7 @@ def build_m1_plan(
     up = arch.m1_up
 
     down_block_k = min(down.block_k, max(256, next_pow2(flat_dim)))
-    target_waves = max(1, _TARGET_WARPS_PER_CU // down.num_warps)
+    target_waves = max(1, _target_warps_per_cu(target) // down.num_warps)
     split_k = plan_split_k(
         (1, down.block_n, down_block_k),
         rows=1,
@@ -183,8 +189,8 @@ def build_tc_plan(
         rows=eff_rows,
         cols=inputs.n_down,
         k=flat_dim,
-        num_multiprocessors=_wave_mps(arch.tc_down, eff_mps, eff_cus),
-        target_warps_per_mp=_TARGET_WARPS_PER_CU,
+        num_multiprocessors=eff_mps if arch.tc_down.k_ref is not None else eff_cus,
+        target_warps_per_mp=_target_warps_per_cu(target),
         max_splits=_TC_MAX_SPLIT_K,
         pow2=True,
         predicate=_useful_block_m_predicate(arch.tc_down, rows=eff_rows),
@@ -260,8 +266,8 @@ def build_int8_tc_plan(
         rows=eff_rows,
         cols=inputs.n_down,
         k=flat_dim,
-        num_multiprocessors=_wave_mps(arch.int8_tc_down, eff_mps, eff_cus),
-        target_warps_per_mp=_TARGET_WARPS_PER_CU,
+        num_multiprocessors=eff_mps if arch.int8_tc_down.k_ref is not None else eff_cus,
+        target_warps_per_mp=_target_warps_per_cu(target),
         max_splits=_TC_MAX_SPLIT_K,
         pow2=False,
         predicate=pred,

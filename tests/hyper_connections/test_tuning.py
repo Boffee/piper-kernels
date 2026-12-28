@@ -556,3 +556,22 @@ def test_amd_wave_planners_use_physical_wgps_for_two_term_and_cus_for_legacy() -
     assert two_term_be.plan_tc(gfx1201, inp, num_sms=32).up_block_h == 16
     assert legacy_be.plan_int8_tc(gfx1201, inp, num_sms=32).up_block_h == 8
     assert two_term_be.plan_int8_tc(gfx1201, inp, num_sms=32).up_block_h == 16
+
+
+def test_hc_m1_splitk_caps_warps_per_cu_to_hardware_limit() -> None:
+    """Verify AMD RDNA4 M=1 Split-K targets 16w/CU (50% of 32) while NVIDIA targets 24w/SM."""
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    sm120 = AcceleratorTarget("cuda", "sm120")
+    inp = HcPrepareInputs(num_streams=4, hidden_dim=4096, rank=128, n_down=128, total_rows=1)
+    # Apples-to-apples at 64 compute units with a 2-warp m1_down tile (block_n=1, 128 base CTAs):
+    # - gfx1201 (32 WGPs = 64 CUs, 16w/CU): 8 waves/CU = 512 target CTAs -> split_k == 4
+    # - sm120   (64 SMs,           24w/SM): 12 waves/SM = 768 target CTAs -> split_k == 8
+    # (16w/SM on sm120 would have produced split_k == 4, proving 24 vs 16 discrimination.)
+    assert amd_backend.BACKEND.plan_m1(gfx1201, inp, num_sms=32).split_k == 4
+    sm120_2w = nv_backend.make_backend(
+        replace(
+            nv_tuning.ARCH_TUNINGS["sm120"],
+            m1_down=replace(nv_tuning.ARCH_TUNINGS["sm120"].m1_down, block_n=1, num_warps=2),
+        )
+    )
+    assert sm120_2w.plan_m1(sm120, inp, num_sms=64).split_k == 8

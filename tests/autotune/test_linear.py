@@ -365,7 +365,7 @@ def test_amd_convrot_int8_gemm_wave_schedule_roundtrip(
     assert len(patch.tiles) == len(base.gemm.tiles)
 
     # Exact-wave runner scales N by physical WGP count (32 WGPs), and Split-K probes all
-    # unswizzled tiles (including 32x32) using WGP count matching runtime _try_launch_splitk.
+    # unswizzled tiles (including 32x32) using WGP count matching runtime backend Split-K sizing.
     launched: list[tuple[tuple[int, int], tuple[int, int]]] = []
     monkeypatch.setattr(
         engine, "triton_spills", make_fake_triton_spills(expected_include_amd_sgpr=True)

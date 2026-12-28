@@ -78,14 +78,15 @@ class AmdSparseIndexerBackend:
         # [BLOCK_D, 64] key tile once and sweeps q_subs sub-tiles (clamped for CU occupancy
         # and capped at 4; pinned at block_k <= 64, 4w, 2s for 0 VGPR spills).
         single_d_int8 = is_int8 and single_h_chunk and d_idx <= 128 and (d_idx % 16) == 0
-        if single_d_int8 and block_h == 4 and block_q == 16 and k_blocks > 64 and q_chunk >= 32:
+        k_reuse_block_k = min(cfg.block_n, 64)
+        if single_d_int8 and block_h == 4 and block_q == 16 and q_chunk >= 32:
             eff_cus = resolve_compute_unit_count(target, num_sms)
             q_subs = resolve_int8_q_subs(
                 batch=inputs.batch,
                 q_chunk=q_chunk,
                 block_q=16,
                 k_blocks=k_blocks,
-                block_k=min(cfg.block_n, 64),
+                block_k=k_reuse_block_k,
                 eff_cus=eff_cus,
                 max_q_subs=_AMD_INT8_MAX_Q_SUBS,
             )
@@ -93,7 +94,7 @@ class AmdSparseIndexerBackend:
                 return SparseIndexerScorePlan(
                     block_q=16,
                     block_h=4,
-                    block_k=min(cfg.block_n, 64),
+                    block_k=k_reuse_block_k,
                     block_d=max(32, next_power_of_2(d_idx)),
                     num_warps=min(cfg.num_warps, 4),
                     num_stages=min(cfg.num_stages, 2),

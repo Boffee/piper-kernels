@@ -196,8 +196,8 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
     "contracts": RoleImportRule(
         parent_shared=frozenset({"_launch"}),
         external_exact=_CONTRACTS_EXT,
-        parent_feature_suffixes=("._splitk", "._budget", ".contracts"),
-        composite_suffixes=("._splitk", "._budget", ".contracts"),
+        parent_feature_suffixes=("._budget", ".contracts"),
+        composite_suffixes=("._budget", ".contracts"),
     ),
     "planning": RoleImportRule(
         contracts_mode="any",
@@ -286,8 +286,8 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         parent_shared=frozenset({"_validation", "_output"}),
         external_exact=_OPS_VAL_EXT,
         external_prefixes=("piper_kernels.weights._convrot",),
-        parent_feature_suffixes=(".validation", ".contracts", "._common", "._splitk"),
-        composite_suffixes=(".validation", ".contracts", "._common", "._splitk"),
+        parent_feature_suffixes=(".validation", ".contracts", "._common"),
+        composite_suffixes=(".validation", ".contracts", "._common"),
         allow_composite_root=True,
         composite_prefixes=("piper_kernels.attention._projected.convrot",),
     ),

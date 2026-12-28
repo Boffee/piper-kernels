@@ -14,6 +14,8 @@ SUPPORTED_NVIDIA_ARCHITECTURES: tuple[str, ...] = ("sm80", "sm86", "sm89", "sm12
 SUPPORTED_AMD_ARCHITECTURES: tuple[str, ...] = ("gfx1200", "gfx1201")
 SUPPORTED_AMD_PLATFORMS: tuple[str, ...] = ("linux", "win32")
 
+# Largest K avoiding signed int32 wrap on 128 x 128 worst-case int8 products.
+INT8_MAX_REDUCTION_WIDTH = (2**31 - 1) // (128 * 128)
 GFX1201_INT8_ACCUMULATOR_SEED = 0x155555
 GFX1201_INT8_ACCUMULATOR_SEED_MIN_REDUCTION = 4096
 # Two output workgroups per WGP on 32-WGP gfx1201.
@@ -62,6 +64,24 @@ _MIN_SHARED_MEM_BYTES_BY_BACKEND: Mapping[str, int] = MappingProxyType(
     {
         "cuda": min(_MAX_SHARED_MEM_BYTES[arch] for arch in SUPPORTED_NVIDIA_ARCHITECTURES),
         "hip": min(_MAX_SHARED_MEM_BYTES[arch] for arch in SUPPORTED_AMD_ARCHITECTURES),
+    }
+)
+# Physical resident warp/wave32 slots per compute unit (SM on CUDA, CU = half-WGP on RDNA4).
+_MAX_WARPS_PER_CU: Mapping[str, int] = MappingProxyType(
+    {
+        "sm80": 64,
+        "sm86": 48,
+        "sm89": 48,
+        "sm120": 48,
+        "sm121": 48,
+        "gfx1200": 32,
+        "gfx1201": 32,
+    }
+)
+_MIN_WARPS_PER_CU_BY_BACKEND: Mapping[str, int] = MappingProxyType(
+    {
+        "cuda": min(_MAX_WARPS_PER_CU[arch] for arch in SUPPORTED_NVIDIA_ARCHITECTURES),
+        "hip": min(_MAX_WARPS_PER_CU[arch] for arch in SUPPORTED_AMD_ARCHITECTURES),
     }
 )
 WARP_SIZE = 32
@@ -189,6 +209,13 @@ class AcceleratorTarget:
         return 2 if self.is_amd_hip else 1
 
     @property
+    def max_warps_per_cu(self) -> int | None:
+        """Return physical warp / wave32 capacity per compute unit (SM on CUDA, CU on RDNA4)."""
+        if not self.is_known_architecture or self.architecture is None:
+            return None
+        return _MAX_WARPS_PER_CU[self.architecture]
+
+    @property
     def warp_size(self) -> int | None:
         """Return hardware warp / wave32 lane width for known targets, or ``None``."""
         if not self.is_known_architecture:
@@ -206,6 +233,18 @@ def resolve_max_shared_mem_bytes(target: AcceleratorTarget) -> int:
     ):
         return fallback
     raise ValueError(f"Unsupported accelerator target for shared memory query: {target!r}")
+
+
+def resolve_max_warps_per_cu(target: AcceleratorTarget) -> int:
+    """Return physical warp / wave32 capacity per compute unit for ``target``."""
+    if (warps := target.max_warps_per_cu) is not None:
+        return warps
+    if (
+        target.architecture is None
+        and (fallback := _MIN_WARPS_PER_CU_BY_BACKEND.get(target.backend)) is not None
+    ):
+        return fallback
+    raise ValueError(f"Unsupported accelerator target for warp capacity query: {target!r}")
 
 
 def resolve_warp_size(target: AcceleratorTarget) -> int:

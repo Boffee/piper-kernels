@@ -7,6 +7,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels._triton.targets`, `ops._linear`, `ops._moe`, `ops._hyper_connections`, and
+  `attention._sparse_indexer` (Tier 3 behavioral & Split-K cleanup): deleted legacy
+  `ops/_linear/_splitk.py` (moving `INT8_MAX_REDUCTION_WIDTH` to `_triton.targets`, tightening
+  `tests/architecture/` role/archetype rules, unifying `select_int8_split_k` onto L0
+  `_tuning.plan_split_k` via `LinearExecutionPlan.gemm_split_k` so
+  `ops/_linear/convrot/int8/_launch.py` is purely mechanical, and unifying MoE
+  `select_decode_split_k` onto L0 `_tuning.plan_split_k` in `ops/_moe/dispatch.py`); added
+  `AcceleratorTarget.max_warps_per_cu` and fail-closed `resolve_max_warps_per_cu` to target
+  50% physical CU warp occupancy in `ops/_hyper_connections` Split-K (16 wave32/CU on RDNA4's
+  32-wave CUs vs 24 warps/SM on NVIDIA's 48–64-warp SMs; `+2.3%–5.3%` on `gfx1201` M=1
+  `hc_prepare`); unified `TRELLIS_LARGE_LLC_MIN_BYTES` to `96 MiB` in Trellis linear (matching
+  MoE and eliminating 64 MiB Infinity Cache thrashing on `gfx1201`, `+1.5%–8.6%` on
+  `M=600..900` Trellis prefill); and tightened `sparse_indexer` INT8 K-reuse inside
+  `resolve_int8_q_subs` to require `k_tiles >= 2` (`k_blocks > block_k`, skipping single-K-tile
+  K-reuse when `block_k=128`).
 - `piper_kernels` (vendor-boundary wall & CI enforcement): retired remaining leaky vendor checks
   outside L0 `_triton/`, `_nvidia/`, `_amd/`, and `dispatch.py` backend routers—lifting
   `lds_only_fences` onto `SparseIndexerRadixPlan`, `overlap_streams` onto `SparseProjectionBackend`
