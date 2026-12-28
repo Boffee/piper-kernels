@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
 import torch
 import triton
-from _accelerators import mock_cuda_target
+import triton.language as tl
+from _accelerators import mock_cuda_target, sm12x_available
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 
-from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning import DispatchThreshold
 from piper_kernels.ops import (
     GraphWorkspace,
     Norm,
@@ -22,10 +21,7 @@ from piper_kernels.ops import (
     gated_delta_net,
     softplus_decay_gates,
 )
-from piper_kernels.ops._recurrent._nvidia.backend import make_backend as make_nvidia_backend
-from piper_kernels.ops._recurrent._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
-from piper_kernels.ops._recurrent.contracts import GDN_CHUNK_MIN_SEQ_LEN, GDN_FUSED_CONV_MAX_K
-from piper_kernels.ops._recurrent.dispatch import launch_gated_delta_net
+from piper_kernels.ops._recurrent.contracts import CONV1D_STEP_MAX_SEQ_LEN, GDN_CHUNK_MIN_SEQ_LEN
 from piper_kernels.ops._recurrent.reference import (
     causal_conv1d_reference,
     gated_delta_net_reference,
@@ -275,22 +271,10 @@ def _capture_cudagraph(
     return graph, out, ran
 
 
-def _make_nvidia_split_v_backend(target: AcceleratorTarget) -> Any:
-    nv_arch = resolve_nvidia_tuning(target)
-    assert nv_arch is not None
-    return make_nvidia_backend(
-        replace(nv_arch, split_v_norm_max_seq_len=DispatchThreshold(limit=16))
-    )
-
-
-def _assert_conv_launches(launched: list[str], *, can_fuse: bool, with_norm: bool) -> None:
-    if can_fuse:
-        assert launched[0] == "gdn_recurrent_kernel", launched
-        assert "causal_conv1d_step_kernel" not in launched, launched
-        if not with_norm:
-            assert launched == ["gdn_recurrent_kernel"], launched
-    else:
-        assert {"causal_conv1d_step_kernel", "gdn_recurrent_kernel"} <= set(launched), launched
+def _assert_conv_launches(launched: list[str], *, with_norm: bool) -> None:
+    assert launched[:2] == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], launched
+    if not with_norm:
+        assert launched == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], launched
 
 
 def _make_pending_buffers(
@@ -1584,40 +1568,6 @@ def test_gated_delta_net_norm_before_gate_false_parity(
         )
         assert (actual.float() - norm_first.float()).abs().max().item() > 0.1
 
-        target = AcceleratorTarget.from_device(q.device)
-        if target.is_nvidia_cuda and gate_type == "silu" and seq_len == 4 and d_v == 128:
-            st_sv, st_ref = st0.clone(), st0.clone()
-            out_sv, ran = record_triton_launches(
-                lambda: launch_gated_delta_net(
-                    q,
-                    k,
-                    v,
-                    a,
-                    b,
-                    a_log=a_log,
-                    dt_bias=dt_bias,
-                    scale=d_k**-0.5,
-                    use_qk_l2norm=True,
-                    l2norm_eps=1e-6,
-                    norm=norm_f,
-                    state=st_sv,
-                    state_indices=None,
-                    pending_key=None,
-                    pending_value=None,
-                    pending_g=None,
-                    pending_beta=None,
-                    pending_len=None,
-                    commit=True,
-                    backend=_make_nvidia_split_v_backend(target),
-                )
-            )
-            assert ran == ["gdn_recurrent_kernel"], ran
-            ref_sv = gated_delta_net_reference(
-                q, k, v, a, b, a_log=a_log, dt_bias=dt_bias, norm=norm_f, state=st_ref, commit=True
-            )
-            torch.testing.assert_close(out_sv, ref_sv, rtol=3e-2, atol=3e-2)
-            torch.testing.assert_close(st_sv, st_ref, rtol=3e-2, atol=3e-2)
-
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(("d_k", "d_v"), [(64, 160), (128, 128)], ids=["splitv-d160", "d128"])
@@ -1781,7 +1731,6 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
     pos = torch.tensor([0, 5], device=device, dtype=torch.int32)
     tol = (1e-4, 1e-4) if dtype is torch.float32 else (2e-2, 2e-2)
     shared = {"a_log": a_log, "dt_bias": dt_bias, "state_indices": slots}
-    can_fuse = kernel_size <= GDN_FUSED_CONV_MAX_K and dilation == 1
 
     def _run_unfused(sl: slice, p: torch.Tensor, norm: Norm | None) -> torch.Tensor:
         qkv_c = causal_conv1d(
@@ -1833,7 +1782,7 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
                 launches=True,
                 **shared,
             )
-            _assert_conv_launches(ran, can_fuse=can_fuse, with_norm=with_norm)
+            _assert_conv_launches(ran, with_norm=with_norm)
             torch.testing.assert_close(
                 out_t, _run_unfused(sl, step_pos, nt), atol=tol[1], rtol=tol[0]
             )
@@ -1865,7 +1814,7 @@ def test_gdn_fused_conv_edges_fp32_weights_and_strided_qkv(device: str) -> None:
         )
         assert l3 == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], l3
 
-        # 2. Read-only M=1 & T=4 -> 1 fused launch, states untouched; T=4 commit -> 2-launch.
+        # 2. Read-only M=1 & T=4 leave states untouched; T=4 commit updates both states.
         q4, k4, v4, g4, b4 = _make_inputs(
             batch, 4, h_k, h_v, d_k, d_v, device=device, dtype=torch.bfloat16
         )
@@ -1876,7 +1825,7 @@ def test_gdn_fused_conv_edges_fp32_weights_and_strided_qkv(device: str) -> None:
             _, l_ro = _assert_gdn_parity(
                 inp_sl, state=st, conv=(cw, None, cs4, pos), commit=False, tol=tol, launches=True
             )
-            assert l_ro == ["gdn_recurrent_kernel"], l_ro
+            assert l_ro == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], l_ro
             assert torch.equal(cs4, cs4_b)
             assert torch.equal(st, st_b)
         _, l_ov = _assert_gdn_parity(
@@ -1889,10 +1838,10 @@ def test_gdn_fused_conv_edges_fp32_weights_and_strided_qkv(device: str) -> None:
         )
         assert l_ov == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], l_ov
 
-        # 3. Stateless conv M=1 & use_qk_l2norm=False + Norm.rms stay fused.
+        # 3. Stateless conv M=1 & use_qk_l2norm=False + Norm.rms route through causal_conv1d_step.
         inp1 = (q4[:, :1], k4[:, :1], v4[:, :1], g4[:, :1], b4[:, :1])
         _, l_sl = _assert_gdn_parity(inp1, conv_weight=cw, tol=tol, launches=True)
-        assert l_sl == ["gdn_recurrent_kernel"], l_sl
+        assert l_sl == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], l_sl
         nw = torch.randn(d_v, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
         _, l_nl2 = _assert_gdn_parity(
             inp1,
@@ -1902,10 +1851,9 @@ def test_gdn_fused_conv_edges_fp32_weights_and_strided_qkv(device: str) -> None:
             tol=tol,
             launches=True,
         )
-        assert l_nl2[0] == "gdn_recurrent_kernel"
-        assert "causal_conv1d_step_kernel" not in l_nl2
+        assert l_nl2[:2] == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], l_nl2
 
-        # 4. BF16 QKV with FP32 conv weights (stateless K=4 & stateful K=3 shift-reg dtype parity).
+        # 4. BF16 QKV with FP32 conv weights (stateless K=4 & stateful K=3).
         cw_fp32, cb_fp32 = (
             torch.randn(c_dim, 4, device=device) * 0.2,
             torch.randn(c_dim, device=device) * 0.05,
@@ -1913,7 +1861,7 @@ def test_gdn_fused_conv_edges_fp32_weights_and_strided_qkv(device: str) -> None:
         _, l_fp32 = _assert_gdn_parity(
             (q4, k4, v4, g4, b4), conv_weight=cw_fp32, conv_bias=cb_fp32, tol=tol, launches=True
         )
-        assert l_fp32 == ["gdn_recurrent_kernel"], l_fp32
+        assert l_fp32 == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], l_fp32
         cs8 = torch.randn(batch, 8, c_dim, device=device, dtype=torch.bfloat16) * 0.2
         _, l_k3 = _assert_gdn_parity(
             (q4, k4, v4, g4, b4),
@@ -1922,9 +1870,9 @@ def test_gdn_fused_conv_edges_fp32_weights_and_strided_qkv(device: str) -> None:
             tol=tol,
             launches=True,
         )
-        assert l_k3 == ["gdn_recurrent_kernel"], l_k3
+        assert l_k3 == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], l_k3
 
-        # 5. Non-contiguous last-dim strided Q/K/V on inline commit (dil=1) and fallback (dil=2).
+        # 5. Non-contiguous last-dim strided Q/K/V across dilation=1 and dilation=2.
         sh_k, sh_v, sd_k, sd_v, s_t = 8, 16, 128, 128, 6
         sc_dim = 2 * sh_k * sd_k + sh_v * sd_v
         scb = torch.randn(sc_dim, device=device, dtype=torch.bfloat16) * 0.05
@@ -2019,7 +1967,7 @@ def test_gdn_fused_conv_speculative_multi_step_parity(
 ) -> None:
     torch.manual_seed(3100 + seq_len * 17 + kernel_size * 7 + dilation)
     h_k, h_v, d_k, d_v = dims
-    batch, c_dim, state_len = 3, 2 * h_k * d_k + h_v * d_v, (kernel_size - 1) * dilation
+    batch, c_dim = 3, 2 * h_k * d_k + h_v * d_v
     tol = (
         (2e-2, 2e-2)
         if dtype is torch.bfloat16
@@ -2048,11 +1996,8 @@ def test_gdn_fused_conv_speculative_multi_step_parity(
         "conv_dilation": dilation,
         "conv_activation": "silu",
     }
-    can_ro = kernel_size <= GDN_FUSED_CONV_MAX_K and dilation == 1
-    can_rw = can_ro and (state_len == 0 or ring_size >= state_len + seq_len)
-
     with torch.inference_mode():
-        for commit, can_fuse in ((False, can_ro), (True, can_rw)):
+        for commit in (False, True):
             st_r, cs_r = st0.clone(), cs0.clone()
             _, ran = _assert_gdn_parity(
                 inp,
@@ -2063,7 +2008,7 @@ def test_gdn_fused_conv_speculative_multi_step_parity(
                 launches=True,
                 **kw,
             )
-            _assert_conv_launches(ran, can_fuse=can_fuse, with_norm=with_norm)
+            _assert_conv_launches(ran, with_norm=with_norm)
             if not commit:
                 assert torch.equal(st_r, st0)
                 assert torch.equal(cs_r, cs0)
@@ -2118,7 +2063,7 @@ def test_gdn_fused_conv_speculative_ring_prefix_preserved(
             tol=(2e-4, 2e-4),
             launches=True,
         )
-        assert ran == ["gdn_recurrent_kernel"], ran
+        assert ran == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], ran
 
         accepted = [0, 1, min(2, seq_len), seq_len]
         next_pos = pos + torch.tensor(accepted, device=device, dtype=torch.int32)
@@ -2285,21 +2230,19 @@ def test_gdn_speculative_verify_fused_parity(device: str, case: _SpecVerifyCase)
             launches=True,
         )
 
-    target = AcceleratorTarget.from_device(q.device)
-    if target.is_amd_hip and seq_len < 16 and d_v <= 128:
-        assert ran == ["gdn_recurrent_kernel"], ran
-    elif seq_len < 16 and case.with_conv:
+    if seq_len < 16 and case.with_conv:
+        assert ran[:2] == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], ran
+    elif seq_len < 16:
         assert ran[0] == "gdn_recurrent_kernel", ran
-        assert "causal_conv1d_step_kernel" not in ran, ran
     if st_act is not None and st0 is not None and use_idx:
         torch.testing.assert_close(st_act[[0, 2, 3]], st0[[0, 2, 3]])
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-def test_gdn_speculative_verify_multi_round_and_nvidia_split_v_norm(device: str) -> None:
-    """Multi-round GPU speculative verify matches uninterrupted truth (+ NVIDIA split-V norm)."""
+def test_gdn_speculative_verify_multi_round(device: str) -> None:
+    """Multi-round GPU speculative verify matches uninterrupted truth across both vendors."""
     batch, dims, prefill_len, verify_len = 2, (8, 16, 128, 128), 6, 6
-    h_k, h_v, d_k, _ = dims
+    h_k, h_v, _d_k, _ = dims
     inputs, states, layer_kw, norm_w = _make_spec_verify_inputs(
         batch,
         24,
@@ -2328,9 +2271,7 @@ def test_gdn_speculative_verify_multi_round_and_nvidia_split_v_norm(device: str)
             **layer_kw,
         )
 
-        target = AcceleratorTarget.from_device(qkv_full.device)
         cursors, plen = [prefill_len] * batch, torch.zeros(batch, device=device, dtype=torch.int32)
-        cpos = torch.tensor(cursors, device=device, dtype=torch.int32)
         base_vkw = _unpack_gdn_kw(
             {"commit": False, "update_pending": True, **layer_kw}, pend=(pk, pv, pa, pb, plen)
         )
@@ -2353,59 +2294,13 @@ def test_gdn_speculative_verify_multi_round_and_nvidia_split_v_norm(device: str)
                     *_split_qkv_views(qs, *dims), as_, bs, **kw
                 )
             )
-            if target.is_amd_hip:
-                assert ran == ["gdn_recurrent_kernel"], ran
+            assert ran[:2] == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], ran
             for b, c in enumerate(cursors):
                 torch.testing.assert_close(
                     out_v[b], out_truth[b, c : c + verify_len], atol=3e-2, rtol=3e-2
                 )
                 cursors[b] = c + round_acc[b]
             plen = torch.tensor(round_acc, device=device, dtype=torch.int32)
-
-        if target.is_nvidia_cuda:
-            st_nv, cs_nv, pkv_nv, pab_nv = (t.clone() for t in states)
-            st_r, cs_r, pkv_r, pab_r = (t.clone() for t in states)
-            q_v, k_v, v_v = _split_qkv_views(qkv_full[:, :verify_len], *dims)
-            a_v, b_v = a_full[:, :verify_len], b_full[:, :verify_len]
-            norm_v = Norm.rms(
-                norm_w, eps=1e-6, weight_offset=0.0, gate=z_full[:, :verify_len], gate_type="silu"
-            )
-            nv_kw = _unpack_gdn_kw(
-                {
-                    **layer_kw,
-                    "norm": norm_v,
-                    "state": st_nv,
-                    "state_indices": None,
-                    "conv_state": cs_nv,
-                    "conv_state_pos": cpos,
-                    "commit": False,
-                    "update_pending": True,
-                },
-                pend=(*_split_packed_pending(pkv_nv, pab_nv, h_k, h_v), plen),
-            )
-            out_nv, ran_nv = record_triton_launches(
-                lambda: launch_gated_delta_net(
-                    q_v,
-                    k_v,
-                    v_v,
-                    a_v,
-                    b_v,
-                    scale=d_k**-0.5,
-                    use_qk_l2norm=True,
-                    l2norm_eps=1e-6,
-                    backend=_make_nvidia_split_v_backend(target),
-                    **nv_kw,
-                )
-            )
-            assert ran_nv == ["gdn_recurrent_kernel"], ran_nv
-            ref_kw = _unpack_gdn_kw(
-                {**nv_kw, "state": st_r, "conv_state": cs_r},
-                pend=(*_split_packed_pending(pkv_r, pab_r, h_k, h_v), plen),
-            )
-            out_ref = gated_delta_net_reference(q_v, k_v, v_v, a_v, b_v, **ref_kw)
-            for act, ref in ((out_nv, out_ref), (st_nv, st_r), (pkv_nv, pkv_r), (pab_nv, pab_r)):
-                torch.testing.assert_close(act, ref, atol=2.5e-2, rtol=2.5e-2)
-            assert torch.equal(cs_nv, cs_r)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -2419,10 +2314,10 @@ def test_gdn_speculative_verify_multi_round_and_nvidia_split_v_norm(device: str)
         pytest.param(20, 1, 128, True, id="gdn-seq20-indexed-pending-fused-conv"),
     ],
 )
-def test_gated_delta_net_speculative_verify_fuses_conv_and_recurrent(
+def test_gated_delta_net_speculative_verify_conv_and_recurrent(
     device: str, seq_len: int, n_h: int, d_v: int, indexed: bool
 ) -> None:
-    """Verify 16-token GDN/GDP & indexed pending replay stay on 1-kernel fused conv+recurrent."""
+    """Verify 16-token GDN/GDP & indexed pending replay stay on causal_conv1d + recurrent GDN."""
     torch.manual_seed(5900 + seq_len + n_h * 17 + int(indexed))
     batch, h_k, h_v, d_k = 2, 2, 4, 128
     c_dim, num_slots = (1 + n_h) * h_k * d_k + n_h * h_v * d_v, (4 if indexed else batch)
@@ -2480,7 +2375,14 @@ def test_gated_delta_net_speculative_verify_fuses_conv_and_recurrent(
             pend_gate_tol=(0.0, 0.0),
             launches=True,
         )
-    assert ran == ["gdn_recurrent_kernel"], ran
+    if seq_len <= CONV1D_STEP_MAX_SEQ_LEN:
+        assert ran == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], ran
+    else:
+        assert ran == [
+            "causal_conv1d_prefill_kernel",
+            "causal_conv1d_commit_state_kernel",
+            "gdn_recurrent_kernel",
+        ], ran
 
 
 # ---------------------------------------------------------------------------
@@ -2853,8 +2755,8 @@ def test_gated_delta_product_mistral5_fused_conv_prefill_decode_mtp_parity(
             **common,
         )
         assert ran_d in (
-            ["gdn_recurrent_kernel"],
-            ["gdn_recurrent_kernel", "rms_norm_kernel"],
+            ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"],
+            ["causal_conv1d_step_kernel", "gdn_recurrent_kernel", "rms_norm_kernel"],
         ), ran_d
         cpos = (cpos + 1) % ring_size
 
@@ -2889,8 +2791,8 @@ def test_gated_delta_product_mistral5_fused_conv_prefill_decode_mtp_parity(
                 **common,
             )
             assert ran_v in (
-                ["gdn_recurrent_kernel"],
-                ["gdn_recurrent_kernel", "rms_norm_kernel"],
+                ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"],
+                ["causal_conv1d_step_kernel", "gdn_recurrent_kernel", "rms_norm_kernel"],
             ), ran_v
             cpos = (cpos + torch.tensor([3, 2, 4], device=device, dtype=torch.int32)) % ring_size
 
@@ -3013,6 +2915,7 @@ def test_gated_delta_net_opcheck_all_modes(device: str) -> None:
 @pytest.mark.parametrize("device", _DEVICES)
 def test_gated_delta_net_compile_fullgraph_dynamic_core_and_gdp(device: str) -> None:
     """Single-frame dynamic ``torch.compile`` across base GDN, fused norm, gate-first, and GDP."""
+    torch.manual_seed(790)
     a_log, dt_bias = torch.randn(4, device=device) * 0.2, torch.randn(4, device=device) * 0.2
     nw64 = torch.randn(64, device=device, dtype=torch.bfloat16)
     nw128 = torch.randn(128, device=device, dtype=torch.bfloat16) * 0.2
@@ -3626,8 +3529,7 @@ def test_gdn_speculative_verify_graph_workspace_cudagraph(device: str) -> None:
             workspace=workspace,
             launches=True,
         )
-        if AcceleratorTarget.from_device(static_qkv.device).is_amd_hip:
-            assert ran == ["gdn_recurrent_kernel"], ran
+        assert ran[:2] == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], ran
 
         ref_st, ref_cs, ref_pkv, ref_pab = (src.clone() for src in inits)
         pos_cursor, prev_acc = [0, 3], [0, 0]
@@ -3763,7 +3665,7 @@ def test_allow_neg_eigval_conv_pending_and_wy(device: str) -> None:
     plen = torch.tensor([2, 3], device=device, dtype=torch.int32)
 
     with torch.inference_mode():
-        # 1. Single-kernel fused conv + pending replay + update_pending stores unscaled raw b.
+        # 1. Conv + pending replay + update_pending stores unscaled raw b.
         pb_a = pb0.clone()
         _, launched = _assert_gdn_parity(
             (q, k, v, a, b),
@@ -3782,7 +3684,7 @@ def test_allow_neg_eigval_conv_pending_and_wy(device: str) -> None:
             commit=False,
             update_pending=True,
         )
-        assert launched == ["gdn_recurrent_kernel"], launched
+        assert launched == ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"], launched
         assert torch.equal(pb_a[:, :4], b)
 
         # 2. Adversarial Householder reflection (all-positive keys, beta ~ 2.0, g=None) in chunk WY.
@@ -3961,3 +3863,124 @@ def test_gdn_and_empty_gates_unsupported_gpu_preserve_state_version(
 
     with pytest.raises(ValueError, match="requires a supported CUDA or ROCm GPU"):
         softplus_decay_gates(a0, b0, a_log, dt_bias)
+
+
+@triton.jit
+def _pdl_delayed_fill_bf16_kernel(out_ptr, numel, val, delay_ns, block: tl.constexpr):
+    """Preceding SM120+ PDL primary that signals dependents before finishing its global store."""
+    tl.extra.cuda.gdc_launch_dependents()
+    tl.inline_asm_elementwise(
+        asm="nanosleep.u32 $1;",
+        constraints="=r,r",
+        args=[delay_ns],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+    offs = tl.program_id(0) * block + tl.arange(0, block)
+    tl.store(out_ptr + offs, tl.full((block,), val, dtype=tl.bfloat16), mask=offs < numel)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm12x_available(), reason="requires NVIDIA SM120+ PDL hardware")
+def test_gpu_conv1d_pdl_waits_for_preceding_pdl_producer() -> None:
+    """Primary-only conv1d_step PDL must not launch early behind a preceding PDL producer."""
+    dev = torch.device("cuda")
+    batch, seq_len, h_k, h_v, d_k, d_v = 1, 4, 8, 16, 128, 128
+    c_dim = (2 * h_k + h_v) * d_k
+    qkv = torch.zeros((batch, seq_len, c_dim), device=dev, dtype=torch.bfloat16)
+    q = qkv[..., : h_k * d_k].view(batch, seq_len, h_k, d_k)
+    k = qkv[..., h_k * d_k : 2 * h_k * d_k].view(batch, seq_len, h_k, d_k)
+    v = qkv[..., 2 * h_k * d_k :].view(batch, seq_len, h_v, d_v)
+    g = torch.full((batch, seq_len, h_v), -0.1, device=dev, dtype=torch.float32)
+    beta = torch.full((batch, seq_len, h_v), 0.5, device=dev, dtype=torch.float32)
+    cw = torch.full((c_dim, 4), 0.25, device=dev, dtype=torch.bfloat16)
+    cb = torch.zeros((c_dim,), device=dev, dtype=torch.bfloat16)
+    cs = torch.zeros((batch, 16, c_dim), device=dev, dtype=torch.bfloat16)
+    cpos = torch.full((batch,), 4, device=dev, dtype=torch.int32)
+    state = torch.zeros((batch, h_v, d_k, d_v), device=dev, dtype=torch.float32)
+
+    qkv_ref = torch.ones_like(qkv)
+    ref = gated_delta_net(
+        qkv_ref[..., : h_k * d_k].view(batch, seq_len, h_k, d_k),
+        qkv_ref[..., h_k * d_k : 2 * h_k * d_k].view(batch, seq_len, h_k, d_k),
+        qkv_ref[..., 2 * h_k * d_k :].view(batch, seq_len, h_v, d_v),
+        g,
+        beta,
+        state=state.clone(),
+        commit=False,
+        conv_weight=cw,
+        conv_bias=cb,
+        conv_state=cs.clone(),
+        conv_state_pos=cpos,
+    )
+    torch.cuda.synchronize()
+    block = 256
+    grid = ((qkv.numel() + block - 1) // block,)
+
+    # Warmup compile both kernels before timing-sensitive checks.
+    _pdl_delayed_fill_bf16_kernel[grid](qkv, qkv.numel(), 1.0, 1, block=block)
+    _ = gated_delta_net(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state=state,
+        commit=False,
+        conv_weight=cw,
+        conv_bias=cb,
+        conv_state=cs,
+        conv_state_pos=cpos,
+    )
+    torch.cuda.synchronize()
+
+    # 1. Eager execution behind delayed PDL producer writing qkv = 1.0.
+    for step in range(8):
+        qkv.zero_()
+        _pdl_delayed_fill_bf16_kernel[grid](qkv, qkv.numel(), 1.0, 500_000, block=block)
+        out = gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=state,
+            commit=False,
+            conv_weight=cw,
+            conv_bias=cb,
+            conv_state=cs,
+            conv_state_pos=cpos,
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            out, ref, rtol=1e-2, atol=1e-2, msg=f"eager PDL race step {step}"
+        )
+
+    # 2. CUDA Graph replay behind delayed PDL producer writing qkv = 1.0.
+    graph_out = torch.empty_like(ref)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        qkv.zero_()
+        _pdl_delayed_fill_bf16_kernel[grid](qkv, qkv.numel(), 1.0, 500_000, block=block)
+        graph_out.copy_(
+            gated_delta_net(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state=state,
+                commit=False,
+                conv_weight=cw,
+                conv_bias=cb,
+                conv_state=cs,
+                conv_state_pos=cpos,
+            )
+        )
+    for step in range(8):
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            graph_out, ref, rtol=1e-2, atol=1e-2, msg=f"CUDA Graph PDL race step {step}"
+        )

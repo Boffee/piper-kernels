@@ -166,8 +166,7 @@ def causal_conv1d(
         conv_state: Optional caller-owned circular ring buffer of shape
             ``[num_slots, ring_size, channels]`` in ``input.dtype`` with contiguous
             channels, non-overlapping slots, and
-            ``ring_size >= (kernel_size - 1) * dilation + 1``
-            (compatible with single-kernel fused ``gated_delta_net`` decode). Requires
+            ``ring_size >= (kernel_size - 1) * dilation + 1``. Requires
             ``conv_state_pos``; mutated in place when ``commit=True`` and ``state_len > 0``.
         conv_state_pos: Optional read-only 1-D ``int32`` ring cursor ``[batch]`` (token
             position modulo ``ring_size`` before this step; required iff ``conv_state`` is
@@ -572,11 +571,11 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         conv_weight: Optional causal depthwise 1-D convolution weights of shape
             ``[channels, kernel_size]`` or ``[channels, 1, kernel_size]`` where
             ``channels = (1 + n_h) * h_k * d_k + n_h * h_v * d_v`` ordered
-            ``[Q (h_k, d_k), K (h_k, n_h, d_k), V (h_v, n_h, d_v)]``. Enables
-            fused ``causal_conv1d`` directly inside ``M=1`` (and race-free short-seq /
-            speculative verify) recurrent execution, and seamless ring-mode ``causal_conv1d``
-            + chunked prefill for longer sequences. Can be combined with ``pending_*``
-            (where ``pending_*`` stores already-convolved keys/values and raw gates).
+            ``[Q (h_k, d_k), K (h_k, n_h, d_k), V (h_v, n_h, d_v)]``. Runs ring-mode
+            ``causal_conv1d`` (zero-copy when Q/K/V slice one contiguous projection buffer)
+            before recurrent decode/verify or chunked prefill. Can be combined with
+            ``pending_*`` (where ``pending_*`` stores already-convolved keys/values and raw
+            gates).
         conv_bias: Optional 1-D bias ``[channels]`` for fused ``causal_conv1d``
             (requires ``conv_weight``).
         conv_state: Optional caller-owned circular ring buffer of shape
@@ -608,7 +607,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
     Returns:
         Output activations of shape ``[batch, seq_len, h_v, d_v]`` in ``query.dtype``.
         Accumulates state transitions in FP32 and never issues host readbacks. On GPU
-        chunked prefill (``seq_len >= 16``, ``d_k <= 128``), intermediate chunk states
+        chunked prefill (``seq_len >= 20``, ``d_k <= 128``), intermediate chunk states
         cast to ``query.dtype`` for tensor-core matmuls; use ``bfloat16`` or ``float32``
         inputs when FP32 state entries may exceed ``float16`` range.
     """

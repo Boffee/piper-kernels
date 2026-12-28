@@ -57,7 +57,6 @@ class AmdRecurrentBackend:
         arch = self._resolve_arch(target)
         return build_gdn_recurrent_plan(
             arch.gdn_recurrent,
-            arch.split_v_norm_max_seq_len,
             inputs,
             eff_cus=resolve_compute_unit_count(target, num_sms),
             min_block_v=_AMD_MIN_RECURRENT_BLOCK_V,

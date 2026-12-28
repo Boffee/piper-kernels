@@ -131,7 +131,9 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
             scale=spec.d_k**-0.5,
             state=(
                 torch.empty(
-                    (spec.batch, spec.h_v, spec.d_k, spec.d_v), dtype=torch.float32, device=meta
+                    (spec.batch, spec.h_v, spec.d_k, spec.d_v),
+                    dtype=dtype_by_key[spec.state_dtype_key],
+                    device=meta,
                 )
                 if spec.has_state
                 else None
@@ -178,7 +180,6 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
         _g: torch.Tensor | None,
         _beta: torch.Tensor,
         *,
-        norm: object | None = None,
         pending_len: torch.Tensor | None = None,
         backend: Any,
         **_kwargs: Any,
@@ -186,21 +187,20 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
         batch, seq_len, _h_k, d_k = (int(dim) for dim in query.shape)
         h_v = int(value.shape[2])
         d_v = int(value.shape[-1])
-        block_k = max(16, _next_pow2(d_k))
         if seq_len >= GDN_CHUNK_MIN_SEQ_LEN and d_k <= GDN_CHUNK_MAX_DK and pending_len is None:
+            block_k = max(16, _next_pow2(d_k))
             chunk_plan = backend.plan_gdn_chunk(
                 target,
                 GdnChunkInputs(dtype=_dtype_key(query.dtype), block_k=block_k, d_v=d_v),
             )
             captured.append(("chunk", chunk_plan))
         else:
+            block_k = max(32, _next_pow2(d_k))
             rec_plan = backend.plan_gdn_recurrent(
                 target,
                 GdnRecurrentInputs(
                     block_k=block_k,
                     d_v=d_v,
-                    has_rms_norm=norm is not None,
-                    seq_len=seq_len,
                     parallel_heads=batch * h_v,
                 ),
             )
@@ -214,7 +214,6 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
         mod.CONV1D_STEP,
         mod.CONV1D_PREFILL,
         mod.GDN_RECURRENT,
-        mod.SPLIT_V_NORM_MAX_SEQ_LEN,
         mod.GDN_CHUNK_WY,
         mod.GDN_CHUNK_SCAN,
         mod.GDN_CHUNK_OUTPUT,
@@ -271,18 +270,12 @@ def test_recurrent_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert rec_h.spills is not None
     probed.clear()
     assert rec_h.spills((128,), amd_prod.gdn_recurrent.select(head_dim=128)) == 0
-    assert probed == [("gdn_recurrent_kernel", False, 3)]
+    assert probed == [("gdn_recurrent_kernel", False, 4)]
     assert any(flag is True for _, flag in unaligned_log)
 
     unaligned_log.clear()
     assert rec_h.spills((256,), amd_prod.gdn_recurrent.select(head_dim=256)) == 0
     assert all(flag is False for _, flag in unaligned_log)
-
-    thr_h = amd_recurrent_stages.SPLIT_V_NORM_MAX_SEQ_LEN.prepare(cpu, gfx1201)
-    assert thr_h.spills is not None
-    probed.clear()
-    assert thr_h.spills(1, True) == 0
-    assert probed == [("gdn_recurrent_kernel", True, 2)]
 
 
 def test_recurrent_chunk_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> None:

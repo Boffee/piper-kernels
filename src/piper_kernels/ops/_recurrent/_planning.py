@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from piper_kernels._tuning import (
     BlockConfig,
-    DispatchThreshold,
     TileConfig,
     TraitTable,
     clamp_pow2_block_size,
@@ -55,16 +54,7 @@ def build_conv1d_plan(
 ) -> CausalConv1dPlan:
     """Resolve occupancy-clamped ``causal_conv1d`` step and prefill launch plans."""
     eff_batch = max(1, inputs.batch)
-    step_block_c = max(
-        64,
-        clamp_pow2_block_size(
-            step_cfg.block_size,
-            items=inputs.channels,
-            parallel_groups=eff_batch,
-            num_multiprocessors=eff_cus,
-            target_ctas_per_mp=1,
-        ),
-    )
+    step_block_c = max(64, min(step_cfg.block_size, next_pow2(inputs.channels)))
     step_scale = max(1, step_cfg.block_size // step_block_c)
     step_warps = max(1, step_cfg.num_warps // step_scale)
 
@@ -90,17 +80,16 @@ def build_conv1d_plan(
 
 def build_gdn_recurrent_plan(
     recurrent_table: TraitTable[BlockConfig],
-    split_v_norm_max_seq_len: DispatchThreshold,
     inputs: GdnRecurrentInputs,
     *,
     eff_cus: int,
     min_block_v: int,
     lds_only_fences: bool,
 ) -> GdnRecurrentPlan:
-    """Resolve occupancy-clamped recurrent GDN V-tiling and split-V RMSNorm crossover."""
+    """Resolve occupancy-clamped recurrent GDN V-tiling and warp schedule."""
     head_dim_bucket = resolve_recurrent_head_dim_bucket(inputs.block_k)
     cfg = recurrent_table.select(head_dim=head_dim_bucket)
-    floor_v = min(cfg.block_size, max(min_block_v, 32 if inputs.d_v <= 32 else min_block_v))
+    floor_v = min(cfg.block_size, max(min_block_v, 32) if inputs.d_v <= 32 else min_block_v)
     block_v = max(
         floor_v,
         clamp_pow2_block_size(
@@ -111,18 +100,12 @@ def build_gdn_recurrent_plan(
             target_ctas_per_mp=1,
         ),
     )
-    # Honor AMD's block_size < 128 => num_warps <= 8 invariant while preserving register budget.
-    num_warps = min(cfg.num_warps, 8) if block_v < 128 else cfg.num_warps
-    split_v_norm = (
-        inputs.has_rms_norm
-        and block_v < inputs.d_v <= 256
-        and split_v_norm_max_seq_len.allows(inputs.seq_len)
-    )
+    # Keep num_warps <= block_v (wave32 Gluon splits V across warps) and <= 8 when block_v < 128.
+    num_warps = min(cfg.num_warps, block_v, 8) if block_v < 128 else min(cfg.num_warps, block_v)
     return GdnRecurrentPlan(
         block_v=block_v,
         num_warps=num_warps,
         lds_only_fences=lds_only_fences,
-        fuse_norm_split_v=split_v_norm,
     )
 
 

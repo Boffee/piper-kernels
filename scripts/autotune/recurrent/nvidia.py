@@ -11,7 +11,6 @@ from ._harness import register_shared_stages
     CONV1D_STEP,
     CONV1D_PREFILL,
     GDN_RECURRENT,
-    SPLIT_V_NORM_MAX_SEQ_LEN,
     GDN_CHUNK_WY,
     GDN_CHUNK_SCAN,
     GDN_CHUNK_OUTPUT,
@@ -29,5 +28,4 @@ __all__ = [
     "GDN_CHUNK_SCAN",
     "GDN_CHUNK_WY",
     "GDN_RECURRENT",
-    "SPLIT_V_NORM_MAX_SEQ_LEN",
 ]

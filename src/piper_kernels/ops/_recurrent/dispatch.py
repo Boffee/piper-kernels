@@ -1,11 +1,11 @@
-"""Shared host orchestration, scratch allocation, and kernel launches for recurrent ops."""
+"""Shared host orchestration, vendor routing, and kernel launches for recurrent ops."""
 
-# Triton JITFunction grid launches pass constexprs and compiler kwargs dynamically.
+# Gluon/Triton JITFunction grid launches pass constexprs and compiler kwargs dynamically.
 # pyright: reportArgumentType=false, reportCallIssue=false
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Literal
 
 import torch
@@ -13,63 +13,38 @@ import torch
 from piper_kernels._rms_norm import (
     Norm,
     can_launch_rms_norm,
-    collapse_outer_dims,
     rms_norm_reference,
     rms_norm_triton,
 )
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.runtime import (
-    acquire_last_cta_counters,
-    cdiv,
-    device_context,
-    supports_device,
-)
+from piper_kernels._triton.runtime import acquire_last_cta_counters, cdiv, device_context
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 
 from . import kernels
 from ._amd.backend import BACKEND as _AMD_BACKEND
+from ._conv1d_dispatch import (
+    can_launch_softplus_decay_gates,
+    launch_causal_conv1d_impl,
+    launch_softplus_decay_gates,
+    pack_qkv_for_conv,
+    require_recurrent_target,
+    stride0,
+    strides,
+)
+from ._gdn_chunk_dispatch import GdnLaunchSpec, launch_gdn_chunked, unpack_out_norm
 from ._nvidia.backend import BACKEND as _NVIDIA_BACKEND
 from ._planning import next_pow2
 from .contracts import (
     CONV1D_STEP_MAX_SEQ_LEN,
     GDN_CHUNK_MAX_DK,
     GDN_CHUNK_MIN_SEQ_LEN,
-    GDN_CHUNK_PREP_BLOCK_T,
-    GDN_CHUNK_PREP_WARPS,
-    GDN_CHUNK_SIZE,
-    GDN_CHUNK_TRIL_WARPS,
-    GDN_FUSED_CONV_MAX_K,
     GDN_RECURRENT_MAX_DK,
     CausalConv1dInputs,
-    GdnChunkInputs,
-    GdnDtypeKey,
     GdnRecurrentInputs,
+    GdnRecurrentPlan,
     RecurrentBackend,
 )
 from .reference import update_gdn_pending_buffers
-
-
-def _strides(tensor: torch.Tensor | None, rank: int) -> tuple[int, ...]:
-    return tensor.stride() if tensor is not None else (0,) * rank
-
-
-def _stride0(tensor: torch.Tensor | None) -> int:
-    return tensor.stride(0) if tensor is not None else 0
-
-
-def _dtype_key(dtype: torch.dtype) -> GdnDtypeKey:
-    if dtype is torch.float32:
-        return "float32"
-    if dtype is torch.bfloat16:
-        return "bfloat16"
-    return "float16"
-
-
-def _require_recurrent_target(device: torch.device, *, operator: str) -> AcceleratorTarget:
-    target = AcceleratorTarget.from_device(device)
-    if not (target.is_supported and supports_device(device)):
-        raise ValueError(f"{operator} requires a supported CUDA or ROCm GPU, got {device}")
-    return target
 
 
 def select_recurrent_backend(
@@ -100,172 +75,24 @@ def launch_causal_conv1d(
     backend: RecurrentBackend | None = None,
 ) -> torch.Tensor:
     """Launch pure-Triton causal depthwise conv1d kernels on ``x.device``."""
-    target = _require_recurrent_target(x.device, operator="causal_conv1d")
+    target = require_recurrent_target(x.device, operator="causal_conv1d")
     batch, seq_len, channels = x.shape
-    kernel_size = weight_2d.shape[1]
-    state_len = (kernel_size - 1) * dilation
-    output = torch.empty((batch, seq_len, channels), dtype=x.dtype, device=x.device)
-
-    if batch == 0 or seq_len == 0 or channels == 0:
-        return output
-    has_state = conv_state is not None and state_len > 0 and conv_state.shape[0] > 0
-
-    has_bias = bias is not None
-    apply_silu = activation == "silu"
-    has_state_indices = has_state and state_indices is not None
-
-    stride_bias = _stride0(bias)
-    if has_state:
-        assert conv_state is not None
-        assert conv_state_pos is not None
-        stride_sb, stride_st, stride_sc = conv_state.stride()
-        num_slots, ring_size = conv_state.shape[0], conv_state.shape[1]
-        stride_cp = conv_state_pos.stride(0)
-    else:
-        stride_sb = stride_st = stride_sc = stride_cp = num_slots = ring_size = 0
-    pow2_ring = ring_size > 0 and (ring_size & (ring_size - 1)) == 0
-    stride_si = _stride0(state_indices) if has_state_indices else 0
-    stride_yb, stride_yt, stride_yc = output.stride()
-
-    state_arg = conv_state if has_state else None
-    cpos_arg = conv_state_pos if has_state else None
-    state_idx_arg = state_indices if has_state_indices else None
-
-    be = select_recurrent_backend(target, backend)
-    plan = be.plan_conv1d(
+    plan = select_recurrent_backend(target, backend).plan_conv1d(
         target,
         CausalConv1dInputs(channels=channels, seq_len=seq_len, batch=batch),
         num_sms=device_multiprocessor_count(x.device),
     )
-    block_c = plan.block_c
-
-    conv_common_args = (
+    return launch_causal_conv1d_impl(
         x,
         weight_2d,
         bias,
-        state_arg,
-        cpos_arg,
-        state_idx_arg,
-        output,
-        seq_len,
-        channels,
-        kernel_size,
-        dilation,
-        state_len,
-        ring_size,
-        num_slots,
-        *x.stride(),
-        *weight_2d.stride(),
-        stride_bias,
-        stride_sb,
-        stride_st,
-        stride_sc,
-        stride_cp,
-        stride_si,
-        stride_yb,
-        stride_yt,
-        stride_yc,
-    )
-    conv_common_kwargs = {
-        "has_bias": has_bias,
-        "apply_silu": apply_silu,
-        "has_state": has_state,
-        "pow2_ring": pow2_ring,
-        "has_state_indices": has_state_indices,
-    }
-
-    with device_context(x.device):
-        if seq_len <= CONV1D_STEP_MAX_SEQ_LEN:
-            kernels.causal_conv1d_step_kernel[(batch, cdiv(channels, block_c))](
-                *conv_common_args,
-                commit_x=commit,
-                block_c=block_c,
-                num_warps=plan.step_warps,
-                **conv_common_kwargs,
-            )
-            return output
-
-        prefill_block_c = plan.prefill_block_c
-        grid_prefill = (
-            cdiv(channels, prefill_block_c) * batch,
-            cdiv(seq_len, plan.prefill_block_t),
-        )
-        kernels.causal_conv1d_prefill_kernel[grid_prefill](
-            *conv_common_args,
-            block_c=prefill_block_c,
-            block_t=plan.prefill_block_t,
-            num_warps=plan.prefill_warps,
-            **conv_common_kwargs,
-        )
-        if has_state and commit:
-            kernels.causal_conv1d_commit_state_kernel[(batch, cdiv(channels, block_c))](
-                x,
-                state_arg,
-                cpos_arg,
-                state_idx_arg,
-                seq_len,
-                channels,
-                state_len,
-                ring_size,
-                num_slots,
-                *x.stride(),
-                stride_sb,
-                stride_st,
-                stride_sc,
-                stride_cp,
-                stride_si,
-                pow2_ring=pow2_ring,
-                has_state_indices=has_state_indices,
-                block_c=block_c,
-                num_warps=plan.step_warps,
-            )
-
-    return output
-
-
-def can_launch_gdn(d_k: int) -> bool:
-    """Return whether ``launch_gated_delta_net`` supports ``d_k`` on GPU."""
-    return 1 <= d_k <= GDN_RECURRENT_MAX_DK
-
-
-def _norm_weight_strides(norm_weight: torch.Tensor | None) -> tuple[int, int]:
-    if norm_weight is None:
-        return 0, 0
-    if norm_weight.ndim == 2:
-        return norm_weight.stride(0), norm_weight.stride(1)
-    return 0, norm_weight.stride(0)
-
-
-@dataclass(frozen=True, slots=True)
-class _OutNormArgs:
-    weight: torch.Tensor | None = None
-    gate: torch.Tensor | None = None
-    eps: float = 1e-6
-    weight_offset: float = 0.0
-    has_weight: bool = False
-    has_gate: bool = False
-    gate_silu: bool = True
-    norm_before_gate: bool = True
-    strides: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
-
-
-def _unpack_out_norm(out_norm: Norm | None, *, fuse_norm: bool) -> _OutNormArgs:
-    if not fuse_norm or out_norm is None:
-        return _OutNormArgs()
-    nw = out_norm._weight
-    ng = out_norm._gate
-    s_nwh, s_nw = _norm_weight_strides(nw)
-    s_zb, s_zt, s_zh, s_zd = _strides(ng, 4)
-    return _OutNormArgs(
-        weight=nw,
-        gate=ng,
-        eps=out_norm._eps_value,
-        weight_offset=out_norm._weight_offset_value,
-        has_weight=nw is not None,
-        has_gate=ng is not None,
-        gate_silu=out_norm._gate_type == "silu",
-        norm_before_gate=out_norm._norm_before_gate,
-        strides=(s_nwh, s_nw, s_zb, s_zt, s_zh, s_zd),
+        dilation=dilation,
+        activation=activation,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
+        state_indices=state_indices,
+        commit=commit,
+        plan=plan,
     )
 
 
@@ -300,44 +127,11 @@ def _apply_out_norm_fallback(
     ).to(output_dtype)
 
 
-@dataclass(frozen=True, slots=True)
-class _GdnLaunchSpec:
-    """Normalized 5-D launch bundle shared by recurrent and chunked GDN launchers."""
-
-    query: torch.Tensor
-    key: torch.Tensor
-    value: torch.Tensor
-    g: torch.Tensor | None
-    beta: torch.Tensor
-    target: AcceleratorTarget
-    backend: RecurrentBackend
-    a_log: torch.Tensor | None
-    dt_bias: torch.Tensor | None
-    decay_lower_bound: float | None
-    allow_neg_eigval: bool
-    seq_len: int
-    scale: float
-    use_qk_l2norm: bool
-    l2norm_eps: float
-    out_norm: Norm | None
-    state: torch.Tensor | None
-    state_indices: torch.Tensor | None
-    pending_key: torch.Tensor | None
-    pending_value: torch.Tensor | None
-    pending_g: torch.Tensor | None
-    pending_beta: torch.Tensor | None
-    pending_len: torch.Tensor | None
-    commit: bool
-    conv_weight: torch.Tensor | None
-    conv_bias: torch.Tensor | None
-    conv_state: torch.Tensor | None
-    conv_state_pos: torch.Tensor | None
-    conv_activation: Literal["silu"] | None
-    update_pending: bool
-
-
-def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_kernel
-    spec: _GdnLaunchSpec,
+def _launch_gdn_recurrent(
+    spec: GdnLaunchSpec,
+    *,
+    rec_plan: GdnRecurrentPlan | None = None,
+    pdl_wait: bool = False,
 ) -> tuple[torch.Tensor, bool]:
     query, key, value, g, beta = spec.query, spec.key, spec.value, spec.g, spec.beta
     a_log, dt_bias = spec.a_log, spec.dt_bias
@@ -345,8 +139,6 @@ def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_
     state, state_indices = spec.state, spec.state_indices
     pending_key, pending_value = spec.pending_key, spec.pending_value
     pending_g, pending_beta, pending_len = spec.pending_g, spec.pending_beta, spec.pending_len
-    conv_weight, conv_bias = spec.conv_weight, spec.conv_bias
-    conv_state, conv_state_pos = spec.conv_state, spec.conv_state_pos
     batch, _, h_k, d_k = query.shape
     n_h = key.shape[3]
     h_v = value.shape[2]
@@ -359,78 +151,47 @@ def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_
     has_decay_lower_bound = has_g and spec.decay_lower_bound is not None
     decay_lower_bound_val = 0.0 if spec.decay_lower_bound is None else float(spec.decay_lower_bound)
     has_state = state is not None and state.shape[0] > 0
-    has_conv = conv_weight is not None
-    kernel_size = conv_weight.shape[1] if conv_weight is not None else 1
-    has_conv_bias = has_conv and conv_bias is not None
-    apply_silu = has_conv and spec.conv_activation == "silu"
-    has_conv_state = (
-        has_conv and conv_state is not None and kernel_size > 1 and conv_state.shape[0] > 0
-    )
-    has_state_indices = (has_state or has_conv_state) and state_indices is not None
+    has_state_indices = has_state and state_indices is not None
     has_pending = pending_key is not None and pending_key.shape[1] > 0
-    commit_conv = spec.commit or spec.update_pending
     do_update_pending = spec.update_pending and has_pending and seq_len > 0
 
     want_norm = spec.out_norm is not None and seq_len > 0
-    block_k = max(16, next_pow2(d_k))
-    rec_plan = spec.backend.plan_gdn_recurrent(
-        spec.target,
-        GdnRecurrentInputs(
-            block_k=block_k,
-            d_v=d_v,
-            has_rms_norm=want_norm,
-            seq_len=seq_len,
-            parallel_heads=batch * h_v,
-        ),
-        num_sms=device_multiprocessor_count(query.device),
-    )
+    # Keep block_k >= 32 so wave32 Gluon K-layouts always have block_k // tpw_k >= 1.
+    block_k = max(32, next_pow2(d_k))
+    if rec_plan is None:
+        rec_plan = spec.backend.plan_gdn_recurrent(
+            spec.target,
+            GdnRecurrentInputs(block_k=block_k, d_v=d_v, parallel_heads=batch * h_v),
+            num_sms=device_multiprocessor_count(query.device),
+        )
     block_v = rec_plan.block_v
     num_warps = rec_plan.num_warps
     fuse_norm = want_norm and block_v >= d_v
     grid_v = cdiv(d_v, block_v)
-    fuse_norm_split_v = (
-        want_norm and (not fuse_norm) and rec_plan.fuse_norm_split_v and grid_v > 1 and d_v <= 256
-    )
-    norm_fused = fuse_norm or fuse_norm_split_v
-    # Preserve FP32 activations until post-pass RMSNorm runs when V is split without coop norm.
-    out_dtype = query.dtype if (not want_norm or norm_fused) else torch.float32
+    # Preserve FP32 activations until parallel post-pass RMSNorm runs when V is split.
+    out_dtype = query.dtype if (not want_norm or fuse_norm) else torch.float32
     output = torch.empty((batch, seq_len, h_v, d_v), dtype=out_dtype, device=query.device)
-    na = _unpack_out_norm(spec.out_norm, fuse_norm=norm_fused)
+    na = unpack_out_norm(spec.out_norm, fuse_norm=fuse_norm)
 
-    if has_conv_state:
-        assert conv_state is not None
-        assert conv_state_pos is not None
-        stride_csb, stride_cst, _ = conv_state.stride()
-        num_conv_slots, ring_size = conv_state.shape[0], conv_state.shape[1]
-        stride_cp = conv_state_pos.stride(0)
-    else:
-        stride_csb = stride_cst = stride_cp = num_conv_slots = ring_size = 0
-    pow2_ring = ring_size > 0 and (ring_size & (ring_size - 1)) == 0
-
-    state_strides = _strides(state if has_state else None, 4)
+    state_strides = strides(state if has_state else None, 4)
     num_slots = state.shape[0] if has_state and state is not None else 0
-    stride_si = _stride0(state_indices) if has_state_indices else 0
+    stride_si = stride0(state_indices) if has_state_indices else 0
     pend_cap = pending_key.shape[1] if has_pending and pending_key is not None else 0
 
     pk_multi_cta = do_update_pending and ((gqa_ratio > 1) or (grid_v > 1))
     ab_multi_cta = do_update_pending and (gqa_ratio > 1) and (grid_v > 1)
     ab_bar_off = (batch * h_k) if pk_multi_cta else 0
-    norm_bar_off = ab_bar_off + ((batch * h_v) if ab_multi_cta else 0)
-    total_bar_count = norm_bar_off + ((batch * h_v) if fuse_norm_split_v else 0)
+    total_bar_count = ab_bar_off + ((batch * h_v) if ab_multi_cta else 0)
     bar_buf = (
         acquire_last_cta_counters(query.device, total_bar_count) if total_bar_count > 0 else None
     )
-    # Keep split-V o_tmp in output.dtype for BF16/FP32 (halving BF16 intermediate traffic while
-    # preserving FP32 exponent range), and keep FP32 for FP16 so large pre-norm activations do
-    # not overflow FP16 before RMSNorm.
-    o_tmp_dtype = torch.float32 if output.dtype is torch.float16 else output.dtype
-    o_tmp = (
-        torch.empty((batch, seq_len, h_v, d_v), dtype=o_tmp_dtype, device=query.device)
-        if fuse_norm_split_v
-        else None
-    )
-    full_v = max(16, next_pow2(d_v)) if fuse_norm_split_v else 1
-    coop_grid_v = grid_v if (fuse_norm_split_v or do_update_pending) else 1
+    coop_grid_v = grid_v if do_update_pending else 1
+
+    extra_opts: dict[str, object] = {**lds_only_fence_options(rec_plan.lds_only_fences)}
+    if rec_plan.maxnreg is not None:
+        extra_opts["maxnreg"] = rec_plan.maxnreg
+    if pdl_wait:
+        extra_opts["launch_pdl"] = True
 
     with device_context(query.device):
         kernels.gdn_recurrent_kernel[(batch * h_v, grid_v)](
@@ -443,10 +204,6 @@ def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_
             dt_bias if has_dt_bias else None,
             na.weight,
             na.gate,
-            conv_weight if has_conv else None,
-            conv_bias if has_conv_bias else None,
-            conv_state if has_conv_state else None,
-            conv_state_pos if has_conv_state else None,
             state if has_state else None,
             state_indices if has_state_indices else None,
             pending_key if has_pending else None,
@@ -455,7 +212,6 @@ def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_
             pending_beta if has_pending else None,
             pending_len if has_pending else None,
             bar_buf,
-            o_tmp,
             output,
             seq_len,
             h_k,
@@ -465,11 +221,8 @@ def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_
             n_h,
             gqa_ratio,
             num_slots,
-            num_conv_slots,
-            ring_size,
             pend_cap,
             ab_bar_off,
-            norm_bar_off,
             spec.scale,
             decay_lower_bound_val,
             spec.l2norm_eps,
@@ -478,25 +231,18 @@ def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_
             *query.stride(),
             *key.stride(),
             *value.stride(),
-            *_strides(g if has_g else None, 3),
+            *strides(g if has_g else None, 3),
             *beta.stride(),
-            _stride0(a_log if fuse_softplus else None),
-            _stride0(dt_bias if has_dt_bias else None),
+            stride0(a_log if fuse_softplus else None),
+            stride0(dt_bias if has_dt_bias else None),
             *na.strides,
-            *_strides(conv_weight if has_conv else None, 2),
-            _stride0(conv_bias if has_conv_bias else None),
-            stride_csb,
-            stride_cst,
-            stride_cp,
             *state_strides,
             stride_si,
-            *_strides(pending_key if has_pending else None, 5),
-            *_strides(pending_value if has_pending else None, 5),
-            *_strides(pending_g if has_pending else None, 3),
-            *_strides(pending_beta if has_pending else None, 4),
-            _stride0(pending_len if has_pending else None),
-            *_strides(o_tmp, 4)[:3],
-            *output.stride()[:3],
+            *strides(pending_key if has_pending else None, 5),
+            *strides(pending_value if has_pending else None, 5),
+            *strides(pending_g if has_pending else None, 3),
+            *strides(pending_beta if has_pending else None, 4),
+            stride0(pending_len if has_pending else None),
             has_g=has_g,
             fuse_softplus=fuse_softplus,
             has_dt_bias=has_dt_bias,
@@ -504,7 +250,6 @@ def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_
             allow_neg_eigval=spec.allow_neg_eigval,
             use_qk_l2norm=spec.use_qk_l2norm,
             fuse_norm=fuse_norm,
-            fuse_norm_split_v=fuse_norm_split_v,
             has_norm_weight=na.has_weight,
             has_norm_gate=na.has_gate,
             norm_gate_silu=na.gate_silu,
@@ -515,80 +260,17 @@ def _launch_gdn_recurrent(  # noqa: PLR0915 - maps launch spec to gdn_recurrent_
             update_pending=do_update_pending,
             pk_multi_cta=pk_multi_cta,
             ab_multi_cta=ab_multi_cta,
-            has_conv=has_conv,
-            has_conv_bias=has_conv_bias,
-            apply_silu=apply_silu,
-            has_conv_state=has_conv_state,
-            pow2_ring=pow2_ring,
-            kernel_size=kernel_size,
             commit_x=spec.commit,
-            commit_conv=commit_conv,
             accelerator_backend=spec.target.backend,
             block_k=block_k,
             block_v=block_v,
-            full_v=full_v,
             grid_v=coop_grid_v,
+            num_warps_c=num_warps,
+            pdl_wait=pdl_wait,
             num_warps=num_warps,
-            **lds_only_fence_options(rec_plan.lds_only_fences),
+            **extra_opts,
         )
-    return output, norm_fused
-
-
-def _alloc_gdn_chunk_buffers(
-    batch: int,
-    seq_len: int,
-    n_h: int,
-    h_k: int,
-    h_v: int,
-    d_k: int,
-    d_v: int,
-    *,
-    has_g: bool,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-]:
-    """Allocate head-major scratch buffers for chunked WY Gated DeltaNet / DeltaProduct."""
-    seq_len_dp = seq_len * n_h
-    num_tok_chunks = cdiv(seq_len, GDN_CHUNK_SIZE)
-    num_dp_chunks = cdiv(seq_len_dp, GDN_CHUNK_SIZE)
-    q_prep = torch.empty((batch, h_k, seq_len, d_k), dtype=dtype, device=device).transpose(1, 2)
-    k_prep = torch.empty((batch, h_k, seq_len_dp, d_k), dtype=dtype, device=device).transpose(1, 2)
-    g_cum = (
-        torch.empty((batch, h_v, seq_len_dp), dtype=torch.float32, device=device).transpose(1, 2)
-        if has_g
-        else None
-    )
-    a_buf = torch.empty(
-        (batch * h_v, num_dp_chunks, GDN_CHUNK_SIZE, GDN_CHUNK_SIZE),
-        dtype=torch.float32,
-        device=device,
-    )
-    t_buf = torch.empty(
-        (batch * h_v, num_dp_chunks, GDN_CHUNK_SIZE, GDN_CHUNK_SIZE),
-        dtype=dtype,
-        device=device,
-    )
-    w_buf = torch.empty((batch, h_v, seq_len_dp, d_k), dtype=dtype, device=device).transpose(1, 2)
-    # Keep U in FP32 until after u_tile - ws subtraction so large canceling residuals do not
-    # overflow FP16 or lose mantissa precision before subtracting the prior-state term.
-    u_buf = torch.empty(
-        (batch, h_v, seq_len_dp, d_v), dtype=torch.float32, device=device
-    ).transpose(1, 2)
-    h_buf = torch.empty((batch * h_v, num_tok_chunks, d_k, d_v), dtype=dtype, device=device)
-    v_new_buf = torch.empty((batch, h_v, seq_len_dp, d_v), dtype=dtype, device=device).transpose(
-        1, 2
-    )
-    return q_prep, k_prep, g_cum, a_buf, t_buf, w_buf, u_buf, h_buf, v_new_buf
+    return output, fuse_norm
 
 
 def _unsqueeze_unit_step(
@@ -616,307 +298,6 @@ def _unsqueeze_unit_step(
         pending_key.unsqueeze(3) if pending_key is not None else None,
         pending_value.unsqueeze(3) if pending_value is not None else None,
         pending_beta.unsqueeze(3) if pending_beta is not None else None,
-    )
-
-
-def _launch_gdn_chunked(spec: _GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
-    query, key, value, g, beta = spec.query, spec.key, spec.value, spec.g, spec.beta
-    a_log, dt_bias = spec.a_log, spec.dt_bias
-    state, state_indices = spec.state, spec.state_indices
-    batch, seq_len, h_k, d_k = query.shape
-    n_h = key.shape[3]
-    h_v = value.shape[2]
-    d_v = value.shape[4]
-    gqa_ratio = h_v // h_k
-    device = query.device
-    dtype = query.dtype
-    is_fp32 = dtype is torch.float32
-    has_g = g is not None
-    fuse_softplus = a_log is not None
-    has_dt_bias = fuse_softplus and dt_bias is not None
-    has_decay_lower_bound = has_g and spec.decay_lower_bound is not None
-    decay_lower_bound_val = 0.0 if spec.decay_lower_bound is None else float(spec.decay_lower_bound)
-    has_state = state is not None and state.shape[0] > 0
-    has_state_indices = has_state and state_indices is not None
-
-    seq_len_dp = seq_len * n_h
-    num_tok_chunks = cdiv(seq_len, GDN_CHUNK_SIZE)
-    num_dp_chunks = cdiv(seq_len_dp, GDN_CHUNK_SIZE)
-    block_k = max(16, next_pow2(d_k))
-    scan_has_k2 = is_fp32 and d_k > 64
-    scan_slice_k = 64 if scan_has_k2 else block_k
-    plan = spec.backend.plan_gdn_chunk(
-        spec.target,
-        GdnChunkInputs(dtype=_dtype_key(dtype), block_k=block_k, d_v=d_v),
-    )
-    fuse_norm = spec.out_norm is not None and plan.out_block_v >= d_v
-    # Preserve FP32 activations until post-pass RMSNorm runs when out_block_v < d_v.
-    out_dtype = dtype if (spec.out_norm is None or fuse_norm) else torch.float32
-    output = torch.empty((batch, seq_len, h_v, d_v), dtype=out_dtype, device=device)
-    na = _unpack_out_norm(spec.out_norm, fuse_norm=fuse_norm)
-
-    q_prep, k_prep, g_cum, a_buf, t_buf, w_buf, u_buf, h_buf, v_new_buf = _alloc_gdn_chunk_buffers(
-        batch,
-        seq_len,
-        n_h,
-        h_k,
-        h_v,
-        d_k,
-        d_v,
-        has_g=has_g,
-        dtype=dtype,
-        device=device,
-    )
-    g_strides = _strides(g, 3)
-    stride_alog = _stride0(a_log)
-    stride_dt = _stride0(dt_bias) if has_dt_bias else 0
-    gc_strides = _strides(g_cum, 3)
-    state_strides = _strides(state if has_state else None, 4)
-    num_slots = state.shape[0] if has_state and state is not None else 0
-    stride_si = _stride0(state_indices) if has_state_indices else 0
-
-    fence_opts = lds_only_fence_options(plan.lds_only_fences)
-
-    with device_context(device):
-        # Stage 0: Coalesce and optionally L2-normalize Q and K once across H_k heads.
-        kernels.gdn_prepare_qk_kernel[(batch * h_k, cdiv(seq_len, GDN_CHUNK_PREP_BLOCK_T))](
-            query,
-            key,
-            q_prep,
-            k_prep,
-            seq_len,
-            h_k,
-            d_k,
-            n_h,
-            spec.l2norm_eps,
-            *query.stride(),
-            *key.stride(),
-            *q_prep.stride()[:3],
-            *k_prep.stride()[:3],
-            use_qk_l2norm=spec.use_qk_l2norm,
-            block_t=GDN_CHUNK_PREP_BLOCK_T,
-            block_k=block_k,
-            num_warps=GDN_CHUNK_PREP_WARPS,
-        )
-
-        # Stage 1A + 1B: Chunk cumsum G, strictly lower A, and 64x64 T = (I + A)^{-1}.
-        kernels.gdn_chunk_kkt_cumsum_kernel[(batch * h_v, num_dp_chunks)](
-            k_prep,
-            g if has_g else None,
-            beta,
-            a_log if fuse_softplus else None,
-            dt_bias if has_dt_bias else None,
-            g_cum if has_g else None,
-            a_buf,
-            seq_len_dp,
-            h_v,
-            d_k,
-            n_h,
-            gqa_ratio,
-            decay_lower_bound_val,
-            *k_prep.stride()[:3],
-            *g_strides,
-            *beta.stride(),
-            stride_alog,
-            stride_dt,
-            *gc_strides,
-            *a_buf.stride()[:3],
-            has_g=has_g,
-            fuse_softplus=fuse_softplus,
-            has_dt_bias=has_dt_bias,
-            has_decay_lower_bound=has_decay_lower_bound,
-            allow_neg_eigval=spec.allow_neg_eigval,
-            is_fp32=is_fp32,
-            chunk_size=GDN_CHUNK_SIZE,
-            block_k=block_k,
-            num_warps=4,
-            **fence_opts,
-        )
-        kernels.gdn_chunk_solve_tril_kernel[(batch * h_v, num_dp_chunks)](
-            a_buf,
-            t_buf,
-            *a_buf.stride()[:3],
-            *t_buf.stride()[:3],
-            num_warps=GDN_CHUNK_TRIL_WARPS,
-            **fence_opts,
-        )
-
-        # Stage 2: Single-CTA fused WY factors U and W (reads T and beta once per chunk).
-        kernels.gdn_chunk_wy_kernel[(batch * h_v, num_dp_chunks)](
-            t_buf,
-            k_prep,
-            value,
-            g_cum if has_g else None,
-            beta,
-            w_buf,
-            u_buf,
-            seq_len_dp,
-            h_v,
-            d_k,
-            d_v,
-            n_h,
-            gqa_ratio,
-            *t_buf.stride()[:3],
-            *k_prep.stride()[:3],
-            *value.stride(),
-            *gc_strides,
-            *beta.stride(),
-            *w_buf.stride()[:3],
-            *u_buf.stride()[:3],
-            has_g=has_g,
-            fuse_softplus=fuse_softplus,
-            allow_neg_eigval=spec.allow_neg_eigval,
-            is_fp32=is_fp32,
-            chunk_size=GDN_CHUNK_SIZE,
-            block_d=plan.wy_block_d,
-            num_warps=plan.wy_warps,
-            num_stages=plan.wy_stages,
-            **fence_opts,
-        )
-
-        # Stage 3: Sequential chunk state scan in FP32 registers -> chunk-initial H and V_new.
-        kernels.gdn_chunk_state_scan_kernel[(batch * h_v, cdiv(d_v, plan.scan_block_v))](
-            k_prep,
-            w_buf,
-            u_buf,
-            g_cum if has_g else None,
-            state if has_state else None,
-            state_indices if has_state_indices else None,
-            h_buf,
-            v_new_buf,
-            seq_len_dp,
-            num_dp_chunks,
-            h_v,
-            d_k,
-            d_v,
-            n_h,
-            gqa_ratio,
-            num_slots,
-            *k_prep.stride()[:3],
-            *w_buf.stride()[:3],
-            *u_buf.stride()[:3],
-            *gc_strides,
-            *state_strides,
-            stride_si,
-            *h_buf.stride()[:3],
-            *v_new_buf.stride()[:3],
-            has_g=has_g,
-            has_state=has_state,
-            has_state_indices=has_state_indices,
-            commit_x=spec.commit,
-            is_fp32=is_fp32,
-            has_k2=scan_has_k2,
-            chunk_size=GDN_CHUNK_SIZE,
-            slice_k=scan_slice_k,
-            block_v=plan.scan_block_v,
-            num_warps=plan.scan_warps,
-            num_stages=plan.scan_stages,
-            **fence_opts,
-        )
-
-        # Stage 4: Fully parallel tiled inter+intra chunk output.
-        out_grid = (batch * h_v, num_tok_chunks, cdiv(d_v, plan.out_block_v))
-        kernels.gdn_chunk_output_kernel[out_grid](
-            q_prep,
-            k_prep,
-            h_buf,
-            v_new_buf,
-            g if has_g else None,
-            a_log if fuse_softplus else None,
-            dt_bias if has_dt_bias else None,
-            na.weight,
-            na.gate,
-            output,
-            seq_len,
-            h_v,
-            d_k,
-            d_v,
-            n_h,
-            gqa_ratio,
-            spec.scale,
-            decay_lower_bound_val,
-            na.eps,
-            na.weight_offset,
-            *q_prep.stride()[:3],
-            *k_prep.stride()[:3],
-            *h_buf.stride()[:3],
-            *v_new_buf.stride()[:3],
-            *g_strides,
-            stride_alog,
-            stride_dt,
-            *na.strides,
-            *output.stride()[:3],
-            has_g=has_g,
-            fuse_softplus=fuse_softplus,
-            has_dt_bias=has_dt_bias,
-            has_decay_lower_bound=has_decay_lower_bound,
-            fuse_norm=fuse_norm,
-            has_norm_weight=na.has_weight,
-            has_norm_gate=na.has_gate,
-            norm_gate_silu=na.gate_silu,
-            norm_before_gate=na.norm_before_gate,
-            is_fp32=is_fp32,
-            pre_decay_q=plan.out_pre_decay_q,
-            chunk_size=GDN_CHUNK_SIZE,
-            block_k=plan.out_block_k,
-            block_v=plan.out_block_v,
-            num_warps=plan.out_warps,
-            num_stages=plan.out_stages,
-            **fence_opts,
-        )
-    return output, fuse_norm
-
-
-def _tail_is_contiguous(tensor: torch.Tensor, *, start_dim: int = 2) -> bool:
-    """Return whether ``tensor`` is row-major contiguous across dimensions ``start_dim..ndim-1``."""
-    expected_stride = 1
-    for dim in range(tensor.ndim - 1, start_dim - 1, -1):
-        size = tensor.shape[dim]
-        if size > 1 and tensor.stride(dim) != expected_stride:
-            return False
-        expected_stride *= size
-    return True
-
-
-def _pack_qkv_for_conv(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-    """Return ``[B, T, (1 + n_h)*H_k*D_k + n_h*H_v*D_v]``, zero-copy when Q/K/V slice one buffer."""
-    batch, seq_len, h_k, d_k = query.shape
-    n_h = key.shape[3] if key.ndim == 5 else 1
-    h_v = value.shape[2]
-    d_v = value.shape[-1]
-    q_dim = h_k * d_k
-    k_dim = h_k * n_h * d_k
-    v_dim = h_v * n_h * d_v
-    q_inner_ok = _tail_is_contiguous(query)
-    k_inner_ok = _tail_is_contiguous(key)
-    v_inner_ok = _tail_is_contiguous(value)
-    if (
-        q_inner_ok
-        and k_inner_ok
-        and v_inner_ok
-        and (batch == 1 or (query.stride(0) == key.stride(0) == value.stride(0)))
-        and (seq_len == 1 or (query.stride(1) == key.stride(1) == value.stride(1)))
-        and (
-            query.untyped_storage().data_ptr()
-            == key.untyped_storage().data_ptr()
-            == value.untyped_storage().data_ptr()
-        )
-        and key.storage_offset() == query.storage_offset() + q_dim
-        and value.storage_offset() == key.storage_offset() + k_dim
-    ):
-        return torch.as_strided(
-            query,
-            (batch, seq_len, q_dim + k_dim + v_dim),
-            (query.stride(0), query.stride(1), 1),
-            storage_offset=query.storage_offset(),
-        )
-    return torch.cat(
-        (
-            query.flatten(2) if q_inner_ok else query.reshape(batch, seq_len, q_dim),
-            key.flatten(2) if k_inner_ok else key.reshape(batch, seq_len, k_dim),
-            value.flatten(2) if v_inner_ok else value.reshape(batch, seq_len, v_dim),
-        ),
-        dim=-1,
     )
 
 
@@ -952,8 +333,8 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
     update_pending: bool = False,
     backend: RecurrentBackend | None = None,
 ) -> torch.Tensor:
-    """Launch pure-Triton Gated DeltaNet / Gated DeltaProduct kernels on ``query.device``."""
-    target = _require_recurrent_target(query.device, operator="gated_delta_net")
+    """Launch Gated DeltaNet / Gated DeltaProduct GPU kernels on ``query.device``."""
+    target = require_recurrent_target(query.device, operator="gated_delta_net")
     batch, seq_len, h_k, d_k = query.shape
     key, value, beta, pending_key, pending_value, pending_beta = _unsqueeze_unit_step(
         key, value, beta, pending_key, pending_value, pending_beta
@@ -961,7 +342,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
     n_h = key.shape[3]
     h_v = value.shape[2]
     d_v = value.shape[4]
-    if not can_launch_gdn(d_k):
+    if not (1 <= d_k <= GDN_RECURRENT_MAX_DK):
         raise ValueError(
             f"gated_delta_net requires 1 <= d_k <= 256 for Triton execution, got d_k={d_k}"
         )
@@ -974,38 +355,43 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
         return torch.empty((batch, 0, h_v, d_v), dtype=query.dtype, device=query.device)
 
     be = select_recurrent_backend(target, backend)
+    num_sms = device_multiprocessor_count(query.device)
 
-    # Keep indexed pending replay on the fused recurrent path so out-of-range guard
-    # slots retain their replayed state in registers while skipping state writeback.
+    # Keep indexed pending replay on the recurrent path so out-of-range guard slots retain
+    # their replayed state in registers while skipping state writeback.
     use_recurrent = (
         seq_len < GDN_CHUNK_MIN_SEQ_LEN
         or d_k > GDN_CHUNK_MAX_DK
         or (has_pending and has_state and state_indices is not None)
     )
-    commit_conv = commit or update_pending
-    # Fuse conv1d inline into gdn_recurrent_kernel whenever the recurrent path runs,
-    # K <= 4, dilation == 1, and any conv_state writeback is cross-CTA race-free (read-only
-    # verify, stateless, or ring slots written by this step do not overlap the (K - 1)
-    # history slots read by peer CTAs).
-    fuse_conv = (
-        conv_weight is not None
-        and use_recurrent
-        and seq_len >= 1
-        and conv_dilation == 1
-        and conv_weight.shape[1] <= GDN_FUSED_CONV_MAX_K
-        and (
-            conv_state is None
-            or not commit_conv
-            or conv_weight.shape[1] <= 1
-            or conv_state.shape[0] == 0
-            or conv_state.shape[1] >= (conv_weight.shape[1] - 1) + seq_len
+    rec_plan = (
+        be.plan_gdn_recurrent(
+            target,
+            GdnRecurrentInputs(
+                block_k=max(32, next_pow2(d_k)), d_v=d_v, parallel_heads=batch * h_v
+            ),
+            num_sms=num_sms,
         )
+        if use_recurrent
+        else None
     )
-    if conv_weight is not None and seq_len > 0 and not fuse_conv:
+    use_conv_pdl = (
+        conv_weight is not None
+        and 0 < seq_len <= CONV1D_STEP_MAX_SEQ_LEN
+        and rec_plan is not None
+        and rec_plan.use_pdl
+    )
+
+    if conv_weight is not None and seq_len > 0:
         q_dim = h_k * d_k
         k_dim = h_k * n_h * d_k
-        qkv = _pack_qkv_for_conv(query, key, value)
-        qkv_conv = launch_causal_conv1d(
+        qkv = pack_qkv_for_conv(query, key, value)
+        conv_plan = be.plan_conv1d(
+            target,
+            CausalConv1dInputs(channels=qkv.shape[2], seq_len=seq_len, batch=batch),
+            num_sms=num_sms,
+        )
+        qkv_conv = launch_causal_conv1d_impl(
             qkv,
             conv_weight,
             conv_bias,
@@ -1014,14 +400,15 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
             conv_state=conv_state,
             conv_state_pos=conv_state_pos,
             state_indices=state_indices,
-            commit=commit_conv,
-            backend=be,
+            commit=commit or update_pending,
+            plan=conv_plan,
+            use_pdl=use_conv_pdl,
         )
         query = qkv_conv[:, :, :q_dim].view(query.shape)
         key = qkv_conv[:, :, q_dim : q_dim + k_dim].view(key.shape)
         value = qkv_conv[:, :, q_dim + k_dim :].view(value.shape)
 
-    spec = _GdnLaunchSpec(
+    spec = GdnLaunchSpec(
         query=query,
         key=key,
         value=value,
@@ -1046,16 +433,11 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
         pending_beta=pending_beta,
         pending_len=pending_len,
         commit=commit,
-        conv_weight=conv_weight if fuse_conv else None,
-        conv_bias=conv_bias if fuse_conv else None,
-        conv_state=conv_state if fuse_conv else None,
-        conv_state_pos=conv_state_pos if fuse_conv else None,
-        conv_activation=conv_activation,
         update_pending=update_pending,
     )
 
     if use_recurrent:
-        output, norm_fused = _launch_gdn_recurrent(spec)
+        output, norm_fused = _launch_gdn_recurrent(spec, rec_plan=rec_plan, pdl_wait=use_conv_pdl)
     else:
         chunk_spec = spec
         if has_pending:
@@ -1078,7 +460,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
                 )
             )
 
-        output, norm_fused = _launch_gdn_chunked(chunk_spec)
+        output, norm_fused = launch_gdn_chunked(chunk_spec)
         if update_pending and has_pending:
             assert pending_key is not None
             assert pending_value is not None
@@ -1100,74 +482,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
     return output
 
 
-def can_launch_softplus_decay_gates(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Return whether ``softplus_decay_gates_kernel`` can launch zero-copy for ``a`` and ``b``."""
-    return a.shape[-1] > 0 and collapse_outer_dims(a, b) is not None
-
-
-def launch_softplus_decay_gates(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    a_log: torch.Tensor,
-    dt_bias: torch.Tensor | None = None,
-    *,
-    decay_lower_bound: float | None = None,
-    allow_neg_eigval: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch fused pure-Triton decay and update gate computation on ``a.device``."""
-    if not torch.compiler.is_compiling():
-        _require_recurrent_target(a.device, operator="softplus_decay_gates")
-    collapsed = collapse_outer_dims(a, b)
-    assert collapsed is not None
-    total_rows, is_2d_strided, n1, n2, sa0, sa1, sa2, sb0, sb1, sb2 = collapsed
-    num_heads = int(a.shape[-1])
-    g_out = torch.empty(a.shape, dtype=torch.float32, device=a.device)
-    beta_out = torch.empty(b.shape, dtype=torch.float32, device=b.device)
-
-    block_h = max(16, min(1024, next_pow2(num_heads)))
-    gate_warps = 1 if block_h <= 64 else (2 if block_h <= 256 else 4)
-    has_dt_bias = dt_bias is not None
-    has_decay_lower_bound = decay_lower_bound is not None
-    decay_lower_bound_val = 0.0 if decay_lower_bound is None else decay_lower_bound
-    # Pass a_log as a non-None dummy pointer when dt_bias is None for Dynamo direct capture.
-    dt_arg = dt_bias if dt_bias is not None else a_log
-    sdt_bias = dt_bias.stride(0) if dt_bias is not None else 0
-
-    with device_context(a.device):
-        kernels.softplus_decay_gates_kernel[(total_rows, cdiv(num_heads, block_h))](
-            a,
-            b,
-            a_log,
-            dt_arg,
-            g_out,
-            beta_out,
-            num_heads,
-            n1,
-            n2,
-            sa0,
-            sa1,
-            sa2,
-            a.stride(-1),
-            sb0,
-            sb1,
-            sb2,
-            b.stride(-1),
-            a_log.stride(0),
-            sdt_bias,
-            num_heads,
-            decay_lower_bound_val,
-            is_2d_strided=is_2d_strided,
-            has_dt_bias=has_dt_bias,
-            has_decay_lower_bound=has_decay_lower_bound,
-            allow_neg_eigval=allow_neg_eigval,
-            block_h=block_h,
-            num_warps=gate_warps,
-        )
-    return g_out, beta_out
-
-
 __all__ = [
-    "can_launch_gdn",
     "can_launch_softplus_decay_gates",
     "launch_causal_conv1d",
     "launch_gated_delta_net",
