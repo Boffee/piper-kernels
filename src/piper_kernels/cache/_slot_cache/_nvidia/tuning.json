@@ -23,7 +23,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "2cfe0b26766d",
+        "src_hash": "7392b6c7ca18",
         "zero_spill": true
       },
       "s3_fifo": {
@@ -33,7 +33,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "2cfe0b26766d",
+        "src_hash": "7392b6c7ca18",
         "zero_spill": true
       },
       "transfer": {
@@ -43,7 +43,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "34ef2713",
-        "src_hash": "2cfe0b26766d",
+        "src_hash": "7392b6c7ca18",
         "zero_spill": true
       }
     },

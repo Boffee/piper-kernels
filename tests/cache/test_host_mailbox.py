@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from _accelerators import (
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.attention import (
     TrellisKVPagePool,
     freeze_trellis_kv_pages_,
@@ -43,11 +45,17 @@ from piper_kernels.cache import (
     cache_plan_waves_,
     host_mailbox_specs,
 )
+from piper_kernels.cache._slot_cache import dispatch as slot_cache_dispatch
+from piper_kernels.cache._slot_cache._amd import backend as amd_slot_cache_backend
+from piper_kernels.cache._slot_cache._nvidia import backend as nvidia_slot_cache_backend
 from piper_kernels.cache._slot_cache.contracts import (
     EXCHANGE_PHASE_COMPLETE,
     EXCHANGE_PHASE_SUBMIT,
     EXCHANGE_PHASE_SYNC,
     HOST_MAILBOX_MAX_ITEMS,
+    ExchangeSlabOperands,
+    SlotCacheInputs,
+    SlotCacheTransferPlan,
 )
 from piper_kernels.cache._slot_cache.reference import (
     cache_build_wave_map_reference_,
@@ -2268,3 +2276,190 @@ def test_gpu_exchange_doorbell_waits_for_preceding_pdl_producer() -> None:
             assert torch.equal(dev_slab[0].cpu(), host_data[0][3]), f"complete race on step {step}"
 
         assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+
+
+def _record_exchange_grids(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, ...]]:
+    """Record ``slot_cache_exchange_slabs_u32_kernel`` launch grids via Triton's public ``run``."""
+    grids: list[tuple[int, ...]] = []
+    orig_run: Any = triton.runtime.JITFunction.run
+
+    def _recording_run(self: object, *args: object, grid: object, **kwargs: object) -> object:
+        name = getattr(getattr(self, "fn", None), "__name__", "")
+        if name == _EXCHANGE_KERNEL and isinstance(grid, tuple):
+            grids.append(tuple(int(g) for g in grid))
+        return orig_run(self, *args, grid=grid, **kwargs)
+
+    monkeypatch.setattr(triton.runtime.JITFunction, "run", _recording_run)
+    return grids
+
+
+def _assert_emulated_32mp_dispatch(
+    fix: _MailboxHostFixture,
+    grids: list[tuple[int, ...]],
+    slab: ExchangeSlabOperands,
+    *,
+    expected_bytes: torch.Tensor,
+    ids: torch.Tensor,
+    has_host: bool,
+    expected_grid: int,
+    expected_num_mps: int,
+    expected_reqs: int | None = None,
+    explicit_target: AcceleratorTarget | None = None,
+) -> None:
+    """Verify ``launch_exchange_slabs`` MP/host forwarding and execution at a 32-MP grid cap."""
+    live_target = AcceleratorTarget.from_device(_DEV)
+    real_be: Any = (
+        nvidia_slot_cache_backend.BACKEND
+        if live_target.is_nvidia_cuda
+        else amd_slot_cache_backend.BACKEND
+    )
+    seen: list[SlotCacheInputs] = []
+
+    class _Probe32MpBackend:
+        def plan_ewma(self, target: AcceleratorTarget, inputs: SlotCacheInputs) -> Any:
+            return real_be.plan_ewma(target, inputs)
+
+        def plan_s3_fifo(self, target: AcceleratorTarget, inputs: SlotCacheInputs) -> Any:
+            return real_be.plan_s3_fifo(target, inputs)
+
+        def plan_transfer(
+            self, target: AcceleratorTarget, inputs: SlotCacheInputs
+        ) -> SlotCacheTransferPlan:
+            seen.append(inputs)
+            return real_be.plan_transfer(target, replace(inputs, num_multiprocessors=32))
+
+    n_items = int(ids.shape[0])
+    slab.slab.zero_()
+    grids.clear()
+    slot_cache_dispatch.launch_exchange_slabs(
+        (slab,),
+        ring_ptr=fix.mailbox.ring_ptr,
+        mailbox_state=fix.mailbox.state,
+        scratch_ptrs=fix.mailbox.scratch_ptrs,
+        fetch_items=ids if has_host else None,
+        evict_items=None,
+        slots=ids,
+        src_indices=None,
+        num_ops=_int32([n_items]),
+        num_vram_slots=n_items,
+        plan_cap=n_items,
+        num_item_bytes=0,
+        num_put_rows=n_items if slab.put_source is not None else 0,
+        num_ring_slots=fix.mailbox.specs.num_slots,
+        max_items=fix.mailbox.specs.max_items,
+        max_slabs=fix.mailbox.specs.max_slabs,
+        slot_start=0,
+        slice_start=0,
+        slice_len=n_items,
+        tag=0,
+        flags=0,
+        timeout_ns=fix.mailbox.timeout_ns,
+        target=explicit_target,
+        backend=_Probe32MpBackend(),
+    )
+    torch.cuda.synchronize()
+    if expected_reqs is not None:
+        _wait_reqs(fix, expected_reqs)
+    assert torch.equal(slab.slab.cpu(), expected_bytes.cpu())
+    assert (seen[-1].has_host, seen[-1].num_multiprocessors) == (has_host, expected_num_mps)
+    assert grids == [(expected_grid,)]
+    assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_exchange_grid_scales_by_live_mp_count_tile_size_and_host_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slab-exchange grid respects live MP cap, small-tile floor, VRAM width, and 32-MP dispatch."""
+    live_target = AcceleratorTarget.from_device(_DEV)
+    num_mps = device_multiprocessor_count(_DEV)
+    assert num_mps > 0
+    mp_quarter = min(32, max(4, num_mps // 4))
+    full_cap = min(32, max(4, num_mps))
+    exp_kv = min(32, max(4, num_mps // 4, min((64 * 1024 + 2176 - 1) // 2176, num_mps // 2)))
+    grids = _record_exchange_grids(monkeypatch)
+    gen = torch.Generator(device="cpu").manual_seed(9007)
+
+    # 1. Large host slab (8 x 64 KiB -> 32 tiles) & VRAM-only put_sources.
+    host_large = [_rand_bytes((8, 65536), gen)]
+    with _host_mailbox_fixture(host_large, max_items=16, mode="pinned") as fix:
+        dev_large = torch.zeros((8, 65536), dtype=torch.uint8, device=_DEV)
+        large_ids = _int32(list(range(8)))
+        grids.clear()
+        cache_exchange_slabs_(
+            [dev_large],
+            fix.mailbox,
+            ExchangePlan(num_ops=_int32([8]), fetch_items=large_ids, dst_slots=large_ids),
+        )
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 1)
+        assert torch.equal(dev_large.cpu(), host_large[0])
+        assert grids == [(mp_quarter,)]
+
+        _assert_emulated_32mp_dispatch(
+            fix,
+            grids,
+            ExchangeSlabOperands(dev_large, None, 65536, 65536),
+            expected_bytes=host_large[0],
+            ids=large_ids,
+            has_host=True,
+            expected_grid=8,
+            expected_num_mps=num_mps,
+            expected_reqs=2,
+        )
+
+        put_src = torch.randint(1, 256, (8, 65536), dtype=torch.uint8, device=_DEV)
+        dev_large.zero_()
+        grids.clear()
+        cache_exchange_slabs_(
+            [dev_large],
+            fix.mailbox,
+            ExchangePlan(num_ops=_int32([8]), dst_slots=large_ids),
+            put_sources=[put_src],
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(dev_large, put_src)
+        assert grids == [(full_cap,)]
+
+        _assert_emulated_32mp_dispatch(
+            fix,
+            grids,
+            ExchangeSlabOperands(
+                dev_large, None, 65536, 65536, put_source=put_src, put_stride=65536
+            ),
+            expected_bytes=put_src,
+            ids=large_ids,
+            has_host=False,
+            expected_grid=32,
+            expected_num_mps=0,
+            explicit_target=live_target,
+        )
+
+    # 2. Small KV pages (64 x 2176 B -> 2.1 KiB/tile): Little's-Law floor up to 50% MPs.
+    host_kv = [_rand_bytes((64, 2176), gen)]
+    with _host_mailbox_fixture(host_kv, max_items=64, mode="pinned") as fix:
+        dev_kv = torch.zeros((64, 2176), dtype=torch.uint8, device=_DEV)
+        kv_ids = _int32(list(range(64)))
+        grids.clear()
+        cache_exchange_slabs_(
+            [dev_kv],
+            fix.mailbox,
+            ExchangePlan(num_ops=_int32([64]), fetch_items=kv_ids, dst_slots=kv_ids),
+        )
+        torch.cuda.synchronize()
+        _wait_reqs(fix, 1)
+        assert torch.equal(dev_kv.cpu(), host_kv[0])
+        assert grids == [(exp_kv,)]
+
+        _assert_emulated_32mp_dispatch(
+            fix,
+            grids,
+            ExchangeSlabOperands(dev_kv, None, 2176, 2176),
+            expected_bytes=host_kv[0],
+            ids=kv_ids,
+            has_host=True,
+            expected_grid=16,
+            expected_num_mps=num_mps,
+            expected_reqs=2,
+        )

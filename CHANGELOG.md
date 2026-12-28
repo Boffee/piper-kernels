@@ -7,6 +7,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.cache` (`cache_exchange_slabs_`): auto-derive `SlotCacheTransferPlan.max_grid`
+  from live GPU multiprocessor count, transfer mode, and effective tile bytes instead of
+  hardcoding `32` CTAs across all GPUs—capping large host-backed slabs to `<= 25%` of live
+  SMs/WGPs (e.g., `8` WGPs on 32-WGP RX 9070 XT, `4` on 16-WGP RX 9060 XT, `6–7` on 24–30-SM
+  NVIDIA GPUs, `32` unchanged on 170-SM RTX 5090) to prevent concurrent compute starvation while
+  scaling up to `50%` of MPs for sub-16 KiB pages (preserving small KV-page PCIe saturation) and
+  keeping full MP width (up to `32`) for VRAM-only `put_sources` copies (#885).
 - `weights._convrot`, `_input_activations`, and `tests/architecture` (de-hub `_prepare` & enforce
   Triton-free validation seams): replaced concrete `ConvRotInt8Tensor`/`ConvRotTrellisTensor`
   imports in `weights/_convrot/_prepare.py` with a private polymorphic
