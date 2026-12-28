@@ -17,6 +17,7 @@ from piper_kernels._tuning import (
     WaveSchedule,
     WaveTile,
 )
+from piper_kernels.ops._linear.convrot.trellis.contracts import default_w8a8_scratch_budget
 from piper_kernels.ops._moe import contracts as moe_contracts
 from piper_kernels.ops._moe import dispatch as moe_dispatch
 from piper_kernels.ops._moe._amd import backend as amd_backend
@@ -47,7 +48,7 @@ def test_nvidia_arch_tuning_invariants_and_rejections() -> None:
         (AcceleratorTarget("hip", "gfx1200"), 32 * 1024 * 1024),
         (AcceleratorTarget("hip", "gfx1201"), 32 * 1024 * 1024),
     ):
-        assert moe_contracts.resolve_trellis_scratch_bytes(target_arch) == exp_scratch
+        assert default_w8a8_scratch_budget(target=target_arch) == exp_scratch
     assert sm80.int8_gemv.block_m == 8
     assert isinstance(sm120.trellis_up_swiglu, BlockConfig)
     assert sm120.trellis_up_swiglu.maxnreg == 64

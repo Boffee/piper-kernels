@@ -7,6 +7,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `ops._linear`, `ops._moe`, `attention._sparse_indexer`, and `tests/architecture` (follow-up
+  cleanup): deduplicated Trellis 32/64 MiB W8A8 scratch budget constants and helper onto
+  `ops._linear.convrot.trellis.contracts.default_w8a8_scratch_budget(rows=0, ...)` (deleting the
+  duplicate copy in `ops/_moe/contracts.py`); derived `sparse_indexer` parallel radix
+  `target_warps_per_cu` from `resolve_max_warps_per_cu` (`64` on `sm80`, `48` on `sm86..sm121`,
+  `32 // 2 = 16` on RDNA4) instead of hardcoded vendor constants; and added `max_warps_per_cu` to
+  `SHARED_ARCH_PREDICATE_ATTRS` in `tests/architecture/`.
 - `piper_kernels._triton.targets`, `ops._linear`, `ops._moe`, `ops._hyper_connections`, and
   `attention._sparse_indexer` (Tier 3 behavioral & Split-K cleanup): deleted legacy
   `ops/_linear/_splitk.py` (moving `INT8_MAX_REDUCTION_WIDTH` to `_triton.targets`, tightening

@@ -560,3 +560,20 @@ def test_validate_tuning_and_unsupported_target_rejection() -> None:
         num_sms=1,
     )
     assert amd_multi_k.q_subs > 1
+
+    # Parallel radix derives target_warps_per_cu from resolve_max_warps_per_cu (sm80=64,
+    # sm120=48, gfx1201=32//2=16); at eff_cus=32, rows=16, scan=BlockConfig(4096, 8) that
+    # yields distinct split counts 16 > 12 > 8.
+    scan_8w = BlockConfig(4096, 8)
+    radix_inp = SparseIndexerRadixInputs(max_chunk_rows=16, k_blocks=262_144, top_k=2048)
+    sm80_be = nv_backend.make_backend(replace(nv_tuning.ARCH_TUNINGS["sm80"], radix_scan=scan_8w))
+    sm120_be = nv_backend.make_backend(replace(sm120_arch, radix_scan=scan_8w))
+    amd_be = amd_backend.make_backend(
+        replace(amd_tuning.ARCH_TUNINGS["gfx1201"], radix_scan=scan_8w)
+    )
+    assert (
+        sm80_be.plan_radix(AcceleratorTarget("cuda", "sm80"), radix_inp, num_sms=32).num_splits
+        == 16
+    )
+    assert sm120_be.plan_radix(sm120, radix_inp, num_sms=32).num_splits == 12
+    assert amd_be.plan_radix(gfx1201, radix_inp, num_sms=16).num_splits == 8

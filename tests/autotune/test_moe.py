@@ -12,6 +12,7 @@ import torch
 
 from piper_kernels._triton.targets import GFX1201_INT8_ACCUMULATOR_SEED, AcceleratorTarget
 from piper_kernels._tuning import TileConfig, WarpTileConfig
+from piper_kernels.ops._linear.convrot.trellis.contracts import default_w8a8_scratch_budget
 from piper_kernels.ops._moe import contracts
 from piper_kernels.ops._moe_router.contracts import MoERouterInputs
 from scripts.autotune import engine
@@ -584,7 +585,7 @@ def _capture_moe_plan_signature(
             if (gluon is None or gluon.down_plan is None)
             else _bound_spec(gluon.down_plan.launch)
         )
-        scratch_bytes = contracts.resolve_trellis_scratch_bytes(target)
+        scratch_bytes = default_w8a8_scratch_budget(target=target)
         up_scratch = (
             None
             if up_spec is not None

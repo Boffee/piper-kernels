@@ -36,7 +36,7 @@ def align16(value: int) -> int:
 
 
 def default_w8a8_scratch_budget(
-    rows: int,
+    rows: int = 0,
     *,
     target: AcceleratorTarget | None = None,
     last_level_cache_bytes: int = 0,

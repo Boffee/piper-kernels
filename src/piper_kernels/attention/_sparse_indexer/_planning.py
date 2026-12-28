@@ -165,7 +165,6 @@ def resolve_parallel_cand_cap(
 class RadixVendorPolicy:
     """Fixed vendor hardware constants governing radix wave-filling and decode score+hist."""
 
-    target_warps_per_cu: int
     single_tile_max_warps: int
     cand_topk_mult: int
     fused_score_hist_max_h: int
@@ -181,6 +180,7 @@ def build_radix_plan(
     policy: RadixVendorPolicy,
     *,
     eff_cus: int,
+    target_warps_per_cu: int,
     use_pdl: bool = False,
 ) -> SparseIndexerRadixPlan:
     """Build a complete single-tile or parallel LDS-atomic radix and decode score+hist plan."""
@@ -220,7 +220,7 @@ def build_radix_plan(
             num_rows=num_rows,
             k_blocks=k_blocks,
             eff_cus=eff_cus,
-            target_warps_per_cu=policy.target_warps_per_cu,
+            target_warps_per_cu=target_warps_per_cu,
         )
         cand_cap = (
             resolve_parallel_cand_cap(num_rows, k_blocks, top_k, topk_mult=policy.cand_topk_mult)

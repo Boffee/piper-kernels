@@ -18,7 +18,7 @@ from _triton_inspection import record_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget, device_last_level_cache_bytes
 from piper_kernels.ops import moe_ffn
-from piper_kernels.ops._moe import contracts as moe_contracts
+from piper_kernels.ops._linear.convrot.trellis.contracts import default_w8a8_scratch_budget
 from piper_kernels.ops._moe._amd import tuning as amd_tuning
 from piper_kernels.ops._moe._nvidia import tuning as nv_tuning
 from piper_kernels.weights import ConvRotTrellisTensor
@@ -321,8 +321,8 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing() -> None:
     device = torch.device("cuda")
     target = AcceleratorTarget.from_device(device)
     weights = _trellis(1, 4608, 8192, seed=977)
-    scratch_cap = moe_contracts.resolve_trellis_scratch_bytes(
-        target, last_level_cache_bytes=device_last_level_cache_bytes(device)
+    scratch_cap = default_w8a8_scratch_budget(
+        target=target, last_level_cache_bytes=device_last_level_cache_bytes(device)
     )
 
     # Target scratch cap (32 MiB / 64 MiB) + ~56 KiB/row prefill activation buffers, well below

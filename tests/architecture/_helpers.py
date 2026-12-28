@@ -87,6 +87,7 @@ SHARED_ARCH_PREDICATE_ATTRS: frozenset[str] = frozenset(
     {
         "is_known_architecture",
         "max_shared_mem_bytes",
+        "max_warps_per_cu",
         "resolve_tuning",
         "supports_pdl",
         "supports_tma",
