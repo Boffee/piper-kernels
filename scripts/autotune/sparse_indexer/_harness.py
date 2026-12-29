@@ -83,11 +83,18 @@ SCORE_WORKLOADS_BY_DTYPE: dict[str, tuple[SparseIndexerWorkloadSpec, ...]] = {
         SparseIndexerWorkloadSpec(
             batch=1, seq_q=64, k_blocks=16384, h_idx=64, d_idx=128, top_k=256, is_int8=True
         ),
+        SparseIndexerWorkloadSpec(
+            batch=64, seq_q=4, k_blocks=4096, h_idx=4, d_idx=128, top_k=512, is_int8=True
+        ),
+        SparseIndexerWorkloadSpec(
+            batch=16, seq_q=6, k_blocks=16384, h_idx=16, d_idx=128, top_k=2048, is_int8=True
+        ),
     ),
     "bfloat16": (
         SparseIndexerWorkloadSpec(batch=1, seq_q=16, k_blocks=4096, h_idx=4, d_idx=128, top_k=64),
         SparseIndexerWorkloadSpec(batch=1, seq_q=64, k_blocks=16384, h_idx=4, d_idx=128, top_k=256),
         SparseIndexerWorkloadSpec(batch=1, seq_q=16, k_blocks=4096, h_idx=32, d_idx=128, top_k=64),
+        SparseIndexerWorkloadSpec(batch=16, seq_q=4, k_blocks=4096, h_idx=4, d_idx=128, top_k=256),
     ),
     "float32": (
         SparseIndexerWorkloadSpec(
@@ -107,6 +114,9 @@ SCORE_HIST_WORKLOADS_BY_HEAD_DIM: dict[int, tuple[SparseIndexerWorkloadSpec, ...
         SparseIndexerWorkloadSpec(
             batch=1, seq_q=1, k_blocks=131072, h_idx=16, d_idx=64, top_k=2048, is_int8=True
         ),
+        SparseIndexerWorkloadSpec(
+            batch=64, seq_q=1, k_blocks=4096, h_idx=4, d_idx=128, top_k=512, is_int8=True
+        ),
     ),
     256: (
         SparseIndexerWorkloadSpec(
@@ -114,6 +124,9 @@ SCORE_HIST_WORKLOADS_BY_HEAD_DIM: dict[int, tuple[SparseIndexerWorkloadSpec, ...
         ),
         SparseIndexerWorkloadSpec(
             batch=1, seq_q=1, k_blocks=131072, h_idx=16, d_idx=256, top_k=2048, is_int8=True
+        ),
+        SparseIndexerWorkloadSpec(
+            batch=16, seq_q=1, k_blocks=32768, h_idx=4, d_idx=256, top_k=512, is_int8=True
         ),
     ),
 }
@@ -131,6 +144,12 @@ RADIX_SCAN_WORKLOADS: tuple[SparseIndexerWorkloadSpec, ...] = (
     SparseIndexerWorkloadSpec(
         batch=1, seq_q=64, k_blocks=131072, h_idx=4, d_idx=128, top_k=2048, is_int8=True
     ),
+    SparseIndexerWorkloadSpec(
+        batch=16, seq_q=4, k_blocks=32768, h_idx=4, d_idx=128, top_k=512, is_int8=True
+    ),
+    SparseIndexerWorkloadSpec(
+        batch=16, seq_q=4, k_blocks=32768, h_idx=16, d_idx=128, top_k=2048, is_int8=True
+    ),
 )
 
 RADIX_FINALIZE_WORKLOADS_BY_REG_CAP: dict[int, tuple[SparseIndexerWorkloadSpec, ...]] = {
@@ -141,6 +160,9 @@ RADIX_FINALIZE_WORKLOADS_BY_REG_CAP: dict[int, tuple[SparseIndexerWorkloadSpec, 
         SparseIndexerWorkloadSpec(
             batch=1, seq_q=32, k_blocks=131072, h_idx=4, d_idx=128, top_k=256, is_int8=False
         ),
+        SparseIndexerWorkloadSpec(
+            batch=16, seq_q=4, k_blocks=32768, h_idx=4, d_idx=128, top_k=512, is_int8=True
+        ),
     ),
     4096: (
         SparseIndexerWorkloadSpec(
@@ -148,6 +170,9 @@ RADIX_FINALIZE_WORKLOADS_BY_REG_CAP: dict[int, tuple[SparseIndexerWorkloadSpec, 
         ),
         SparseIndexerWorkloadSpec(
             batch=1, seq_q=64, k_blocks=131072, h_idx=4, d_idx=128, top_k=2048, is_int8=True
+        ),
+        SparseIndexerWorkloadSpec(
+            batch=16, seq_q=4, k_blocks=32768, h_idx=16, d_idx=128, top_k=2048, is_int8=True
         ),
     ),
 }

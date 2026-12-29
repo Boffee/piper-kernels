@@ -125,7 +125,7 @@ def test_sparse_indexer_autotune_stages_distinguish_all_candidates(
                 ),
                 num_sms=_sms,
             )
-            if q_chunk_size > score_plan.block_q:
+            if q_chunk_size < seq_q and q_chunk_size > score_plan.block_q:
                 q_chunk_size = (q_chunk_size // score_plan.block_q) * score_plan.block_q
             radix_plan = backend.plan_radix(
                 _t,
@@ -173,24 +173,24 @@ def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> N
     assert score_harness.spills is not None
     probed.clear()
     assert score_harness.spills(("int8",), amd_prod.score.select(dtype="int8")) == 0
-    assert probed == [("sparse_indexer_score_kernel", True, 5)]
+    assert probed == [("sparse_indexer_score_kernel", True, 7)]
 
     hist_harness = amd_stages.SCORE_HIST.prepare(cpu, gfx1201)
     assert hist_harness.spills is not None
     probed.clear()
     assert hist_harness.spills((128,), amd_prod.score_hist.select(head_dim=128)) == 0
-    assert probed == [("sparse_indexer_score_hist_kernel", True, 2)]
+    assert probed == [("sparse_indexer_score_hist_kernel", True, 3)]
 
     scan_harness = amd_stages.RADIX_SCAN.prepare(cpu, gfx1201)
     assert scan_harness.spills is not None
     probed.clear()
     assert scan_harness.spills("radix_scan", amd_prod.radix_scan) == 0
     assert probed == [
-        ("sparse_indexer_radix_hist_kernel,sparse_indexer_radix_filter_kernel", True, 4)
+        ("sparse_indexer_radix_hist_kernel,sparse_indexer_radix_filter_kernel", True, 6)
     ]
 
     fin_harness = amd_stages.RADIX_FINALIZE.prepare(cpu, gfx1201)
     assert fin_harness.spills is not None
     probed.clear()
     assert fin_harness.spills((4096,), amd_prod.radix_finalize.select(block_size=4096)) == 0
-    assert probed == [("sparse_indexer_radix_finalize_kernel", True, 2)]
+    assert probed == [("sparse_indexer_radix_finalize_kernel", True, 3)]

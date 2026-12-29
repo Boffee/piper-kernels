@@ -30,12 +30,14 @@ from piper_kernels.attention._sparse_indexer.dispatch import (
     select_score_plan,
 )
 from piper_kernels.attention._sparse_indexer.kernels import (
+    sparse_indexer_quantize_q_int8_kernel,
     sparse_indexer_radix_filter_kernel,
     sparse_indexer_radix_finalize_kernel,
     sparse_indexer_radix_hist_kernel,
     sparse_indexer_radix_single_tile_kernel,
     sparse_indexer_score_hist_kernel,
     sparse_indexer_score_kernel,
+    sparse_indexer_zero_hist_kernel,
 )
 
 _ARG_OVERRIDES: dict[str, str] = {
@@ -510,3 +512,151 @@ def test_nvidia_portable_lds_radix_kernels_compile_zero_spills(
             score_ptx = score_hist_compiled.asm["ptx"]
             assert "red.global.gpu.relaxed.add.u32" in score_ptx
             assert "atom.global.gpu.acq_rel" not in score_ptx
+
+
+@pytest.mark.parametrize(
+    ("target", "h_idx", "q_chunk", "exp_bq", "exp_q_subs"),
+    [
+        pytest.param(cuda_target(120), 4, 6, 8, 1, id="sm120-h4-q6-m32"),
+        pytest.param(cuda_target(120), 16, 6, 4, 2, id="sm120-h16-q6-qsubs2"),
+        pytest.param(
+            hip_target("gfx1201"), 4, 6, 8, 1, marks=REQUIRES_LINUX_HIP, id="gfx1201-h4-q6-m32"
+        ),
+    ],
+)
+def test_score_mtp_m32_and_partial_qsubs_compile_zero_spills(
+    target: GPUTarget, h_idx: int, q_chunk: int, exp_bq: int, exp_q_subs: int
+) -> None:
+    """Verify intermediate M=32 (block_q=8, block_h=4) and partial q_subs compile with 0 spills."""
+    accel = AcceleratorTarget.from_compiler_target(target)
+    plan = select_score_plan(
+        accel,
+        SparseIndexerScoreInputs(
+            q_chunk=q_chunk, k_blocks=16384, h_idx=h_idx, d_idx=128, is_int8=True, batch=16
+        ),
+    )
+    assert (plan.block_q, plan.q_subs) == (exp_bq, exp_q_subs)
+    opts: dict[str, object] = {"num_warps": plan.num_warps, "num_stages": plan.num_stages}
+    if target.backend == "hip":
+        opts.update(_AMD_LDS_OPTS)
+    use_pdl = target.backend == "cuda"
+    _compile_zero_spills(
+        sparse_indexer_score_kernel,
+        {
+            "is_int8": True,
+            "has_weights": True,
+            "has_q_offsets": True,
+            "has_num_key_blocks": True,
+            "use_ieee_dot": False,
+            "single_h_chunk": h_idx <= plan.block_h,
+            "exact_h": h_idx == plan.block_h,
+            "exact_d": (128 % plan.block_d) == 0,
+            "swap_grid": plan.swap_grid,
+            "block_q": plan.block_q,
+            "block_h": plan.block_h,
+            "block_k": plan.block_k,
+            "block_d": plan.block_d,
+            "q_subs": plan.q_subs,
+            "wait_q_pdl": use_pdl,
+            "use_pdl": use_pdl,
+        },
+        target,
+        opts,
+        overrides={**_ARG_OVERRIDES, "q_ptr": "*i8"},
+        align_ptrs=True,
+        div16_ints=_SCORE_DIV16_STRIDES,
+        context=f"{target.arch}-score-h{h_idx}-q{q_chunk}-bq{plan.block_q}-qs{plan.q_subs}",
+    )
+
+
+def test_sm120_primary_only_entry_kernels_emit_pdl_without_launch_pdl() -> None:
+    """All 4 entry PDL producers emit launch_dependents with launch_pdl=False (no early launch)."""
+    target = cuda_target(120)
+    accel = AcceleratorTarget.from_compiler_target(target)
+    q_comp = _compile_zero_spills(
+        sparse_indexer_quantize_q_int8_kernel,
+        {"has_weights": True, "block_d": 128, "use_pdl": True},
+        target,
+        {"num_warps": 4},
+        overrides={**_ARG_OVERRIDES, "q_i8_ptr": "*i8", "q_eff_sc_ptr": "*fp32"},
+        context="sm120-quantize-q-pdl-primary",
+    )
+    z_comp = _compile_zero_spills(
+        sparse_indexer_zero_hist_kernel,
+        {"hist_bits": 11, "use_pdl": True},
+        target,
+        {"num_warps": 4},
+        context="sm120-zero-hist-pdl-primary",
+    )
+    sh_plan = select_radix_plan(
+        accel,
+        SparseIndexerRadixInputs(max_chunk_rows=1, k_blocks=4096, top_k=64, q_chunk=1, d_idx=128),
+    )
+    sh_bh, sh_bd, sh_d_chunks = fused_score_hist_geometry(4, 128)
+    sh_comp = _compile_zero_spills(
+        sparse_indexer_score_hist_kernel,
+        {
+            "has_weights": True,
+            "has_q_offsets": True,
+            "has_num_key_blocks": True,
+            "exact_h": sh_bh == 4,
+            "exact_d": sh_bd * sh_d_chunks == 128,
+            "hist_bits": sh_plan.hist_bits,
+            "block_h": sh_bh,
+            "block_k": sh_plan.fused_score_hist_block_k,
+            "block_d": sh_bd,
+            "d_chunks": sh_d_chunks,
+            "compute_hist": False,
+            "hist_block": 1024,
+            "wait_zero_pdl": False,
+            "use_pdl": True,
+        },
+        target,
+        {
+            "num_warps": sh_plan.fused_score_hist_warps,
+            "num_stages": sh_plan.fused_score_hist_stages,
+        },
+        context="sm120-score-hist-1tile-pdl-primary",
+    )
+    bf16_plan = select_score_plan(
+        accel,
+        SparseIndexerScoreInputs(q_chunk=4, k_blocks=4096, h_idx=4, d_idx=128, is_int8=False),
+    )
+    bf16_comp = _compile_zero_spills(
+        sparse_indexer_score_kernel,
+        {
+            "is_int8": False,
+            "has_weights": True,
+            "has_q_offsets": True,
+            "has_num_key_blocks": True,
+            "use_ieee_dot": False,
+            "single_h_chunk": True,
+            "exact_h": True,
+            "exact_d": True,
+            "swap_grid": bf16_plan.swap_grid,
+            "block_q": bf16_plan.block_q,
+            "block_h": bf16_plan.block_h,
+            "block_k": bf16_plan.block_k,
+            "block_d": bf16_plan.block_d,
+            "q_subs": 1,
+            "wait_q_pdl": False,
+            "use_pdl": True,
+        },
+        target,
+        {"num_warps": bf16_plan.num_warps, "num_stages": bf16_plan.num_stages},
+        overrides={**_ARG_OVERRIDES, "k_ptr": "*bf16"},
+        align_ptrs=True,
+        div16_ints=_SCORE_DIV16_STRIDES,
+        context="sm120-bf16-score-pdl-primary",
+    )
+    for label, comp in (
+        ("quantize_q", q_comp),
+        ("zero_hist", z_comp),
+        ("score_hist_1tile", sh_comp),
+        ("bf16_score", bf16_comp),
+    ):
+        assert comp.metadata.launch_pdl is False, label
+        ptx = comp.asm["ptx"]
+        assert isinstance(ptx, str)
+        assert "griddepcontrol.launch_dependents" in ptx, label
+        assert "griddepcontrol.wait" not in ptx, label

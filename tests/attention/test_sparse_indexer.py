@@ -8,18 +8,24 @@ from typing import Any, Literal
 
 import pytest
 import torch
+import triton
+import triton.language as tl
+from _accelerators import sm12x_available
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.attention import (
     SparseIndexerKeyCache,
     sparse_indexer_storage_specs,
     sparse_indexer_topk,
     update_sparse_indexer_keys_,
 )
+from piper_kernels.attention._sparse_indexer.contracts import SparseIndexerScoreInputs
+from piper_kernels.attention._sparse_indexer.dispatch import select_score_plan
 from piper_kernels.attention._sparse_indexer.reference import (
     sparse_indexer_topk_reference,
     update_sparse_indexer_keys_reference_,
@@ -2988,3 +2994,142 @@ def test_sparse_indexer_topk_over_2048_no_cand_workspace_parity() -> None:
     ref_ids2, ref_cnt2 = sparse_indexer_topk_reference(q_bf, k_bf, 4096, is_causal=False, scale=1.0)
     assert torch.equal(cnt2, ref_cnt2)
     assert torch.equal(ids2, ref_ids2)
+
+
+@triton.jit
+def _pdl_delayed_fill_bf16_kernel(out_ptr, numel, val, delay_ns, block: tl.constexpr):
+    """Preceding SM120+ PDL primary that signals dependents before finishing its global store."""
+    tl.extra.cuda.gdc_launch_dependents()
+    tl.inline_asm_elementwise(
+        asm="nanosleep.u32 $1;",
+        constraints="=r,r",
+        args=[delay_ns],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+    offs = tl.program_id(0) * block + tl.arange(0, block)
+    tl.store(out_ptr + offs, tl.full((block,), val, dtype=tl.bfloat16), mask=offs < numel)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm12x_available(), reason="requires NVIDIA SM120+ PDL hardware")
+@pytest.mark.parametrize(
+    ("is_int8", "seq_q", "k_blocks", "expected_entry_kernel"),
+    [
+        pytest.param(True, 1, 4096, "sparse_indexer_score_hist_kernel", id="int8-q1-score-hist"),
+        pytest.param(True, 1, 32768, "sparse_indexer_zero_hist_kernel", id="int8-q1-zero-hist"),
+        pytest.param(True, 4, 4096, "sparse_indexer_quantize_q_int8_kernel", id="int8-q4-quant-q"),
+        pytest.param(False, 4, 4096, "sparse_indexer_score_kernel", id="bf16-q4-score"),
+    ],
+)
+def test_gpu_sparse_indexer_pdl_waits_for_preceding_pdl_producer(
+    is_int8: bool, seq_q: int, k_blocks: int, expected_entry_kernel: str
+) -> None:
+    """Primary-only sparse_indexer entry kernels must not launch early behind a PDL producer."""
+    dev = torch.device("cuda:0")
+    q = torch.zeros((1, seq_q, 4, 128), device=dev, dtype=_BF16)
+    k_base = torch.arange(k_blocks, device=dev, dtype=torch.int32).view(1, k_blocks, 1)
+    if is_int8:
+        k = ((k_base.expand(1, k_blocks, 128) % 120) - 60).to(_I8).contiguous()
+        ks: torch.Tensor | None = torch.linspace(0.01, 1.0, k_blocks, device=dev).view(1, k_blocks)
+    else:
+        k = (
+            torch.linspace(-1.0, 1.0, k_blocks, device=dev, dtype=_BF16)
+            .view(1, k_blocks, 1)
+            .expand(1, k_blocks, 128)
+            .contiguous()
+        )
+        ks = None
+    qoff = k_blocks - seq_q
+    with torch.inference_mode():
+        ref_ids, _ = sparse_indexer_topk(
+            torch.ones_like(q), k, 64, query_offset=qoff, key_scales=ks
+        )
+        zero_ids, _ = sparse_indexer_topk(
+            torch.zeros_like(q), k, 64, query_offset=qoff, key_scales=ks
+        )
+        assert not torch.equal(ref_ids, zero_ids)
+
+        block = 256
+        grid = ((q.numel() + block - 1) // block,)
+        _pdl_delayed_fill_bf16_kernel[grid](q, q.numel(), 1.0, 1, block=block)
+        with capture_triton_launches() as launched:
+            _ = sparse_indexer_topk(q, k, 64, query_offset=qoff, key_scales=ks)
+        assert launched[:1] == [expected_entry_kernel], launched
+        torch.cuda.synchronize()
+
+        for step in range(6):
+            q.zero_()
+            _pdl_delayed_fill_bf16_kernel[grid](q, q.numel(), 1.0, 500_000, block=block)
+            out_ids, _ = sparse_indexer_topk(q, k, 64, query_offset=qoff, key_scales=ks)
+            torch.cuda.synchronize()
+            assert torch.equal(out_ids, ref_ids), f"eager PDL race at step {step}"
+
+        graph_out = torch.empty_like(ref_ids)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            q.zero_()
+            _pdl_delayed_fill_bf16_kernel[grid](q, q.numel(), 1.0, 500_000, block=block)
+            out_, _ = sparse_indexer_topk(q, k, 64, query_offset=qoff, key_scales=ks)
+            graph_out.copy_(out_)
+        for step in range(6):
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(graph_out, ref_ids), f"CUDA Graph PDL race at step {step}"
+
+
+@pytest.mark.gpu
+@_REQUIRE_GPU
+@pytest.mark.parametrize(
+    ("h_idx", "seq_q"),
+    [
+        pytest.param(4, 5, id="h4-q5"),
+        pytest.param(4, 6, id="h4-q6"),
+        pytest.param(16, 5, id="h16-q5"),
+        pytest.param(16, 7, id="h16-q7"),
+    ],
+)
+def test_gpu_sparse_indexer_non_multiple_seq_q_single_chunk_and_parity(
+    h_idx: int, seq_q: int
+) -> None:
+    """Non-multiple seq_q fitting in workspace runs in 1 chunk (and q_subs=2 for h16 on CUDA)."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9840 + h_idx * 13 + seq_q)
+    batch, k_blocks, d_idx, top_k = 8, 4096, 128, 128
+    # Exact integer queries + dyadic scales guarantee lossless INT8 quantization and exact parity.
+    q_int = torch.randint(-12, 13, (batch, seq_q, h_idx, d_idx), device=dev, generator=gen)
+    q_int[..., 0] = 127
+    q = q_int.to(_BF16)
+    k = torch.randint(-64, 65, (batch, k_blocks, d_idx), device=dev, generator=gen).to(_I8)
+    ks = torch.randint(1, 9, (batch, k_blocks), device=dev, generator=gen).to(_FP32) * 0.125
+    hw = torch.randint(-3, 4, (batch, seq_q, h_idx), device=dev, generator=gen).to(_FP32)
+    qoff = k_blocks - seq_q
+
+    target = AcceleratorTarget.from_device(dev)
+    if target.is_nvidia_cuda and h_idx == 16:
+        plan = select_score_plan(
+            target,
+            SparseIndexerScoreInputs(
+                q_chunk=seq_q,
+                k_blocks=k_blocks,
+                h_idx=h_idx,
+                d_idx=d_idx,
+                is_int8=True,
+                batch=batch,
+            ),
+            num_sms=device_multiprocessor_count(dev),
+        )
+        assert plan.q_subs == 2
+
+    with torch.inference_mode(), capture_triton_launches() as launched:
+        ids, cnt = sparse_indexer_topk(
+            q, k, top_k, head_weights=hw, scale=1.0, query_offset=qoff, key_scales=ks
+        )
+    assert launched.count("sparse_indexer_score_kernel") == 1, launched
+    assert launched.count("sparse_indexer_radix_single_tile_kernel") == 1, launched
+    ref_ids, ref_cnt = sparse_indexer_topk_reference(
+        q, k, top_k, head_weights=hw, scale=1.0, query_offset=qoff, key_scales=ks
+    )
+    assert torch.equal(cnt, ref_cnt)
+    assert torch.equal(ids, ref_ids)

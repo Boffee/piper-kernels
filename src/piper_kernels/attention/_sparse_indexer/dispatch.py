@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import triton
 
@@ -83,7 +85,507 @@ def fused_score_hist_geometry(h_idx: int, d_idx: int) -> tuple[int, int, int]:
     return block_h, block_d, d_chunks
 
 
-def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
+@dataclass(frozen=True, slots=True)
+class _WindowSpec:
+    """Causal and sliding-window bounds shared by every sparse-indexer top-k kernel."""
+
+    q_off_buf: torch.Tensor
+    nkb_buf: torch.Tensor
+    has_q_off: bool
+    has_nkb: bool
+    query_offset_scalar: int
+    k_blocks: int
+    top_k: int
+    block_tokens: int
+    window_left: int
+    eff_right: int
+
+
+@dataclass(frozen=True, slots=True)
+class _TopkOutputs:
+    """Pre-allocated output tensors for one ``sparse_indexer_topk`` call."""
+
+    ids: torch.Tensor
+    counts: torch.Tensor
+    tail_starts: torch.Tensor
+    tail_lens: torch.Tensor
+    return_open_tail: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ScoreOperands:
+    """Query, key, optional scales/weights, and score scale passed to a scoring kernel."""
+
+    query: torch.Tensor
+    key: torch.Tensor
+    key_scales: torch.Tensor | None
+    head_weights: torch.Tensor | None
+    scale: float
+
+
+@dataclass(frozen=True, slots=True)
+class _RadixWorkspaces:
+    """Transient chunk score, histogram, and candidate buffers for radix selection."""
+
+    u_buf: torch.Tensor
+    hist_buf: torch.Tensor | None
+    cand_u: torch.Tensor | None
+    cand_ids: torch.Tensor | None
+
+
+def _allocate_workspaces(
+    device: torch.device,
+    *,
+    batch: int,
+    q_chunk_size: int,
+    k_blocks: int,
+    radix_plan: SparseIndexerRadixPlan,
+    use_pdl_zero_hist: bool,
+) -> _RadixWorkspaces:
+    """Allocate bounded per-chunk score, histogram, and candidate buffers."""
+    # Pad row stride to 16 uint32 (64B) so score_kernel avoids SGPR spills on non-div16
+    # k_blocks and preserves 64B row alignment across rows (<= 60 B/row overhead).
+    u_stride_k = ((k_blocks + 15) // 16) * 16
+    u_buf = torch.empty((batch, q_chunk_size, u_stride_k), dtype=torch.uint32, device=device)[
+        ..., :k_blocks
+    ]
+    max_chunk_rows = batch * q_chunk_size
+    hist_buf: torch.Tensor | None = None
+    if radix_plan.use_parallel_hist:
+        hist_shape = (max_chunk_rows, hist_workspace_stride(radix_plan.hist_bits))
+        hist_buf = (
+            torch.empty(hist_shape, dtype=torch.int32, device=device)
+            if use_pdl_zero_hist
+            else torch.zeros(hist_shape, dtype=torch.int32, device=device)
+        )
+    cand_u = (
+        torch.empty((max_chunk_rows, radix_plan.cand_cap), dtype=torch.uint32, device=device)
+        if radix_plan.cand_cap > 0
+        else None
+    )
+    cand_ids = (
+        torch.empty((max_chunk_rows, radix_plan.cand_cap), dtype=torch.int32, device=device)
+        if radix_plan.cand_cap > 0
+        else None
+    )
+    return _RadixWorkspaces(u_buf=u_buf, hist_buf=hist_buf, cand_u=cand_u, cand_ids=cand_ids)
+
+
+def _launch_short_fill(
+    window: _WindowSpec,
+    out: _TopkOutputs,
+    *,
+    batch: int,
+    seq_q: int,
+) -> None:
+    """Fast path when ``top_k == 0`` or ``k_blocks <= top_k`` (skips scoring & workspace)."""
+    block_n = min(2048, max(64, next_power_of_2(max(window.top_k, 1))))
+    with device_context(out.ids.device):
+        kernels.sparse_indexer_short_fill_kernel[(seq_q, batch)](
+            window.q_off_buf,
+            window.nkb_buf,
+            out.ids,
+            out.counts,
+            out.tail_starts,
+            out.tail_lens,
+            out.ids.stride(0),
+            out.ids.stride(1),
+            out.counts.stride(0),
+            out.counts.stride(1),
+            window.query_offset_scalar,
+            window.k_blocks,
+            window.top_k,
+            window.block_tokens,
+            window.window_left,
+            window.eff_right,
+            has_q_offsets=window.has_q_off,
+            has_num_key_blocks=window.has_nkb,
+            store_open_tail=out.return_open_tail,
+            block_n=block_n,
+            num_warps=4,
+        )
+
+
+def _quantize_q_int8(
+    query: torch.Tensor,
+    head_weights: torch.Tensor | None,
+    *,
+    scale: float,
+    use_pdl: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize queries to INT8 (acting as a primary-only PDL producer when ``use_pdl=True``)."""
+    batch, seq_q, h_idx, d_idx = query.shape
+    score_q = torch.empty((batch, seq_q, h_idx, d_idx), dtype=torch.int8, device=query.device)
+    score_w = torch.empty((batch, seq_q, h_idx), dtype=torch.float32, device=query.device)
+    w_buf = head_weights if head_weights is not None else query
+    stride_wb = head_weights.stride(0) if head_weights is not None else 0
+    stride_wq = head_weights.stride(1) if head_weights is not None else 0
+    stride_wh = head_weights.stride(2) if head_weights is not None else 0
+    with device_context(query.device):
+        kernels.sparse_indexer_quantize_q_int8_kernel[(seq_q * h_idx, batch)](
+            query,
+            w_buf,
+            score_q,
+            score_w,
+            query.stride(0),
+            query.stride(1),
+            query.stride(2),
+            stride_wb,
+            stride_wq,
+            stride_wh,
+            score_q.stride(0),
+            score_q.stride(1),
+            score_q.stride(2),
+            score_w.stride(0),
+            score_w.stride(1),
+            h_idx,
+            d_idx,
+            scale,
+            has_weights=head_weights is not None,
+            block_d=max(16, next_power_of_2(d_idx)),
+            use_pdl=use_pdl,
+            num_warps=4,
+        )
+    return score_q, score_w
+
+
+def _launch_fused_score_chunk(
+    ops: _ScoreOperands,
+    ws: _RadixWorkspaces,
+    window: _WindowSpec,
+    radix_plan: SparseIndexerRadixPlan,
+    *,
+    q_start: int,
+    cur_q: int,
+    use_pdl: bool,
+    use_fused_hist: bool,
+) -> None:
+    """Launch decode fused INT8 score+hist (with optional primary-only PDL zero-hist)."""
+    batch, _, h_idx, d_idx = ops.query.shape
+    use_pdl_zero_hist = use_pdl and use_fused_hist and ws.hist_buf is not None
+    fused_bh, fused_bd, fused_d_chunks = fused_score_hist_geometry(h_idx, d_idx)
+    w_buf = ops.head_weights if ops.head_weights is not None else ops.query
+    k_sc_buf = ops.key_scales if ops.key_scales is not None else ops.query
+    h_arg = ws.hist_buf if ws.hist_buf is not None else window.q_off_buf
+    h_stride = ws.hist_buf.stride(0) if ws.hist_buf is not None else 0
+    # Only set launch_pdl=True when waiting on our own preceding zero_hist kernel.
+    pdl_opts = {"launch_pdl": True} if use_pdl_zero_hist else {}
+    lds_opts = lds_only_fence_options(radix_plan.lds_only_fences) if not use_fused_hist else {}
+    with device_context(ops.query.device):
+        if use_pdl_zero_hist:
+            assert ws.hist_buf is not None
+            # Primary-only PDL producer: emit gdc_launch_dependents without launch_pdl=True so
+            # zero_hist waits for any preceding unrelated producer before launching score_hist
+            # early.
+            kernels.sparse_indexer_zero_hist_kernel[(batch * cur_q,)](
+                ws.hist_buf,
+                ws.hist_buf.stride(0),
+                hist_bits=radix_plan.hist_bits,
+                use_pdl=True,
+                num_warps=4,
+            )
+
+        kernels.sparse_indexer_score_hist_kernel[
+            (radix_plan.fused_score_hist_splits, cur_q, batch)
+        ](
+            ops.query,
+            ops.key,
+            k_sc_buf,
+            w_buf,
+            window.q_off_buf,
+            window.nkb_buf,
+            ws.u_buf,
+            h_arg,
+            ops.query.stride(0),
+            ops.query.stride(1),
+            ops.query.stride(2),
+            ops.key.stride(0),
+            ops.key.stride(1),
+            ops.key_scales.stride(0) if ops.key_scales is not None else 0,
+            ops.head_weights.stride(0) if ops.head_weights is not None else 0,
+            ops.head_weights.stride(1) if ops.head_weights is not None else 0,
+            ops.head_weights.stride(2) if ops.head_weights is not None else 0,
+            ws.u_buf.stride(0),
+            ws.u_buf.stride(1),
+            h_stride,
+            q_start,
+            window.query_offset_scalar,
+            cur_q,
+            window.k_blocks,
+            h_idx,
+            d_idx,
+            window.top_k,
+            radix_plan.fused_score_hist_splits,
+            window.block_tokens,
+            window.window_left,
+            window.eff_right,
+            ops.scale,
+            has_weights=ops.head_weights is not None,
+            has_q_offsets=window.has_q_off,
+            has_num_key_blocks=window.has_nkb,
+            exact_h=h_idx == fused_bh,
+            exact_d=d_idx == fused_bd * fused_d_chunks,
+            hist_bits=radix_plan.hist_bits,
+            block_h=fused_bh,
+            block_k=radix_plan.fused_score_hist_block_k,
+            block_d=fused_bd,
+            d_chunks=fused_d_chunks,
+            compute_hist=use_fused_hist,
+            hist_block=1024,
+            wait_zero_pdl=use_pdl_zero_hist,
+            use_pdl=use_pdl,
+            num_warps=radix_plan.fused_score_hist_warps,
+            num_stages=radix_plan.fused_score_hist_stages,
+            **lds_opts,
+            **pdl_opts,
+        )
+
+
+def _launch_score_chunk(
+    ops: _ScoreOperands,
+    u_buf: torch.Tensor,
+    window: _WindowSpec,
+    score_plan: SparseIndexerScorePlan,
+    *,
+    q_start: int,
+    cur_q: int,
+    use_pdl: bool,
+    lds_only_fences: bool,
+) -> None:
+    """Score one query chunk into ``u_buf`` using ``sparse_indexer_score_kernel``."""
+    batch, _, h_idx, d_idx = ops.query.shape
+    is_int8_keys = ops.key.dtype is torch.int8
+    q_subs = score_plan.q_subs if (is_int8_keys and d_idx <= score_plan.block_d) else 1
+    num_k_tiles = triton.cdiv(window.k_blocks, score_plan.block_k)
+    num_q_tiles = triton.cdiv(cur_q, score_plan.block_q * q_subs)
+    score_grid = (
+        (num_q_tiles, num_k_tiles, batch)
+        if score_plan.swap_grid
+        else (num_k_tiles, num_q_tiles, batch)
+    )
+    w_buf = ops.head_weights if ops.head_weights is not None else ops.query
+    k_sc_buf = ops.key_scales if ops.key_scales is not None else ops.query
+    # Only set launch_pdl=True when waiting on our own preceding quantize_q_int8 kernel.
+    wait_q_pdl = is_int8_keys and use_pdl
+    pdl_opts = {"launch_pdl": True} if wait_q_pdl else {}
+    with device_context(ops.query.device):
+        kernels.sparse_indexer_score_kernel[score_grid](
+            ops.query,
+            ops.key,
+            k_sc_buf,
+            w_buf,
+            window.q_off_buf,
+            window.nkb_buf,
+            u_buf,
+            ops.query.stride(0),
+            ops.query.stride(1),
+            ops.query.stride(2),
+            ops.key.stride(0),
+            ops.key.stride(1),
+            ops.key_scales.stride(0) if ops.key_scales is not None else 0,
+            ops.head_weights.stride(0) if ops.head_weights is not None else 0,
+            ops.head_weights.stride(1) if ops.head_weights is not None else 0,
+            ops.head_weights.stride(2) if ops.head_weights is not None else 0,
+            u_buf.stride(0),
+            u_buf.stride(1),
+            q_start,
+            window.query_offset_scalar,
+            cur_q,
+            window.k_blocks,
+            h_idx,
+            d_idx,
+            window.top_k,
+            window.block_tokens,
+            window.window_left,
+            window.eff_right,
+            ops.scale,
+            is_int8=is_int8_keys,
+            has_weights=ops.head_weights is not None,
+            has_q_offsets=window.has_q_off,
+            has_num_key_blocks=window.has_nkb,
+            use_ieee_dot=ops.query.dtype is torch.float32,
+            single_h_chunk=h_idx <= score_plan.block_h,
+            exact_h=h_idx == score_plan.block_h,
+            exact_d=(d_idx % score_plan.block_d) == 0,
+            swap_grid=score_plan.swap_grid,
+            block_q=score_plan.block_q,
+            block_h=score_plan.block_h,
+            block_k=score_plan.block_k,
+            block_d=score_plan.block_d,
+            q_subs=q_subs,
+            wait_q_pdl=wait_q_pdl,
+            use_pdl=use_pdl,
+            num_warps=score_plan.num_warps,
+            num_stages=score_plan.num_stages,
+            **lds_only_fence_options(lds_only_fences),
+            **pdl_opts,
+        )
+
+
+def _launch_radix_chunk(
+    ws: _RadixWorkspaces,
+    window: _WindowSpec,
+    out: _TopkOutputs,
+    radix_plan: SparseIndexerRadixPlan,
+    *,
+    q_start: int,
+    cur_q: int,
+    clear_hist: bool,
+    use_pdl: bool,
+    use_fused_hist: bool,
+) -> None:
+    """Select deterministic top-k block IDs for one scored query chunk."""
+    cur_rows = ws.u_buf.shape[0] * cur_q
+    pdl_opts = {"launch_pdl": True} if use_pdl else {}
+    lds_opts = lds_only_fence_options(radix_plan.lds_only_fences)
+    with device_context(ws.u_buf.device):
+        if not (radix_plan.use_parallel_hist and ws.hist_buf is not None):
+            kernels.sparse_indexer_radix_single_tile_kernel[(cur_rows,)](
+                ws.u_buf,
+                window.q_off_buf,
+                window.nkb_buf,
+                out.ids,
+                out.counts,
+                out.tail_starts,
+                out.tail_lens,
+                ws.u_buf.stride(0),
+                ws.u_buf.stride(1),
+                out.ids.stride(0),
+                out.ids.stride(1),
+                out.counts.stride(0),
+                out.counts.stride(1),
+                q_start,
+                window.query_offset_scalar,
+                cur_q,
+                window.k_blocks,
+                window.top_k,
+                window.block_tokens,
+                window.window_left,
+                window.eff_right,
+                has_q_offsets=window.has_q_off,
+                has_num_key_blocks=window.has_nkb,
+                store_open_tail=out.return_open_tail,
+                block_n=radix_plan.block_n,
+                use_pdl=use_pdl,
+                num_warps=radix_plan.single_tile_warps,
+                **lds_opts,
+                **pdl_opts,
+            )
+            return
+
+        if not use_fused_hist:
+            kernels.sparse_indexer_radix_hist_kernel[(radix_plan.num_splits, cur_rows)](
+                ws.u_buf,
+                window.q_off_buf,
+                window.nkb_buf,
+                ws.hist_buf,
+                ws.u_buf.stride(0),
+                ws.u_buf.stride(1),
+                ws.hist_buf.stride(0),
+                q_start,
+                window.query_offset_scalar,
+                cur_q,
+                window.k_blocks,
+                window.top_k,
+                radix_plan.num_splits,
+                window.block_tokens,
+                window.window_left,
+                window.eff_right,
+                has_q_offsets=window.has_q_off,
+                has_num_key_blocks=window.has_nkb,
+                hist_bits=radix_plan.hist_bits,
+                block_n=radix_plan.block_n,
+                use_pdl=use_pdl,
+                num_warps=radix_plan.hist_warps,
+                **lds_opts,
+                **pdl_opts,
+            )
+        if ws.cand_u is not None and ws.cand_ids is not None:
+            kernels.sparse_indexer_radix_filter_kernel[(radix_plan.num_splits, cur_rows)](
+                ws.u_buf,
+                window.q_off_buf,
+                window.nkb_buf,
+                ws.hist_buf,
+                ws.cand_u,
+                ws.cand_ids,
+                ws.u_buf.stride(0),
+                ws.u_buf.stride(1),
+                ws.hist_buf.stride(0),
+                ws.cand_u.stride(0),
+                q_start,
+                window.query_offset_scalar,
+                cur_q,
+                window.k_blocks,
+                window.top_k,
+                radix_plan.num_splits,
+                radix_plan.cand_cap,
+                window.block_tokens,
+                window.window_left,
+                window.eff_right,
+                has_q_offsets=window.has_q_off,
+                has_num_key_blocks=window.has_nkb,
+                hist_bits=radix_plan.hist_bits,
+                block_n=radix_plan.block_n,
+                use_pdl=use_pdl,
+                num_warps=radix_plan.filter_warps,
+                **lds_opts,
+                **pdl_opts,
+            )
+            has_cand_workspace = True
+            cand_u_arg = ws.cand_u
+            cand_ids_arg = ws.cand_ids
+            cand_stride = ws.cand_u.stride(0)
+            top_k_pad = max(16, next_power_of_2(window.top_k))
+        else:
+            has_cand_workspace = False
+            cand_u_arg = ws.u_buf
+            cand_ids_arg = out.ids
+            cand_stride = 0
+            top_k_pad = 16
+        kernels.sparse_indexer_radix_finalize_kernel[(cur_rows,)](
+            ws.u_buf,
+            ws.hist_buf,
+            cand_u_arg,
+            cand_ids_arg,
+            window.q_off_buf,
+            window.nkb_buf,
+            out.ids,
+            out.counts,
+            out.tail_starts,
+            out.tail_lens,
+            ws.u_buf.stride(0),
+            ws.u_buf.stride(1),
+            ws.hist_buf.stride(0),
+            cand_stride,
+            out.ids.stride(0),
+            out.ids.stride(1),
+            out.counts.stride(0),
+            out.counts.stride(1),
+            q_start,
+            window.query_offset_scalar,
+            cur_q,
+            window.k_blocks,
+            window.top_k,
+            radix_plan.cand_cap,
+            window.block_tokens,
+            window.window_left,
+            window.eff_right,
+            has_q_offsets=window.has_q_off,
+            has_num_key_blocks=window.has_nkb,
+            store_open_tail=out.return_open_tail,
+            hist_bits=radix_plan.hist_bits,
+            block_n=radix_plan.finalize_block_n,
+            reg_cap=radix_plan.finalize_reg_cap,
+            top_k_pad=top_k_pad,
+            has_cand_workspace=has_cand_workspace,
+            clear_hist=clear_hist,
+            use_pdl=use_pdl,
+            num_warps=radix_plan.finalize_warps,
+            **pdl_opts,
+        )
+
+
+def sparse_indexer_topk_dispatch(  # noqa: PLR0913 - validated sparse_indexer_topk operand surface
     query: torch.Tensor,
     key: torch.Tensor,
     top_k: int,
@@ -115,52 +617,34 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     else:
         out_tail_starts = torch.empty((0,), dtype=torch.int32, device=device)
         out_tail_lens = torch.empty((0,), dtype=torch.int32, device=device)
+    out = _TopkOutputs(out_ids, out_counts, out_tail_starts, out_tail_lens, return_open_tail)
 
     if batch == 0 or seq_q == 0:
-        return out_ids, out_counts, out_tail_starts, out_tail_lens
+        return out.ids, out.counts, out.tail_starts, out.tail_lens
 
-    has_q_off = query_offsets is not None
-    has_nkb = num_key_blocks is not None
-    q_off_buf = query_offsets if query_offsets is not None else out_counts
-    nkb_buf = num_key_blocks if num_key_blocks is not None else out_counts
+    window = _WindowSpec(
+        q_off_buf=query_offsets if query_offsets is not None else out.counts,
+        nkb_buf=num_key_blocks if num_key_blocks is not None else out.counts,
+        has_q_off=query_offsets is not None,
+        has_nkb=num_key_blocks is not None,
+        query_offset_scalar=query_offset_scalar,
+        k_blocks=k_blocks,
+        top_k=top_k,
+        block_tokens=block_tokens,
+        window_left=window_left,
+        eff_right=eff_right,
+    )
 
-    # Fast short-sequence / empty-key / top_k==0 path: skip scoring and workspace completely.
     if top_k == 0 or k_blocks <= top_k:
-        block_n = min(2048, max(64, next_power_of_2(max(top_k, 1))))
-        with device_context(device):
-            kernels.sparse_indexer_short_fill_kernel[(seq_q, batch)](
-                q_off_buf,
-                nkb_buf,
-                out_ids,
-                out_counts,
-                out_tail_starts,
-                out_tail_lens,
-                out_ids.stride(0),
-                out_ids.stride(1),
-                out_counts.stride(0),
-                out_counts.stride(1),
-                query_offset_scalar,
-                k_blocks,
-                top_k,
-                block_tokens,
-                window_left,
-                eff_right,
-                has_q_offsets=has_q_off,
-                has_num_key_blocks=has_nkb,
-                store_open_tail=return_open_tail,
-                block_n=block_n,
-                num_warps=4,
-            )
-        return out_ids, out_counts, out_tail_starts, out_tail_lens
+        _launch_short_fill(window, out, batch=batch, seq_q=seq_q)
+        return out.ids, out.counts, out.tail_starts, out.tail_lens
 
     # Bounded query chunking so transient uint32 score buffer stays <= 64 MiB.
     max_rows = max(batch, (_MAX_SCORE_WORKSPACE_BYTES // 4) // k_blocks)
-    q_chunk_cap = max(1, max_rows // batch)
-    q_chunk_size = min(seq_q, q_chunk_cap)
+    q_chunk_size = min(seq_q, max(1, max_rows // batch))
 
     num_sms = device_multiprocessor_count(device)
     is_int8_keys = key.dtype is torch.int8
-    is_fp32_score = not is_int8_keys and query.dtype is torch.float32
     score_plan = select_score_plan(
         target,
         SparseIndexerScoreInputs(
@@ -169,39 +653,21 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
             h_idx=h_idx,
             d_idx=d_idx,
             is_int8=is_int8_keys,
-            is_fp32=is_fp32_score,
+            is_fp32=not is_int8_keys and query.dtype is torch.float32,
             batch=batch,
         ),
         num_sms=num_sms,
         backend=backend,
     )
 
-    block_q = score_plan.block_q
-    block_h = score_plan.block_h
-    block_k = score_plan.block_k
-    block_d = score_plan.block_d
-    if q_chunk_size > block_q:
-        q_chunk_size = (q_chunk_size // block_q) * block_q
+    # Only align q_chunk_size down to block_q when workspace limits actually split seq_q.
+    if q_chunk_size < seq_q and q_chunk_size > score_plan.block_q:
+        q_chunk_size = (q_chunk_size // score_plan.block_q) * score_plan.block_q
 
-    # Pad row stride to 16 uint32 (64B) so score_kernel avoids SGPR spills on non-div16
-    # k_blocks and preserves 64B row alignment across rows (<= 60 B/row overhead).
-    u_stride_k = ((k_blocks + 15) // 16) * 16
-    u_buf = torch.empty((batch, q_chunk_size, u_stride_k), dtype=torch.uint32, device=device)[
-        ..., :k_blocks
-    ]
-
-    has_weights = head_weights is not None
-    w_buf = head_weights if head_weights is not None else query
-    stride_wb = head_weights.stride(0) if head_weights is not None else 0
-    stride_wq = head_weights.stride(1) if head_weights is not None else 0
-    stride_wh = head_weights.stride(2) if head_weights is not None else 0
-    use_ieee_dot = query.dtype is torch.float32
-
-    max_chunk_rows = batch * q_chunk_size
     radix_plan = select_radix_plan(
         target,
         SparseIndexerRadixInputs(
-            max_chunk_rows=max_chunk_rows,
+            max_chunk_rows=batch * q_chunk_size,
             k_blocks=k_blocks,
             top_k=top_k,
             q_chunk=q_chunk_size,
@@ -213,10 +679,6 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
 
     clear_hist = seq_q > q_chunk_size
     use_pdl = radix_plan.use_pdl and not clear_hist
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if use_pdl else {}
-    lds_opts = lds_only_fence_options(radix_plan.lds_only_fences)
-
-    # Fused INT8 decode score + inline Q quant (+ optional post-loop Pass-0 hist when parallel).
     use_fused_score = (
         is_int8_keys
         and radix_plan.fused_score_hist_splits > 0
@@ -226,348 +688,58 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0912, PLR0913, PLR0915
     use_fused_hist = (
         use_fused_score and radix_plan.use_parallel_hist and radix_plan.fuse_hist_in_score
     )
-    use_pdl_zero_hist = use_pdl and use_fused_hist
+    ws = _allocate_workspaces(
+        device,
+        batch=batch,
+        q_chunk_size=q_chunk_size,
+        k_blocks=k_blocks,
+        radix_plan=radix_plan,
+        use_pdl_zero_hist=use_pdl and use_fused_hist,
+    )
 
-    hist_buf: torch.Tensor | None = None
-    cand_u: torch.Tensor | None = None
-    cand_ids: torch.Tensor | None = None
-    if radix_plan.use_parallel_hist:
-        hist_shape = (max_chunk_rows, hist_workspace_stride(radix_plan.hist_bits))
-        hist_buf = (
-            torch.empty(hist_shape, dtype=torch.int32, device=device)
-            if use_pdl_zero_hist
-            else torch.zeros(hist_shape, dtype=torch.int32, device=device)
-        )
-    if radix_plan.cand_cap > 0:
-        cand_u = torch.empty(
-            (max_chunk_rows, radix_plan.cand_cap), dtype=torch.uint32, device=device
-        )
-        cand_ids = torch.empty(
-            (max_chunk_rows, radix_plan.cand_cap), dtype=torch.int32, device=device
-        )
-
-    score_q = query
-    score_w = w_buf
-    score_swb, score_swq, score_swh = stride_wb, stride_wq, stride_wh
-    score_has_weights = has_weights
-    k_sc_buf = key_scales if key_scales is not None else query
-    stride_ksb = key_scales.stride(0) if key_scales is not None else 0
     if is_int8_keys and not use_fused_score:
-        score_q = torch.empty((batch, seq_q, h_idx, d_idx), dtype=torch.int8, device=device)
-        score_w = torch.empty((batch, seq_q, h_idx), dtype=torch.float32, device=device)
-        score_swb, score_swq, score_swh = score_w.stride(0), score_w.stride(1), score_w.stride(2)
-        score_has_weights = True
+        score_q, score_w = _quantize_q_int8(query, head_weights, scale=scale, use_pdl=use_pdl)
+        score_ops = _ScoreOperands(score_q, key, key_scales, score_w, scale)
+    else:
+        score_ops = _ScoreOperands(query, key, key_scales, head_weights, scale)
 
-    with device_context(device):
-        if is_int8_keys and not use_fused_score:
-            q_quant_bd = max(16, next_power_of_2(d_idx))
-            kernels.sparse_indexer_quantize_q_int8_kernel[(seq_q * h_idx, batch)](
-                query,
-                w_buf,
-                score_q,
-                score_w,
-                query.stride(0),
-                query.stride(1),
-                query.stride(2),
-                stride_wb,
-                stride_wq,
-                stride_wh,
-                score_q.stride(0),
-                score_q.stride(1),
-                score_q.stride(2),
-                score_w.stride(0),
-                score_w.stride(1),
-                h_idx,
-                d_idx,
-                scale,
-                has_weights=has_weights,
-                block_d=q_quant_bd,
+    for q_start in range(0, seq_q, q_chunk_size):
+        cur_q = min(q_chunk_size, seq_q - q_start)
+        if use_fused_score:
+            _launch_fused_score_chunk(
+                score_ops,
+                ws,
+                window,
+                radix_plan,
+                q_start=q_start,
+                cur_q=cur_q,
                 use_pdl=use_pdl,
-                num_warps=4,
-                **pdl_opts,
+                use_fused_hist=use_fused_hist,
             )
+        else:
+            _launch_score_chunk(
+                score_ops,
+                ws.u_buf,
+                window,
+                score_plan,
+                q_start=q_start,
+                cur_q=cur_q,
+                use_pdl=use_pdl,
+                lds_only_fences=radix_plan.lds_only_fences,
+            )
+        _launch_radix_chunk(
+            ws,
+            window,
+            out,
+            radix_plan,
+            q_start=q_start,
+            cur_q=cur_q,
+            clear_hist=clear_hist,
+            use_pdl=use_pdl,
+            use_fused_hist=use_fused_hist,
+        )
 
-        for q_start in range(0, seq_q, q_chunk_size):
-            cur_q = min(q_chunk_size, seq_q - q_start)
-            cur_rows = batch * cur_q
-
-            if use_pdl_zero_hist and hist_buf is not None:
-                kernels.sparse_indexer_zero_hist_kernel[(cur_rows,)](
-                    hist_buf,
-                    hist_buf.stride(0),
-                    hist_bits=radix_plan.hist_bits,
-                    use_pdl=True,
-                    num_warps=4,
-                    **pdl_opts,
-                )
-
-            # 1. Score chunk into sortable uint32 scores (and optional fused Pass-0 histogram).
-            if use_fused_score:
-                fused_bk = radix_plan.fused_score_hist_block_k
-                fused_bh, fused_bd, fused_d_chunks = fused_score_hist_geometry(h_idx, d_idx)
-                h_arg = hist_buf if hist_buf is not None else out_counts
-                h_stride = hist_buf.stride(0) if hist_buf is not None else 0
-                kernels.sparse_indexer_score_hist_kernel[
-                    (radix_plan.fused_score_hist_splits, cur_q, batch)
-                ](
-                    query,
-                    key,
-                    k_sc_buf,
-                    w_buf,
-                    q_off_buf,
-                    nkb_buf,
-                    u_buf,
-                    h_arg,
-                    query.stride(0),
-                    query.stride(1),
-                    query.stride(2),
-                    key.stride(0),
-                    key.stride(1),
-                    stride_ksb,
-                    stride_wb,
-                    stride_wq,
-                    stride_wh,
-                    u_buf.stride(0),
-                    u_buf.stride(1),
-                    h_stride,
-                    q_start,
-                    query_offset_scalar,
-                    cur_q,
-                    k_blocks,
-                    h_idx,
-                    d_idx,
-                    top_k,
-                    radix_plan.fused_score_hist_splits,
-                    block_tokens,
-                    window_left,
-                    eff_right,
-                    scale,
-                    has_weights=has_weights,
-                    has_q_offsets=has_q_off,
-                    has_num_key_blocks=has_nkb,
-                    exact_h=h_idx == fused_bh,
-                    exact_d=d_idx == fused_bd * fused_d_chunks,
-                    hist_bits=radix_plan.hist_bits,
-                    block_h=fused_bh,
-                    block_k=fused_bk,
-                    block_d=fused_bd,
-                    d_chunks=fused_d_chunks,
-                    compute_hist=use_fused_hist,
-                    hist_block=1024,
-                    wait_zero_pdl=use_pdl_zero_hist,
-                    use_pdl=use_pdl,
-                    num_warps=radix_plan.fused_score_hist_warps,
-                    num_stages=radix_plan.fused_score_hist_stages,
-                    **(lds_opts if not use_fused_hist else {}),
-                    **pdl_opts,
-                )
-            else:
-                q_subs = score_plan.q_subs if (is_int8_keys and d_idx <= block_d) else 1
-                num_k_tiles = triton.cdiv(k_blocks, block_k)
-                num_q_tiles = triton.cdiv(cur_q, block_q * q_subs)
-                score_grid = (
-                    (num_q_tiles, num_k_tiles, batch)
-                    if score_plan.swap_grid
-                    else (num_k_tiles, num_q_tiles, batch)
-                )
-                kernels.sparse_indexer_score_kernel[score_grid](
-                    score_q,
-                    key,
-                    k_sc_buf,
-                    score_w,
-                    q_off_buf,
-                    nkb_buf,
-                    u_buf,
-                    score_q.stride(0),
-                    score_q.stride(1),
-                    score_q.stride(2),
-                    key.stride(0),
-                    key.stride(1),
-                    stride_ksb,
-                    score_swb,
-                    score_swq,
-                    score_swh,
-                    u_buf.stride(0),
-                    u_buf.stride(1),
-                    q_start,
-                    query_offset_scalar,
-                    cur_q,
-                    k_blocks,
-                    h_idx,
-                    d_idx,
-                    top_k,
-                    block_tokens,
-                    window_left,
-                    eff_right,
-                    scale,
-                    is_int8=is_int8_keys,
-                    has_weights=score_has_weights,
-                    has_q_offsets=has_q_off,
-                    has_num_key_blocks=has_nkb,
-                    use_ieee_dot=use_ieee_dot,
-                    single_h_chunk=h_idx <= block_h,
-                    exact_h=h_idx == block_h,
-                    exact_d=(d_idx % block_d) == 0,
-                    swap_grid=score_plan.swap_grid,
-                    block_q=block_q,
-                    block_h=block_h,
-                    block_k=block_k,
-                    block_d=block_d,
-                    q_subs=q_subs,
-                    wait_q_pdl=is_int8_keys and use_pdl,
-                    use_pdl=use_pdl,
-                    num_warps=score_plan.num_warps,
-                    num_stages=score_plan.num_stages,
-                    **lds_opts,
-                    **pdl_opts,
-                )
-
-            # 2. Deterministic radix top-k: single-tile 4x8-bit LDS or parallel LDS radix.
-            if radix_plan.use_parallel_hist and hist_buf is not None:
-                if not use_fused_hist:
-                    kernels.sparse_indexer_radix_hist_kernel[(radix_plan.num_splits, cur_rows)](
-                        u_buf,
-                        q_off_buf,
-                        nkb_buf,
-                        hist_buf,
-                        u_buf.stride(0),
-                        u_buf.stride(1),
-                        hist_buf.stride(0),
-                        q_start,
-                        query_offset_scalar,
-                        cur_q,
-                        k_blocks,
-                        top_k,
-                        radix_plan.num_splits,
-                        block_tokens,
-                        window_left,
-                        eff_right,
-                        has_q_offsets=has_q_off,
-                        has_num_key_blocks=has_nkb,
-                        hist_bits=radix_plan.hist_bits,
-                        block_n=radix_plan.block_n,
-                        use_pdl=use_pdl,
-                        num_warps=radix_plan.hist_warps,
-                        **lds_opts,
-                        **pdl_opts,
-                    )
-                if cand_u is not None and cand_ids is not None:
-                    kernels.sparse_indexer_radix_filter_kernel[(radix_plan.num_splits, cur_rows)](
-                        u_buf,
-                        q_off_buf,
-                        nkb_buf,
-                        hist_buf,
-                        cand_u,
-                        cand_ids,
-                        u_buf.stride(0),
-                        u_buf.stride(1),
-                        hist_buf.stride(0),
-                        cand_u.stride(0),
-                        q_start,
-                        query_offset_scalar,
-                        cur_q,
-                        k_blocks,
-                        top_k,
-                        radix_plan.num_splits,
-                        radix_plan.cand_cap,
-                        block_tokens,
-                        window_left,
-                        eff_right,
-                        has_q_offsets=has_q_off,
-                        has_num_key_blocks=has_nkb,
-                        hist_bits=radix_plan.hist_bits,
-                        block_n=radix_plan.block_n,
-                        use_pdl=use_pdl,
-                        num_warps=radix_plan.filter_warps,
-                        **lds_opts,
-                        **pdl_opts,
-                    )
-                    has_cand_workspace = True
-                    cand_u_arg = cand_u
-                    cand_ids_arg = cand_ids
-                    cand_stride = cand_u.stride(0)
-                    top_k_pad = max(16, next_power_of_2(top_k))
-                else:
-                    has_cand_workspace = False
-                    cand_u_arg = u_buf
-                    cand_ids_arg = out_ids
-                    cand_stride = 0
-                    top_k_pad = 16
-                kernels.sparse_indexer_radix_finalize_kernel[(cur_rows,)](
-                    u_buf,
-                    hist_buf,
-                    cand_u_arg,
-                    cand_ids_arg,
-                    q_off_buf,
-                    nkb_buf,
-                    out_ids,
-                    out_counts,
-                    out_tail_starts,
-                    out_tail_lens,
-                    u_buf.stride(0),
-                    u_buf.stride(1),
-                    hist_buf.stride(0),
-                    cand_stride,
-                    out_ids.stride(0),
-                    out_ids.stride(1),
-                    out_counts.stride(0),
-                    out_counts.stride(1),
-                    q_start,
-                    query_offset_scalar,
-                    cur_q,
-                    k_blocks,
-                    top_k,
-                    radix_plan.cand_cap,
-                    block_tokens,
-                    window_left,
-                    eff_right,
-                    has_q_offsets=has_q_off,
-                    has_num_key_blocks=has_nkb,
-                    store_open_tail=return_open_tail,
-                    hist_bits=radix_plan.hist_bits,
-                    block_n=radix_plan.finalize_block_n,
-                    reg_cap=radix_plan.finalize_reg_cap,
-                    top_k_pad=top_k_pad,
-                    has_cand_workspace=has_cand_workspace,
-                    clear_hist=clear_hist,
-                    use_pdl=use_pdl,
-                    num_warps=radix_plan.finalize_warps,
-                    **pdl_opts,
-                )
-            else:
-                kernels.sparse_indexer_radix_single_tile_kernel[(cur_rows,)](
-                    u_buf,
-                    q_off_buf,
-                    nkb_buf,
-                    out_ids,
-                    out_counts,
-                    out_tail_starts,
-                    out_tail_lens,
-                    u_buf.stride(0),
-                    u_buf.stride(1),
-                    out_ids.stride(0),
-                    out_ids.stride(1),
-                    out_counts.stride(0),
-                    out_counts.stride(1),
-                    q_start,
-                    query_offset_scalar,
-                    cur_q,
-                    k_blocks,
-                    top_k,
-                    block_tokens,
-                    window_left,
-                    eff_right,
-                    has_q_offsets=has_q_off,
-                    has_num_key_blocks=has_nkb,
-                    store_open_tail=return_open_tail,
-                    block_n=radix_plan.block_n,
-                    use_pdl=use_pdl,
-                    num_warps=radix_plan.single_tile_warps,
-                    **lds_opts,
-                    **pdl_opts,
-                )
-
-    return out_ids, out_counts, out_tail_starts, out_tail_lens
+    return out.ids, out.counts, out.tail_starts, out.tail_lens
 
 
 def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
