@@ -24,7 +24,7 @@ from piper_kernels.weights._convrot.validation import (
     validate_activation_scale,
     validate_group_size,
 )
-from piper_kernels.weights._dispatch import require_untransposed
+from piper_kernels.weights._storage import require_untransposed
 
 _SUPPORTED_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 

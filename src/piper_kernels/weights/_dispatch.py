@@ -1,19 +1,31 @@
-"""Shared base class, dispatch helpers, and zero-copy storage boundary for quantized weights."""
+"""Shared ``QuantizedWeight`` base class and ATen/Torch-function dispatch handlers."""
 
 from __future__ import annotations
 
 import functools
-import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Self, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 import torch
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from piper_kernels._source_hash import package_source_digest
-from piper_kernels._validation import is_fake_tensor
+from piper_kernels.weights._storage import (
+    StoragePlan,
+    WeightCapabilities,
+    merge_kind,
+    normalize_slot_indices,
+    parse_storage_metadata,
+    parse_storage_tensors,
+    require_untransposed,
+    validate_cpu_slot_mapping,
+    validate_empty_active_args,
+    validate_merge_shapes,
+    validate_plan_inputs,
+    validate_shared_merge_attrs,
+    validate_transcode_target_type,
+)
 
 if TYPE_CHECKING:
     from torch._ops import OpOverload
@@ -21,343 +33,10 @@ if TYPE_CHECKING:
 _IGNORED_COPY_METADATA = frozenset({"dtype", "transposed"})
 
 
-class SlotSpan(NamedTuple):
-    """Contiguous element span ``[offset, offset + prod(shape))`` inside a source storage slot."""
-
-    offset: int
-    shape: tuple[int, ...]
-
-
-class StridedSlotSpan(NamedTuple):
-    """Uniform 2-D strided element slice across ``num_chunks`` chunks of ``chunk`` elements."""
-
-    offset: int
-    chunk: int
-    stride: int
-    num_chunks: int
-    shape: tuple[int, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class GatherSlotSpan:
-    """Variable-length per-chunk element gather into a contiguous output tensor."""
-
-    offsets: torch.Tensor
-    lengths: torch.Tensor
-    shape: tuple[int, ...]
-
-    __hash__ = None  # pyright: ignore[reportAssignmentType]
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, GatherSlotSpan):
-            return NotImplemented
-        return (
-            self.shape == other.shape
-            and torch.equal(self.offsets, other.offsets)
-            and torch.equal(self.lengths, other.lengths)
-        )
-
-
-type SliceSpan = SlotSpan | StridedSlotSpan | GatherSlotSpan | None
-
-
-class ConcatSlotSpan(NamedTuple):
-    """Concatenate per-input slot slices along ``dim=0`` into ``shape``."""
-
-    parts: tuple[tuple[int, SliceSpan], ...]
-    shape: tuple[int, ...]
-
-
-type StorageSlotSpec = SliceSpan | ConcatSlotSpan | torch.Tensor
-
-
-@dataclass(frozen=True, slots=True)
-class StoragePlan:
-    """Declarative per-slot storage transform plan and ``from_storage``-compatible metadata."""
-
-    slots: Mapping[str, StorageSlotSpec]
-    metadata: Mapping[str, object]
-
-    __hash__ = None  # pyright: ignore[reportAssignmentType]
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, StoragePlan):
-            return NotImplemented
-        if dict(self.metadata) != dict(other.metadata) or self.slots.keys() != other.slots.keys():
-            return False
-        for key, value in self.slots.items():
-            other_value = other.slots[key]
-            if isinstance(value, torch.Tensor) or isinstance(other_value, torch.Tensor):
-                if not (isinstance(value, torch.Tensor) and isinstance(other_value, torch.Tensor)):
-                    return False
-                if (
-                    value.dtype is not other_value.dtype
-                    or value.device != other_value.device
-                    or value.shape != other_value.shape
-                    or not torch.equal(value, other_value)
-                ):
-                    return False
-            elif value != other_value:
-                return False
-        return True
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class WeightCapabilities:
-    """Meta-safe layout capabilities reported by a :class:`QuantizedWeight` instance."""
-
-    direct_execution: bool
-    addmm_update: bool = False
-    add_update: bool = False
-    column_sharding: bool = False
-
-
 @functools.cache
 def _package_source_hash() -> str:
     """Return a cached SHA-256 digest hex string of all piper_kernels Python modules."""
     return package_source_digest(Path(__file__).resolve().parents[1]).hex()
-
-
-def require_untransposed(weight: QuantizedWeight, operation: str) -> None:
-    """Reject operations that would interpret a transpose as canonical storage."""
-    if weight.transposed:
-        raise NotImplementedError(
-            f"{type(weight).__name__} {operation} does not support a transposed weight"
-        )
-
-
-def is_slot_contiguous(tensor: torch.Tensor) -> bool:
-    """Return whether ``tensor`` is contiguous within each dim-0 slot with disjoint slots."""
-    if tensor.is_contiguous():
-        return True
-    if tensor.ndim < 2:
-        return False
-    expected: int | torch.SymInt = 1
-    for dim in range(tensor.ndim - 1, 0, -1):
-        size = tensor.shape[dim]
-        if size != 1 and tensor.stride(dim) != expected:
-            return False
-        expected = expected * size
-    if tensor.shape[0] > 1:
-        return bool(tensor.stride(0) >= expected)
-    return bool(tensor.stride(0) >= 0)
-
-
-def validate_cpu_slot_mapping(
-    weight: QuantizedWeight,
-    cpu_slots: object,
-    *,
-    expected_names: Sequence[str] = (),
-    optional_names: Sequence[str] = (),
-    operation: str = "validate_cpu_slots",
-) -> dict[str, torch.Tensor]:
-    """Validate a mapping of CPU-resident storage slots required by a weight format."""
-    if not isinstance(cpu_slots, Mapping):
-        raise TypeError(
-            f"{type(weight).__name__} {operation} cpu_slots must be a mapping, "
-            f"got {type(cpu_slots).__name__}"
-        )
-    allowed = set(expected_names) | set(optional_names)
-    missing = [name for name in expected_names if name not in cpu_slots]
-    if missing:
-        raise ValueError(f"{type(weight).__name__} {operation} missing CPU slots: {missing}")
-    extra = sorted(set(cpu_slots) - allowed)
-    if extra:
-        raise ValueError(
-            f"{type(weight).__name__} {operation} received unexpected CPU slots: {extra}"
-        )
-    present_names = [
-        *expected_names,
-        *(name for name in optional_names if name in cpu_slots),
-    ]
-    validated: dict[str, torch.Tensor] = {}
-    for name in present_names:
-        value = cpu_slots[name]
-        if not isinstance(value, torch.Tensor) or isinstance(value, QuantizedWeight):
-            raise TypeError(
-                f"{type(weight).__name__} {operation} slot {name!r} must be a plain torch.Tensor"
-            )
-        if value.layout is not torch.strided:
-            raise ValueError(
-                f"{type(weight).__name__} {operation} slot {name!r} must use strided layout"
-            )
-        if is_fake_tensor(value) or value.device.type != "cpu":
-            raise ValueError(
-                f"{type(weight).__name__} {operation} slot {name!r} must be a materialized CPU "
-                f"tensor, got {value.device}"
-            )
-        validated[name] = value
-    return validated
-
-
-def validate_row_slice_bounds(
-    weight: QuantizedWeight,
-    start: int,
-    end: int,
-    *,
-    cpu_slots: object = None,
-    expected_cpu_slots: Sequence[str] = (),
-) -> tuple[int, int, dict[str, torch.Tensor], dict[str, object]]:
-    """Validate 2-D untransposed row-slice bounds, storage, and optional CPU slots."""
-    require_untransposed(weight, "row_slice_plan")
-    if weight.ndim != 2:
-        raise NotImplementedError(f"{type(weight).__name__} row_slice_plan requires a 2-D weight")
-    weight._validate_storage_for_export()
-    if type(start) is not int or type(end) is not int:
-        raise TypeError("row_slice_plan start and end must be concrete integers")
-    rows, cols = int(weight.shape[0]), int(weight.shape[1])
-    if start < 0 or end < start or end > rows:
-        raise ValueError(
-            f"{type(weight).__name__} row_slice_plan requires 0 <= start <= end <= {rows}, "
-            f"got [{start}, {end})"
-        )
-    resolved_cpu_slots = {} if cpu_slots is None else cpu_slots
-    validated_cpu = validate_cpu_slot_mapping(
-        weight,
-        resolved_cpu_slots,
-        expected_names=expected_cpu_slots,
-        operation="row_slice_plan",
-    )
-    metadata: dict[str, object] = dict(weight._export_metadata())
-    return rows, cols, validated_cpu, metadata
-
-
-def validate_col_slice_bounds(
-    weight: QuantizedWeight,
-    start: int,
-    end: int,
-    *,
-    alignment: int = 1,
-    cpu_slots: object = None,
-    expected_cpu_slots: Sequence[str] = (),
-) -> tuple[int, int, dict[str, torch.Tensor], dict[str, object]]:
-    """Validate 2-D untransposed column-slice bounds, alignment, storage, and optional CPU slots."""
-    require_untransposed(weight, "col_slice_plan")
-    if weight.ndim != 2:
-        raise NotImplementedError(f"{type(weight).__name__} col_slice_plan requires a 2-D weight")
-    weight._validate_storage_for_export()
-    if type(start) is not int or type(end) is not int:
-        raise TypeError("col_slice_plan start and end must be concrete integers")
-    rows, cols = int(weight.shape[0]), int(weight.shape[1])
-    if start < 0 or end < start or end > cols:
-        raise ValueError(
-            f"{type(weight).__name__} col_slice_plan requires 0 <= start <= end <= {cols}, "
-            f"got [{start}, {end})"
-        )
-    length = end - start
-    if alignment > 1 and (start % alignment or length % alignment):
-        raise ValueError(
-            f"{type(weight).__name__} col_slice_plan requires start and length to align to "
-            f"{alignment}, got [{start}, {end})"
-        )
-    resolved_cpu_slots = {} if cpu_slots is None else cpu_slots
-    validated_cpu = validate_cpu_slot_mapping(
-        weight,
-        resolved_cpu_slots,
-        expected_names=expected_cpu_slots,
-        operation="col_slice_plan",
-    )
-    metadata: dict[str, object] = dict(weight._export_metadata())
-    return rows, cols, validated_cpu, metadata
-
-
-def fixed_slot_slice_plans(
-    exported: Mapping[str, torch.Tensor],
-    metadata: Mapping[str, object],
-    indices: Sequence[int],
-    *,
-    skip: frozenset[str] = frozenset(),
-    extra_slots: Callable[[int], Mapping[str, SliceSpan]] | None = None,
-) -> tuple[StoragePlan, ...]:
-    """Build contiguous 3-D→2-D slot slice plans from leading-dim ``num_slots`` storage tensors."""
-    slot_specs = tuple(
-        (name, inner_shape, math.prod(inner_shape))
-        for name, tensor in exported.items()
-        if name not in skip
-        for inner_shape in (tuple(int(d) for d in tensor.shape[1:]),)
-    )
-    plans: list[StoragePlan] = []
-    for index in indices:
-        slots: dict[str, StorageSlotSpec] = {
-            name: SlotSpan(index * inner_numel, inner_shape)
-            for name, inner_shape, inner_numel in slot_specs
-        }
-        if extra_slots is not None:
-            slots.update(extra_slots(index))
-        plans.append(StoragePlan(slots=slots, metadata=dict(metadata)))
-    return tuple(plans)
-
-
-def strided_2d_slot_span(
-    rows: int,
-    cols: int,
-    start: int,
-    end: int,
-    *,
-    inner: int = 1,
-    shape: tuple[int, ...],
-) -> SlotSpan | StridedSlotSpan:
-    """Return a contiguous :class:`SlotSpan` when possible, else a :class:`StridedSlotSpan`."""
-    length = end - start
-    if rows == 0 or length == 0:
-        return SlotSpan(0, shape)
-    if rows == 1:
-        return SlotSpan(start * inner, shape)
-    if start == 0 and end == cols:
-        return SlotSpan(0, shape)
-    return StridedSlotSpan(
-        offset=start * inner,
-        chunk=length * inner,
-        stride=cols * inner,
-        num_chunks=rows,
-        shape=shape,
-    )
-
-
-def validate_empty_active_args(
-    weight: QuantizedWeight,
-    target_type: object,
-    device: object,
-) -> torch.device:
-    """Validate ``empty_active`` source state, target class, and destination device."""
-    require_untransposed(weight, "empty_active")
-    weight._validate_storage_for_export()
-    if not isinstance(target_type, type) or not issubclass(target_type, torch.Tensor):
-        raise TypeError(
-            f"{type(weight).__name__} empty_active target_type must be a torch.Tensor subclass, "
-            f"got {target_type!r}"
-        )
-    if not isinstance(device, (torch.device, str)):
-        raise TypeError(
-            f"{type(weight).__name__} empty_active device must be torch.device or str, "
-            f"got {type(device).__name__}"
-        )
-    try:
-        return torch.device(device)
-    except (RuntimeError, ValueError) as error:
-        raise ValueError(
-            f"{type(weight).__name__} empty_active invalid device: {device!r}"
-        ) from error
-
-
-def validate_transcode_target_type(
-    source: QuantizedWeight,
-    target: object,
-    *,
-    supported_types: tuple[type[torch.Tensor], ...],
-) -> None:
-    """Validate untransposed source storage and check whether ``target`` has a supported type."""
-    require_untransposed(source, "transcode_into")
-    source._validate_storage_for_export()
-    if not isinstance(target, torch.Tensor):
-        raise TypeError(
-            f"{type(source).__name__} transcode_into target must be a torch.Tensor, "
-            f"got {type(target).__name__}"
-        )
-    if type(target) not in supported_types:
-        raise NotImplementedError(
-            f"{type(source).__name__} does not support transcoding into {type(target).__name__}"
-        )
 
 
 def _decompose_dispatch(
@@ -549,35 +228,6 @@ def _pin_memory_dispatch(
     )
 
 
-def _validate_shared_merge_attrs(
-    cls: type[QuantizedWeight],
-    weights: tuple[QuantizedWeight, ...],
-    *,
-    op_name: str,
-) -> None:
-    first = weights[0]
-    device = first.device
-    dtype = first.dtype
-    first_attrs = first._export_metadata()
-    for weight in weights:
-        weight._validate_storage_for_export()
-        if weight.device != device:
-            raise ValueError(
-                f"{cls.__name__} {op_name} requires all weights on {device}, got {weight.device}"
-            )
-        if weight.dtype is not dtype:
-            raise ValueError(
-                f"{cls.__name__} {op_name} requires matching logical dtype {dtype}, "
-                f"got {weight.dtype}"
-            )
-        attrs = weight._export_metadata()
-        if attrs != first_attrs:
-            raise ValueError(
-                f"{cls.__name__} {op_name} requires matching quantization metadata: "
-                f"{first_attrs} vs {attrs}"
-            )
-
-
 def _validate_merge_types(
     tensors: tuple[object, ...],
     *,
@@ -601,62 +251,6 @@ def _validate_merge_types(
                 f"cannot {op_verb} {cls.__name__} with {type(tensor).__name__}"
             )
     return cls, cast(tuple[QuantizedWeight, ...], tensors)
-
-
-def merge_slot_spec(
-    num_inputs: int,
-    *,
-    total_dim0: int,
-    tail_shape: tuple[int, ...],
-    stack: bool,
-) -> ConcatSlotSpan:
-    """Build a ``ConcatSlotSpan`` for dim-0 ``cat_plan`` or ``stack_plan`` on dense slots."""
-    parts: tuple[tuple[int, SliceSpan], ...] = (
-        tuple((i, SlotSpan(0, (1, *tail_shape))) for i in range(num_inputs))
-        if stack
-        else tuple((i, None) for i in range(num_inputs))
-    )
-    return ConcatSlotSpan(parts, (total_dim0, *tail_shape))
-
-
-def validate_empty_cpu_slots(
-    weights: Sequence[QuantizedWeight],
-    cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
-    *,
-    operation: str,
-) -> None:
-    """Reject unexpected ``cpu_slots`` entries on weights that need no host metadata."""
-    for idx, weight in enumerate(weights):
-        cs = None if cpu_slots is None else cpu_slots[idx]
-        validate_cpu_slot_mapping(weight, {} if cs is None else cs, operation=operation)
-
-
-def _merge_kind(weights: Sequence[QuantizedWeight], *, stack: bool) -> str:
-    if stack:
-        return "2-D to 3-D slot stacking"
-    return "3-D slot concatenation" if weights[0].ndim == 3 else "row concatenation"
-
-
-def _validate_merge_shapes(
-    cls: type[QuantizedWeight],
-    weights: tuple[QuantizedWeight, ...],
-    *,
-    stack: bool,
-) -> None:
-    op_name = "stack" if stack else "cat"
-    first = weights[0]
-    slice_start = 0 if stack else 1
-    expected = tuple(first.shape[slice_start:])
-    scalar_dim = not stack and first.ndim == 2
-    label = "shape" if stack else ("in_features" if scalar_dim else "per-slot shape")
-    for weight in weights[1:]:
-        actual = tuple(weight.shape[slice_start:])
-        if actual != expected:
-            exp_val: object = expected[0] if scalar_dim else expected
-            act_val: object = actual[0] if scalar_dim else actual
-            raise ValueError(
-                f"{cls.__name__} {op_name} requires matching {label} {exp_val}, got {act_val}"
-            )
 
 
 def _validate_merge_args(
@@ -701,33 +295,9 @@ def _validate_merge_args(
             f"{cls.__name__} {op_name} only supports dim=0 ({axis_desc}), got dim={dim}"
         )
 
-    _validate_shared_merge_attrs(cls, weights, op_name=op_name)
-    _validate_merge_shapes(cls, weights, stack=stack)
+    validate_shared_merge_attrs(cls.__name__, weights, op_name=op_name)
+    validate_merge_shapes(cls.__name__, weights, stack=stack)
     return cls, weights
-
-
-def _validate_plan_inputs(
-    cls: type[QuantizedWeight],
-    weights: tuple[QuantizedWeight, ...],
-    cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
-    *,
-    operation: str,
-) -> tuple[Mapping[str, torch.Tensor] | None, ...] | None:
-    for weight in weights:
-        exported = weight._export_storage_tensors()
-        if any(not tensor.is_contiguous() for tensor in exported.values()):
-            raise ValueError(f"{cls.__name__} {operation} requires contiguous storage")
-    if cpu_slots is None:
-        return None
-    if isinstance(cpu_slots, (str, bytes, bytearray)) or not isinstance(cpu_slots, Sequence):
-        raise TypeError(f"{operation} cpu_slots must be a sequence or None")
-    resolved = tuple(cpu_slots)
-    if len(resolved) != len(weights):
-        raise ValueError(
-            f"{cls.__name__} {operation} cpu_slots length ({len(resolved)}) != "
-            f"weights length ({len(weights)})"
-        )
-    return resolved
 
 
 def _cat_dispatch(
@@ -1052,35 +622,9 @@ class QuantizedWeight(torch.Tensor):
             raise ValueError(
                 f"{type(self).__name__} slot_slice_plans requires contiguous 3-D storage"
             )
-        num_slots = int(self.shape[0])
-        resolved_indices: Sequence[int]
-        if indices is None:
-            resolved_indices = range(num_slots)
-        elif isinstance(indices, range):
-            if len(indices) > 0:
-                lo, hi = min(indices[0], indices[-1]), max(indices[0], indices[-1])
-                if lo < 0 or hi >= num_slots:
-                    bad = lo if lo < 0 else hi
-                    raise ValueError(
-                        f"{type(self).__name__} slot_slice_plans requires 0 <= index < "
-                        f"{num_slots}, got {bad}"
-                    )
-            resolved_indices = indices
-        else:
-            if not isinstance(indices, Sequence) or isinstance(indices, (str, bytes, bytearray)):
-                raise TypeError(
-                    "slot_slice_plans indices must be a sequence of concrete integers or None"
-                )
-            resolved_list = tuple(indices)
-            for idx in resolved_list:
-                if type(idx) is not int:
-                    raise TypeError("slot_slice_plans indices must contain concrete integers")
-                if idx < 0 or idx >= num_slots:
-                    raise ValueError(
-                        f"{type(self).__name__} slot_slice_plans requires 0 <= index < "
-                        f"{num_slots}, got {idx}"
-                    )
-            resolved_indices = resolved_list
+        resolved_indices = normalize_slot_indices(
+            indices, num_slots=int(self.shape[0]), cls_name=type(self).__name__
+        )
         return self._slot_slice_plans(
             resolved_indices,
             exported=exported,
@@ -1156,7 +700,7 @@ class QuantizedWeight(torch.Tensor):
     ) -> StoragePlan:
         del cpu_slots
         raise NotImplementedError(
-            f"{cls.__name__} does not implement declarative {_merge_kind(weights, stack=stack)}"
+            f"{cls.__name__} does not implement declarative {merge_kind(weights, stack=stack)}"
         )
 
     @classmethod
@@ -1178,12 +722,12 @@ class QuantizedWeight(torch.Tensor):
             expected_cls=None if cls is QuantizedWeight else cls,
         )
         if resolved_cls._merge_dim0_plan is QuantizedWeight._merge_dim0_plan:
-            kind = _merge_kind(resolved_weights, stack=stack)
+            kind = merge_kind(resolved_weights, stack=stack)
             raise NotImplementedError(
                 f"{resolved_cls.__name__} does not implement declarative {kind}"
             )
-        resolved_cpu_slots = _validate_plan_inputs(
-            resolved_cls, resolved_weights, cpu_slots, operation=operation
+        resolved_cpu_slots = validate_plan_inputs(
+            resolved_cls.__name__, resolved_weights, cpu_slots, operation=operation
         )
         return resolved_cls._merge_dim0_plan(
             resolved_weights, cpu_slots=resolved_cpu_slots, stack=stack
@@ -1254,79 +798,6 @@ class QuantizedWeight(torch.Tensor):
         return self._export_storage_tensors(), self._export_metadata()
 
     @classmethod
-    def _parse_storage_tensors(
-        cls,
-        tensors: object,
-    ) -> tuple[list[torch.Tensor], dict[str, torch.Tensor | None]]:
-        if not isinstance(tensors, Mapping):
-            raise TypeError(f"{cls.__name__} from_storage tensors must be a mapping")
-        required_names = cls.tensor_data_names
-        optional_names = cls.optional_tensor_data_names
-        allowed_names = set(required_names) | set(optional_names)
-        missing = [name for name in required_names if name not in tensors]
-        if missing:
-            raise ValueError(f"{cls.__name__} from_storage missing required tensors: {missing}")
-        extra = sorted(set(tensors) - allowed_names)
-        if extra:
-            raise ValueError(f"{cls.__name__} from_storage received unexpected tensors: {extra}")
-
-        required: list[torch.Tensor] = []
-        for name in required_names:
-            value = tensors[name]
-            if not isinstance(value, torch.Tensor) or isinstance(value, QuantizedWeight):
-                raise TypeError(
-                    f"{cls.__name__} from_storage tensor {name!r} must be a plain torch.Tensor"
-                )
-            required.append(value)
-
-        optional: dict[str, torch.Tensor | None] = {}
-        for name in optional_names:
-            if name not in tensors:
-                continue
-            value = tensors[name]
-            if value is not None and (
-                not isinstance(value, torch.Tensor) or isinstance(value, QuantizedWeight)
-            ):
-                raise TypeError(
-                    f"{cls.__name__} from_storage optional tensor {name!r} must be a plain "
-                    "torch.Tensor or None"
-                )
-            optional[name] = value
-        return required, optional
-
-    @classmethod
-    def _parse_storage_metadata(
-        cls,
-        metadata: object,
-    ) -> tuple[list[Any], dict[str, Any]]:
-        if not isinstance(metadata, Mapping):
-            raise TypeError(f"{cls.__name__} from_storage metadata must be a mapping")
-        if "transposed" in metadata:
-            raise ValueError(
-                f"{cls.__name__} from_storage does not accept transposed weight metadata"
-            )
-        required_names = cls.tensor_attribute_names
-        optional_names = [
-            name for name in cls.optional_tensor_attribute_names if name != "transposed"
-        ]
-        allowed_names = set(required_names) | set(optional_names)
-        missing = [name for name in required_names if name not in metadata]
-        if missing:
-            raise ValueError(f"{cls.__name__} from_storage missing required metadata: {missing}")
-        extra = sorted(set(metadata) - allowed_names)
-        if extra:
-            raise ValueError(f"{cls.__name__} from_storage received unexpected metadata: {extra}")
-        for key, value in metadata.items():
-            if isinstance(value, torch.Tensor):
-                raise TypeError(
-                    f"{cls.__name__} from_storage metadata {key!r} must not contain tensors"
-                )
-        return (
-            [metadata[name] for name in required_names],
-            {name: metadata[name] for name in optional_names if name in metadata},
-        )
-
-    @classmethod
     def from_storage(
         cls,
         tensors: Mapping[str, torch.Tensor],
@@ -1335,8 +806,18 @@ class QuantizedWeight(torch.Tensor):
         """Reconstruct an untransposed quantized weight zero-copy from storage buffers."""
         if cls is QuantizedWeight or not hasattr(cls, "tensor_data_names"):
             raise TypeError("QuantizedWeight.from_storage must be called on a concrete subclass")
-        required_tensors, optional_tensors = cls._parse_storage_tensors(tensors)
-        required_attrs, optional_attrs = cls._parse_storage_metadata(metadata)
+        required_tensors, optional_tensors = parse_storage_tensors(
+            cls.__name__,
+            tensors,
+            required_names=cls.tensor_data_names,
+            optional_names=cls.optional_tensor_data_names,
+        )
+        required_attrs, optional_attrs = parse_storage_metadata(
+            cls.__name__,
+            metadata,
+            required_names=cls.tensor_attribute_names,
+            optional_names=cls.optional_tensor_attribute_names,
+        )
         return cls(
             *required_tensors,
             *required_attrs,
@@ -1419,7 +900,7 @@ class QuantizedWeight(torch.Tensor):
     @classmethod
     def _merge_dim0(cls, weights: Sequence[QuantizedWeight], *, stack: bool) -> Self:
         raise NotImplementedError(
-            f"{cls.__name__} does not implement {_merge_kind(weights, stack=stack)}"
+            f"{cls.__name__} does not implement {merge_kind(weights, stack=stack)}"
         )
 
     def to(self, *args: object, **kwargs: object) -> Self:
@@ -1461,25 +942,6 @@ QuantizedWeight.implements_torch_function(torch._has_compatible_shallow_copy_typ
 
 
 __all__ = [
-    "ConcatSlotSpan",
-    "GatherSlotSpan",
     "QuantizedWeight",
-    "SliceSpan",
-    "SlotSpan",
-    "StoragePlan",
-    "StorageSlotSpec",
-    "StridedSlotSpan",
-    "WeightCapabilities",
-    "fixed_slot_slice_plans",
-    "is_slot_contiguous",
-    "merge_slot_spec",
-    "require_untransposed",
-    "strided_2d_slot_span",
     "unsupported_operation_dispatch",
-    "validate_col_slice_bounds",
-    "validate_cpu_slot_mapping",
-    "validate_empty_active_args",
-    "validate_empty_cpu_slots",
-    "validate_row_slice_bounds",
-    "validate_transcode_target_type",
 ]

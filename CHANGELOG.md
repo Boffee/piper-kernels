@@ -25,6 +25,24 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights` (`_storage.py` / `trellis/_plans.py` / `int8/_backend.py` decomposition):
+  extracted Triton-free `select_vendor_backend` and `use_convrot_pdl` from
+  `weights/_convrot/int8/dispatch.py` into `weights/_convrot/int8/_backend.py` (severing
+  `int8/dispatch.py` from `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, and `ops/_dynamic_conv`,
+  dropping top hub scores `630 -> 558` and `392 -> 371` and propagation cost `3.60% -> 3.57%`);
+  split declarative storage-plan types (`SlotSpan`, `StridedSlotSpan`, `GatherSlotSpan`,
+  `ConcatSlotSpan`, `StoragePlan`, `WeightCapabilities`) and pure layout/slice/slot/merge-plan
+  validators from `weights/_dispatch.py` (`1,485 -> 947` LOC) into Triton-free `weights/_storage.py`
+  (reusing `validate_mapping_keys` across `_storage` and `_metadata` and dropping 5
+  `cast(QuantizedWeight)` calls); consolidated all zero-I/O Trellis storage planning (row/col/slot
+  slices, layout alignment, uniform offset materialization, and 2-D/3-D merge plans) from
+  `weights/_convrot/trellis/tensor.py` (`1,080 -> 796` LOC), `weights/_convrot/trellis/_structural.py`
+  (`890 -> 426` LOC), and `weights/_convrot/trellis/validation.py` (`764 -> 701` LOC) into
+  Triton-free `weights/_convrot/trellis/_plans.py` (`882` LOC), with `TrellisWeightLike`
+  inheriting `WeightStorageLike`; tightened `_TRITON_FREE_SEAM_MODULES` in
+  `tests/architecture/test_containment.py` across `weights._dispatch`, `weights._storage`,
+  `int8._backend`, and `trellis._plans` and refreshed `ARCHITECTURE.md` (zero public API or tuning
+  changes).
 - AMD RDNA4 (`gfx1200`/`gfx1201`) backend & ROCm CI parity: unlocked `block_v=16` in
   `gated_delta_net` recurrent planning/tuning (`block_size_values=(16, 32, 64, 128)`, unifying
   the shared `16`-column floor across NVIDIA and AMD), widened `hc_prepare` INT8 TC tuning search

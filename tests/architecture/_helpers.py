@@ -67,6 +67,7 @@ SHARED_INTERNAL_TOOLBOXES: frozenset[str] = frozenset(
         "piper_kernels.weights._convrot",
         "piper_kernels.weights._dispatch",
         "piper_kernels.weights._matmul",
+        "piper_kernels.weights._storage",
         "piper_kernels.weights._update",
         "piper_kernels.weights._views",
         "piper_kernels.weights.trellis",

@@ -28,7 +28,8 @@ from piper_kernels.ops._linear.validation import (
     is_convrot_trellis,
     validate_prepared_compatibility,
 )
-from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._storage import require_untransposed
 
 type ProjectedAttentionBackend = Literal["piper", "sdpa"]
 

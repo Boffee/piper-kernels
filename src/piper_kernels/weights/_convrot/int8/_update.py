@@ -24,7 +24,7 @@ from piper_kernels.weights._update import (
 )
 
 from . import _update_reference as reference
-from .dispatch import select_vendor_backend
+from ._backend import select_vendor_backend
 from .kernels.quantize import convrot_int8_reduce_row_scales_kernel
 from .kernels.update import (
     ADDMM_BLOCK_K,

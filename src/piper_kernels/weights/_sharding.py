@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._storage import require_untransposed
 
 
 def _validate_partition(weight: QuantizedWeight, dim: int, start: int, length: int) -> int:

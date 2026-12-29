@@ -23,7 +23,7 @@ from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._tuning import row_reduction_num_warps
-from piper_kernels.weights._convrot.int8.dispatch import use_convrot_pdl
+from piper_kernels.weights._convrot.int8._backend import use_convrot_pdl
 
 from .kernels import dynamic_conv1d_kernel, dynamic_conv1d_row_kernel
 
