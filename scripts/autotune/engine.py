@@ -100,16 +100,25 @@ def is_benchmarking() -> bool:
     return _BENCHMARKING.get()
 
 
-def _llc_eviction_bytes(
+def llc_eviction_bytes(
     dev: torch.device,
     *,
     min_bytes: int,
     max_bytes: int | None = None,
     target: AcceleratorTarget | None = None,
 ) -> int:
-    """Return a 16B-aligned cold-cache eviction size (>2.6x LLC) from ``AcceleratorTarget``."""
+    """Return a 16B-aligned cold-cache eviction size (>2.6x LLC) for ``dev``/``target``."""
     if target is not None:
-        llc_bytes = resolve_last_level_cache_bytes(target, 0)
+        live_bytes = (
+            device_last_level_cache_bytes(dev)
+            if (
+                dev.type == "cuda"
+                and torch.cuda.is_available()
+                and AcceleratorTarget.from_device(dev) == target
+            )
+            else 0
+        )
+        llc_bytes = resolve_last_level_cache_bytes(target, live_bytes)
     elif dev.type == "cuda":
         llc_bytes = resolve_last_level_cache_bytes(
             AcceleratorTarget.from_device(dev), device_last_level_cache_bytes(dev)
@@ -135,7 +144,7 @@ class ColdWeightRing:
         min_bytes: int = 64 * 1024 * 1024,
         target: AcceleratorTarget | None = None,
     ) -> None:
-        self.ring_bytes = _llc_eviction_bytes(
+        self.ring_bytes = llc_eviction_bytes(
             dev, min_bytes=min_bytes, max_bytes=max_bytes, target=target
         )
         elem_bytes = torch.empty((), dtype=dtype).element_size()
@@ -536,7 +545,7 @@ def _readonly_l2_flush_buffer(dev: torch.device) -> tuple[torch.Tensor, torch.Te
     cached = _RO_FLUSH_CACHE.get(idx)
     if cached is not None:
         return cached
-    min_bytes = _llc_eviction_bytes(dev, min_bytes=256 * 1024 * 1024)
+    min_bytes = llc_eviction_bytes(dev, min_bytes=256 * 1024 * 1024)
     buf: torch.Tensor | None = None
     if min_bytes <= 256 * 1024 * 1024:
         driver_active: Any = triton.runtime.driver.active
@@ -1159,6 +1168,7 @@ __all__ = [
     "format_report",
     "is_benchmarking",
     "is_capturing",
+    "llc_eviction_bytes",
     "make_provenance",
     "match_stage_selectors",
     "register_stage",

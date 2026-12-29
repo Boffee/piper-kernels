@@ -192,15 +192,26 @@ def _splitk_probe_splits(
     *,
     cta_ms: float,
     wave_ms: float,
+    wave_step: int = 1,
 ) -> tuple[int, ...]:
-    """Return saturated power-of-2 Split-K probe points with >=4 K-tiles/CTA (min 2)."""
+    """Return saturated occupancy-aligned Split-K probe points with >=4 K-tiles/CTA (min 2)."""
     ref_k_tiles = max(1, (k_ref + max(1, block_k) - 1) // max(1, block_k))
-    legal = tuple(s for s in (2, 4, 8, 16) if 4 * s <= ref_k_tiles)
+    # When wave calibration discovered a multiple-of-3 occupancy rung (e.g. 3/6/12 CTAs/SM ->
+    # occ_step=12) and ref_k_tiles divides 6 cleanly with >=4 K-tiles/CTA at s=12 (ref_k_tiles>=48),
+    # probe {6, 12, 24} (never sub-knee s=3 < 4) so Split-K residuals stay free of off-grid
+    # occupancy quantization (e.g. ceil(8/6)=1.5x at s=8).
+    if wave_step % 3 == 0 and ref_k_tiles % 6 == 0 and ref_k_tiles >= 48:
+        grid: tuple[int, ...] = (6, 12, 24)
+        ext = 48
+    else:
+        grid = (2, 4, 8, 16)
+        ext = 32
+    legal = tuple(s for s in grid if 4 * s <= ref_k_tiles)
     if len(legal) < 2:
-        legal = (2, 4)
+        legal = grid[:2]
     sat = tuple(s for s in legal if s * wave_ms >= cta_ms)
-    if len(sat) < 2 and ref_k_tiles >= 4 * 32:
-        legal = (*legal, 32)
+    if len(sat) < 2 and ref_k_tiles >= 4 * ext:
+        legal = (*legal, ext)
         sat = tuple(s for s in legal if s * wave_ms >= cta_ms)
     return sat if len(sat) >= 2 else legal[-2:]
 
@@ -243,15 +254,16 @@ def _calibrate_k_depth_and_splitk(
     k_ref: int,
     wave_ms: float,
     cta_ms: float,
+    wave_step: int,
     fit_splitk: bool,
-) -> tuple[float, float | None, float | None]:
+) -> tuple[float, float | None, float | None, int | None]:
     """Refine ``cta_ms`` with ``w=1`` K-depth lower bound and fit N-point saturated Split-K."""
     bk = max(1, block_k)
     ref_k_tiles = max(1, (k_ref + bk - 1) // bk)
     k_red = max(4 * bk, k_ref // 4)
     k_red_tiles = max(1, (k_red + bk - 1) // bk)
     if k_red_tiles >= ref_k_tiles and not fit_splitk:
-        return cta_ms, None, None
+        return cta_ms, None, None, None
     t_kref_1 = time_fn(eff_mps, 1, k_ref)
     if k_red_tiles < ref_k_tiles:
         t_kred_1 = time_fn(eff_mps, 1, k_red)
@@ -259,8 +271,8 @@ def _calibrate_k_depth_and_splitk(
         # (pure K-scaling c_K, immune to multi-wave activation L2 spills) lower-bound true cta_ms.
         cta_ms = max(cta_ms, (t_kref_1 - t_kred_1) / (1.0 - k_red_tiles / ref_k_tiles))
     if not fit_splitk:
-        return cta_ms, None, None
-    probe_s = _splitk_probe_splits(k_ref, bk, cta_ms=cta_ms, wave_ms=wave_ms)
+        return cta_ms, None, None, None
+    probe_s = _splitk_probe_splits(k_ref, bk, cta_ms=cta_ms, wave_ms=wave_ms, wave_step=wave_step)
 
     def _body(s: int) -> float:
         # At base_ctas == eff_mps, sm_waves == s; Little's-Law roofline is max(cta, s*w).
@@ -269,7 +281,7 @@ def _calibrate_k_depth_and_splitk(
     b1 = _body(1)
     points = [(s, (time_fn(eff_mps, s, k_ref) - t_kref_1) + (b1 - _body(s))) for s in probe_s]
     split_fixed_ms, split_slope_ms = _fit_splitk_nnls(points)
-    return cta_ms, split_fixed_ms, split_slope_ms
+    return cta_ms, split_fixed_ms, split_slope_ms, probe_s[-1]
 
 
 def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
@@ -305,6 +317,7 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
 
         t_1, _ = _time_with_launches(eff_mps, 1, None)
         fallback: tuple[int, int, float, float, bool] | None = None
+        occ_step: int | None = None
         w_lo, w_hi = wave_pairs[0]
         t_lo = t_hi = t_1
         for w_lo, w_hi in wave_pairs:
@@ -325,6 +338,8 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
             )
             if linear and better:
                 fallback = (w_lo, w_hi, t_lo, t_hi, sat)
+                if sat and occ_step is None:
+                    occ_step = w_lo
                 if sat and (t_hi - t_lo) * min(n_lo, n_hi) >= _MIN_SLOPE_SPAN_MS:
                     break
         if fallback is not None:
@@ -341,14 +356,16 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
 
         split_fixed_ms: float | None = None
         split_slope_ms: float | None = None
+        split_max_s: int | None = None
         if k_ref is not None:
-            cta_ms, split_fixed_ms, split_slope_ms = _calibrate_k_depth_and_splitk(
+            cta_ms, split_fixed_ms, split_slope_ms, split_max_s = _calibrate_k_depth_and_splitk(
                 lambda base_ctas, split_k, k: _time_with_launches(base_ctas, split_k, k)[0],
                 eff_mps=eff_mps,
                 block_k=cfg.block_k,
                 k_ref=k_ref,
                 wave_ms=wave_ms,
                 cta_ms=cta_ms,
+                wave_step=occ_step if occ_step is not None else w_lo,
                 fit_splitk=supports_split_k is None or supports_split_k(cfg),
             )
 
@@ -358,6 +375,7 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
             split_fixed_ms=split_fixed_ms,
             split_slope_ms=split_slope_ms,
             k_ref=k_ref if split_fixed_ms is not None else None,
+            split_max_s=split_max_s,
         )
 
     return _calibrate
@@ -489,16 +507,18 @@ def build_wave_schedule[ShapeT, TileT: (TileConfig, WarpTileConfig)](
                 and cal.split_fixed_ms is not None
                 and cal.split_slope_ms is not None
             ):
-                probe_s = _splitk_probe_splits(
-                    k_ref,
-                    tile.block_k,
-                    cta_ms=cost if cal.cta_ms is None else cal.cta_ms,
-                    wave_ms=cost,
+                s_hi = (
+                    cal.split_max_s
+                    if cal.split_max_s is not None
+                    else _splitk_probe_splits(
+                        k_ref,
+                        tile.block_k,
+                        cta_ms=cost if cal.cta_ms is None else cal.cta_ms,
+                        wave_ms=cost,
+                    )[-1]
                 )
-                # Preserve R(s_hi) monotonically across tiles sharing block_k (s_hi = probe_s[-1]).
-                ss = max(
-                    0.0, cal.split_slope_ms + (cal.split_fixed_ms - shared_sf_ms) / probe_s[-1]
-                )
+                # Preserve R(s_hi) monotonically across tiles sharing block_k.
+                ss = max(0.0, cal.split_slope_ms + (cal.split_fixed_ms - shared_sf_ms) / s_hi)
                 eff_cal = replace(cal, split_slope_ms=ss)
             projected.append((tile, cost, eff_cal))
         scored = projected

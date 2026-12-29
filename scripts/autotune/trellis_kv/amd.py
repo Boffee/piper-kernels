@@ -31,9 +31,6 @@ from ._harness import (
     run_attn,
 )
 
-_AMD_DECODE_PAGE_COUNTS: tuple[int, ...] = (32, 128, 512, 2048)
-_AMD_PREFILL_PAGE_COUNTS: tuple[int, ...] = (32, 128, 512)
-
 
 def _amd_reduce_workloads(split_k: int) -> tuple[tuple[int, int, int], ...]:
     """Return RDNA4 ``(kv_heads, gqa, seq_q)`` grids covering the 2048-warp SPI cliff & 128K."""
@@ -49,9 +46,6 @@ FROZEN_D128, FROZEN_D256 = register_frozen_wave_stages(
     vendor_name="AMD",
     tuning=amd_tuning,
     make_backend=amd_backend.make_backend,
-    page_counts_for_variant=lambda v: (
-        _AMD_DECODE_PAGE_COUNTS if v == "decode_m0" else _AMD_PREFILL_PAGE_COUNTS
-    ),
     # Guard bpw=6 VGPR/scratch spills on all frozen kernels; prefill_m1 bpw=6 windowed dense
     # has 0 scratch spills with up to 11 SGPR-to-VGPR lane spills, so enforce SGPR=0 on decode_m0.
     include_amd_sgpr=lambda cfg: cfg.variant == "decode_m0",

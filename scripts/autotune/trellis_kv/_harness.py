@@ -23,6 +23,12 @@ from piper_kernels._tuning import (
 )
 from piper_kernels.attention import TrellisKVPagePool
 from piper_kernels.attention._trellis_kv import kernels as trellis_kernels
+from piper_kernels.attention._trellis_kv._launch import (
+    TailRuntimeLaunch,
+    launch_frozen_stage,
+    launch_separate_tail_stage,
+    prepare_attention_launch,
+)
 from piper_kernels.attention._trellis_kv._planning import resolve_reduce_config
 from piper_kernels.attention._trellis_kv.contracts import (
     AttentionInputs,
@@ -47,16 +53,21 @@ from ..engine import (
     StageDefinition,
     StageHarness,
     all_launched_spills,
+    llc_eviction_bytes,
     resolve_prod_tuning,
+    run_cold_weight_ring,
     unaligned_spills,
 )
 
 KV_HEADS = 4
-FROZEN_PAGE_COUNTS = (32, 128, 512)
 FROZEN_BPWS = (4, 6)
-FROZEN_CALIB_K = 8192
-TAIL_LENS = (128, 256, 512)
+# 96 pages (6144 tokens) gives ref_k_tiles divisible by {1, 2, 3, 4, 6, 8, 12, 16, 24, 32} across
+# bk in {32, 64, 128} so both pow2 and 3-aligned (6/12/24) Split-K probes avoid tail imbalance.
+FROZEN_CALIB_K = 6144
 TAIL_CALIB_K = 1024
+_FROZEN_DECODE_RUNNER_WAVES = 12
+_FROZEN_PREFILL_RUNNER_WAVES = 4
+_TAIL_RUNNER_WAVES = 4
 
 _FROZEN_I64_NAMES: frozenset[str] = frozenset(
     {
@@ -135,6 +146,29 @@ _FROZEN_I64_M1_VARIANTS: tuple[tuple[dict[str, str], dict[str, object]], ...] = 
 )
 
 
+def _strip_pdl(plan: AttentionPlan) -> AttentionPlan:
+    """Return a copy of ``plan`` with PDL waits/launches and pre-reduce hooks disabled."""
+    updates: dict[str, object] = {
+        "prep_kwargs": {},
+        "tail_kwargs": {k: v for k, v in plan.tail_kwargs.items() if k != "launch_pdl"},
+        "reduce_kwargs": {
+            k: v for k, v in plan.reduce_kwargs.items() if k not in ("pdl_wait", "launch_pdl")
+        },
+        "pdl_epilogue_max_tokens": 0,
+        "run_pre_reduce": None,
+    }
+    if plan.frozen_pass is not None:
+        updates["frozen_pass"] = replace(
+            plan.frozen_pass,
+            kwargs={
+                k: v
+                for k, v in plan.frozen_pass.kwargs.items()
+                if k not in ("pdl_wait", "pdl_launch_dependents", "launch_pdl")
+            },
+        )
+    return replace(plan, **updates)
+
+
 class _PinnedAttentionBackend:
     """Delegate ``TrellisKVBackend`` pinning Split-K and disabling PDL for clean 2-term calib."""
 
@@ -165,25 +199,8 @@ class _PinnedAttentionBackend:
         )
 
     def plan_attention(self, device: torch.device, inputs: AttentionInputs) -> AttentionPlan:
-        plan = self._base.plan_attention(device, inputs)
-        updates: dict[str, object] = {
-            "prep_kwargs": {},
-            "tail_kwargs": {k: v for k, v in plan.tail_kwargs.items() if k != "launch_pdl"},
-            "reduce_kwargs": {
-                k: v for k, v in plan.reduce_kwargs.items() if k not in ("pdl_wait", "launch_pdl")
-            },
-            "pdl_epilogue_max_tokens": 0,
-            "run_pre_reduce": None,
-        }
-        if plan.frozen_pass is not None:
-            updates["frozen_pass"] = replace(
-                plan.frozen_pass,
-                kwargs={
-                    k: v
-                    for k, v in plan.frozen_pass.kwargs.items()
-                    if k not in ("pdl_wait", "pdl_launch_dependents", "launch_pdl")
-                },
-            )
+        plan = _strip_pdl(self._base.plan_attention(device, inputs))
+        updates: dict[str, object] = {}
         if self._eff_split_k is not None:
             rbs, rnw = resolve_reduce_config(
                 self._reduce_cfg, has_frozen=inputs.has_frozen, split_k=self._eff_split_k
@@ -193,7 +210,7 @@ class _PinnedAttentionBackend:
             updates["reduce_num_warps"] = rnw
         if self._tail_split_k is not None:
             updates["tail_split_k"] = self._tail_split_k
-        return replace(plan, **updates)
+        return replace(plan, **updates) if updates else plan
 
 
 def make_pool(
@@ -295,132 +312,205 @@ def run_attn(  # noqa: PLR0913
     return out
 
 
-def _launch_frozen_stage1_only(  # noqa: PLR0913 - direct Gluon launch harness
+def _make_cold_calib_pool(
     dev: torch.device,
     *,
+    head_dim: int,
+    bpw: int,
+    pages_per_slot: int,
+) -> tuple[TrellisKVPagePool, int]:
+    """Allocate a deterministic >2x-LLC single-head TrellisKVPagePool for cold-DRAM sweeps."""
+    wpb = (bpw * head_dim) // 32
+    if dev.type == "cuda":
+        ring_bytes = llc_eviction_bytes(
+            dev, min_bytes=64 * 1024 * 1024, max_bytes=256 * 1024 * 1024
+        )
+        # 2x (K + V) * 64 tokens/page * 4 bytes/word + 2x FP32 scales.
+        slot_bytes = pages_per_slot * 64 * (2 * wpb * 4 + 8)
+        n_slots = max(1, ring_bytes // max(1, slot_bytes))
+    else:
+        n_slots = 1
+    total_pages = n_slots * pages_per_slot
+    gen = torch.Generator(device=dev).manual_seed(701 + head_dim + bpw * 17)
+    k_bs = torch.randint(
+        0, 1 << 31, (total_pages, 1, 64, wpb), generator=gen, dtype=torch.int32, device=dev
+    ).view(torch.uint32)
+    v_bs = torch.randint(
+        0, 1 << 31, (total_pages, 1, 64, wpb), generator=gen, dtype=torch.int32, device=dev
+    ).view(torch.uint32)
+    # Realistic per-token Trellis KV scales (~rms / 40) keep Stage-1 softmax non-degenerate.
+    k_sc = torch.full((total_pages, 1, 64), 0.03, dtype=torch.float32, device=dev)
+    v_sc = torch.full((total_pages, 1, 64), 0.03, dtype=torch.float32, device=dev)
+    return TrellisKVPagePool(k_bs, k_sc, v_bs, v_sc, head_dim=head_dim), total_pages
+
+
+def _cold_page_table_views(
+    dev: torch.device,
+    *,
+    batch: int,
+    pages: int,
+    total_pages: int,
+    max_views: int = 64,
+) -> tuple[torch.Tensor, ...]:
+    """Build shifted ``[batch, pages]`` page tables covering ``total_pages`` per timed call."""
+    pages_per_call = max(1, batch * pages)
+    n_views = (
+        1
+        if pages_per_call >= total_pages
+        else min(max_views, (total_pages + pages_per_call - 1) // pages_per_call)
+    )
+    row_idx = torch.arange(batch, dtype=torch.int32, device=dev)
+    col_idx = torch.arange(pages, dtype=torch.int32, device=dev).unsqueeze(0)
+    views: list[torch.Tensor] = []
+    for view_idx in range(n_views):
+        base = (view_idx * pages_per_call) % total_pages
+        starts = ((row_idx * pages + base) % total_pages).unsqueeze(1)
+        views.append(((starts + col_idx) % total_pages).contiguous())
+    return tuple(views)
+
+
+def _plan_for_target(
+    be: TrellisKVBackend,
+    dev: torch.device,
+    target: AcceleratorTarget,
+    inp: AttentionInputs,
+    num_mps: int,
+) -> AttentionPlan:
+    plan_fn: Any = None if dev.type == "cuda" else getattr(be, "plan", None)
+    if plan_fn is None:
+        return be.plan_attention(dev, inp)
+    if target.is_amd_hip:
+        return plan_fn(target, inp, num_wgps=num_mps)
+    return plan_fn(target, inp, num_sms=num_mps)
+
+
+def _launch_frozen_stage1(
+    *,
     plan: AttentionPlan,
+    inp: AttentionInputs,
     pool: TrellisKVPagePool,
     q_int8: torch.Tensor,
     q_scale: torch.Tensor,
+    page_table: torch.Tensor | None,
     num_pages: torch.Tensor,
-    out_rot: torch.Tensor,
-    lse: torch.Tensor,
-    batch: int,
-    seq_q: int,
-    pages: int,
-    head_dim: int,
 ) -> torch.Tensor:
-    """Launch only the Stage-1 frozen Gluon kernel at ``split_k=1`` for pure wave calibration."""
-    assert plan.frozen_pass is not None
-    fp = plan.frozen_pass
-    k_bs, k_sc, v_bs, v_sc = pool.buffers()
-    num_pool_pages = pool.key_bitstreams.shape[0]
-    k_bs_s0 = k_bs.stride(0) if num_pool_pages > 1 else 0
-    k_sc_s0 = k_sc.stride(0) if num_pool_pages > 1 else 0
-    v_bs_s0 = v_bs.stride(0) if num_pool_pages > 1 else 0
-    v_sc_s0 = v_sc.stride(0) if num_pool_pages > 1 else 0
-    clean_kw = {
-        k: v
-        for k, v in fp.kwargs.items()
-        if k not in ("pdl_wait", "pdl_launch_dependents", "launch_pdl")
-    }
-    with device_context(dev):
-        fp.kernel[(plan.m_blocks, batch * plan.h_eff_frozen, 1)](
-            q_int8,
-            q_scale,
-            k_bs,
-            k_sc,
-            v_bs,
-            v_sc,
-            num_pages,
-            num_pages,
-            num_pages,
-            num_pages,
-            num_pages,
-            num_pages,
-            num_pages,
-            num_pages,
-            out_rot,
-            lse,
-            k_bs_s0,
-            k_sc_s0,
-            v_bs_s0,
-            v_sc_s0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            seq_q,
-            plan.m_pad,
-            num_pool_pages,
-            pages,
-            0,
-            0,
-            -1,
-            -1,
-            0,
-            1,
-            plan.h_eff_frozen,
-            1,
-            gqa=plan.gqa,
-            pack_gqa=plan.pack_gqa_frozen,
-            has_page_table=False,
-            is_sparse=False,
-            sparse_per_head=False,
-            sparse_per_query=False,
-            has_q_offsets=False,
-            has_win_left=False,
-            has_win_right=False,
-            has_tail_len=False,
-            block_m=fp.block_m,
-            head_dim=head_dim,
-            page_tok=64,
-            k_bpw=int(pool.key_bpw),
-            v_bpw=int(pool.value_bpw),
-            block_tokens=1,
-            has_num_blocks=False,
-            has_union_mask=False,
-            sparse_group_q=1,
-            is_fallback_m0=False,
-            fallback_m_pad=1,
-            has_frozen_page_cap=False,
-            **clean_kw,
-        )
+    """Launch only the Stage-1 frozen kernel at ``split_k=1`` via production ``_launch.py``."""
+    ctx = prepare_attention_launch(
+        q_int8,
+        inp,
+        replace(_strip_pdl(plan), eff_split_k=1, tail_split_k=1),
+        num_pool_pages=int(pool.key_bitstreams.shape[0]),
+        scale=1.0 / math.sqrt(inp.head_dim),
+        num_pages=num_pages,
+        block_indices=None,
+        num_blocks=None,
+        tail_len=None,
+        sparse_per_head=False,
+    )
+    out_rot, _ = launch_frozen_stage(
+        ctx,
+        (q_int8, q_scale),
+        pool.buffers(),
+        page_table=page_table,
+        tail_len=None,
+        query_offsets=None,
+        q_off_scalar=-1,
+        frozen_window=(-1, -1),
+        bpw=(int(pool.key_bpw), int(pool.value_bpw)),
+    )
     return out_rot
 
 
-def prepare_frozen_wave_stage(
+def _launch_tail_stage1(
+    q: torch.Tensor,
+    inp: AttentionInputs,
+    plan: AttentionPlan,
+    *,
+    tail_key: torch.Tensor,
+    tail_value: torch.Tensor,
+    tail_len: torch.Tensor,
+) -> torch.Tensor:
+    """Launch only the Stage-1 live-tail kernel at ``split_k=1`` via production ``_launch.py``."""
+    ctx = prepare_attention_launch(
+        q,
+        inp,
+        replace(_strip_pdl(plan), eff_split_k=1, tail_split_k=1),
+        num_pool_pages=0,
+        scale=1.0 / math.sqrt(inp.head_dim),
+        num_pages=None,
+        block_indices=None,
+        num_blocks=None,
+        tail_len=tail_len,
+        sparse_per_head=False,
+    )
+    tail_out, _ = launch_separate_tail_stage(
+        ctx, TailRuntimeLaunch(tail_key, tail_value, tail_len, -1, -1)
+    )
+    return tail_out
+
+
+def _run_pt_views[OutT](
+    pt_views: tuple[torch.Tensor, ...] | None,
+    step: Callable[[torch.Tensor | None], OutT],
+) -> OutT:
+    if pt_views is None:
+        return step(None)
+    return run_cold_weight_ring(pt_views, step)
+
+
+def _frozen_calib_inputs(
+    *, batch: int, seq_q: int, q_heads: int, head_dim: int, pages: int
+) -> AttentionInputs:
+    return AttentionInputs(
+        batch=batch,
+        seq_q=seq_q,
+        q_heads=q_heads,
+        kv_heads=1,
+        head_dim=head_dim,
+        page_tokens=64,
+        max_pages=pages,
+        max_blocks=0,
+        tail_cap=0,
+        has_frozen=True,
+        has_tail=False,
+        is_sparse=False,
+        sparse_per_query=False,
+        has_sparse_window=False,
+        frozen_left=-1,
+        needs_rot_buf=False,
+    )
+
+
+def _make_stage1_q_tensors(
+    dev: torch.device,
+    *,
+    batch: int,
+    h_eff: int,
+    m_pad: int,
+    head_dim: int,
+    seed: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    q_int8 = torch.randint(
+        -127, 128, (batch, h_eff, m_pad, head_dim), generator=gen, dtype=torch.int8, device=dev
+    )
+    # Match production prep_query_int8 pre-scaled q_scale (q_s * sm_scale * LOG2E) so online
+    # softmax sees O(1) log2 logits rather than 1-hot argmax saturation during Stage-1 parity.
+    q_scale_val = 0.003 * math.sqrt(128.0 / head_dim)
+    q_scale = torch.full((batch, h_eff, m_pad), q_scale_val, dtype=torch.float32, device=dev)
+    return q_int8, q_scale
+
+
+def _make_frozen_spill_probe(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
     head_dim: int,
-    tuning: ModuleType,
-    make_backend: Callable[[Any], TrellisKVBackend],
-    stage_field: str,
-    page_counts_for_variant: Callable[[str | None], Sequence[int]] | None = None,
-    include_amd_sgpr: Callable[[TileConfig], bool] | None = None,
-    spill_kernels: Sequence[object] = (),
-    enable_i64_spills: bool = False,
-) -> StageHarness[WaveTileShape, TileConfig]:
-    """Build a V2 WaveSchedule harness with 2-term hardware calibration for frozen KV."""
-    prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
-    num_mps = resolve_multiprocessor_count(target, device_multiprocessor_count(dev))
-    pages_fn: Callable[[str | None], Sequence[int]] = (
-        (lambda _v: FROZEN_PAGE_COUNTS)
-        if page_counts_for_variant is None
-        else page_counts_for_variant
-    )
-    max_pages = max(*pages_fn("decode_m0"), *pages_fn("prefill_m1"), FROZEN_CALIB_K // 64)
-
-    @cache
-    def _make_be(cfg: TileConfig) -> TrellisKVBackend:
-        return make_backend(replace(prod, **{stage_field: WaveSchedule(tiles=(WaveTile(cfg),))}))
-
-    pools = {bpw: make_pool(dev, head_dim, max_pages, bpw=bpw) for bpw in FROZEN_BPWS}
+    make_be: Callable[[TileConfig], TrellisKVBackend],
+    include_amd_sgpr: Callable[[TileConfig], bool] | None,
+    spill_kernels: Sequence[object],
+    enable_i64_spills: bool,
+) -> Callable[[WaveTileShape, TileConfig], int]:
     pool_bpw6 = make_pool(dev, head_dim, 2, bpw=6)
     probe_pages = (
         torch.arange(2, dtype=torch.int32, device=dev).unsqueeze(0),
@@ -429,19 +519,14 @@ def prepare_frozen_wave_stage(
     probe_q_m0 = make_q(dev, head_dim, 8, 150)
     probe_q_m1 = make_q(dev, head_dim, 64, 150)
     probe_bi_bt1 = torch.arange(32, dtype=torch.int32, device=dev).view(1, 1, 32)
-    cal_pool_1h = make_pool(dev, head_dim, FROZEN_CALIB_K // 64, bpw=4, kv_heads=1)
 
-    def spills(_shape: WaveTileShape, cfg: TileConfig) -> int:
-        be = _make_be(cfg)
+    def _spills(_shape: WaveTileShape, cfg: TileConfig) -> int:
+        be = make_be(cfg)
         check_sgpr = None if include_amd_sgpr is None else include_amd_sgpr(cfg)
         is_m0 = cfg.variant == "decode_m0"
         probe_q = probe_q_m0 if is_m0 else probe_q_m1
         dense_probe = lambda: run_attn(  # noqa: E731
-            probe_q,
-            pool=pool_bpw6,
-            pages=probe_pages,
-            window=(64, 0),
-            backend=be,
+            probe_q, pool=pool_bpw6, pages=probe_pages, window=(64, 0), backend=be
         )
         rt_spills = all_launched_spills(
             target,
@@ -474,26 +559,110 @@ def prepare_frozen_wave_stage(
         )
         return max(rt_spills, i64_spills)
 
+    return _spills
+
+
+def prepare_frozen_wave_stage(
+    dev: torch.device,
+    target: AcceleratorTarget,
+    *,
+    head_dim: int,
+    tuning: ModuleType,
+    make_backend: Callable[[Any], TrellisKVBackend],
+    stage_field: str,
+    include_amd_sgpr: Callable[[TileConfig], bool] | None = None,
+    spill_kernels: Sequence[object] = (),
+    enable_i64_spills: bool = False,
+) -> StageHarness[WaveTileShape, TileConfig]:
+    """Build a cold-DRAM V2 WaveSchedule harness with 2-term hardware calibration for frozen KV."""
+    prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
+    num_mps = resolve_multiprocessor_count(target, device_multiprocessor_count(dev))
+    calib_pages = FROZEN_CALIB_K // 64
+
+    @cache
+    def _make_be(cfg: TileConfig) -> TrellisKVBackend:
+        return make_backend(replace(prod, **{stage_field: WaveSchedule(tiles=(WaveTile(cfg),))}))
+
+    @cache
+    def _cold_pool(bpw: int) -> tuple[TrellisKVPagePool, int]:
+        return _make_cold_calib_pool(dev, head_dim=head_dim, bpw=bpw, pages_per_slot=calib_pages)
+
+    def _run_stage1(
+        plan: AttentionPlan,
+        inp: AttentionInputs,
+        pool: TrellisKVPagePool,
+        q_int8: torch.Tensor,
+        q_scale: torch.Tensor,
+        pt_views: tuple[torch.Tensor, ...] | None,
+        num_pages: torch.Tensor,
+    ) -> torch.Tensor:
+        return _run_pt_views(
+            pt_views,
+            lambda pt: _launch_frozen_stage1(
+                plan=plan,
+                inp=inp,
+                pool=pool,
+                q_int8=q_int8,
+                q_scale=q_scale,
+                page_table=pt,
+                num_pages=num_pages,
+            ),
+        )
+
+    spills = _make_frozen_spill_probe(
+        dev,
+        target,
+        head_dim=head_dim,
+        make_be=_make_be,
+        include_amd_sgpr=include_amd_sgpr,
+        spill_kernels=spill_kernels,
+        enable_i64_spills=enable_i64_spills,
+    )
+
     def runners(shape: WaveTileShape) -> list[Callable[[TileConfig], torch.Tensor]]:
         variant = shape[0] if len(shape) == 3 else None
         bm = shape[1] if len(shape) == 3 else shape[0]
-        m_val = 8 if variant == "decode_m0" else max(bm, 128)
-        q = make_q(dev, head_dim, m_val, 100)
-        workloads = [
-            (
-                bpw,
-                (
-                    torch.arange(n, dtype=torch.int32, device=dev).unsqueeze(0),
-                    torch.tensor([n], dtype=torch.int32, device=dev),
-                ),
+        is_m0 = variant == "decode_m0"
+        if is_m0:
+            batch, seq_q, q_heads = _FROZEN_DECODE_RUNNER_WAVES * num_mps, 1, 8
+        else:
+            batch, seq_q, q_heads = 1, _FROZEN_PREFILL_RUNNER_WAVES * num_mps * bm, 1
+        inp = _frozen_calib_inputs(
+            batch=batch, seq_q=seq_q, q_heads=q_heads, head_dim=head_dim, pages=calib_pages
+        )
+        np_t = torch.full((batch,), calib_pages, dtype=torch.int32, device=dev)
+        out: list[Callable[[TileConfig], torch.Tensor]] = []
+        for bpw in FROZEN_BPWS:
+            pool, total_pages = _cold_pool(bpw)
+            pt_views = (
+                _cold_page_table_views(dev, batch=batch, pages=calib_pages, total_pages=total_pages)
+                if is_m0
+                else None
             )
-            for n in pages_fn(variant)
-            for bpw in FROZEN_BPWS
-        ]
-        return [
-            lambda cfg, bpw=bpw, w=w: run_attn(q, pool=pools[bpw], pages=w, backend=_make_be(cfg))
-            for bpw, w in workloads
-        ]
+            q_int8, q_scale = _make_stage1_q_tensors(
+                dev,
+                batch=batch,
+                h_eff=1,
+                m_pad=16 if is_m0 else seq_q,
+                head_dim=head_dim,
+                seed=100 + head_dim + bm + bpw * 13,
+            )
+
+            def _run(
+                cfg: TileConfig,
+                _pool: TrellisKVPagePool = pool,
+                _views: tuple[torch.Tensor, ...] | None = pt_views,
+                _qi: torch.Tensor = q_int8,
+                _qs: torch.Tensor = q_scale,
+            ) -> torch.Tensor:
+                plan = _plan_for_target(_make_be(cfg), dev, target, inp, num_mps)
+                assert plan.m_pad == _qi.shape[2], (
+                    f"frozen Stage-1 m_pad mismatch: plan={plan.m_pad}, q_int8={_qi.shape[2]}"
+                )
+                return _run_stage1(plan, inp, _pool, _qi, _qs, _views, np_t)
+
+            out.append(_run)
+        return out
 
     def _cal_probe(
         cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
@@ -501,79 +670,49 @@ def prepare_frozen_wave_stage(
         eff_k = FROZEN_CALIB_K if k is None else k
         pages = max(1, eff_k // 64)
         is_m0 = cfg.variant == "decode_m0"
-        if is_m0:
-            batch, seq_q, q_heads = base_ctas, 1, 8
-        else:
-            batch, seq_q, q_heads = 1, base_ctas * cfg.block_m, 1
-        gen = torch.Generator(device=dev).manual_seed(700 + head_dim + cfg.block_m + base_ctas)
+        batch, seq_q, q_heads = (base_ctas, 1, 8) if is_m0 else (1, base_ctas * cfg.block_m, 1)
+        inp = _frozen_calib_inputs(
+            batch=batch, seq_q=seq_q, q_heads=q_heads, head_dim=head_dim, pages=pages
+        )
         np_t = torch.full((batch,), pages, dtype=torch.int32, device=dev)
         be = _make_be(cfg)
+        pool, total_pages = _cold_pool(4)
+        # decode_m0 reads distinct sequences per CTA; cycle shifted page tables across >2x LLC so
+        # w=1, k_red, w_lo/w_hi, and all Split-K probes share one consistent cold-DRAM regime.
+        # prefill_m1/ws shares one KV sequence across Q-tiles (matching real single-seq prefill).
+        pt_views = (
+            _cold_page_table_views(dev, batch=batch, pages=pages, total_pages=total_pages)
+            if is_m0
+            else None
+        )
+        n_views = 1 if pt_views is None else len(pt_views)
         if k is None:
-            plan = be.plan_attention(
+            plan = _plan_for_target(be, dev, target, inp, num_mps)
+            q_int8, q_scale = _make_stage1_q_tensors(
                 dev,
-                AttentionInputs(
-                    batch=batch,
-                    seq_q=seq_q,
-                    q_heads=q_heads,
-                    kv_heads=1,
-                    head_dim=head_dim,
-                    page_tokens=64,
-                    max_pages=pages,
-                    max_blocks=0,
-                    tail_cap=0,
-                    has_frozen=True,
-                    has_tail=False,
-                    is_sparse=False,
-                    sparse_per_query=False,
-                    has_sparse_window=False,
-                    frozen_left=-1,
-                    needs_rot_buf=False,
-                ),
-            )
-            q_int8 = torch.randint(
-                -127,
-                128,
-                (batch, plan.h_eff_frozen, plan.m_pad, head_dim),
-                dtype=torch.int8,
-                device=dev,
-            )
-            q_scale = torch.ones(
-                (batch, plan.h_eff_frozen, plan.m_pad), dtype=torch.float32, device=dev
-            )
-            out_rot = torch.empty(
-                (batch, plan.h_eff_frozen, 1, plan.m_out, head_dim), dtype=torch.float32, device=dev
-            )
-            lse = torch.empty(
-                (batch, plan.h_eff_frozen, 1, plan.m_out), dtype=torch.float32, device=dev
+                batch=batch,
+                h_eff=plan.h_eff_frozen,
+                m_pad=plan.m_pad,
+                head_dim=head_dim,
+                seed=700 + head_dim + cfg.block_m + base_ctas,
             )
             return (
-                lambda _p=plan, _qi=q_int8, _qs=q_scale, _np=np_t, _o=out_rot, _l=lse: (
-                    _launch_frozen_stage1_only(
-                        dev,
-                        plan=_p,
-                        pool=cal_pool_1h,
-                        q_int8=_qi,
-                        q_scale=_qs,
-                        num_pages=_np,
-                        out_rot=_o,
-                        lse=_l,
-                        batch=batch,
-                        seq_q=seq_q,
-                        pages=pages,
-                        head_dim=head_dim,
-                    )
+                lambda _p=plan, _inp=inp, _pool=pool, _qi=q_int8, _qs=q_scale, _v=pt_views: (
+                    _run_stage1(_p, _inp, _pool, _qi, _qs, _v, np_t)
                 ),
-                1,
+                n_views,
             )
+        gen = torch.Generator(device=dev).manual_seed(700 + head_dim + cfg.block_m + base_ctas)
         q = torch.randn(
             (batch, seq_q, q_heads, head_dim), generator=gen, device=dev, dtype=torch.bfloat16
         )
         pinned = _PinnedAttentionBackend(be, reduce_cfg=prod.reduce, eff_split_k=split_k)
         return (
-            lambda _q=q, _np=np_t, _be=pinned: run_attn(
-                _q, pool=cal_pool_1h, pages=(None, _np), backend=_be
+            lambda _q=q, _pool=pool, _np=np_t, _be=pinned, _v=pt_views: _run_pt_views(
+                _v,
+                lambda pt: run_attn(_q, pool=_pool, pages=(pt, _np), backend=_be),
             ),
-            1,
+            n_views,
         )
 
     return StageHarness(
@@ -593,7 +732,6 @@ def register_frozen_wave_stages(
     vendor_name: str,
     tuning: ModuleType,
     make_backend: Callable[[Any], TrellisKVBackend],
-    page_counts_for_variant: Callable[[str | None], Sequence[int]] | None = None,
     include_amd_sgpr: Callable[[TileConfig], bool] | None = None,
     spill_kernels: Sequence[object] = (),
     enable_i64_spills: bool = False,
@@ -607,8 +745,8 @@ def register_frozen_wave_stages(
                 stage_id=f"trellis_kv.{stage_field}",
                 backends=backends,
                 description=(
-                    f"Tune {vendor_name} {stage_field} WaveSchedule across 2k/8k/32k x bpw=(4,6) "
-                    "with 2-term Split-KV calibration and bpw=6 spills."
+                    f"Tune {vendor_name} {stage_field} WaveSchedule on cold-DRAM Stage-1 "
+                    "bpw=(4,6) with 2-term Split-KV calibration and bpw=6 spills."
                 ),
                 tuning=tuning,
                 stage_field=stage_field,
@@ -619,13 +757,12 @@ def register_frozen_wave_stages(
                     tuning=tuning,
                     make_backend=make_backend,
                     stage_field=sf,
-                    page_counts_for_variant=page_counts_for_variant,
                     include_amd_sgpr=include_amd_sgpr,
                     spill_kernels=spill_kernels,
                     enable_i64_spills=enable_i64_spills,
                 ),
                 use_cuda_graph=True,
-                cold_l2=True,
+                cold_l2=False,
             )
         )
     return stages[0], stages[1]
@@ -680,8 +817,6 @@ def prepare_tail_wave_stage(
     """Build a V2 WaveSchedule harness with 2-term calibration and 3-regime spills for tail."""
     prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
     num_mps = resolve_multiprocessor_count(target, device_multiprocessor_count(dev))
-    extra_kw: dict[str, Any] = lds_only_fence_options(True) if target.is_amd_hip else {}
-    tail_kernel: Any = trellis_kernels.trellis_kv_live_tail_attn_kernel
 
     @cache
     def _make_be(cfg: TileConfig) -> TrellisKVBackend:
@@ -753,31 +888,49 @@ def prepare_tail_wave_stage(
         )
         return max(rt_spills, i64_spills)
 
+    def _run_tail_stage1(
+        cfg: TileConfig,
+        q: torch.Tensor,
+        tk: torch.Tensor,
+        tv: torch.Tensor,
+        tlen: torch.Tensor,
+    ) -> torch.Tensor:
+        seq_q = int(q.shape[1])
+        eff_k = int(tk.shape[1])
+        inp = AttentionInputs(
+            batch=1,
+            seq_q=seq_q,
+            q_heads=1,
+            kv_heads=1,
+            head_dim=head_dim,
+            page_tokens=64,
+            max_pages=0,
+            max_blocks=0,
+            tail_cap=eff_k,
+            has_frozen=False,
+            has_tail=True,
+            is_sparse=False,
+            sparse_per_query=False,
+            has_sparse_window=False,
+            frozen_left=-1,
+            needs_rot_buf=False,
+        )
+        plan = _plan_for_target(_make_be(cfg), dev, target, inp, num_mps)
+        return _launch_tail_stage1(q, inp, plan, tail_key=tk, tail_value=tv, tail_len=tlen)
+
     def runners(shape: WaveTileShape) -> list[Callable[[TileConfig], torch.Tensor]]:
         bm = shape[1] if len(shape) == 3 else shape[0]
-        m_val = max(bm, 64)
-        q = make_q(dev, head_dim, m_val, 200)
-        workloads = []
-        for tlen in TAIL_LENS:
-            gen = torch.Generator(device=dev).manual_seed(250 + head_dim + m_val + tlen)
-            workloads.append(
-                (
-                    torch.randn(
-                        (1, tlen, KV_HEADS, head_dim),
-                        generator=gen,
-                        device=dev,
-                        dtype=torch.bfloat16,
-                    ),
-                    torch.randn(
-                        (1, tlen, KV_HEADS, head_dim),
-                        generator=gen,
-                        device=dev,
-                        dtype=torch.bfloat16,
-                    ),
-                    torch.tensor([tlen], dtype=torch.int32, device=dev),
-                )
-            )
-        return [lambda cfg, t=t: run_attn(q, backend=_make_be(cfg), tail=t) for t in workloads]
+        seq_q = _TAIL_RUNNER_WAVES * num_mps * bm
+        gen = torch.Generator(device=dev).manual_seed(250 + head_dim + bm)
+        q = torch.randn((1, seq_q, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16)
+        tk = torch.randn(
+            (1, TAIL_CALIB_K, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16
+        )
+        tv = torch.randn(
+            (1, TAIL_CALIB_K, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16
+        )
+        tlen = torch.tensor([TAIL_CALIB_K], dtype=torch.int32, device=dev)
+        return [lambda cfg: _run_tail_stage1(cfg, q, tk, tv, tlen)]
 
     def _cal_probe(
         cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
@@ -790,60 +943,11 @@ def prepare_tail_wave_stage(
         tv = torch.randn((1, eff_k, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16)
         tlen = torch.tensor([eff_k], dtype=torch.int32, device=dev)
         if k is None:
-            tail_out = torch.empty((1, 1, 1, seq_q, head_dim), dtype=torch.float32, device=dev)
-            tail_lse = torch.empty((1, 1, 1, seq_q), dtype=torch.float32, device=dev)
-            dummy_i32 = tlen
-            sm_scale = 1.0 / math.sqrt(head_dim)
-
-            def _run_stage1() -> torch.Tensor:
-                with device_context(dev):
-                    tail_kernel[(base_ctas, 1, 1)](
-                        q,
-                        tk,
-                        tv,
-                        tlen,
-                        tail_out,
-                        tail_lse,
-                        0,
-                        0,
-                        q.stride(1),
-                        0,
-                        0,
-                        tk.stride(1),
-                        0,
-                        0,
-                        tv.stride(1),
-                        seq_q,
-                        eff_k,
-                        seq_q,
-                        1,
-                        1,
-                        sm_scale,
-                        -1,
-                        -1,
-                        dummy_i32,
-                        0,
-                        0,
-                        0,
-                        0,
-                        gqa=1,
-                        pack_gqa=False,
-                        has_left=False,
-                        has_right=False,
-                        block_m=cfg.block_m,
-                        block_n=cfg.block_k,
-                        head_dim=head_dim,
-                        sparse_tail=False,
-                        sparse_per_head=False,
-                        sparse_per_query=False,
-                        block_tokens=1,
-                        num_warps=cfg.num_warps,
-                        num_stages=cfg.num_stages,
-                        **extra_kw,
-                    )
-                return tail_out
-
-            return _run_stage1, 1
+            return (
+                lambda _c=cfg, _q=q, _tk=tk, _tv=tv, _tl=tlen: _run_tail_stage1(
+                    _c, _q, _tk, _tv, _tl
+                )
+            ), 1
         pinned = _PinnedAttentionBackend(
             _make_be(cfg), reduce_cfg=prod.reduce, tail_split_k=split_k
         )
@@ -876,7 +980,7 @@ def register_tail_wave_stages(
                 stage_id=f"trellis_kv.{stage_field}",
                 backends=backends,
                 description=(
-                    f"Tune {vendor_name} {stage_field} WaveSchedule across tail_len=128/256/512 "
+                    f"Tune {vendor_name} {stage_field} WaveSchedule on saturated Stage-1 "
                     "with 2-term calibration and 3-regime spill checks."
                 ),
                 tuning=tuning,
@@ -890,7 +994,7 @@ def register_tail_wave_stages(
                     stage_field=sf,
                 ),
                 use_cuda_graph=True,
-                cold_l2=True,
+                cold_l2=False,
             )
         )
     return stages[0], stages[1]
@@ -1379,10 +1483,8 @@ def make_encoder_runner[CfgT](
 __all__ = [
     "FROZEN_BPWS",
     "FROZEN_CALIB_K",
-    "FROZEN_PAGE_COUNTS",
     "KV_HEADS",
     "TAIL_CALIB_K",
-    "TAIL_LENS",
     "make_encoder_runner",
     "make_pool",
     "make_q",

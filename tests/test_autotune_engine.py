@@ -1607,6 +1607,17 @@ def test_cold_weight_ring_views_rotation_and_llc_target_sizing(
     )
     assert engine.ColdWeightRing(cuda, dtype=torch.uint8, target=_SM120).ring_bytes == 256 * mib
 
+    # Explicit matching target on a live CUDA device still honors live L2 size (e.g. RTX 4090 72M).
+    sm89 = engine.AcceleratorTarget("cuda", "sm89")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(engine.AcceleratorTarget, "from_device", classmethod(lambda _c, _d: sm89))
+    monkeypatch.setattr(engine, "device_last_level_cache_bytes", lambda _d: 72 * mib)
+    exp_sm89_72m = ((int(72 * mib * engine._LLC_EVICTION_MULTIPLIER) + 15) // 16) * 16
+    assert (
+        engine.llc_eviction_bytes(cuda, min_bytes=64 * mib, max_bytes=256 * mib, target=sm89)
+        == exp_sm89_72m
+    )
+
 
 def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     monkeypatch: pytest.MonkeyPatch,
@@ -1686,11 +1697,14 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
         ("hip", "moe_router.tc", (True, False)),
         ("cuda", "moe_router.simt", (True, False)),
         ("hip", "moe_router.simt", (True, False)),
+        ("cuda", "trellis_kv.frozen_d128", (True, False)),
+        ("hip", "trellis_kv.frozen_d128", (True, False)),
+        ("cuda", "trellis_kv.tail_d128", (True, False)),
+        ("hip", "trellis_kv.tail_d128", (True, False)),
     ):
         st = by_key[(backend_name, stage_id)]
         assert (st.use_cuda_graph, st.cold_l2) == exp_pair, (backend_name, stage_id)
     hip_a = (
-        "trellis_kv.frozen_d128",
         "trellis_kv.reduce",
         "hyper_connections.m1_down",
     )
@@ -2424,6 +2438,123 @@ def test_two_term_calibrator_avoids_short_span_quantization_and_splitk_knee() ->
     #    extends Split-K probing to (16, 32) instead of falling back to sub-knee s=8.
     assert _v2._splitk_probe_splits(8192, 32, cta_ms=700.0, wave_ms=54.0) == (16, 32)
     assert _v2._splitk_probe_splits(8192, 64, cta_ms=300.0, wave_ms=250.0) == (2, 4, 8, 16)
+
+
+def test_two_term_calibrator_aligns_splitk_to_multiple_of_three_occupancy() -> None:
+    """Multiple-of-3 occupancy rungs align Split-K to (6, 12, 24) without breaking pow2 or <48."""
+    assert _v2._splitk_probe_splits(6144, 64, cta_ms=260.0, wave_ms=89.0, wave_step=12) == (
+        6,
+        12,
+        24,
+    )
+    assert _v2._splitk_probe_splits(6144, 32, cta_ms=1100.0, wave_ms=85.0, wave_step=12) == (
+        24,
+        48,
+    )
+    assert _v2._splitk_probe_splits(4096, 128, cta_ms=20.0, wave_ms=10.0, wave_step=12) == (
+        2,
+        4,
+        8,
+    )
+    # ref_k_tiles < 48 (e.g. 24 K-tiles) falls back to pow2 so s keeps >=4 K-tiles/CTA.
+    assert _v2._splitk_probe_splits(1536, 64, cta_ms=20.0, wave_ms=10.0, wave_step=12) == (2, 4)
+
+    probes_6: list[tuple[int, int, int | None]] = []
+
+    def _probe_occ6(
+        _cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        def _run() -> None:
+            probes_6.append((base_ctas, split_k, k))
+
+        return _run, 1
+
+    cal_occ6 = _v2.make_wave_calibrator(num_mps=170, make_probe=_probe_occ6, k_ref=6144)
+    t_occ6 = TileConfig(16, 128, 64, num_warps=2, num_stages=1)
+
+    def _measure_occ6(fn: Callable[[], object]) -> float:
+        fn()
+        base_ctas, sk, raw_k = probes_6[-1]
+        waves = (base_ctas * sk) // 170
+        occ_batches = (waves + 5) // 6
+        k_ratio = 1.0 if raw_k is None else (raw_k / 6144.0)
+        # 6-CTA/SM decode model: w=1..4 sit inside 1 occupancy batch (t_4 < 1.6*t_1 so calibrator
+        # skips (4, 8) to (12, 24)); w=6, 12, 24 hit exact 1, 2, 4 batches; w=8 spikes at 2 batches.
+        raw_body = 0.260 if waves == 1 else (0.310 if waves <= 4 else occ_batches * 0.450)
+        body = raw_body * (k_ratio / sk)
+        red = 0.0 if (raw_k is None or sk == 1) else (0.002 + 0.0005 * sk)
+        return 0.004 + body + red
+
+    res_occ6 = cal_occ6((16, 128), t_occ6, _measure_occ6)
+    assert [sk for _, sk, raw_k in probes_6 if raw_k is not None and sk > 1] == [6, 12, 24]
+    assert res_occ6.split_max_s == 24
+    assert res_occ6.split_fixed_ms == pytest.approx(0.002, rel=1e-6)
+    assert res_occ6.split_slope_ms == pytest.approx(0.0005, rel=1e-6)
+
+    # Fast 4-CTA/SM kernel widening (4, 8) -> (12, 24) for timer span must keep occ_step=4 so
+    # Split-K stays on pow2 (4, 8, 16) rather than switching to off-grid 3-aligned (6, 12, 24).
+    probes_4: list[tuple[int, int, int | None]] = []
+
+    def _probe_occ4(
+        _cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+    ) -> tuple[Callable[[], object], int]:
+        def _run() -> None:
+            probes_4.append((base_ctas, split_k, k))
+
+        return _run, 1
+
+    cal_occ4 = _v2.make_wave_calibrator(num_mps=32, make_probe=_probe_occ4, k_ref=6144)
+
+    def _measure_occ4(fn: Callable[[], object]) -> float:
+        fn()
+        base_ctas, sk, raw_k = probes_4[-1]
+        waves = (base_ctas * sk) // 32
+        k_ratio = 1.0 if raw_k is None else (raw_k / 6144.0)
+        # 5 us/wave: (4, 8) is sat+linear with 20 us < 60 us span -> widens to (12, 24).
+        body = max(0.012, waves * 0.005) * (k_ratio / sk)
+        red = 0.0 if (raw_k is None or sk == 1) else (0.001 + 0.0002 * sk)
+        return 0.001 + body + red
+
+    res_occ4 = cal_occ4((16, 128), t_occ6, _measure_occ4)
+    assert max(ctas // 32 for ctas, sk, rk in probes_4 if rk is None and sk == 1) >= 24
+    assert [sk for _, sk, raw_k in probes_4 if raw_k is not None and sk > 1] == [4, 8, 16]
+    assert res_occ4.split_max_s == 16
+
+    # build_wave_schedule projects split_slope with cal.split_max_s (24) rather than fallback 16.
+    t_b = TileConfig(64, 128, 64, num_warps=4, num_stages=1)
+    cal_a = engine.WaveTileCalibration(
+        wave_ms=0.100,
+        cta_ms=0.250,
+        split_fixed_ms=0.048,
+        split_slope_ms=0.001,
+        k_ref=6144,
+        split_max_s=24,
+    )
+    cal_b = engine.WaveTileCalibration(
+        wave_ms=0.100,
+        cta_ms=0.250,
+        split_fixed_ms=0.0,
+        split_slope_ms=0.003,
+        k_ref=6144,
+        split_max_s=24,
+    )
+    sched = _v2.build_wave_schedule(
+        engine.StageReport(
+            "split_max_s_test",
+            (
+                engine.ShapeResult((16, 128), t_occ6, 1.0, 0, t_occ6, 1.0, 1, calibration=cal_a),
+                engine.ShapeResult((64, 128), t_b, 1.0, 0, t_b, 1.0, 1, calibration=cal_b),
+            ),
+            0.0,
+            0.0,
+            0.0,
+        ),
+        prune_dominated=False,
+        label="split_max_s_test",
+    )
+    # shared_sf_ms = 0.048; t_b projects: 0.003 + (0.0 - 0.048) / 24 = 0.001 -> 0.010 wave units
+    # (fallback s_hi=16 would clamp to 0.000).
+    assert sched.tiles[1].split_slope == pytest.approx(0.01)
 
 
 def test_two_term_calibrator_k_depth_cta_and_schedule_split_fixed() -> None:
