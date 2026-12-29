@@ -582,8 +582,22 @@ def test_trellis_hessian_scale_invariance_psd_and_zero_fallback() -> None:
     ill_spd[:256, :256] = 1e-80 * eye_256
     ill_spd[256:, :256] = ill_spd[:256, 256:] = 1e-40 * eye_256
     ill_spd[256:, 256:] = 2.0 * eye_256
-    with pytest.raises(ValueError, match="overflowed float32"):
+    with pytest.raises(ValueError, match="not positive definite"):
         fh(ill_spd, group_size=256, damping=0.0)
+
+    # Cross-group 1e6 variance disparity stays accurate under equilibrated FP32 factorization.
+    outlier_scales = torch.ones(512, dtype=torch.float64)
+    outlier_scales[:256] = 1e3
+    x_out = torch.randn(1024, 512, generator=torch.Generator().manual_seed(17), dtype=torch.float64)
+    h_out = ((x_out * outlier_scales).T @ (x_out * outlier_scales)) / 1024.0
+    f_out = fh(h_out.float(), group_size=256, damping=0.01)
+    assert f_out.block_factors is not None
+    h_out_norm = h_out / h_out.abs().max()
+    h_out_rot = rotate_groups(rotate_groups(h_out_norm, 256).t(), 256)
+    h_out_rot = 0.5 * (h_out_rot + h_out_rot.t())
+    h_out_rot.diagonal().add_(0.01 * float(h_out_rot.diagonal().mean().item()))
+    full_l_out = f_out.feedback @ torch.block_diag(*f_out.block_factors)
+    assert_close(full_l_out @ full_l_out.t(), h_out_rot.float(), atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -1043,10 +1057,10 @@ def test_trellis_hessian_3d_device_transfer_and_degenerate_block_factors() -> No
 @_nvidia
 @pytest.mark.usefixtures("large_device_memory")
 def test_from_hp_3d_per_slot_hessian_multichunk_factor_and_rows() -> None:
-    """Multi-chunk 3-D factorization (>128 MiB FP64) and multi-slot/multi-row 3-D encoding."""
+    """Multi-chunk 3-D factorization (>64 MiB FP32) and multi-slot/multi-row 3-D encoding."""
     from_hp = ConvRotTrellisTensor.from_hp
 
-    # 5 slots x 2048x2048 FP64 = 160 MiB > 128 MiB -> 2 factorization chunks ([0:4], [4:5]).
+    # 5 slots x 2048x2048 FP32 = 80 MiB > 64 MiB -> 2 factorization chunks ([0:4], [4:5]).
     cols = 2048
     eye = torch.eye(cols, dtype=torch.float32)
     gen = torch.Generator().manual_seed(801)
@@ -1066,7 +1080,7 @@ def test_from_hp_3d_per_slot_hessian_multichunk_factor_and_rows() -> None:
     for idx in (0, 4):
         f_ref = TrellisHessian.from_hessian(h5[idx], group_size=256, damping=1e-5, device="cuda")
         assert f_ref.block_factors is not None
-        assert_close(f5.feedback[idx], f_ref.feedback, atol=1e-5, rtol=1e-5)
+        assert_close(f5.feedback[idx], f_ref.feedback, atol=2e-5, rtol=2e-5)
         assert_close(f5.block_factors[idx], f_ref.block_factors, atol=1e-5, rtol=1e-5)
 
     # Raw 3-D Hessian in from_hp hits max_factor_chunk_slots(2048) == 4 -> 2 slot chunks.
@@ -1282,3 +1296,87 @@ def test_from_hp_variable_all_rates_and_multichunk_parity() -> None:
     bad[-1, -1, 5] = float("inf")
     with pytest.raises(ValueError, match="finite"):
         from_hp(bad, group_size=256, code_bits=r_mc)
+
+
+def test_trellis_hessian_multitile_and_low_precision_inputs() -> None:
+    """Widths > _INPLACE_TILE (2304) exercise off-diagonal tiles, plus FP16/BF16 inputs."""
+    cols, gs = 2304, 256
+    gen = torch.Generator().manual_seed(901)
+    x = torch.randn(128, cols, generator=gen, dtype=torch.float32)
+    h = (x.T @ x) / 128.0 + 0.1 * torch.eye(cols, dtype=torch.float32)
+    factor = TrellisHessian.from_hessian(h, group_size=gs, damping=0.05)
+    assert factor.block_factors is not None
+    assert factor.feedback.is_contiguous()
+    h_norm = h.double() / float(h.double().abs().max().item())
+    h_rot = rotate_groups(rotate_groups(h_norm, gs).t(), gs)
+    h_rot = 0.5 * (h_rot + h_rot.t())
+    h_rot.diagonal().add_(0.05 * float(h_rot.diagonal().mean().item()))
+    full_l = factor.feedback @ torch.block_diag(*factor.block_factors)
+    assert_close(full_l @ full_l.t(), h_rot.float(), atol=1e-4, rtol=1e-4)
+
+    h_small = h[:512, :512].contiguous()
+    ref_small = TrellisHessian.from_hessian(h_small, group_size=gs, damping=0.1)
+    for dt, tol in ((torch.float16, 2e-2), (torch.bfloat16, 5e-2)):
+        f_lp = TrellisHessian.from_hessian(h_small.to(dt), group_size=gs, damping=0.1)
+        assert_close(f_lp.feedback, ref_small.feedback, atol=tol, rtol=tol)
+
+    # Huge finite damping that overflows diag0 to inf fails closed cleanly.
+    with pytest.raises(ValueError, match="not positive definite"):
+        TrellisHessian.from_hessian(h_small, group_size=gs, damping=1e39)
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_trellis_hessian_cuda_last_pivot_retry_and_peak_vram() -> None:
+    """Catch CUDA B==1 negative last-pivot info==0 NaNs, valid0=False recovery, and VRAM cap."""
+    gs, cols = 256, 512
+    # 1. All-positive rotated diagonals with negative last Schur pivot at 1x -> recovers at 5x.
+    d_last_pivot = torch.eye(cols, dtype=torch.float32)
+    d_last_pivot[cols - 2, cols - 1] = d_last_pivot[cols - 1, cols - 2] = 1.6
+    h_last_pivot = rotate_groups(rotate_groups(d_last_pivot, gs).t(), gs).contiguous()
+    for dev in ("cpu", "cuda"):
+        f_lp = TrellisHessian.from_hessian(h_last_pivot, group_size=gs, damping=0.2, device=dev)
+        assert f_lp.damping > 0.2
+        assert bool(torch.isfinite(f_lp.feedback).all())
+        with pytest.raises(ValueError, match="not positive definite"):
+            TrellisHessian.from_hessian(h_last_pivot, group_size=gs, damping=0.0, device=dev)
+
+    # 2. Negative last rotated diagonal (valid0=False) -> skips pass 0 and recovers at 5x.
+    d_neg_diag = torch.eye(cols, dtype=torch.float32)
+    d_neg_diag[cols - 1, cols - 1] = -0.3
+    h_neg_diag = rotate_groups(rotate_groups(d_neg_diag, gs).t(), gs).contiguous()
+    for dev in ("cpu", "cuda"):
+        f_nd = TrellisHessian.from_hessian(h_neg_diag, group_size=gs, damping=0.1, device=dev)
+        assert f_nd.damping >= 0.5
+        assert bool(torch.isfinite(f_nd.feedback).all())
+
+    # 3. 3-D batch where only slot 1 retries alone (try_slots.numel() == 1, negative last pivot).
+    h_pair = torch.stack([torch.eye(cols, dtype=torch.float32), h_last_pivot], dim=0)
+    f_pair = TrellisHessian.from_hessian(h_pair, group_size=gs, damping=0.2, device="cuda")
+    assert f_pair.damping > 0.2
+    assert bool(torch.isfinite(f_pair.feedback).all())
+    assert_close(f_pair.feedback[0], torch.eye(cols, device="cuda"), atol=1e-5, rtol=1e-5)
+
+    # 4. Bounded peak VRAM at K=4096 (1x FP32 = 64 MiB) across FP64 host, FP32 CUDA, and 5x retry.
+    big_k = 4096
+    unit_bytes = big_k * big_k * 4
+    torch.cuda.empty_cache()
+
+    h_cpu_f64 = torch.eye(big_k, dtype=torch.float64) * 1e100
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    f_64 = TrellisHessian.from_hessian(h_cpu_f64, group_size=gs, damping=0.1, device="cuda")
+    peak_64 = torch.cuda.max_memory_allocated() - base
+    del f_64, h_cpu_f64
+    assert peak_64 <= 2.3 * unit_bytes
+
+    h_cuda_f32 = torch.eye(big_k, device="cuda", dtype=torch.float32)
+    h_cuda_f32[big_k - 2, big_k - 1] = h_cuda_f32[big_k - 1, big_k - 2] = 1.6
+    h_cuda_f32 = rotate_groups(rotate_groups(h_cuda_f32, gs).t(), gs).contiguous()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    f_retry = TrellisHessian.from_hessian(h_cuda_f32, group_size=gs, damping=0.2, device="cuda")
+    peak_retry = torch.cuda.max_memory_allocated() - base
+    assert f_retry.damping > 0.2
+    del f_retry, h_cuda_f32
+    assert peak_retry <= 2.3 * unit_bytes
