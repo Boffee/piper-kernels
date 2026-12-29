@@ -74,17 +74,18 @@ class AmdSparseIndexerBackend:
         l2_threshold = resolve_last_level_cache_bytes(target) // _AMD_SWAP_GRID_LLC_DIVISOR
         swap_grid = key_bytes > l2_threshold
 
-        # Single-D-tile INT8 path on aligned D <= 128: H=4 prefill (Q >= 32) loads one
-        # [BLOCK_D, 64] key tile once and sweeps q_subs sub-tiles (clamped for CU occupancy
-        # and capped at 4; pinned at block_k <= 64, 4w, 2s for 0 VGPR spills).
+        # Single-D-tile INT8 K-reuse on aligned D <= 128: any M=64 tile (block_q * block_h == 64)
+        # loads one [BLOCK_D, <=64] key tile once and sweeps q_subs consecutive BLOCK_Q sub-tiles
+        # (clamped for CU occupancy and capped at 4; pinned at block_k <= 64, <=4w, <=2s for 0
+        # VGPR/SGPR spills on RDNA4).
         single_d_int8 = is_int8 and single_h_chunk and d_idx <= 128 and (d_idx % 16) == 0
         k_reuse_block_k = min(cfg.block_n, 64)
-        if single_d_int8 and block_h == 4 and block_q == 16 and q_chunk >= 32:
+        if single_d_int8 and block_q * block_h == 64:
             eff_cus = resolve_compute_unit_count(target, num_sms)
             q_subs = resolve_int8_q_subs(
                 batch=inputs.batch,
                 q_chunk=q_chunk,
-                block_q=16,
+                block_q=block_q,
                 k_blocks=k_blocks,
                 block_k=k_reuse_block_k,
                 eff_cus=eff_cus,
@@ -92,8 +93,8 @@ class AmdSparseIndexerBackend:
             )
             if q_subs > 1:
                 return SparseIndexerScorePlan(
-                    block_q=16,
-                    block_h=4,
+                    block_q=block_q,
+                    block_h=block_h,
                     block_k=k_reuse_block_k,
                     block_d=max(32, next_power_of_2(d_idx)),
                     num_warps=min(cfg.num_warps, 4),

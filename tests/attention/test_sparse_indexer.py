@@ -3088,12 +3088,13 @@ def test_gpu_sparse_indexer_pdl_waits_for_preceding_pdl_producer(
         pytest.param(4, 6, id="h4-q6"),
         pytest.param(16, 5, id="h16-q5"),
         pytest.param(16, 7, id="h16-q7"),
+        pytest.param(32, 5, id="h32-q5"),
     ],
 )
 def test_gpu_sparse_indexer_non_multiple_seq_q_single_chunk_and_parity(
     h_idx: int, seq_q: int
 ) -> None:
-    """Non-multiple seq_q fitting in workspace runs in 1 chunk (and q_subs=2 for h16 on CUDA)."""
+    """Non-multiple seq_q fitting in workspace runs in 1 chunk (with q_subs=2 for h16/h32)."""
     dev = torch.device("cuda:0")
     gen = torch.Generator(device=dev).manual_seed(9840 + h_idx * 13 + seq_q)
     batch, k_blocks, d_idx, top_k = 8, 4096, 128, 128
@@ -3107,7 +3108,7 @@ def test_gpu_sparse_indexer_non_multiple_seq_q_single_chunk_and_parity(
     qoff = k_blocks - seq_q
 
     target = AcceleratorTarget.from_device(dev)
-    if target.is_nvidia_cuda and h_idx == 16:
+    if h_idx in (16, 32):
         plan = select_score_plan(
             target,
             SparseIndexerScoreInputs(

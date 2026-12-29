@@ -1143,6 +1143,59 @@ def test_hc_prepare_shipped_wave_tiles_compile_zero_spills(target: GPUTarget) ->
                 )
 
 
+@REQUIRES_LINUX_HIP
+def test_hc_prepare_amd_wide_int8_tc_tiles_compile_zero_spills() -> None:
+    """Verify newly unlocked wide AMD RDNA4 INT8 TC down/up tiles compile with 0 spills."""
+    for bm, bn, bk, warps, stages in (
+        (64, 64, 128, 8, 1),
+        (128, 32, 128, 8, 1),
+        (64, 64, 64, 4, 2),
+    ):
+        _compile(
+            hc_down_int8_tc_kernel,
+            _GFX1201,
+            {
+                "has_quant_inj": True,
+                "split_k": 32,
+                "block_m": bm,
+                "block_n": bn,
+                "block_k": bk,
+                "use_pdl": False,
+                "num_streams": 4,
+                "hidden_dim": 2048,
+                "pdl_prefetch_w0": False,
+            },
+            warps,
+            stages,
+            hip_fences=True,
+        )
+
+    for bm, bn, bk, warps, stages in (
+        (64, 128, 128, 8, 1),
+        (128, 64, 128, 8, 1),
+        (128, 128, 64, 8, 1),
+    ):
+        for g_dim in (2, 4, 8):
+            for r_fits in (True, False):
+                _compile(
+                    hc_up_mix_int8_tc_kernel,
+                    _GFX1201,
+                    _flags(
+                        "has_up_bias",
+                        num_streams=g_dim,
+                        block_g=g_dim,
+                        r_fits=r_fits,
+                        block_m=bm,
+                        block_h=max(1, bn // g_dim),
+                        block_r=bk,
+                        use_pdl=False,
+                    ),
+                    warps,
+                    stages,
+                    hip_fences=True,
+                )
+
+
 def test_sm120_hc_prepare_primary_only_entry_kernels_emit_pdl_without_launch_pdl() -> None:
     """All 4 Stage-1 hc_prepare PDL producers emit launch_dependents with launch_pdl=False."""
     accel = AcceleratorTarget.from_compiler_target(_SM120)

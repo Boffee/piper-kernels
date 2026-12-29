@@ -588,7 +588,13 @@ def _gdn_zero_spill_spec_groups(target: GPUTarget) -> dict[str, list[_CompileSpe
     ]
     if target.backend == "hip":
         s_d64 = _plan("bfloat16", 64, 64)
-        recurrent_specs.extend([_rec(64), _rec(128, has_rms_norm=True, seq_len=4)])
+        bv16_128 = _rec(128, d_v=128, parallel_heads=2, has_rms_norm=True)
+        bv16_256 = _rec(256, d_v=128, parallel_heads=2)
+        assert _constexpr(bv16_128.source, "block_v") == 16
+        assert _constexpr(bv16_256.source, "block_v") == 16
+        recurrent_specs.extend(
+            [_rec(64), _rec(128, has_rms_norm=True, seq_len=4), bv16_128, bv16_256]
+        )
         chunk_scan_out_specs.extend(
             [_scan_spec(s_d64, 64), _out_spec(_OUT_SIG, s_d64, fused_norm=True)]
         )
@@ -713,9 +719,19 @@ def test_gdn_rdna4_m1_decode_zero_vgpr_and_scratch_spills() -> None:
     arg_names = gdn_recurrent_kernel.arg_names
 
     # 1. Single-step (n_h=1, equal_to_1) D_v=128 M=1 decode.
-    # 2. Multi-step (dynamic n_h) D_v=64 inline-norm Mistral 5 Nano M=1 decode.
+    # 2. Low-head-count block_v=16 D_v=128 M=1 decode.
+    # 3. Multi-step (dynamic n_h) D_v=64 inline-norm Mistral 5 Nano M=1 decode.
+    accel = AcceleratorTarget.from_compiler_target(target)
+    bv16_spec = _build_rec_spec(
+        target,
+        accel,
+        amd_backend.BACKEND,
+        _RecOpts(128, d_v=128, parallel_heads=2, has_rms_norm=True),
+    )
+    assert _constexpr(bv16_spec.source, "block_v") == 16
     for label, spec in (
         ("m1-decode", groups["recurrent"][1]),
+        ("m1-decode-bv16", bv16_spec),
         ("m1-dp-decode", groups["multi_step_gdp_rec"][1]),
     ):
         source = spec.source

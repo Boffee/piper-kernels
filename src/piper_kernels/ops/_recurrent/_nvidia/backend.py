@@ -23,8 +23,6 @@ from ..contracts import (
 )
 from .tuning import NvidiaArchTuning, resolve_arch_tuning
 
-_NVIDIA_MIN_RECURRENT_BLOCK_V = 16
-
 
 class NvidiaRecurrentBackend:
     """1-shot NVIDIA recurrent planner bound to ``tuning.json`` (or an explicit override)."""
@@ -68,7 +66,6 @@ class NvidiaRecurrentBackend:
             arch.gdn_recurrent,
             inputs,
             eff_cus=eff_cus,
-            min_block_v=_NVIDIA_MIN_RECURRENT_BLOCK_V,
             lds_only_fences=False,
         )
         # When the entire grid already fits concurrently at 128 regs/thread (16 warps/SM),

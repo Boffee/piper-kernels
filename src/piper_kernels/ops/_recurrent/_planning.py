@@ -20,6 +20,8 @@ from .contracts import (
     GdnRecurrentPlan,
 )
 
+_MIN_RECURRENT_BLOCK_V = 16
+
 
 def next_pow2(n: int) -> int:
     """Return the smallest power of two ``>= n`` for positive integer ``n``."""
@@ -83,13 +85,12 @@ def build_gdn_recurrent_plan(
     inputs: GdnRecurrentInputs,
     *,
     eff_cus: int,
-    min_block_v: int,
     lds_only_fences: bool,
 ) -> GdnRecurrentPlan:
     """Resolve occupancy-clamped recurrent GDN V-tiling and warp schedule."""
     head_dim_bucket = resolve_recurrent_head_dim_bucket(inputs.block_k)
     cfg = recurrent_table.select(head_dim=head_dim_bucket)
-    floor_v = min(cfg.block_size, max(min_block_v, 32) if inputs.d_v <= 32 else min_block_v)
+    floor_v = min(cfg.block_size, 32 if inputs.d_v <= 32 else _MIN_RECURRENT_BLOCK_V)
     block_v = max(
         floor_v,
         clamp_pow2_block_size(

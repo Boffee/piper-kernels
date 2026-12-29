@@ -34,6 +34,10 @@ _nvidia = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="trellis encoding requires an NVIDIA GPU",
 )
+_gpu = pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="requires a CUDA or ROCm GPU",
+)
 _SMALL_PACK_PAIRS = ((128, 128), (128, 576), (64, 64), (64, 288), (32, 32), (16, 32), (16, 96))
 _CPU_PACK_LAYOUTS = [
     TrellisLayout(*p) for p in (*((256, b) for b in (256, 384, 512, 640, 1152)), *_SMALL_PACK_PAIRS)
@@ -1326,7 +1330,7 @@ def test_trellis_hessian_multitile_and_low_precision_inputs() -> None:
 
 
 @pytest.mark.gpu
-@_nvidia
+@_gpu
 def test_trellis_hessian_cuda_last_pivot_retry_and_peak_vram() -> None:
     """Catch CUDA B==1 negative last-pivot info==0 NaNs, valid0=False recovery, and VRAM cap."""
     gs, cols = 256, 512
@@ -1372,7 +1376,7 @@ def test_trellis_hessian_cuda_last_pivot_retry_and_peak_vram() -> None:
 
 
 @pytest.mark.gpu
-@_nvidia
+@_gpu
 def test_trellis_hessian_peak_vram_bounded() -> None:
     """Factorization extra peak VRAM stays <= 2.3x FP32 across FP64 host and 5x CUDA retry."""
     gs, big_k = 256, 4096

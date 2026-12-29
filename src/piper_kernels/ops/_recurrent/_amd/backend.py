@@ -15,8 +15,6 @@ from ..contracts import (
 )
 from .tuning import AmdArchTuning, resolve_arch_tuning
 
-_AMD_MIN_RECURRENT_BLOCK_V = 32
-
 
 class AmdRecurrentBackend:
     """1-shot AMD RDNA4 recurrent planner bound to ``tuning.json`` (or an explicit override)."""
@@ -59,7 +57,6 @@ class AmdRecurrentBackend:
             arch.gdn_recurrent,
             inputs,
             eff_cus=resolve_compute_unit_count(target, num_sms),
-            min_block_v=_AMD_MIN_RECURRENT_BLOCK_V,
             lds_only_fences=True,
         )
 
