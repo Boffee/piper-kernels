@@ -21,6 +21,7 @@ from piper_kernels._triton.targets import (
 from piper_kernels._tuning import TileConfig
 
 from .._planning import (
+    AttentionVendorPolicy,
     build_attention_plan,
     cdiv,
     prepare_attention_stages,
@@ -78,6 +79,12 @@ _STAGE1_MAX_ROWS_DIV = 2
 _PDL_EPILOGUE_WAVE_MULT = 4
 # Persistent Viterbi 4-pair floor: use 1-pair only when 4-pair leaves SMs idle (<1 CTA/SM).
 _ENCODER_4PAIR_MIN_WAVES = 1
+_NVIDIA_ATTN_POLICY = AttentionVendorPolicy(
+    hash_max_ucap=NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
+    hash_max_dups=NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
+    decode_max_splits=NVIDIA_DECODE_MAX_SPLITS,
+    prefill_max_splits=NVIDIA_PREFILL_MAX_SPLITS,
+)
 
 _HASH_UNION_32K = HashUnionPlan(
     kernel=trellis_kv_sparse_union_hash_nvidia_kernel,
@@ -350,11 +357,8 @@ class NvidiaBackend:
             tail_schedule=tail_schedule,
             sparse_union=arch.sparse_union,
             fused_tail_max_cap=arch.fused_tail_max_cap,
-            hash_max_ucap=NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
-            hash_max_dups=NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
+            policy=_NVIDIA_ATTN_POLICY,
             num_mps=sms,
-            decode_max_splits=NVIDIA_DECODE_MAX_SPLITS,
-            prefill_max_splits=NVIDIA_PREFILL_MAX_SPLITS,
             frozen_target_warps_per_mp=fallback_warps_per_sm,
             tail_target_warps_per_mp=fallback_warps_per_sm,
         )

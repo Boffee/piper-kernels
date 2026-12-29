@@ -46,6 +46,8 @@ _BITONIC_UNION_ENTRY_DIV = 4
 _UNION_LAUNCH_FIXED_TOKENS = 256
 _FALLBACK_LAUNCH_FIXED_TOKENS = 128
 _TAIL_MAX_SPLITS = 16
+_TAIL_TC_MIN_CAP = 16
+_TAIL_BASE_BM = 16
 _MIN_REDUCE_BLOCK_S = 4
 
 
@@ -107,6 +109,17 @@ class FrozenGeometry:
     m_pad_per_q: int
     m_out_per_q: int
     m_blocks: int
+
+
+@dataclass(frozen=True, slots=True)
+class AttentionVendorPolicy:
+    """Fixed vendor hardware limits governing sparse-union hashing and Split-KV caps."""
+
+    hash_max_ucap: int
+    hash_max_dups: int
+    decode_max_splits: int
+    prefill_max_splits: int
+    uncalibrated_prefill_min_k_per_split: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,30 +388,30 @@ def _add_union_builder_cost(
     return attn_cost[0] * b_den + b_num * attn_cost[1], attn_cost[1] * b_den
 
 
-def _select_frozen_with_optional_union(  # noqa: PLR0913
+def _select_frozen_with_optional_union(
     inp: AttentionInputs,
     base: BaseGeometry,
     *,
     frozen_schedule: WaveSchedule[TileConfig],
     sparse_union: BlockConfig,
-    hash_max_ucap: int,
-    hash_max_dups: int,
+    policy: AttentionVendorPolicy,
     num_mps: int,
-    decode_max_splits: int,
-    prefill_max_splits: int,
     target_warps_per_mp: int,
-    uncalibrated_prefill_min_k_per_split: int,
 ) -> tuple[tuple[int, int, int, bool] | None, TileConfig, int, TileConfig | None]:
     """Jointly pick sparse-union grouping (or non-union), frozen tile, split_k, and fallback."""
 
     def _max_splits_for(union: tuple[int, int, int, bool] | None) -> Callable[[TileConfig], int]:
         def _fn(cfg: TileConfig) -> int:
             m_out = _m_out_for_tile(
-                inp, base, bm=cfg.block_m, union=union, hash_max_dups=hash_max_dups
+                inp, base, bm=cfg.block_m, union=union, hash_max_dups=policy.hash_max_dups
             )
             bps = inp.batch * base.h_eff_frozen * m_out * inp.head_dim * 4
             mem_cap = max(1, SPLIT_K_WORKSPACE_BYTES // max(1, bps))
-            cfg_cap = decode_max_splits if cfg.variant == "decode_m0" else prefill_max_splits
+            cfg_cap = (
+                policy.decode_max_splits
+                if cfg.variant == "decode_m0"
+                else policy.prefill_max_splits
+            )
             return min(cfg_cap, mem_cap)
 
         return _fn
@@ -423,7 +436,7 @@ def _select_frozen_with_optional_union(  # noqa: PLR0913
         num_mps=num_mps,
         max_splits=_max_splits_for(None),
         target_warps_per_mp=target_warps_per_mp,
-        uncalibrated_prefill_min_k_per_split=uncalibrated_prefill_min_k_per_split,
+        uncalibrated_prefill_min_k_per_split=policy.uncalibrated_prefill_min_k_per_split,
         predicate=nu_pred,
     )
     if not base.wants_union:
@@ -457,7 +470,7 @@ def _select_frozen_with_optional_union(  # noqa: PLR0913
             max_blocks=inp.max_blocks,
             per_query=inp.sparse_per_query,
             block_tokens=inp.block_tokens,
-            hash_max_ucap=hash_max_ucap,
+            hash_max_ucap=policy.hash_max_ucap,
             bitonic_max_pad=sparse_union.block_size,
         )
         if cand_union is None:
@@ -467,7 +480,7 @@ def _select_frozen_with_optional_union(  # noqa: PLR0913
         if any(smaller < bm and group_q * base.gqa <= smaller for smaller in candidate_bms):
             continue
         u_cap, use_hash, needs_fb = _resolve_union_caps(
-            inp, cand_union, hash_max_dups=hash_max_dups
+            inp, cand_union, hash_max_dups=policy.hash_max_dups
         )
         if needs_fb and fallback_m0 is None:
             continue
@@ -485,7 +498,7 @@ def _select_frozen_with_optional_union(  # noqa: PLR0913
             num_mps=num_mps,
             max_splits=_max_splits_for(cand_union),
             target_warps_per_mp=target_warps_per_mp,
-            uncalibrated_prefill_min_k_per_split=uncalibrated_prefill_min_k_per_split,
+            uncalibrated_prefill_min_k_per_split=policy.uncalibrated_prefill_min_k_per_split,
             predicate=lambda c, target_bm=bm: c.block_m == target_bm,
         )
         overflow_tok = (
@@ -599,21 +612,17 @@ def compute_frozen_geometry(
     )
 
 
-def prepare_attention_stages(  # noqa: PLR0913 - unified 1-shot stage planner
+def prepare_attention_stages(
     inp: AttentionInputs,
     *,
     frozen_schedule: WaveSchedule[TileConfig],
     tail_schedule: WaveSchedule[TileConfig],
     sparse_union: BlockConfig,
     fused_tail_max_cap: DispatchThreshold,
-    hash_max_ucap: int,
-    hash_max_dups: int,
+    policy: AttentionVendorPolicy,
     num_mps: int,
-    decode_max_splits: int,
-    prefill_max_splits: int,
     frozen_target_warps_per_mp: int,
     tail_target_warps_per_mp: int,
-    uncalibrated_prefill_min_k_per_split: int = 1,
 ) -> PreparedStages:
     """Resolve shared sparse-union, frozen, fallback, and live-tail plans from V2 schedules."""
     base = compute_base_geometry(inp)
@@ -628,29 +637,36 @@ def prepare_attention_stages(  # noqa: PLR0913 - unified 1-shot stage planner
             base,
             frozen_schedule=frozen_schedule,
             sparse_union=sparse_union,
-            hash_max_ucap=hash_max_ucap,
-            hash_max_dups=hash_max_dups,
+            policy=policy,
             num_mps=eff_mps,
-            decode_max_splits=decode_max_splits,
-            prefill_max_splits=prefill_max_splits,
             target_warps_per_mp=frozen_target_warps_per_mp,
-            uncalibrated_prefill_min_k_per_split=uncalibrated_prefill_min_k_per_split,
         )
         fg = compute_frozen_geometry(
             inp,
             base,
             union=union,
             frozen_bm=frozen_cfg.block_m,
-            hash_max_dups=hash_max_dups,
+            hash_max_dups=policy.hash_max_dups,
             sparse_union_max_warps=sparse_union.num_warps,
         )
     else:
         fg = _empty_frozen_geometry(inp)
 
+    # 1-D SIMT fused tail saves a kernel launch on low-occupancy grids, but once batched MTP
+    # (batch > 1, seq_q > 1, tail_cap >= 16) fills >= 0.5 SM waves of packed 2-D tiles, separate
+    # FlashAttention live_tail avoids GQA * seq_q redundant scalar K/V re-reads.
+    tail_base_ctas = inp.batch * base.h_eff_tail * cdiv(base.m_real_tail, _TAIL_BASE_BM)
+    batched_mtp_prefers_tc_tail = (
+        inp.batch > 1
+        and inp.seq_q > 1
+        and inp.tail_cap >= _TAIL_TC_MIN_CAP
+        and tail_base_ctas * 2 >= eff_mps
+    )
     use_fused_small_tail = (
         inp.has_tail
         and (inp.seq_q <= FUSED_TAIL_MAX_SEQ_Q)
         and fused_tail_max_cap.allows(inp.tail_cap)
+        and not batched_mtp_prefers_tc_tail
     )
     if inp.has_tail and not use_fused_small_tail:
         tail_cfg, tail_split_k = _select_from_schedule(
@@ -752,6 +768,7 @@ def build_attention_plan(  # noqa: PLR0913 - final plan assembly
 
 
 __all__ = [
+    "AttentionVendorPolicy",
     "BaseGeometry",
     "FrozenGeometry",
     "PreparedStages",

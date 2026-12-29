@@ -25,6 +25,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention.trellis_attention` (batched-MTP live-tail routing, `dispatch.py` →
+  `_launch.py` split, & `_trellis_kv` simplification): routed batched MTP (`batch > 1`, `seq_q > 1`,
+  `tail_cap >= 16`) filling `>= 0.5` SM waves of packed 2-D tiles to the separate Tensor-Core
+  `trellis_kv_live_tail_attn_kernel` instead of 1-D SIMT `fused_small_tail` (**1.03–1.11x** on
+  RTX 5090 across `B=8..64, Q=2..8, cap=16`, e.g. `D=128 B=16 Q=8`: `32.4 -> 29.3 us`, `D=256 B=64
+  Q=8`: `211.9 -> 198.6 us`, preserving `B=1` / `Q=1` fused-tail wins); extracted shared mechanical
+  kernel launchers and route/mask descriptors from `attention/_trellis_kv/dispatch.py` (`1,232 ->
+  352` LOC, now Triton-free) into standard 4-role `_launch.py`, removed vendor `tuning.py` bypass
+  imports from `_resolve_backend`, added `AttentionVendorPolicy` in `_planning.py`, decomposed
+  monolithic `trellis_kv_attention_reference` and `_validate_trellis_pool_tensors` (eliminating 8
+  `# noqa` suppressions across `_trellis_kv`), re-tuned `sm120` `trellis_kv.fused_tail_max_cap`,
+  and restamped `src_hash` on unchanged-kernel `sm120` stages (71/71 `FRESH`).
 - `piper_kernels.weights.trellis.TrellisHessian.from_hessian`: switched Block-LDLQ Hessian
   factorization from multi-copy FP64 to in-place tiled, diagonally equilibrated FP32 (preserving
   FP64 scale normalization for FP64 inputs) and added zero-allocation finiteness/pivot checks

@@ -5,8 +5,10 @@ Module map:
 - ``ops.py``: public ``freeze_trellis_kv_pages_`` / ``trellis_attention`` entrypoints
   and ``torch.library.custom_op`` registrations.
 - ``validation.py``: pure-Python boundary validation for freeze and attention operators.
-- ``dispatch.py``: shared vendor-neutral host orchestration (chunking, scratch buffers, windows,
-  live tail, Split-KV reduction) and NVIDIA/AMD backend routing.
+- ``dispatch.py``: shared vendor-neutral host orchestration (windows, empty-input fast path,
+  output allocation) and NVIDIA/AMD backend routing.
+- ``_launch.py``: shared mechanical Triton kernel launchers and scratch/route descriptors for
+  page encoding, query prep, frozen KV, sparse union, live tail, and Split-KV reduction.
 - ``contracts.py``: 1-shot backend plan and input contracts plus shared codebook constants.
 - ``_planning.py``: shared Triton-free pure integer geometry and stage preparation.
 - ``_overlap.py``: alignment and slot-strided layout guards shared with ``_pool.py`` and

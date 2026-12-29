@@ -145,7 +145,31 @@ def _infer_bpw(words_per_block: _SymInt, head_dim: _SymInt, *, name: str) -> _Sy
     return bpw
 
 
-def _validate_trellis_pool_tensors(  # noqa: PLR0912
+def _validate_pool_device_and_dtypes(
+    tensors: tuple[tuple[str, torch.Tensor, torch.dtype], ...],
+) -> None:
+    _require_tensors(tuple((name, tensor) for name, tensor, _ in tensors))
+    device = tensors[0][1].device
+    for name, tensor, expected_dtype in tensors:
+        if tensor.device != device:
+            raise ValueError(
+                f"TrellisKVPagePool buffers must share device {device}, "
+                f"got {name} on {tensor.device}"
+            )
+        if tensor.dtype is not expected_dtype:
+            raise ValueError(f"{name} must use {expected_dtype}, got {tensor.dtype}")
+
+
+def _validate_pool_disjoint(tensors: tuple[tuple[str, torch.Tensor], ...]) -> None:
+    for i, (name_a, tensor_a) in enumerate(tensors):
+        for name_b, tensor_b in tensors[i + 1 :]:
+            if tensors_may_overlap(tensor_a, tensor_b):
+                raise ValueError(
+                    f"TrellisKVPagePool buffers {name_a} and {name_b} must not overlap in storage"
+                )
+
+
+def _validate_trellis_pool_tensors(
     key_bitstreams: torch.Tensor,
     key_scale: torch.Tensor,
     value_bitstreams: torch.Tensor,
@@ -163,41 +187,22 @@ def _validate_trellis_pool_tensors(  # noqa: PLR0912
         supported = ", ".join(map(str, TRELLIS_KV_SUPPORTED_HEAD_DIMS))
         raise ValueError(f"head_dim must be one of {supported}, got {head_dim}")
 
-    tensors = (
-        ("key_bitstreams", key_bitstreams),
-        ("key_scale", key_scale),
-        ("value_bitstreams", value_bitstreams),
-        ("value_scale", value_scale),
-    )
-    _require_tensors(tensors)
-    device = key_bitstreams.device
-    for name, tensor in tensors[1:]:
-        if tensor.device != device:
-            raise ValueError(
-                f"TrellisKVPagePool buffers must share device {device}, "
-                f"got {name} on {tensor.device}"
-            )
-
-    expected_dtypes = (
+    pool_specs = (
         ("key_bitstreams", key_bitstreams, torch.uint32),
         ("key_scale", key_scale, torch.float32),
         ("value_bitstreams", value_bitstreams, torch.uint32),
         ("value_scale", value_scale, torch.float32),
     )
-    for name, tensor, expected_dtype in expected_dtypes:
-        if tensor.dtype is not expected_dtype:
-            raise ValueError(f"{name} must use {expected_dtype}, got {tensor.dtype}")
-
-    if key_bitstreams.ndim != 4:
-        raise ValueError(
-            "key_bitstreams must have 4 dims [num_pages, kv_heads, page_tokens, key_wpb], "
-            f"got {tuple(key_bitstreams.shape)}"
-        )
-    if value_bitstreams.ndim != 4:
-        raise ValueError(
-            "value_bitstreams must have 4 dims [num_pages, kv_heads, page_tokens, value_wpb], "
-            f"got {tuple(value_bitstreams.shape)}"
-        )
+    _validate_pool_device_and_dtypes(pool_specs)
+    for name, tensor, wpb_label in (
+        ("key_bitstreams", key_bitstreams, "key_wpb"),
+        ("value_bitstreams", value_bitstreams, "value_wpb"),
+    ):
+        if tensor.ndim != 4:
+            raise ValueError(
+                f"{name} must have 4 dims [num_pages, kv_heads, page_tokens, {wpb_label}], "
+                f"got {tuple(tensor.shape)}"
+            )
 
     num_pages, kv_heads, page_tokens, key_wpb = key_bitstreams.shape
     if num_pages < 0:
@@ -221,17 +226,12 @@ def _validate_trellis_pool_tensors(  # noqa: PLR0912
         if tuple(tensor.shape) != expected:
             raise ValueError(f"{name} must have shape {expected}, got {tuple(tensor.shape)}")
 
+    tensors = tuple((name, tensor) for name, tensor, _ in pool_specs)
     for name, tensor in tensors:
         _validate_slot_strided(tensor, name=name)
 
     if check_disjoint and not torch.compiler.is_compiling():
-        for i, (name_a, tensor_a) in enumerate(tensors):
-            for name_b, tensor_b in tensors[i + 1 :]:
-                if tensors_may_overlap(tensor_a, tensor_b):
-                    raise ValueError(
-                        f"TrellisKVPagePool buffers {name_a} and {name_b} must not overlap "
-                        "in storage"
-                    )
+        _validate_pool_disjoint(tensors)
 
     return num_pages, kv_heads, page_tokens, key_bpw, value_bpw
 
