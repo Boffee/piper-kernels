@@ -1093,7 +1093,7 @@ def test_hc_prepare_shipped_wave_tiles_compile_zero_spills(target: GPUTarget) ->
                     cfg.num_warps,
                     cfg.num_stages,
                     sig=sig,
-                    attrs=_UP_MIX_PACKED_TC_ATTRS,
+                    attrs=_UP_MIX_PACKED_TC_ATTRS if target.backend == "cuda" else None,
                 )
 
     for entry in tbl.int8_tc_down.tiles:
@@ -1194,6 +1194,73 @@ def test_hc_prepare_amd_wide_int8_tc_tiles_compile_zero_spills() -> None:
                     stages,
                     hip_fences=True,
                 )
+
+
+@REQUIRES_LINUX_HIP
+def test_hc_prepare_amd_wide_bf16_tc_tiles_compile_zero_spills() -> None:
+    """Verify newly unlocked wide AMD RDNA4 BF16/FP16 TC down/up tiles compile with 0 spills."""
+    for bm, bn, bk, warps, stages in (
+        (64, 16, 64, 8, 1),
+        (64, 32, 64, 8, 2),
+        (64, 32, 128, 8, 2),
+    ):
+        for dn_ptr, h_ptr in (("*bf16", "*bf16"), ("*fp16", "*fp32")):
+            for split_k in (1, 32):
+                p_ty, d_ty = ("*fp32", "*i32") if split_k > 1 else (h_ptr, h_ptr)
+                sig = (
+                    f"{dn_ptr}: x_ptr w_down_ptr w_inj_ptr down_bias_ptr inj_bias_ptr inj_out_ptr; "
+                    f"{h_ptr}: h_act_ptr; {p_ty}: partials_ptr; {d_ty}: done_cnt_ptr; "
+                    "i32: total_rows rank num_streams flat_dim sx_row sw_down_row sw_inj_row; "
+                    "fp32: down_scale"
+                )
+                _compile(
+                    hc_down_tc_kernel,
+                    _GFX1201,
+                    _flags(
+                        "use_silu has_down_bias has_inj has_inj_bias",
+                        split_k=split_k,
+                        block_m=bm,
+                        block_n=bn,
+                        block_k=bk,
+                        accelerator_backend="hip",
+                        use_pdl=False,
+                    ),
+                    warps,
+                    stages,
+                    sig=sig,
+                )
+
+    for bm, bn, bk, warps, stages in (
+        (32, 128, 64, 8, 1),
+        (32, 128, 128, 8, 1),
+        (64, 64, 64, 8, 1),
+        (64, 64, 128, 8, 1),
+    ):
+        for tc_ptr, h_ptr, scale_h_fp32 in (("*bf16", "*bf16", False), ("*fp16", "*fp32", True)):
+            sig = (
+                f"{h_ptr}: h_act_ptr; {tc_ptr}: w_up_ptr x_ptr up_bias_ptr out_ptr; "
+                "i32: total_rows rank hidden_dim sx_row sw_up_row"
+            )
+            for g_dim in (2, 4, 8):
+                for r_fits in (True, False):
+                    _compile(
+                        hc_up_mix_packed_tc_kernel,
+                        _GFX1201,
+                        _flags(
+                            "has_up_bias",
+                            num_streams=g_dim,
+                            block_g=g_dim,
+                            scale_h_fp32=scale_h_fp32,
+                            r_fits=r_fits,
+                            block_m=bm,
+                            block_h=max(1, bn // g_dim),
+                            block_r=bk,
+                            use_pdl=False,
+                        ),
+                        warps,
+                        stages,
+                        sig=sig,
+                    )
 
 
 def test_sm120_hc_prepare_primary_only_entry_kernels_emit_pdl_without_launch_pdl() -> None:

@@ -16,6 +16,7 @@ from .._planning import (
     resolve_int8_q_subs,
     resolve_qh_tiling,
     resolve_score_block_d,
+    resolve_score_block_k,
 )
 from ..contracts import (
     SparseIndexerRadixInputs,
@@ -70,6 +71,9 @@ class AmdSparseIndexerBackend:
 
         block_q, block_h = resolve_qh_tiling(q_chunk, h_idx)
         single_h_chunk = h_idx <= block_h
+        block_k = resolve_score_block_k(
+            cfg.block_n, k_blocks=k_blocks, single_h_chunk=single_h_chunk
+        )
         key_bytes = k_blocks * d_idx * inputs.key_element_size
         l2_threshold = resolve_last_level_cache_bytes(target) // _AMD_SWAP_GRID_LLC_DIVISOR
         swap_grid = key_bytes > l2_threshold
@@ -79,7 +83,7 @@ class AmdSparseIndexerBackend:
         # (clamped for CU occupancy and capped at 4; pinned at block_k <= 64, <=4w, <=2s for 0
         # VGPR/SGPR spills on RDNA4).
         single_d_int8 = is_int8 and single_h_chunk and d_idx <= 128 and (d_idx % 16) == 0
-        k_reuse_block_k = min(cfg.block_n, 64)
+        k_reuse_block_k = min(block_k, 64)
         if single_d_int8 and block_q * block_h == 64:
             eff_cus = resolve_compute_unit_count(target, num_sms)
             q_subs = resolve_int8_q_subs(
@@ -111,7 +115,7 @@ class AmdSparseIndexerBackend:
         return SparseIndexerScorePlan(
             block_q=block_q,
             block_h=block_h,
-            block_k=cfg.block_n,
+            block_k=block_k,
             block_d=block_d,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,

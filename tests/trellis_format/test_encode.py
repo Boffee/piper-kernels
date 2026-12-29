@@ -1015,11 +1015,9 @@ def test_from_hp_3d_per_slot_hessian_variable_edge_cases_and_moe() -> None:
 
 
 @pytest.mark.gpu
-@_nvidia
-def test_trellis_hessian_3d_device_transfer_and_degenerate_block_factors() -> None:
-    """Validate 3-D block_factors device checks, .to() round-trip, and 0/inf Schur fallbacks."""
-    from_hp = ConvRotTrellisTensor.from_hp
-    weight = _randn_w((2, 16, 512), 751, gen_dtype=torch.bfloat16)
+@_gpu
+def test_trellis_hessian_3d_device_transfer() -> None:
+    """Validate 3-D block_factors device checks and .to() CPU/GPU round-trips."""
     h3_cpu, _ = _make_per_slot_hessians(2, 512, 752)
     f3_gpu = TrellisHessian.from_hessian(h3_cpu, group_size=64, block_size=128, device="cuda")
     assert f3_gpu.block_factors is not None
@@ -1041,7 +1039,17 @@ def test_trellis_hessian_3d_device_transfer_and_degenerate_block_factors() -> No
     assert torch.equal(f3_roundtrip.feedback, f3_gpu.feedback)
     assert torch.equal(f3_roundtrip.block_factors, f3_gpu.block_factors)
 
-    # Zero or non-finite block_factors fall back cleanly and deterministically (no uninit q_i8).
+
+@pytest.mark.gpu
+@_nvidia
+def test_from_hp_3d_degenerate_block_factors_fallback() -> None:
+    """Zero or non-finite 3-D block_factors fall back cleanly and deterministically."""
+    from_hp = ConvRotTrellisTensor.from_hp
+    weight = _randn_w((2, 16, 512), 751, gen_dtype=torch.bfloat16)
+    h3_cpu, _ = _make_per_slot_hessians(2, 512, 752)
+    f3_gpu = TrellisHessian.from_hessian(h3_cpu, group_size=64, block_size=128, device="cuda")
+    assert f3_gpu.block_factors is not None
+
     for fill_val in (0.0, float("inf")):
         f3_edge_bf = TrellisHessian(
             f3_gpu.feedback,

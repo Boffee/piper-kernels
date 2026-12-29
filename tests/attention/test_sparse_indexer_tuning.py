@@ -411,14 +411,25 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
             num_sms=num_wgps,
         )
         assert (int8_unaligned_d.block_d, int8_unaligned_d.q_subs) == (32, 1)
-        int8_multi_h = amd_backend.BACKEND.plan_score(
-            target,
-            SparseIndexerScoreInputs(
-                q_chunk=16, k_blocks=16384, h_idx=128, d_idx=128, is_int8=True
-            ),
-            num_sms=num_wgps,
-        )
-        assert int8_multi_h.q_subs == 1
+        for is_int8 in (False, True):
+            multi_h = amd_backend.BACKEND.plan_score(
+                target,
+                SparseIndexerScoreInputs(
+                    q_chunk=16, k_blocks=16384, h_idx=128, d_idx=128, is_int8=is_int8
+                ),
+                num_sms=num_wgps,
+            )
+            assert (multi_h.block_k, multi_h.q_subs) == (64, 1)
+        # Tiny k_blocks <= 64 clamps tuned block_k=128 down to 64 and skips K-reuse.
+        for is_int8 in (False, True):
+            tiny_k = amd_backend.BACKEND.plan_score(
+                target,
+                SparseIndexerScoreInputs(
+                    q_chunk=64, k_blocks=64, h_idx=4, d_idx=128, is_int8=is_int8
+                ),
+                num_sms=num_wgps,
+            )
+            assert (tiny_k.block_k, tiny_k.q_subs) == (64, 1)
 
         # Single-tile 4x8-bit up to K=16384 (4096 -> 8w, 8192 -> 16w, 16384 -> 32w, 0 workspace).
         short_radix = amd_backend.BACKEND.plan_radix(

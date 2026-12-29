@@ -32,12 +32,16 @@ def _check_int8_m1_down_warps(cfg: TileConfig, arch: str | None) -> None:
         )
 
 
-def _check_int8_tc_down_tile(cfg: TileConfig, arch: str | None) -> None:
+def _check_tc_tile_area(cfg: TileConfig, arch: str | None) -> None:
     if cfg.block_m * cfg.block_n > 4096:
         raise ValueError(
-            f"{arch or 'amd'}: int8_tc_down block_m * block_n ({cfg.block_m * cfg.block_n}) "
+            f"{arch or 'amd'}: TC tile block_m * block_n ({cfg.block_m * cfg.block_n}) "
             "must be <= 4096 to fit RDNA4 LDS/VGPR budget"
         )
+
+
+def _check_int8_tc_down_tile(cfg: TileConfig, arch: str | None) -> None:
+    _check_tc_tile_area(cfg, arch)
     if cfg.block_n >= 64 and cfg.block_k > 128:
         raise ValueError(
             f"{arch or 'amd'}: int8_tc_down block_n={cfg.block_n} requires block_k <= 128 "
@@ -80,20 +84,21 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
         ),
         "tc_down": WaveScheduleSpec(
             tile=TileSpec(
-                block_m_values=(16, 32),
+                block_m_values=(16, 32, 64),
                 block_n_values=(16, 32),
                 block_k_values=(64, 128),
-                num_warps_values=(2, 4),
+                num_warps_values=(2, 4, 8),
                 num_stages_values=(1, 2),
             )
         ),
         "tc_up": WaveScheduleSpec(
             tile=TileSpec(
-                block_m_values=(16, 32),
-                block_n_values=(32, 64),
+                block_m_values=(16, 32, 64),
+                block_n_values=(32, 64, 128),
                 block_k_values=(64, 128),
-                num_warps_values=(2, 4),
+                num_warps_values=(2, 4, 8),
                 num_stages_values=(1, 2),
+                extra_check=_check_tc_tile_area,
             )
         ),
         "tc_max_rows": ThresholdSpec(min_limit=0),

@@ -25,6 +25,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- AMD RDNA4 (`gfx1200`/`gfx1201`) parity & ROCm CI follow-up: widened `hc_prepare` BF16/FP16
+  `tc_down`/`tc_up` tuning schemas (`block_m` up to `64`, `tc_up` `block_n` up to `128` with
+  `block_m * block_n <= 4096`, `num_warps` in `(2, 4, 8)`), shared `resolve_score_block_k` in
+  AMD `sparse_indexer_topk` fallthrough to clamp `block_k <= 64` for `k_blocks <= 64` and
+  multi-H (`H > 64`), enabled 3-D `TrellisHessian.to()` round-trip testing on ROCm, and added 9
+  vendor-neutral GPU test suites (`test_last_cta_gpu.py`, `test_rms_norm.py`,
+  `test_stochastic_quantization.py`, attention gate/sinks/QK quantization, linear input-gate /
+  sandwich-norm, and ConvRot rotation) to `scripts/run_rocm_regressions.py`.
 - `piper_kernels.weights` (`_storage.py` / `trellis/_plans.py` / `int8/_backend.py` decomposition):
   extracted Triton-free `select_vendor_backend` and `use_convrot_pdl` from
   `weights/_convrot/int8/dispatch.py` into `weights/_convrot/int8/_backend.py` (severing
