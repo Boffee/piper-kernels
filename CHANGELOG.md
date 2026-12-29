@@ -25,6 +25,22 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `scripts/autotune` (`_v2.py` Split-K occupancy alignment & `trellis_kv` cold-DRAM ring harness):
+  added empirical multiple-of-3 occupancy detection in `scripts/autotune/_v2.py` (comparing
+  per-wave body cost at `w_3 = step // 2` vs `w_2 = (step * 2) // 3` before enabling `{6, 12, 24}`
+  / `{24, 48}` Split-K probing when `ref_k_tiles % 6 == 0 and ref_k_tiles >= 48`, so 3/6/12-CTA/SM
+  kernels avoid `ceil(8/6)` quantization without misaligning 4-CTA/SM kernels that land on rung
+  `(12, 24)`) and recorded `split_max_s` on `WaveTileCalibration`; updated `trellis_kv` `frozen`
+  and `tail` WaveSchedule harnesses to use a `>2x`-LLC cold-DRAM page-table ring on `frozen`
+  `decode_m0` (`FROZEN_CALIB_K = 6144`, `cold_l2=False`, keeping single-sequence
+  `prefill_m1`/`prefill_m1_ws` and `tail` L2-resident), saturated Stage-1 tournament runners
+  (eliminating uncalibrated `split_k` warp-count bias and V1 page-count sweeps), and production
+  `_launch.py` Stage-1 launches; promoted `llc_eviction_bytes` to the public
+  `scripts/autotune/engine.py` surface; re-tuned `sm120` `trellis_kv`
+  `frozen_d128`/`frozen_d256`/`tail_d128`/`tail_d256` (71/71 `FRESH`), yielding **1.20x** cold
+  (`1.09x` warm) on `D=128 B=64 8K` decode (`186.3 -> 155.7 us`), **1.06x** warm on `D=256 B=64
+  8K`, and **1.21–1.33x** on batched `D=256` live-tail (`B=16 Q=8`: `21.0 -> 17.3 us`, `B=64 Q=4`:
+  `38.9 -> 29.3 us`) while keeping `B=1` decode and `h32` sparse-union at parity.
 - `piper_kernels.attention.trellis_attention` (batched-MTP live-tail routing, `dispatch.py` →
   `_launch.py` split, & `_trellis_kv` simplification): routed batched MTP (`batch > 1`, `seq_q > 1`,
   `tail_cap >= 16`) filling `>= 0.5` SM waves of packed 2-D tiles to the separate Tensor-Core

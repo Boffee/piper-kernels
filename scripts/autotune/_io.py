@@ -50,6 +50,7 @@ class WaveTileCalibration:
     split_fixed_ms: float | None = None
     split_slope_ms: float | None = None
     k_ref: int | None = None
+    split_max_s: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

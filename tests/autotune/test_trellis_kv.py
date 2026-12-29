@@ -281,21 +281,32 @@ def test_trellis_kv_amd_encoder_stage_distinguishes_all_candidates(
 def test_trellis_kv_frozen_wave_stages_runners_and_spill_probes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify AMD/NVIDIA frozen WaveSchedule page splits, SGPR spill flags, and calibration."""
+    """Verify AMD/NVIDIA frozen WaveSchedule Stage-1 runners, SGPR spill flags, and calibration."""
     cpu = torch.device("cpu")
-    runner_calls: list[tuple[int, int]] = []
+    runner_calls: list[tuple[int, int, bool, int]] = []
     probe_calls: list[tuple[int, bool, int]] = []
     spill_flags: list[tuple[bool, list[tuple[int, bool, int]]]] = []
 
+    def _fake_launch_frozen(
+        ctx: Any,
+        _q_prep: Any,
+        _pool_bufs: Any,
+        *,
+        page_table: Any,
+        bpw: tuple[int, int],
+        **_kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert ctx.plan.eff_split_k == 1
+        assert ctx.plan.frozen_pass is not None
+        assert "launch_pdl" not in ctx.plan.frozen_pass.kwargs
+        runner_calls.append(
+            (int(ctx.inp.max_pages), int(bpw[0]), page_table is not None, int(ctx.plan.m_pad))
+        )
+        return torch.empty((1,), dtype=torch.float32), torch.empty((1,), dtype=torch.float32)
+
     def _fake_run_attn(_q: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        pages = kwargs["pages"]
         bpw = int(kwargs["pool"].bpw)
-        if kwargs.get("window", (-1, -1)) == (64, 0):
-            probe_calls.append(
-                (bpw, kwargs.get("sparse") is not None, kwargs.get("block_tokens", 1))
-            )
-        else:
-            runner_calls.append((int(pages[1].item()), bpw))
+        probe_calls.append((bpw, kwargs.get("sparse") is not None, kwargs.get("block_tokens", 1)))
         return torch.empty((1,), dtype=torch.bfloat16)
 
     def _fake_triton_spills(
@@ -315,6 +326,7 @@ def test_trellis_kv_frozen_wave_stages_runners_and_spill_probes(
         return 0
 
     monkeypatch.setattr(trellis_harness, "make_pool", _make_fake_trellis_pool)
+    monkeypatch.setattr(trellis_harness, "launch_frozen_stage", _fake_launch_frozen)
     monkeypatch.setattr(trellis_harness, "run_attn", _fake_run_attn)
     monkeypatch.setattr(engine, "triton_spills", _fake_triton_spills)
     monkeypatch.setattr(trellis_harness, "unaligned_spills", _fake_unaligned_spills)
@@ -324,14 +336,15 @@ def test_trellis_kv_frozen_wave_stages_runners_and_spill_probes(
     dec_cfg = TileConfig(16, 128, 32, num_warps=1, num_stages=1, variant="decode_m0")
     pre_cfg = TileConfig(64, 128, 64, num_warps=4, num_stages=1, variant="prefill_m1")
 
+    cal_pages = trellis_harness.FROZEN_CALIB_K // 64
     for fn in amd_harness.runners(("decode_m0", 16, 128)):
         fn(dec_cfg)
-    assert runner_calls == [(n, bpw) for n in (32, 128, 512, 2048) for bpw in (4, 6)]
+    assert runner_calls == [(cal_pages, bpw, True, 16) for bpw in (4, 6)]
 
     runner_calls.clear()
     for fn in amd_harness.runners(("prefill_m1", 64, 128)):
         fn(pre_cfg)
-    assert runner_calls == [(n, bpw) for n in (32, 128, 512) for bpw in (4, 6)]
+    assert runner_calls == [(cal_pages, bpw, False, 4 * 32 * 64) for bpw in (4, 6)]
 
     assert amd_harness.spills is not None
     assert amd_harness.spills(("decode_m0", 16, 128), dec_cfg) == 0
@@ -351,6 +364,15 @@ def test_trellis_kv_frozen_wave_stages_runners_and_spill_probes(
         (False, [(6, False, 1), (6, True, 1)]),
         (False, [(6, False, 1), (6, True, 1)]),
     ]
+
+
+def test_trellis_kv_cold_page_table_views_covers_amd_llc() -> None:
+    """Cold page-table ring covers >2x LLC even at small-WGP k_red (gfx1201 32 WGPs, 24 pages)."""
+    gfx1201_views = trellis_harness._cold_page_table_views(
+        torch.device("cpu"), batch=32, pages=24, total_pages=21696
+    )
+    assert len(gfx1201_views) == 29
+    assert int(torch.stack(gfx1201_views).unique().numel()) == 21696
 
 
 def test_trellis_kv_reduce_stage_candidates_and_runners(
@@ -466,6 +488,12 @@ def test_trellis_kv_calibration_sparse_union_tail_and_nvidia_encoder_harnesses(
 
         return _CpuNvidiaBackend()
 
+    def _fake_tail_stage(ctx: Any, _tail_rt: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        assert ctx.plan.tail_split_k == 1
+        assert "launch_pdl" not in ctx.plan.tail_kwargs
+        cal_launches.append("tail_stage1")
+        return torch.empty((1,), dtype=torch.float32), torch.empty((1,), dtype=torch.float32)
+
     monkeypatch.setattr(trellis_harness, "device_multiprocessor_count", lambda _d: 170)
     monkeypatch.setattr(trellis_harness, "make_pool", _make_fake_trellis_pool)
     monkeypatch.setattr(
@@ -475,11 +503,7 @@ def test_trellis_kv_calibration_sparse_union_tail_and_nvidia_encoder_harnesses(
             cal_launches.append("run_attn") or torch.empty((1,), dtype=torch.bfloat16)
         ),
     )
-    monkeypatch.setattr(
-        trellis_harness.trellis_kernels,
-        "trellis_kv_live_tail_attn_kernel",
-        _FakeKernel("tail_stage1"),
-    )
+    monkeypatch.setattr(trellis_harness, "launch_separate_tail_stage", _fake_tail_stage)
 
     def _fake_measure(fn: Any) -> float:
         fn()
@@ -504,6 +528,10 @@ def test_trellis_kv_calibration_sparse_union_tail_and_nvidia_encoder_harnesses(
     nv_tail = nv_stages.TAIL_D128.prepare(cpu, _SM120)
     assert nv_tail.calibrate is not None
     t_cfg = TileConfig(16, 128, 32, num_warps=4, num_stages=2)
+    for fn in nv_tail.runners((16, 128)):
+        fn(t_cfg)
+    assert cal_launches == ["tail_stage1"]
+    cal_launches.clear()
     cal_t = nv_tail.calibrate((16, 128), t_cfg, _fake_measure)
     assert cal_t.k_ref == trellis_harness.TAIL_CALIB_K
     assert "tail_stage1" in cal_launches
