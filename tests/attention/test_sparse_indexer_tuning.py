@@ -327,8 +327,15 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
         )
         assert above_threshold.swap_grid is True
 
-        # INT8 H=4 D=128: small-M uses single D-tile (bd=128, qs=1); Q>=32 derives exact q_subs.
-        for q_chunk, exp_bd, exp_qs in ((4, 128, 1), (16, 64, 1), (32, 128, 2), (64, 128, 4)):
+        # INT8 H=4 D=128: small-M uses single D-tile (bd=128, qs=1); multi-tile Q (>16) derives
+        # exact q_subs, including partial windows (q_chunk=24 -> q_tiles=2 -> q_subs=2).
+        for q_chunk, exp_bd, exp_qs in (
+            (4, 128, 1),
+            (16, 64, 1),
+            (24, 128, 2),
+            (32, 128, 2),
+            (64, 128, 4),
+        ):
             p_int8 = amd_backend.BACKEND.plan_score(
                 target,
                 SparseIndexerScoreInputs(
@@ -346,6 +353,7 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
         assert fp32_plan.num_warps == 4
         assert fp32_plan.block_d == 32
 
+        # INT8 single-D-tile K-reuse generalizes to all M=64 shapes (H<=64, partial MTP).
         int8_plan = amd_backend.BACKEND.plan_score(
             target,
             SparseIndexerScoreInputs(
@@ -353,9 +361,64 @@ def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:
             ),
             num_sms=num_wgps,
         )
-        assert int8_plan.num_warps == 4
-        assert int8_plan.block_d == 64
-        assert int8_plan.swap_grid is False
+        assert int8_plan == SparseIndexerScorePlan(
+            block_q=4,
+            block_h=16,
+            block_k=64,
+            block_d=128,
+            num_warps=4,
+            num_stages=1,
+            swap_grid=False,
+            q_subs=4,
+        )
+        for q_chunk, h_idx, batch, exp_bq, exp_bh, exp_qs in (
+            (16, 8, 16, 8, 8, 2),
+            (6, 16, 16, 4, 16, 2),
+            (5, 32, 16, 2, 32, 2),
+            (16, 64, 1, 1, 64, 4),
+        ):
+            p_m64 = amd_backend.BACKEND.plan_score(
+                target,
+                SparseIndexerScoreInputs(
+                    q_chunk=q_chunk,
+                    k_blocks=16384,
+                    h_idx=h_idx,
+                    d_idx=128,
+                    is_int8=True,
+                    batch=batch,
+                ),
+                num_sms=num_wgps,
+            )
+            assert (p_m64.block_q, p_m64.block_h, p_m64.block_k, p_m64.block_d, p_m64.q_subs) == (
+                exp_bq,
+                exp_bh,
+                64,
+                128,
+                exp_qs,
+            )
+        int8_d256 = amd_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(
+                q_chunk=16, k_blocks=int8_threshold_blocks // 2, h_idx=16, d_idx=256, is_int8=True
+            ),
+            num_sms=num_wgps,
+        )
+        assert (int8_d256.block_d, int8_d256.q_subs, int8_d256.swap_grid) == (64, 1, False)
+        # Non-16-aligned d_idx and multi-H (>64 heads) stay off the single-D-tile K-reuse path.
+        int8_unaligned_d = amd_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(q_chunk=32, k_blocks=16384, h_idx=16, d_idx=40, is_int8=True),
+            num_sms=num_wgps,
+        )
+        assert (int8_unaligned_d.block_d, int8_unaligned_d.q_subs) == (32, 1)
+        int8_multi_h = amd_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(
+                q_chunk=16, k_blocks=16384, h_idx=128, d_idx=128, is_int8=True
+            ),
+            num_sms=num_wgps,
+        )
+        assert int8_multi_h.q_subs == 1
 
         # Single-tile 4x8-bit up to K=16384 (4096 -> 8w, 8192 -> 16w, 16384 -> 32w, 0 workspace).
         short_radix = amd_backend.BACKEND.plan_radix(

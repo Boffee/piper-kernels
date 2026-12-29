@@ -25,6 +25,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- AMD RDNA4 (`gfx1200`/`gfx1201`) backend & ROCm CI parity: unlocked `block_v=16` in
+  `gated_delta_net` recurrent planning/tuning (`block_size_values=(16, 32, 64, 128)`, unifying
+  the shared `16`-column floor across NVIDIA and AMD), widened `hc_prepare` INT8 TC tuning search
+  spaces to match NVIDIA (`int8_tc_down` up to `128x32`/`64x64` with `block_k` in `(64, 128, 256)`
+  and `block_m * block_n <= 4096`; `int8_tc_up` up to `128x128`), generalized `sparse_indexer_topk`
+  INT8 single-D-tile K-reuse (`q_subs` up to 4) to all `block_q * block_h == 64` shapes
+  (`H<=64`, including partial MTP windows), enabled the two GPU `TrellisHessian.from_hessian`
+  retry/VRAM-cap tests on ROCm, and added `tests/recurrent` and
+  `tests/trellis_format/test_encode.py` to `scripts/run_rocm_regressions.py`.
 - `scripts/autotune` (`_v2.py` Split-K occupancy alignment & `trellis_kv` cold-DRAM ring harness):
   added empirical multiple-of-3 occupancy detection in `scripts/autotune/_v2.py` (comparing
   per-wave body cost at `w_3 = step // 2` vs `w_2 = (step * 2) // 3` before enabling `{6, 12, 24}`

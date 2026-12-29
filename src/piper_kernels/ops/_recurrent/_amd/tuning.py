@@ -108,7 +108,7 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             traits=("head_dim",),
             keys=tuple((hd,) for hd in GDN_RECURRENT_HEAD_DIMS),
             leaf=BlockSpec(
-                block_size_values=(32, 64, 128),
+                block_size_values=(16, 32, 64, 128),
                 num_warps_values=(2, 4, 8, 16),
             ),
             key_check=_check_recurrent_entry,

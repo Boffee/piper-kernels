@@ -540,6 +540,63 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
             ),
             arch="gfx1201",
         )
+    with pytest.raises(ValueError, match="<= 4096"):
+        amd_tuning.validate_tuning(
+            replace(
+                amd_base,
+                int8_tc_down=WaveSchedule(
+                    tiles=(
+                        WaveTile(
+                            config=TileConfig(
+                                block_m=128, block_n=64, block_k=128, num_warps=8, num_stages=1
+                            )
+                        ),
+                    )
+                ),
+            ),
+            arch="gfx1201",
+        )
+    amd_wide = replace(
+        amd_base,
+        int8_tc_down=WaveSchedule(
+            tiles=(
+                WaveTile(config=TileConfig(64, 64, 128, num_warps=8, num_stages=1)),
+                WaveTile(config=TileConfig(128, 32, 128, num_warps=8, num_stages=1)),
+                WaveTile(config=TileConfig(64, 32, 64, num_warps=4, num_stages=2)),
+            )
+        ),
+        int8_tc_up=WaveSchedule(
+            tiles=(
+                WaveTile(config=TileConfig(64, 128, 128, num_warps=8, num_stages=1)),
+                WaveTile(config=TileConfig(128, 64, 128, num_warps=8, num_stages=1)),
+                WaveTile(config=TileConfig(128, 128, 64, num_warps=8, num_stages=1)),
+            )
+        ),
+    )
+    amd_tuning.validate_tuning(amd_wide, arch="gfx1201")
+    wide_plan = amd_backend.make_backend(amd_wide).plan_int8_tc(
+        AcceleratorTarget("hip", "gfx1201"),
+        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=64),
+        num_sms=32,
+    )
+    assert (wide_plan.block_m, wide_plan.down_block_n) == (64, 64)
+    assert (wide_plan.up_block_m, wide_plan.up_block_h) == (64, 32)
+    amd_wide_m128 = replace(
+        amd_base,
+        int8_tc_down=WaveSchedule(
+            tiles=(WaveTile(config=TileConfig(128, 32, 128, num_warps=8, num_stages=1)),)
+        ),
+        int8_tc_up=WaveSchedule(
+            tiles=(WaveTile(config=TileConfig(128, 128, 64, num_warps=8, num_stages=1)),)
+        ),
+    )
+    wide_m128_plan = amd_backend.make_backend(amd_wide_m128).plan_int8_tc(
+        AcceleratorTarget("hip", "gfx1201"),
+        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=128),
+        num_sms=32,
+    )
+    assert (wide_m128_plan.block_m, wide_m128_plan.down_block_n) == (128, 32)
+    assert (wide_m128_plan.up_block_m, wide_m128_plan.up_block_h) == (128, 32)
 
     inp = HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=16)
     with pytest.raises(ValueError, match="no NVIDIA tuning"):

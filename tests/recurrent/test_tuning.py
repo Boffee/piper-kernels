@@ -79,12 +79,18 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
     assert rec_128 == GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
     assert rec_256 == GdnRecurrentPlan(block_v=32, num_warps=8, lds_only_fences=True)
 
-    # d_v == 32 keeps full warp width (block_v=32 -> inline norm).
+    # d_v == 32 keeps full warp width (block_v=32 -> inline norm); low-head-count d_v >= 64
+    # clamps down to block_v=16 to fill all RDNA4 WGPs.
     rec_v32 = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=128, d_v=32, parallel_heads=1)
     )
     assert rec_v32.block_v == 32
     assert rec_v32.lds_only_fences is True
+    for bk, dv, heads in ((128, 128, 2), (128, 64, 4), (256, 128, 2)):
+        low_h = be.plan_gdn_recurrent(
+            target, GdnRecurrentInputs(block_k=bk, d_v=dv, parallel_heads=heads)
+        )
+        assert low_h == GdnRecurrentPlan(block_v=16, num_warps=8, lds_only_fences=True)
 
     # Chunked GDN prefill plans across BF16, FP16, and FP32.
     dtypes_16: tuple[GdnDtypeKey, ...] = ("bfloat16", "float16")
@@ -282,6 +288,23 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     assert clamped_amd.block_v == 64
     assert clamped_amd.num_warps == 8
 
+    # Explicit block_size=16 AMD recurrent entry validates and propagates cleanly.
+    alt_amd_bv16 = replace(
+        base_amd,
+        gdn_recurrent=TraitTable(
+            traits=("head_dim",),
+            entries={
+                **base_amd.gdn_recurrent.entries,
+                (128,): BlockConfig(block_size=16, num_warps=4),
+            },
+        ),
+    )
+    amd_tuning.validate_tuning(alt_amd_bv16, arch="gfx1201")
+    assert amd_backend.make_backend(alt_amd_bv16).plan_gdn_recurrent(
+        gfx1201,
+        GdnRecurrentInputs(block_k=128, d_v=128, parallel_heads=32),
+    ) == GdnRecurrentPlan(block_v=16, num_warps=4, lds_only_fences=True)
+
 
 def test_unsupported_targets_and_invalid_tunings_raise() -> None:
     """Verify unsupported targets and malformed V2 tuning tables fail fast with ValueError."""
@@ -354,6 +377,20 @@ def test_unsupported_targets_and_invalid_tunings_raise() -> None:
     base_amd = amd_tuning.ARCH_TUNINGS["gfx1201"]
     with pytest.raises(ValueError, match="Unsupported"):
         amd_tuning.validate_tuning(base_amd, arch="gfx942")
+    with pytest.raises(ValueError, match="requires num_warps <= 8"):
+        amd_tuning.validate_tuning(
+            replace(
+                base_amd,
+                gdn_recurrent=TraitTable(
+                    traits=("head_dim",),
+                    entries={
+                        **base_amd.gdn_recurrent.entries,
+                        (128,): BlockConfig(block_size=16, num_warps=16),
+                    },
+                ),
+            ),
+            arch="gfx1201",
+        )
     with pytest.raises(ValueError, match="gdn_chunk_wy"):
         amd_tuning.validate_tuning(
             replace(
