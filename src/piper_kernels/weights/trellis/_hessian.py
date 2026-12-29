@@ -151,43 +151,6 @@ def _cholesky_failed(l_c: torch.Tensor, info: torch.Tensor) -> torch.Tensor:
     return (info != 0) | ~(torch.isfinite(diag) & (diag > 0.0)).all(dim=-1)
 
 
-def _equilibrate_unit_diag_inplace(h: torch.Tensor, scale: torch.Tensor) -> None:
-    """Multiply ``h`` on both axes by ``scale`` and set its diagonal to ``1.0`` in-place."""
-    h.mul_(scale[:, :, None]).mul_(scale[:, None, :])
-    h.diagonal(dim1=-2, dim2=-1).fill_(1.0)
-
-
-def _retry_cholesky_partial(
-    h_rot: torch.Tensor,
-    try_slots: torch.Tensor,
-    ratio: torch.Tensor,
-    s_base: torch.Tensor,
-    s_cand: torch.Tensor,
-    l_c: torch.Tensor | None,
-    s_final: torch.Tensor,
-    failed: torch.Tensor,
-) -> tuple[torch.Tensor | None, bool]:
-    """Rescale failing 3-D slots, run in-place Cholesky on the subset, and merge successes."""
-    h_sub = h_rot.index_select(0, try_slots)
-    _equilibrate_unit_diag_inplace(h_sub, ratio)
-    h_rot.index_copy_(0, try_slots, h_sub)
-    s_base.index_copy_(0, try_slots, s_cand)
-    _transpose_inplace(h_sub)
-    h_sub_col = h_sub.transpose(-1, -2)
-    info_sub = torch.empty(try_slots.numel(), dtype=torch.int32, device=h_rot.device)
-    torch.linalg.cholesky_ex(h_sub_col, out=(h_sub_col, info_sub))
-    ok_local = ~_cholesky_failed(h_sub_col, info_sub)
-    recovered = bool(ok_local.any())
-    if recovered:
-        l_c = torch.empty_like(h_rot) if l_c is None else l_c
-        ok_slots = try_slots[ok_local]
-        l_c.index_copy_(0, ok_slots, h_sub_col[ok_local])
-        s_final.index_copy_(0, ok_slots, s_cand[ok_local])
-        failed[ok_slots] = False
-    del h_sub, h_sub_col
-    return l_c, recovered
-
-
 def _cholesky_with_damping_retry(
     h_rot: torch.Tensor,
     diag_orig: torch.Tensor,
@@ -202,26 +165,13 @@ def _cholesky_with_damping_retry(
     """
     batch = h_rot.shape[0]
     multipliers = (0.0,) if damping == 0.0 else _HESSIAN_DAMPING_MULTIPLIERS
-    diag0 = diag_orig + (damping * multipliers[0]) * mean_diag[:, None]
-    valid0 = (torch.isfinite(diag0) & (diag0 > 0.0)).all(dim=-1)
-    s_base = torch.where(valid0[:, None], diag0.clamp_min(0.0).sqrt(), torch.ones_like(diag0))
-    s_final = s_base.clone()
+    s_base = torch.ones_like(diag_orig)
+    s_final = torch.ones_like(diag_orig)
+    failed = torch.ones(batch, dtype=torch.bool, device=h_rot.device)
     l_c: torch.Tensor | None = None
-    if bool(valid0.any()):
-        inv_s0 = 1.0 / s_base
-        h_rot.mul_(inv_s0[:, :, None]).mul_(inv_s0[:, None, :])
-        h_rot.diagonal(dim1=-2, dim2=-1).copy_(
-            torch.where(valid0[:, None], torch.ones_like(diag0), diag0)
-        )
-        l_try, info = torch.linalg.cholesky_ex(h_rot)
-        l_c = l_try
-        failed = ~valid0 | _cholesky_failed(l_try, info)
-        del l_try
-    else:
-        failed = torch.ones(batch, dtype=torch.bool, device=h_rot.device)
-
     used_damping = damping
-    for mult in multipliers[1:]:
+
+    for mult in multipliers:
         bad = torch.nonzero(failed, as_tuple=False).reshape(-1)
         if bad.numel() == 0:
             break
@@ -233,10 +183,12 @@ def _cholesky_with_damping_retry(
         try_slots = bad[cand_ok]
         s_cand = diag_cand[cand_ok].sqrt()
         ratio = s_base.index_select(0, try_slots) / s_cand
+
         if try_slots.numel() == batch:
-            # All slots retry (always true for 2-D): rescale h_rot in-place to keep 2x peak.
+            # All slots run (pass 0 for valid batches and all 2-D retries): reuse h_rot in-place.
             l_c = None
-            _equilibrate_unit_diag_inplace(h_rot, ratio)
+            h_rot.mul_(ratio[:, :, None]).mul_(ratio[:, None, :])
+            h_rot.diagonal(dim1=-2, dim2=-1).fill_(1.0)
             s_base = s_cand
             l_try, info = torch.linalg.cholesky_ex(h_rot)
             l_c = l_try
@@ -247,11 +199,23 @@ def _cholesky_with_damping_retry(
                 failed[ok_local] = False
                 used_damping = max(used_damping, cand)
             continue
-        l_c, recovered = _retry_cholesky_partial(
-            h_rot, try_slots, ratio, s_base, s_cand, l_c, s_final, failed
-        )
-        if recovered:
+
+        # Partial 3-D subset (only possible when batch >= 2, so total chunk <= 64 MiB).
+        h_sub = h_rot.index_select(0, try_slots)
+        h_sub.mul_(ratio[:, :, None]).mul_(ratio[:, None, :])
+        h_sub.diagonal(dim1=-2, dim2=-1).fill_(1.0)
+        h_rot.index_copy_(0, try_slots, h_sub)
+        s_base.index_copy_(0, try_slots, s_cand)
+        l_sub, info_sub = torch.linalg.cholesky_ex(h_sub)
+        ok_local = ~_cholesky_failed(l_sub, info_sub)
+        if bool(ok_local.any()):
+            l_c = torch.empty_like(h_rot) if l_c is None else l_c
+            ok_slots = try_slots[ok_local]
+            l_c.index_copy_(0, ok_slots, l_sub[ok_local])
+            s_final.index_copy_(0, ok_slots, s_cand[ok_local])
+            failed[ok_slots] = False
             used_damping = max(used_damping, cand)
+        del h_sub, l_sub
 
     if bool(failed.any()) or l_c is None:
         raise ValueError("trellis Hessian is not positive definite")
@@ -285,19 +249,14 @@ def _normalize_chunk_fp32(
     h_batch = torch.empty(chunk.shape, dtype=torch.float32, device=device)
     if chunk.dtype is torch.float64:
         safe_scales, zero_mask = _resolve_scales_and_zero_mask(chunk, damping=damping)
-        scales_dev = safe_scales.to(device=device)
-        same_device = chunk.device == device
-        cols = chunk.shape[-1]
-        for r in range(0, cols, _INPLACE_TILE):
-            r_end = min(cols, r + _INPLACE_TILE)
-            tile = chunk[:, r:r_end, :].to(device=device)
-            if same_device:
-                tile = tile / scales_dev[:, None, None]
-            else:
-                tile.div_(scales_dev[:, None, None])
+        scales_dev = safe_scales.to(device=h_batch.device)[:, None, None]
+        for r in range(0, chunk.shape[-1], _INPLACE_TILE):
+            r_end = min(chunk.shape[-1], r + _INPLACE_TILE)
+            tile = chunk[:, r:r_end, :].to(device=h_batch.device, copy=True)
+            tile.div_(scales_dev)
             h_batch[:, r:r_end, :].copy_(tile)
             del tile
-        return h_batch, zero_mask.to(device=device)
+        return h_batch, zero_mask.to(device=h_batch.device)
 
     h_batch.copy_(chunk)
     safe_scales, zero_mask = _resolve_scales_and_zero_mask(h_batch, damping=damping)

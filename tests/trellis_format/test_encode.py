@@ -1350,15 +1350,32 @@ def test_trellis_hessian_cuda_last_pivot_retry_and_peak_vram() -> None:
         assert f_nd.damping >= 0.5
         assert bool(torch.isfinite(f_nd.feedback).all())
 
-    # 3. 3-D batch where only slot 1 retries alone (try_slots.numel() == 1, negative last pivot).
+    # 3. 3-D batches with partial pass-0 validity and single-slot negative last-pivot retry.
     h_pair = torch.stack([torch.eye(cols, dtype=torch.float32), h_last_pivot], dim=0)
     f_pair = TrellisHessian.from_hessian(h_pair, group_size=gs, damping=0.2, device="cuda")
     assert f_pair.damping > 0.2
     assert bool(torch.isfinite(f_pair.feedback).all())
     assert_close(f_pair.feedback[0], torch.eye(cols, device="cuda"), atol=1e-5, rtol=1e-5)
 
-    # 4. Bounded peak VRAM at K=4096 (1x FP32 = 64 MiB) across FP64 host, FP32 CUDA, and 5x retry.
-    big_k = 4096
+    h_mixed = torch.stack([torch.eye(cols, dtype=torch.float32), h_neg_diag], dim=0)
+    f_mixed = TrellisHessian.from_hessian(h_mixed, group_size=gs, damping=0.1, device="cuda")
+    assert f_mixed.damping >= 0.5
+    assert bool(torch.isfinite(f_mixed.feedback).all())
+    assert_close(f_mixed.feedback[0], torch.eye(cols, device="cuda"), atol=1e-5, rtol=1e-5)
+
+    # 4. Unindexed device="cuda" must not mutate a CUDA FP64 caller Hessian in place.
+    h_cuda_f64 = torch.eye(cols, device="cuda", dtype=torch.float64) * 1e100
+    h_cuda_f64_ref = h_cuda_f64.clone()
+    f_cuda_f64 = TrellisHessian.from_hessian(h_cuda_f64, group_size=gs, damping=0.1, device="cuda")
+    assert torch.equal(h_cuda_f64, h_cuda_f64_ref)
+    assert_close(f_cuda_f64.feedback, torch.eye(cols, device="cuda"), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_trellis_hessian_peak_vram_bounded() -> None:
+    """Factorization extra peak VRAM stays <= 2.3x FP32 across FP64 host and 5x CUDA retry."""
+    gs, big_k = 256, 4096
     unit_bytes = big_k * big_k * 4
     torch.cuda.empty_cache()
 
