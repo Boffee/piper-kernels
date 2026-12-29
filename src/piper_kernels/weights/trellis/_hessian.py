@@ -15,7 +15,8 @@ from ._layout import resolve_block_size, validate_block_size
 _DEFAULT_HESSIAN_DAMPING = 0.1
 _HESSIAN_DAMPING_MULTIPLIERS = (1.0, 2.0, 5.0, 10.0, 25.0)
 _SUPPORTED_HESSIAN_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-_MAX_FACTOR_FP64_BYTES = 128 << 20
+_MAX_FACTOR_FP32_BYTES = 64 << 20
+_INPLACE_TILE = 2048
 
 
 def _validate_damping(damping: float) -> float:
@@ -30,8 +31,8 @@ def _validate_damping(damping: float) -> float:
 
 
 def max_factor_chunk_slots(cols: int) -> int:
-    """Maximum Hessian slots factored per FP64 batch under the factorization VRAM budget."""
-    return max(1, _MAX_FACTOR_FP64_BYTES // max(1, cols * cols * 8))
+    """Maximum Hessian slots factored per FP32 batch under the factorization VRAM budget."""
+    return max(1, _MAX_FACTOR_FP32_BYTES // max(1, cols * cols * 4))
 
 
 def _validate_tensor_base(tensor: object, *, label: str) -> torch.Tensor:
@@ -91,70 +92,198 @@ def _validate_raw_hessian(hessian: object, *, group_size: int, block_size: int |
     )
 
 
+def _symmetrize_inplace(h: torch.Tensor, *, tile: int = _INPLACE_TILE) -> None:
+    """Replace ``h`` (``[B, K, K]``) with ``0.5 * (h + h^T)`` in-place via tiled scratch."""
+    cols = h.shape[-1]
+    for r in range(0, cols, tile):
+        r_end = min(cols, r + tile)
+        diag_block = h[:, r:r_end, r:r_end]
+        diag_block.copy_((diag_block + diag_block.transpose(-1, -2)).mul_(0.5))
+        for c in range(r_end, cols, tile):
+            c_end = min(cols, c + tile)
+            upper = h[:, r:r_end, c:c_end]
+            lower = h[:, c:c_end, r:r_end]
+            avg = (upper + lower.transpose(-1, -2)).mul_(0.5)
+            upper.copy_(avg)
+            lower.copy_(avg.transpose(-1, -2))
+
+
+def _transpose_inplace(h: torch.Tensor, *, tile: int = _INPLACE_TILE) -> None:
+    """Transpose square ``h`` (``[B, K, K]``) in-place via tiled scratch."""
+    cols = h.shape[-1]
+    for r in range(0, cols, tile):
+        r_end = min(cols, r + tile)
+        diag_block = h[:, r:r_end, r:r_end]
+        diag_block.copy_(diag_block.transpose(-1, -2).contiguous())
+        for c in range(r_end, cols, tile):
+            c_end = min(cols, c + tile)
+            upper = h[:, r:r_end, c:c_end]
+            lower = h[:, c:c_end, r:r_end]
+            saved = upper.clone()
+            upper.copy_(lower.transpose(-1, -2))
+            lower.copy_(saved.transpose(-1, -2))
+
+
+def _rotate_last_dim_inplace(
+    h: torch.Tensor, group_size: int, *, tile: int = _INPLACE_TILE
+) -> None:
+    """Apply ConvRot ``rotate_groups`` along the last dim of ``[B, K, K]`` in row chunks."""
+    cols = h.shape[-1]
+    for r in range(0, cols, tile):
+        r_end = min(cols, r + tile)
+        h[:, r:r_end, :].copy_(rotate_groups(h[:, r:r_end, :], group_size))
+
+
+def _make_contiguous_inplace(h: torch.Tensor) -> torch.Tensor:
+    """Make square ``[B, K, K]`` C-contiguous in-place when column-major (Cholesky output)."""
+    if h.is_contiguous():
+        return h
+    if h.transpose(-1, -2).is_contiguous():
+        c_view = h.transpose(-1, -2)
+        _transpose_inplace(c_view)
+        return c_view
+    return h.contiguous()
+
+
+def _cholesky_failed(l_c: torch.Tensor, info: torch.Tensor) -> torch.Tensor:
+    """Flag failed Cholesky slots, catching CUDA ``B == 1`` last-pivot ``info == 0`` NaNs."""
+    diag = l_c.diagonal(dim1=-2, dim2=-1)
+    return (info != 0) | ~(torch.isfinite(diag) & (diag > 0.0)).all(dim=-1)
+
+
 def _cholesky_with_damping_retry(
     h_rot: torch.Tensor,
     diag_orig: torch.Tensor,
     mean_diag: torch.Tensor,
     damping: float,
-) -> tuple[torch.Tensor, float]:
-    """Batched FP64 Cholesky with per-slot damping escalation up to ``25x``."""
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Diagonally equilibrated batched FP32 Cholesky with per-slot damping escalation up to ``25x``.
+
+    Scales ``H_damped = H_rot + damping * mean_diag * I`` to unit diagonal ``C = S^-1 H_damped
+    S^-1`` before Cholesky so cross-channel scale disparity does not degrade FP32 pivots,
+    returning ``(l_c, s_final, used_damping)`` where ``L = diag(s_final) @ l_c``.
+    """
+    batch = h_rot.shape[0]
     multipliers = (0.0,) if damping == 0.0 else _HESSIAN_DAMPING_MULTIPLIERS
-    if multipliers[0] > 0.0:
-        h_rot.diagonal(dim1=-2, dim2=-1).copy_(
-            diag_orig + (damping * multipliers[0]) * mean_diag[:, None]
-        )
-    l_chol, info = torch.linalg.cholesky_ex(h_rot)
+    s_base = torch.ones_like(diag_orig)
+    s_final = torch.ones_like(diag_orig)
+    failed = torch.ones(batch, dtype=torch.bool, device=h_rot.device)
+    l_c: torch.Tensor | None = None
     used_damping = damping
-    for mult in multipliers[1:]:
-        bad = torch.nonzero(info != 0, as_tuple=False).reshape(-1)
+
+    for mult in multipliers:
+        bad = torch.nonzero(failed, as_tuple=False).reshape(-1)
         if bad.numel() == 0:
-            return l_chol, used_damping
+            break
         cand = damping * mult
-        h_sub = h_rot.index_select(0, bad)
-        h_sub.diagonal(dim1=-2, dim2=-1).copy_(
-            diag_orig.index_select(0, bad) + cand * mean_diag.index_select(0, bad)[:, None]
-        )
+        diag_cand = diag_orig.index_select(0, bad) + cand * mean_diag.index_select(0, bad)[:, None]
+        cand_ok = (torch.isfinite(diag_cand) & (diag_cand > 0.0)).all(dim=-1)
+        if not bool(cand_ok.any()):
+            continue
+        try_slots = bad[cand_ok]
+        s_cand = diag_cand[cand_ok].sqrt()
+        ratio = s_base.index_select(0, try_slots) / s_cand
+
+        if try_slots.numel() == batch:
+            # All slots run (pass 0 for valid batches and all 2-D retries): reuse h_rot in-place.
+            l_c = None
+            h_rot.mul_(ratio[:, :, None]).mul_(ratio[:, None, :])
+            h_rot.diagonal(dim1=-2, dim2=-1).fill_(1.0)
+            s_base = s_cand
+            l_try, info = torch.linalg.cholesky_ex(h_rot)
+            l_c = l_try
+            ok_local = ~_cholesky_failed(l_try, info)
+            del l_try
+            if bool(ok_local.any()):
+                s_final[ok_local] = s_cand[ok_local]
+                failed[ok_local] = False
+                used_damping = max(used_damping, cand)
+            continue
+
+        # Partial 3-D subset (only possible when batch >= 2, so total chunk <= 64 MiB).
+        h_sub = h_rot.index_select(0, try_slots)
+        h_sub.mul_(ratio[:, :, None]).mul_(ratio[:, None, :])
+        h_sub.diagonal(dim1=-2, dim2=-1).fill_(1.0)
+        h_rot.index_copy_(0, try_slots, h_sub)
+        s_base.index_copy_(0, try_slots, s_cand)
         l_sub, info_sub = torch.linalg.cholesky_ex(h_sub)
-        ok_local = info_sub == 0
+        ok_local = ~_cholesky_failed(l_sub, info_sub)
         if bool(ok_local.any()):
-            ok_slots = bad[ok_local]
-            l_chol.index_copy_(0, ok_slots, l_sub[ok_local])
-            info.index_fill_(0, ok_slots, 0)
+            l_c = torch.empty_like(h_rot) if l_c is None else l_c
+            ok_slots = try_slots[ok_local]
+            l_c.index_copy_(0, ok_slots, l_sub[ok_local])
+            s_final.index_copy_(0, ok_slots, s_cand[ok_local])
+            failed[ok_slots] = False
             used_damping = max(used_damping, cand)
-    if bool((info != 0).any()):
+        del h_sub, l_sub
+
+    if bool(failed.any()) or l_c is None:
         raise ValueError("trellis Hessian is not positive definite")
-    return l_chol, used_damping
+    return l_c, s_final, used_damping
 
 
-def _factorize_batch_fp64(
-    h_batch: torch.Tensor,
+def _all_finite(tensor: torch.Tensor) -> bool:
+    """Zero-allocation finiteness check using NaN-propagating min/max reductions."""
+    return bool(torch.isfinite(tensor.amin())) and bool(torch.isfinite(tensor.amax()))
+
+
+def _resolve_scales_and_zero_mask(
+    tensor: torch.Tensor, *, damping: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate finiteness and return per-slot ``(safe_scales, zero_mask)`` without copying."""
+    mins = tensor.amin(dim=(-2, -1))
+    maxs = tensor.amax(dim=(-2, -1))
+    if not bool(torch.isfinite(mins).all()) or not bool(torch.isfinite(maxs).all()):
+        raise ValueError("trellis Hessian must be finite")
+    h_scales = torch.maximum(mins.abs(), maxs.abs())
+    zero_mask = h_scales == 0.0
+    if bool(zero_mask.any()) and damping == 0.0:
+        raise ValueError("trellis Hessian is not positive definite")
+    return torch.where(zero_mask, torch.ones_like(h_scales), h_scales), zero_mask
+
+
+def _normalize_chunk_fp32(
+    chunk: torch.Tensor, *, device: torch.device, damping: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Scale-normalize ``[B, K, K]`` (in float64 for float64 inputs, float32 otherwise)."""
+    h_batch = torch.empty(chunk.shape, dtype=torch.float32, device=device)
+    if chunk.dtype is torch.float64:
+        safe_scales, zero_mask = _resolve_scales_and_zero_mask(chunk, damping=damping)
+        scales_dev = safe_scales.to(device=h_batch.device)[:, None, None]
+        for r in range(0, chunk.shape[-1], _INPLACE_TILE):
+            r_end = min(chunk.shape[-1], r + _INPLACE_TILE)
+            tile = chunk[:, r:r_end, :].to(device=h_batch.device, copy=True)
+            tile.div_(scales_dev)
+            h_batch[:, r:r_end, :].copy_(tile)
+            del tile
+        return h_batch, zero_mask.to(device=h_batch.device)
+
+    h_batch.copy_(chunk)
+    safe_scales, zero_mask = _resolve_scales_and_zero_mask(h_batch, damping=damping)
+    h_batch.div_(safe_scales[:, None, None])
+    return h_batch, zero_mask
+
+
+def _factorize_batch_fp32(
+    chunk: torch.Tensor,
     *,
+    device: torch.device,
     group_size: int,
     block_size: int,
     damping: float,
 ) -> tuple[torch.Tensor, torch.Tensor, float]:
-    """Factor a batched ``[B, K, K]`` FP64 Hessian into ``(feedback, block_factors, damping)``."""
-    if not bool(torch.isfinite(h_batch).all()):
-        raise ValueError("trellis Hessian must be finite")
+    """Scale-normalize, rotate, and factor ``[B, K, K]`` into FP32 ``(feedback, block_factors)``."""
+    h_batch, zero_mask = _normalize_chunk_fp32(chunk, device=device, damping=damping)
     batch, cols, _ = h_batch.shape
     blocks = cols // block_size
-    device = h_batch.device
 
-    h_scales = h_batch.abs().amax(dim=(-2, -1))
-    zero_mask = h_scales == 0.0
-    if bool(zero_mask.any()) and damping == 0.0:
-        raise ValueError("trellis Hessian is not positive definite")
+    _symmetrize_inplace(h_batch)
+    _rotate_last_dim_inplace(h_batch, group_size)
+    _transpose_inplace(h_batch)
+    _rotate_last_dim_inplace(h_batch, group_size)
+    _symmetrize_inplace(h_batch)
 
-    safe_scales = torch.where(zero_mask, torch.ones_like(h_scales), h_scales)
-    h_n = h_batch / safe_scales[:, None, None]
-    h_n = h_n.add(h_n.transpose(-1, -2)).mul_(0.5)
-    half_rot = rotate_groups(h_n, group_size)
-    del h_n
-    h_rot = rotate_groups(half_rot.transpose(-1, -2), group_size)
-    del half_rot
-    h_rot = h_rot.add(h_rot.transpose(-1, -2)).mul_(0.5)
-
-    diag_orig = h_rot.diagonal(dim1=-2, dim2=-1).clone()
+    diag_orig = h_batch.diagonal(dim1=-2, dim2=-1).clone()
     pos_mask = diag_orig > 0.0
     pos_counts = pos_mask.sum(dim=-1)
     if bool(((pos_counts == 0) & ~zero_mask).any()):
@@ -162,29 +291,31 @@ def _factorize_batch_fp64(
     mean_diag = torch.where(pos_mask, diag_orig, 0.0).sum(dim=-1) / pos_counts.clamp_min(1)
 
     if bool(zero_mask.any()):
-        h_rot[zero_mask] = torch.eye(cols, dtype=torch.float64, device=device)
+        h_batch[zero_mask] = 0.0
+        h_batch.diagonal(dim1=-2, dim2=-1)[zero_mask] = 1.0
         diag_orig[zero_mask] = 1.0
         mean_diag[zero_mask] = 0.0
 
-    l_chol, used_damping = _cholesky_with_damping_retry(h_rot, diag_orig, mean_diag, damping)
-    del h_rot, diag_orig
+    l_c, s_final, used_damping = _cholesky_with_damping_retry(
+        h_batch, diag_orig, mean_diag, damping
+    )
+    del h_batch, diag_orig
 
     block_factors = torch.empty(
         (batch, blocks, block_size, block_size), dtype=torch.float32, device=device
     )
-    eye_t = torch.eye(block_size, dtype=torch.float64, device=device)
+    eye_t = torch.eye(block_size, dtype=torch.float32, device=device)
     for b in range(blocks):
         s, e = b * block_size, (b + 1) * block_size
-        l_bb = l_chol[:, s:e, s:e].clone()
-        block_factors[:, b].copy_(l_bb.to(torch.float32))
+        l_c_bb = l_c[:, s:e, s:e].clone()
+        block_factors[:, b].copy_(l_c_bb * s_final[:, s:e, None])
         if e < cols:
-            l_chol[:, e:, s:e].copy_(
-                torch.linalg.solve_triangular(l_bb, l_chol[:, e:, s:e], upper=False, left=False)
-            )
-        l_chol[:, s:e, s:e].copy_(eye_t)
-    feedback = l_chol.to(torch.float32).contiguous()
-    del l_chol
-    if not bool(torch.isfinite(feedback).all()) or not bool(torch.isfinite(block_factors).all()):
+            solved = torch.linalg.solve_triangular(l_c_bb, l_c[:, e:, s:e], upper=False, left=False)
+            solved.mul_(s_final[:, e:, None] / s_final[:, None, s:e])
+            l_c[:, e:, s:e].copy_(solved)
+        l_c[:, s:e, s:e].copy_(eye_t)
+    feedback = _make_contiguous_inplace(l_c)
+    if not _all_finite(feedback) or not _all_finite(block_factors):
         raise ValueError("trellis Hessian feedback overflowed float32; increase damping")
     return feedback, block_factors, used_damping
 
@@ -208,17 +339,14 @@ def factorize_rotated_hessian(
     num_slots, cols, _ = detached.shape
     chunk_slots = min(num_slots, max_factor_chunk_slots(cols))
 
-    def _factor_slice(chunk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, float]:
-        # Transfer in source dtype before casting to FP64 so host H2D avoids doubling bandwidth.
-        transferred = chunk.to(device=device)
-        h_f64 = transferred.to(torch.float64)
-        del transferred
-        return _factorize_batch_fp64(
-            h_f64, group_size=group_size, block_size=block_size, damping=damping
-        )
-
     if num_slots <= chunk_slots:
-        fb, bf, used_damping = _factor_slice(detached)
+        fb, bf, used_damping = _factorize_batch_fp32(
+            detached,
+            device=device,
+            group_size=group_size,
+            block_size=block_size,
+            damping=damping,
+        )
         return (fb.squeeze(0), bf.squeeze(0), used_damping) if is_2d else (fb, bf, used_damping)
 
     blocks = cols // block_size
@@ -229,7 +357,13 @@ def factorize_rotated_hessian(
     used_damping = damping
     for start in range(0, num_slots, chunk_slots):
         end = min(num_slots, start + chunk_slots)
-        fb_c, bf_c, chunk_damping = _factor_slice(detached[start:end])
+        fb_c, bf_c, chunk_damping = _factorize_batch_fp32(
+            detached[start:end],
+            device=device,
+            group_size=group_size,
+            block_size=block_size,
+            damping=damping,
+        )
         feedback_out[start:end].copy_(fb_c)
         block_factors_out[start:end].copy_(bf_c)
         del fb_c, bf_c
@@ -319,11 +453,12 @@ class TrellisHessian:
     ) -> TrellisHessian:
         """Rotate and Cholesky-factor a 2-D ``[in, in]`` or 3-D ``[slots, in, in]`` Hessian.
 
-        Each matrix is symmetrized, rotated in float64 into the ConvRot ``group_size``
-        basis, damped relative to its positive diagonal mean (retried up to ``25x`` if
-        ill-conditioned), and factored into the block unit-lower-triangular float32
-        ``feedback`` matrix and diagonal ``block_factors`` for ``block_size`` (defaulting
-        to ``resolve_block_size(in)``).
+        Each matrix is scale-normalized (in float64 for float64 inputs, float32 otherwise),
+        symmetrized and rotated in float32 into the ConvRot ``group_size`` basis, damped
+        relative to its positive diagonal mean (retried up to ``25x`` if ill-conditioned),
+        diagonally equilibrated for Cholesky stability, and factored into the block
+        unit-lower-triangular float32 ``feedback`` matrix and diagonal ``block_factors``
+        for ``block_size`` (defaulting to ``resolve_block_size(in)``).
         """
         validated_damping = _validate_damping(damping)
         resolved_block = _validate_raw_hessian(

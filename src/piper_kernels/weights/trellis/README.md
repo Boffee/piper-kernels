@@ -157,10 +157,11 @@ against exact Fix8+Rnd INT8 weights in the rotated basis:
 
 When `hessian` is passed (raw unrotated `H [in, in]`, a per-slot 3-D stack
 `[num_slots, in, in]` for 3-D weights, or a pre-factored `TrellisHessian`),
-`TrellisHessian.from_hessian` symmetrizes each matrix, rotates it in FP64 into the ConvRot
-basis (`M^T H M`), adds `damping * mean(diag_pos) * I` for Cholesky factor `L`, and stores
-both the block feedback matrix `feedback` and diagonal Cholesky blocks `block_factors`
-(`L = feedback @ block_diag(block_factors)`). Encoding sweeps blocks right-to-left with
+`TrellisHessian.from_hessian` scale-normalizes each matrix (in FP64 for FP64 inputs, FP32
+otherwise), symmetrizes and rotates it in-place in FP32 into the ConvRot basis (`M^T H M`),
+adds `damping * mean(diag_pos) * I`, diagonally equilibrates to unit diagonal for FP32
+Cholesky factor `L`, and stores both the block feedback matrix `feedback` and diagonal
+Cholesky blocks `block_factors` (`L = feedback @ block_diag(block_factors)`). Encoding sweeps right-to-left with
 Block-LDLQ error feedback, refitting each block's `m_b` against the exact intra-block Schur
 metric `||(w_col - q) L_bb||^2` and updating each row's float32 `scale` to its closed-form
 H-optimal value `((w L) · (q L)) / ||q L||^2`.

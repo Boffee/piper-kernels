@@ -25,6 +25,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights.trellis.TrellisHessian.from_hessian`: switched Block-LDLQ Hessian
+  factorization from multi-copy FP64 to in-place tiled, diagonally equilibrated FP32 (preserving
+  FP64 scale normalization for FP64 inputs) and added zero-allocation finiteness/pivot checks
+  (catching CUDA `B == 1` negative last-pivot `info == 0` NaNs). Cuts width-19,968 factorization
+  on RTX 5090 from **2,290 ms / 22.3 GB extra VRAM** to **~116 ms / ~3.2 GB extra VRAM** (~20x
+  faster, ~7x less VRAM) while matching FP64 accuracy on outlier-heavy Hessians.
 - `piper_kernels.attention.sparse_indexer_topk` (non-multiple MTP chunking, `M=32` tiling,
   partial-tile `q_subs`, batched decode wave-fill, `dispatch.py` decomposition, & `sm120` autotune):
   fixed `q_chunk_size` floor alignment so single-chunk `seq_q` (e.g. `V=5, 6, 7`) never splits into
