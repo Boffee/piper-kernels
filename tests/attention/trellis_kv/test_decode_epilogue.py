@@ -585,7 +585,6 @@ def test_trellis_unified_convrot_launch_paths_and_parity(spec: tuple[Any, ...]) 
 
         (prep, lse_out), launches = record_triton_launches(_run)
         assert isinstance(prep, PreparedActivation)
-        assert "trellis_kv_live_tail_attn_kernel" not in launches
         needs_s64 = (gs == 256) and (head_dim == 128)
         q_kern = (
             "convrot_quantize_head_stride64_kernel"
@@ -597,6 +596,7 @@ def test_trellis_unified_convrot_launch_paths_and_parity(spec: tuple[Any, ...]) 
             epilogue.append(q_kern)
         assert launches[-len(epilogue) :] == epilogue
         if not large:
+            assert "trellis_kv_live_tail_attn_kernel" not in launches
             if has_frozen:
                 assert (len(launches), launches[0]) == (
                     2 + len(epilogue),

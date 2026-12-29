@@ -20,6 +20,7 @@ from piper_kernels._triton.targets import (
 from piper_kernels._tuning import TileConfig
 
 from .._planning import (
+    AttentionVendorPolicy,
     build_attention_plan,
     cdiv,
     prepare_attention_stages,
@@ -59,6 +60,13 @@ if TYPE_CHECKING:
 
 # Uncalibrated prefill min-K guard (unused once 2-term k_ref is calibrated).
 _PREFILL_FALLBACK_MIN_K_PER_SPLIT = 256
+_AMD_ATTN_POLICY = AttentionVendorPolicy(
+    hash_max_ucap=AMD_SPARSE_UNION_HASH_MAX_UCAP_64K,
+    hash_max_dups=AMD_SPARSE_UNION_HASH_MAX_DUPS,
+    decode_max_splits=AMD_DECODE_MAX_SPLITS,
+    prefill_max_splits=AMD_PREFILL_MAX_SPLITS,
+    uncalibrated_prefill_min_k_per_split=_PREFILL_FALLBACK_MIN_K_PER_SPLIT,
+)
 
 _LDS_FENCE_OPTS: Mapping[str, object] = MappingProxyType(lds_only_fence_options(True))
 _HASH_UNION_32K = HashUnionPlan(
@@ -245,15 +253,11 @@ class AmdBackend:
             tail_schedule=tail_schedule,
             sparse_union=arch.sparse_union,
             fused_tail_max_cap=arch.fused_tail_max_cap,
-            hash_max_ucap=AMD_SPARSE_UNION_HASH_MAX_UCAP_64K,
-            hash_max_dups=AMD_SPARSE_UNION_HASH_MAX_DUPS,
+            policy=_AMD_ATTN_POLICY,
             num_mps=wgps,
-            decode_max_splits=AMD_DECODE_MAX_SPLITS,
-            prefill_max_splits=AMD_PREFILL_MAX_SPLITS,
             # Uncalibrated occupancy targets (37.5% frozen, 25% tail of 64-wave RDNA4 WGP).
             frozen_target_warps_per_mp=(3 * max_warps_per_wgp) // 8,
             tail_target_warps_per_mp=max_warps_per_wgp // 4,
-            uncalibrated_prefill_min_k_per_split=_PREFILL_FALLBACK_MIN_K_PER_SPLIT,
         )
         use_last_cta_quant = inp.needs_rot_buf and arch.last_cta_quant_max_tokens.allows(
             prep.base.total_tokens

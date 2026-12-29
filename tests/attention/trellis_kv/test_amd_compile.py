@@ -795,6 +795,29 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
     assert (bit_sh.bitonic_union_pad, bit_sh.bitonic_union_warps) == (4096, 8)
 
 
+def test_trellis_kv_amd_batched_mtp_live_tail_routing() -> None:
+    """Verify B=1 MTP preserves fused small tail on 14/32-WGP RDNA4 while batched MTP splits."""
+    base = {"q_heads": 32, "kv_heads": 4, "max_pages": 16, "tail_cap": 16, "has_tail": True}
+    b1_1201 = _amd_be.BACKEND.plan(
+        AcceleratorTarget("hip", "gfx1201"),
+        _cs.make_attention_inputs(AttentionInputs, batch=1, seq_q=8, **base),
+        num_wgps=32,
+    )
+    b1_1200 = _amd_be.BACKEND.plan(
+        AcceleratorTarget("hip", "gfx1200"),
+        _cs.make_attention_inputs(AttentionInputs, batch=1, seq_q=8, **base),
+        num_wgps=14,
+    )
+    batched_1201 = _amd_be.BACKEND.plan(
+        AcceleratorTarget("hip", "gfx1201"),
+        _cs.make_attention_inputs(AttentionInputs, batch=8, seq_q=4, **base),
+        num_wgps=32,
+    )
+    assert b1_1201.use_fused_small_tail is True
+    assert b1_1200.use_fused_small_tail is True
+    assert batched_1201.use_fused_small_tail is False
+
+
 def test_trellis_kv_amd_compile_matrices_cover_arch_tunings() -> None:
     """Guard against silent drift when AMD ARCH_TUNINGS V2 schedules are autotuned."""
     covered_tail = {(p.values[0], p.values[1]) for p in _TRELLIS_LIVE_TAIL_AMD_TILES}

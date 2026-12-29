@@ -617,18 +617,22 @@ def test_trellis_fused_small_live_tail_dispatch_and_tail_only(head_dim: int) -> 
 
     with torch.inference_mode():
         for seq_q in (1, 4):
+            # Use B=1 for MTP (seq_q=4) so fused-tail threshold probes stay independent of
+            # batched-MTP 2-D live_tail routing on smaller-WGP GPUs (e.g. gfx1200).
+            b_case = 1 if seq_q > 1 else 2
+            pt_case, np_case = pt[:b_case], np_t[:b_case]
             for cap in caps:
                 expect_fused = fused_thr.allows(cap)
-                q = torch.randn((2, seq_q, 16, head_dim), dtype=_BF16, device=dev)
-                tk, tv = _rand_tail(2, cap, 2, head_dim, dev, scale=1.0)
-                tl = _i32([min(7, cap), min(13, cap)], dev)
+                q = torch.randn((b_case, seq_q, 16, head_dim), dtype=_BF16, device=dev)
+                tk, tv = _rand_tail(b_case, cap, 2, head_dim, dev, scale=1.0)
+                tl = _i32([min(7, cap), min(13, cap)][:b_case], dev)
                 for prep_w in (None, o_w):
                     with capture_triton_launches() as launches:
                         trellis_attention(
                             q,
                             pool,
-                            pt,
-                            np_t,
+                            pt_case,
+                            np_case,
                             tail_key=tk,
                             tail_value=tv,
                             tail_len=tl,
@@ -669,6 +673,47 @@ def test_trellis_fused_small_live_tail_dispatch_and_tail_only(head_dim: int) -> 
                 _assert_convrot_parity(
                     out_or_prep, lse_t, ref_t, rlse_t, o_w, lse_tol=2e-2, lin_tol=8e-2
                 )
+
+
+@pytest.mark.gpu
+@REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_batched_mtp_routes_to_separate_live_tail(head_dim: int) -> None:
+    """High-batch MTP at tail_cap=16 routes to 2-D live_tail once it fills >= 0.5 SM waves."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9950 + head_dim)
+    b_mtp = 32
+    q_bm = torch.randn((b_mtp, 4, 32, head_dim), dtype=_BF16, device=dev) * 0.5
+    pool_bm, _, pt_bm = _make_pool_and_pt(4, 4, head_dim, seed=9950 + head_dim, device=dev)
+    pt_bm = pt_bm[:1].expand(b_mtp, -1).contiguous()
+    np_bm = _i32([2] * b_mtp, dev)
+    tk_bm, tv_bm = _rand_tail(b_mtp, 16, 4, head_dim, dev, scale=0.5)
+    tl_bm = _i32([16] * b_mtp, dev)
+    with torch.inference_mode():
+        with capture_triton_launches() as bm_launches:
+            out_bm, lse_bm = trellis_attention(
+                q_bm,
+                pool_bm,
+                pt_bm,
+                np_bm,
+                tail_key=tk_bm,
+                tail_value=tv_bm,
+                tail_len=tl_bm,
+                is_causal=True,
+                return_lse=True,
+            )
+        assert "trellis_kv_live_tail_attn_kernel" in bm_launches
+        ref_bm, ref_lse_bm = trellis_kv_attention_reference(
+            q_bm[:2],
+            pool_bm,
+            pt_bm[:2],
+            np_bm[:2],
+            tail_key=tk_bm[:2],
+            tail_value=tv_bm[:2],
+            tail_len=tl_bm[:2],
+            is_causal=True,
+        )
+        assert_sparse_parity(out_bm[:2], lse_bm[:2], ref_bm, ref_lse_bm)
 
 
 @pytest.mark.gpu
@@ -741,9 +786,11 @@ def test_trellis_fused_small_live_tail_sparse_and_window_parity(head_dim: int) -
                     ref_s, rlse_s = trellis_kv_attention_reference(q_nc, pool, pt, np_t, **kw)
                     assert_sparse_parity(out_s, lse_s, ref_s, rlse_s)
 
-        # MTP-4 per-query + per-head sparse fused small tail (seq_q=4, tail_cap=16) + ConvRot.
+        # MTP-4 per-query + per-head sparse fused small tail (seq_q=4, tail_cap=12) + ConvRot.
+        # tail_cap=12 (<16) exercises all 3 tail blocks (0..3, poisoned 4..7, 8..11) while
+        # guaranteeing fused-tail routing on every GPU including 14-WGP gfx1200.
         q4 = torch.randn((2, 4, 16, head_dim), dtype=_BF16, device=dev) * 0.4
-        tk4, tv4 = _rand_tail(2, 16, 2, head_dim, dev, scale=0.3)
+        tk4, tv4 = _rand_tail(2, 12, 2, head_dim, dev, scale=0.3)
         tk4[:, 4:8], tv4[:, 4:8] = 20.0, -40.0
         bi4 = torch.zeros((2, 4, 2, 6), dtype=_I32, device=dev)
         bi4[0, :, :, :4], bi4[1, :, :, :4] = _i32([0, 3, 32, 34], dev), _i32([1, 2, 16, 18], dev)
@@ -754,7 +801,7 @@ def test_trellis_fused_small_live_tail_sparse_and_window_parity(head_dim: int) -
             "block_tokens": 4,
             "tail_key": tk4,
             "tail_value": tv4,
-            "tail_len": _i32([11, 15], dev),
+            "tail_len": _i32([11, 12], dev),
             "sinks": sinks,
             "attn_gate": gate4,
             "is_causal": True,

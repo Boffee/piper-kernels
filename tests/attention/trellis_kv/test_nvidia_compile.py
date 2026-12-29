@@ -1198,6 +1198,28 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     assert to.pdl_epilogue_max_tokens == (4 * 170) // 16
 
 
+def test_trellis_kv_nvidia_batched_mtp_live_tail_routing() -> None:
+    """Verify batched MTP routes to 2-D live_tail while preserving B=1/Q=1 and decode_m0 PDL."""
+    base = {"q_heads": 32, "kv_heads": 4, "max_pages": 32, "has_tail": True}
+    b1_mtp = _plan_nv(120, 170, batch=1, seq_q=4, tail_cap=16, **base)
+    b16_q1 = _plan_nv(120, 170, batch=16, seq_q=1, tail_cap=16, **base)
+    b16_mtp = _plan_nv(120, 170, batch=16, seq_q=4, tail_cap=16, **base)
+    b16_cap8 = _plan_nv(120, 170, batch=16, seq_q=4, tail_cap=8, **base)
+    b1_sm89_small = _plan_nv(89, 24, batch=1, seq_q=8, tail_cap=16, **base)
+    b32_m0_mtp = _plan_nv(120, 170, batch=32, seq_q=2, tail_cap=16, **base)
+
+    assert b1_mtp.use_fused_small_tail is True
+    assert b16_q1.use_fused_small_tail is True
+    assert b16_mtp.use_fused_small_tail is False
+    assert b16_cap8.use_fused_small_tail is True
+    assert b1_sm89_small.use_fused_small_tail is True
+    assert b32_m0_mtp.use_fused_small_tail is False
+    assert b32_m0_mtp.frozen_pass is not None
+    assert b32_m0_mtp.frozen_pass.block_m == 16
+    assert b32_m0_mtp.tail_kwargs == {"launch_pdl": True}
+    assert b32_m0_mtp.reduce_kwargs == {}
+
+
 def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
     """Verify NVIDIA 1-shot plan handles 32K/64K hash, bitonic shared, and encoder tiers."""
     sp = {"is_sparse": True, "sparse_per_query": True, "block_tokens": 4}
