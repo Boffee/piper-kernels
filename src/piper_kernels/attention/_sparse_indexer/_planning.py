@@ -37,16 +37,12 @@ def floor_power_of_2(n: int) -> int:
 
 
 def resolve_qh_tiling(q_chunk: int, h_idx: int) -> tuple[int, int]:
-    """Choose ``(block_q, block_h)`` tile sizes for query rows and indexer heads."""
-    if h_idx <= 4:
-        return (4 if q_chunk <= 4 else 16), 4
-    if h_idx <= 8:
-        return (2 if q_chunk <= 2 else 8), 8
-    if h_idx <= 16:
-        return (1 if q_chunk == 1 else 4), 16
-    if h_idx <= 32:
-        return (1 if q_chunk == 1 else 2), 32
-    return 1, 64
+    """Choose ``(block_q, block_h)`` keeping ``M = block_q * block_h`` in ``{16, 32, 64}``."""
+    block_h = min(64, max(4, next_power_of_2(h_idx)))
+    min_bq = max(1, 16 // block_h)
+    max_bq = 64 // block_h
+    block_q = min(max_bq, max(min_bq, next_power_of_2(q_chunk)))
+    return block_q, block_h
 
 
 def resolve_score_block_k(tuned_block_k: int, *, k_blocks: int, single_h_chunk: bool) -> int:
@@ -74,13 +70,13 @@ def resolve_int8_q_subs(
     max_q_subs: int,
 ) -> int:
     """Choose analytical K-reuse ``q_subs`` keeping ``>= 2`` CTAs per compute unit."""
-    q_tiles = q_chunk // block_q
+    q_tiles = (q_chunk + block_q - 1) // block_q
     k_tiles = (k_blocks + block_k - 1) // block_k
     if q_tiles < 2 or k_tiles < 2 or max_q_subs <= 1:
         return 1
     q_subs = min(max_q_subs, floor_power_of_2(q_tiles))
     target_ctas = max(1, eff_cus) * 2
-    while q_subs > 1 and max(1, batch) * (q_tiles // q_subs) * k_tiles < target_ctas:
+    while q_subs > 1 and max(1, batch) * ((q_tiles + q_subs - 1) // q_subs) * k_tiles < target_ctas:
         q_subs //= 2
     return q_subs
 
@@ -203,14 +199,11 @@ def build_radix_plan(
         else SINGLE_TILE_TWO_HALF_MAX_K
     )
 
-    if k_blocks <= single_tile_max_k:
+    is_single_tile = k_blocks <= single_tile_max_k
+    if is_single_tile:
         block_n = resolve_single_tile_block_n(k_blocks)
         num_splits = 1
         cand_cap = 0
-        per_row_cap = max(1, eff_cus // num_rows)
-        if fuse_hist_in_score:
-            per_row_cap = min(128, per_row_cap)
-        fused_splits = min(per_row_cap, max(1, num_k_tiles)) if can_fuse_q1 else 0
         single_tile_warps = resolve_single_tile_warps(
             block_n, max_warps=policy.single_tile_max_warps
         )
@@ -227,19 +220,20 @@ def build_radix_plan(
             if top_k <= PARALLEL_HIST_MAX_TOP_K
             else 0
         )
-        if not can_fuse_q1:
-            fused_splits = 0
-        elif fuse_hist_in_score:
-            fused_splits = resolve_score_hist_splits(
-                num_k_tiles,
-                num_rows=num_rows,
-                eff_cus=eff_cus,
-                target_waves=2,
-                max_splits=512,
-            )
-        else:
-            fused_splits = min(max(1, eff_cus // num_rows), max(1, num_k_tiles))
         single_tile_warps = 4
+
+    if not can_fuse_q1:
+        fused_splits = 0
+    elif fuse_hist_in_score:
+        fused_splits = resolve_score_hist_splits(
+            num_k_tiles,
+            num_rows=num_rows,
+            eff_cus=eff_cus,
+            target_waves=2,
+            max_splits=128 if is_single_tile else 512,
+        )
+    else:
+        fused_splits = min(max(1, eff_cus // num_rows), max(1, num_k_tiles))
 
     reg_cap = resolve_finalize_reg_cap(top_k)
     fin_cfg = radix_finalize_table.select(block_size=reg_cap)

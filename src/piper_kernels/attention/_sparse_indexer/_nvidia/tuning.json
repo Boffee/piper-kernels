@@ -36,8 +36,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "66452166",
-        "src_hash": "75cb3f996085",
+        "git": "42ba2ee6",
+        "src_hash": "bee34a29727c",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -47,8 +47,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "66452166",
-        "src_hash": "75cb3f996085",
+        "git": "42ba2ee6",
+        "src_hash": "bee34a29727c",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -58,8 +58,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "66452166",
-        "src_hash": "75cb3f996085",
+        "git": "42ba2ee6",
+        "src_hash": "bee34a29727c",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -69,8 +69,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "66452166",
-        "src_hash": "75cb3f996085",
+        "git": "42ba2ee6",
+        "src_hash": "bee34a29727c",
         "zero_spill": true,
         "cuda_graph": true
       }

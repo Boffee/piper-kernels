@@ -110,6 +110,28 @@ def test_nvidia_production_score_plans_across_canonical_gpus() -> None:
             swap_grid=True,
         )
 
+        # Analytical INT8 K-reuse q_subs scales with SM occupancy, including partial MTP windows
+        # (q_chunk=5..7 with block_q=4 -> q_tiles=2 -> q_subs=2).
+        partial_mtp = nv_backend.BACKEND.plan_score(
+            target,
+            SparseIndexerScoreInputs(
+                q_chunk=6, k_blocks=16384, h_idx=16, d_idx=128, is_int8=True, batch=16
+            ),
+            num_sms=num_sms,
+        )
+        assert (partial_mtp.block_q, partial_mtp.block_h, partial_mtp.q_subs) == (4, 16, 2)
+
+        # Intermediate M=32 tiling covers (8, 4), (4, 8), and (2, 16) without 2-3x Q padding.
+        for q_chunk, h_idx, expected in ((6, 4, (8, 4)), (4, 8, (4, 8)), (2, 16, (2, 16))):
+            m32 = nv_backend.BACKEND.plan_score(
+                target,
+                SparseIndexerScoreInputs(
+                    q_chunk=q_chunk, k_blocks=4096, h_idx=h_idx, d_idx=128, is_int8=True, batch=64
+                ),
+                num_sms=num_sms,
+            )
+            assert (m32.block_q, m32.block_h) == expected
+
         # Analytical INT8 K-reuse q_subs scales with SM occupancy:
         # - Short K=1024 H=64 on 170-SM sm120 stays at q_subs=1 to keep >=2 CTAs/SM.
         # - Long K=16384 H=64 unlocks q_subs=16 across all 5 NVIDIA GPUs (including sm120!).
@@ -183,7 +205,7 @@ def test_nvidia_production_radix_and_pdl_plans_across_canonical_gpus() -> None:
             finalize_warps=8,
             single_tile_warps=16,
             hist_bits=11,
-            fused_score_hist_splits=min(64, max(1, num_sms)),
+            fused_score_hist_splits=64,
             fused_score_hist_max_h=64,
             fused_score_hist_block_k=128,
             fused_score_hist_warps=8 if is_sm12x else 4,
@@ -260,6 +282,15 @@ def test_nvidia_production_radix_and_pdl_plans_across_canonical_gpus() -> None:
         )
         assert large_tk.use_parallel_hist is True
         assert large_tk.cand_cap == 0
+
+        # Batched Q=1 decode (B=64, K=4096) targets 2 waves instead of truncating eff_cus // B.
+        if arch == "sm120":
+            b64_q1 = nv_backend.BACKEND.plan_radix(
+                target,
+                SparseIndexerRadixInputs(max_chunk_rows=64, k_blocks=4096, top_k=512, q_chunk=1),
+                num_sms=num_sms,
+            )
+            assert b64_q1.fused_score_hist_splits == 5
 
 
 def test_amd_production_score_and_radix_plans_across_canonical_gpus() -> None:

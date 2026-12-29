@@ -5,8 +5,32 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Fixed
+
+- `piper_kernels.attention.sparse_indexer_topk` (Blackwell primary-only PDL data race): removed
+  `launch_pdl=True` from all four entry kernels (`sparse_indexer_quantize_q_int8_kernel`,
+  `sparse_indexer_zero_hist_kernel`, `sparse_indexer_score_hist_kernel` when not preceded by
+  `zero_hist`, and `sparse_indexer_score_kernel` when not preceded by `quantize_q_int8`) while
+  preserving `use_pdl=True` so internal score-to-radix PDL overlap remains intact without racing
+  against unrelated preceding PDL producers in eager execution or CUDA Graphs (`40/40` corrupted
+  reproductions on RTX 5090 -> `0/40`).
+
 ### Changed
 
+- `piper_kernels.attention.sparse_indexer_topk` (non-multiple MTP chunking, `M=32` tiling,
+  partial-tile `q_subs`, batched decode wave-fill, `dispatch.py` decomposition, & `sm120` autotune):
+  fixed `q_chunk_size` floor alignment so single-chunk `seq_q` (e.g. `V=5, 6, 7`) never splits into
+  two scoring/radix passes; generalized `resolve_qh_tiling` to a closed-form `M in {16, 32, 64}`
+  formula (`block_q=8, block_h=4` for QSA `V=5..8`); switched `resolve_int8_q_subs` to ceiling
+  `q_tiles` so partial MTP windows unlock `q_subs=2` K-reuse; unified `fused_score_hist_splits`
+  onto `resolve_score_hist_splits(..., target_waves=2)` to eliminate SM under-utilization on batched
+  `V=1` decode; decomposed the monolithic `sparse_indexer_topk_dispatch` into cohesive stage
+  helpers (dropping `PLR0912`/`PLR0915` `# noqa` suppressions); and expanded
+  `scripts/autotune/sparse_indexer` with batched `B=16/64` workloads and refreshed all 4 `sm120`
+  stages (71/71 `FRESH`). RTX 5090 CUDA Graph full-context INT8 speedups: **1.31x** on `QSA_16k B=64
+  V=1` (`16.9 -> 12.9 us`), **1.14–1.23x** on `QSA_16k B=64 V=5..8`, **1.62–1.82x** on `DSA_64k
+  B=1/64 V=5..6` (`B=1 V=5`: `24.9 -> 13.7 us`; `B=64 V=5`: `210.4 -> 120.4 us`), and
+  **1.71–2.00x** on `DSA_256k B=1/16 V=5..6` (`B=1 V=5`: `47.9 -> 23.9 us`).
 - `piper_kernels.ops.gated_delta_net` & `piper_kernels.ops.causal_conv1d` (cross-vendor wave32 Gluon
   recurrent kernel, 2D tiled `conv1d_step`, conv→GDN PDL, low-occupancy `maxnreg`, & `ops/_recurrent`
   simplification): replaced pure-Triton `gdn_recurrent_kernel` with a cross-vendor wave32 Gluon
