@@ -6,7 +6,7 @@ import torch
 
 from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES
 from piper_kernels.weights._convrot.validation import validate_group_size
-from piper_kernels.weights._dispatch import is_slot_contiguous
+from piper_kernels.weights._storage import is_slot_contiguous
 
 FUSED_NORM_SINGLE_PASS_MAX_WIDTH = 8192
 _FUSED_NORM_SUBGROUP_MAX_WIDTH = 4096

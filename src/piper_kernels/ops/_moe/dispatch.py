@@ -22,7 +22,7 @@ from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend_mod
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 from piper_kernels.ops._linear.convrot.trellis.contracts import default_w8a8_scratch_budget
-from piper_kernels.weights._dispatch import is_slot_contiguous
+from piper_kernels.weights._storage import is_slot_contiguous
 from piper_kernels.weights.trellis._decode.dispatch import decode_slots_int8_out
 from piper_kernels.weights.trellis._layout import uniform_3d_span_bytes
 

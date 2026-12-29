@@ -12,7 +12,7 @@ import triton
 
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._dispatch import is_slot_contiguous
+from piper_kernels.weights._storage import is_slot_contiguous
 
 from .._amd import backend as _amd_backend
 from .._layout import resolve_trellis_3d_slot_meta, validate_uniform_trellis_row_bytes

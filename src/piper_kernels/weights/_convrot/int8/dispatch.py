@@ -1,4 +1,4 @@
-"""Host vendor-door routing, activation prep, and head-epilogue launchers for ConvRot INT8."""
+"""Activation prep and head-epilogue launchers for ConvRot INT8."""
 
 # Triton JITFunction grid launches pass constexprs and compiler kwargs dynamically.
 # pyright: reportArgumentType=false, reportCallIssue=false
@@ -29,8 +29,7 @@ from piper_kernels.weights._convrot.kernels import (
     convrot_quantize_head_stride64_kernel,
 )
 
-from ._amd import backend as _amd_backend
-from ._nvidia import backend as _nvidia_backend
+from ._backend import select_vendor_backend
 from .kernels.quantize import (
     convrot_int8_quantize_rows_kernel,
     convrot_int8_quantize_split_k_rows_kernel,
@@ -46,20 +45,6 @@ _SPLIT_K_WORKSPACE_BYTES = 32 * 1024 * 1024
 _STREAMING_K_BLOCK_K = 2048
 _STREAMING_K_NUM_WARPS = 8
 _DEFAULT_STREAMING_MIN_ROWS = 128
-
-type VendorBackend = _amd_backend.AmdBackend | _nvidia_backend.NvidiaBackend
-
-
-def select_vendor_backend(target: AcceleratorTarget) -> VendorBackend:
-    """Return the static NVIDIA or AMD capability backend for ``target``."""
-    if target.is_amd_hip:
-        return _amd_backend.BACKEND
-    return _nvidia_backend.BACKEND
-
-
-def use_convrot_pdl(target: AcceleratorTarget) -> bool:
-    """Return whether ConvRot INT8 prep kernels should emit PDL dependent launches."""
-    return select_vendor_backend(target).use_pdl(target)
 
 
 def fused_rotate_quantize_input(
@@ -609,13 +594,10 @@ class ConvRotHeadEpilogue:
 __all__ = [
     "ConvRotHeadEpilogue",
     "ConvRotHeadEpiloguePlan",
-    "VendorBackend",
     "convrot_head_needs_rot_buf",
     "fused_rotate_quantize_input",
     "plan_convrot_head_epilogue",
     "quantize_input",
     "rotate_quantize_input",
-    "select_vendor_backend",
     "split_rotate_quantize_input",
-    "use_convrot_pdl",
 ]

@@ -13,6 +13,7 @@ from ._convrot.int8.tensor import ConvRotInt8Tensor
 from ._convrot.trellis.tensor import ConvRotTrellisTensor
 from ._convrot.validation import validate_group_size
 from ._dispatch import QuantizedWeight
+from ._storage import validate_mapping_keys
 from .trellis._layout import validate_block_size
 
 type WeightFormatId = Literal["convrot_int8", "convrot_trellis"]
@@ -124,13 +125,13 @@ def _validate_and_normalize(
                 f"{format_id!r} metadata keys must be strings, got {type(key).__name__}"
             )
     expected_keys = tuple(resolved_type.tensor_attribute_names)
-    expected_set = set(expected_keys)
-    missing = [key for key in expected_keys if key not in raw_metadata]
-    if missing:
-        raise ValueError(f"{format_id!r} metadata missing required fields: {missing}")
-    extra = sorted(set(raw_metadata) - expected_set)
-    if extra:
-        raise ValueError(f"{format_id!r} metadata received unexpected fields: {extra}")
+    validate_mapping_keys(
+        raw_metadata,
+        required=expected_keys,
+        subject=f"{format_id!r} metadata",
+        missing_label=f"{format_id!r} metadata missing required fields",
+        extra_label=f"{format_id!r} metadata received unexpected fields",
+    )
 
     runtime_meta: dict[str, object] = {}
     json_meta: dict[str, object] = {"format": format_id}

@@ -34,7 +34,8 @@ from piper_kernels.weights._convrot.trellis.validation import (
     validate_storage as validate_trellis_storage,
 )
 from piper_kernels.weights._convrot.validation import validate_activation_scale
-from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._storage import require_untransposed
 
 DEFAULT_CHUNK_ROWS = 4_096
 _WORKSPACE_LIMIT_BYTES = 512 * 1_024 * 1_024

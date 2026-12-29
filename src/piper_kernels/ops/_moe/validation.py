@@ -17,8 +17,9 @@ from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._convrot.trellis.validation import validate_stacked_trellis_tensors
 from piper_kernels.weights._convrot.validation import validate_group_size
-from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
-from piper_kernels.weights._dispatch import is_slot_contiguous as _is_slot_contiguous
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._storage import is_slot_contiguous as _is_slot_contiguous
+from piper_kernels.weights._storage import require_untransposed
 from piper_kernels.weights.trellis._layout import validate_block_size
 
 from .contracts import MoEOperands, MoEWeightKind, MoEWeightOperands

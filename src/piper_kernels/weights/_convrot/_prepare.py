@@ -15,7 +15,8 @@ from piper_kernels.weights._convrot.validation import (
     validate_activation_scale,
     validate_group_size,
 )
-from piper_kernels.weights._dispatch import QuantizedWeight, is_slot_contiguous
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._storage import is_slot_contiguous
 
 
 def validate_convrot_prep_args(

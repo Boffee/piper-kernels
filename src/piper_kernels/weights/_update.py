@@ -9,7 +9,8 @@ import torch
 
 from piper_kernels._stochastic_quantization import signed_seed
 from piper_kernels._validation import validate_finite_float
-from piper_kernels.weights._dispatch import QuantizedWeight, require_untransposed
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._storage import require_untransposed
 
 
 def validate_real_scalar(

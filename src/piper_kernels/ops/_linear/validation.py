@@ -40,11 +40,8 @@ from piper_kernels.weights._convrot.trellis.validation import (
 from piper_kernels.weights._convrot.validation import (
     validate_activation_scale as validate_int8_activation_scale,
 )
-from piper_kernels.weights._dispatch import (
-    QuantizedWeight,
-    is_slot_contiguous,
-    require_untransposed,
-)
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._storage import is_slot_contiguous, require_untransposed
 
 from ._common import (
     autocast_effective_dtype,

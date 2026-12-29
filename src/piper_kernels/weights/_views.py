@@ -11,9 +11,9 @@ from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from piper_kernels.weights._dispatch import (
     QuantizedWeight,
-    require_untransposed,
     unsupported_operation_dispatch,
 )
+from piper_kernels.weights._storage import require_untransposed
 
 
 def _transpose_dispatch(

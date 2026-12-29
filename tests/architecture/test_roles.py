@@ -173,6 +173,7 @@ _OPS_VAL_EXT = frozenset(
         "piper_kernels._rms_norm.validation",
         "piper_kernels.attention._validation",
         "piper_kernels.weights._dispatch",
+        "piper_kernels.weights._storage",
         "piper_kernels.weights.trellis._layout",
     }
 )

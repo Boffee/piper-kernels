@@ -640,12 +640,16 @@ def test_feature_fire_doors_and_vendor_isolation() -> None:
 _TRITON_FREE_SEAM_MODULES: frozenset[str] = frozenset(
     {
         "piper_kernels._input_activations",
+        "piper_kernels.weights._dispatch",
+        "piper_kernels.weights._storage",
         "piper_kernels.weights._convrot",
         "piper_kernels.weights._convrot.validation",
         "piper_kernels.weights._convrot._prepare",
+        "piper_kernels.weights._convrot.int8._backend",
         "piper_kernels.weights._convrot.int8._amd.backend",
         "piper_kernels.weights._convrot.int8._nvidia.backend",
         "piper_kernels.weights._convrot.int8.validation",
+        "piper_kernels.weights._convrot.trellis._plans",
         "piper_kernels.weights._convrot.trellis.validation",
         "piper_kernels.weights._convrot.trellis._structural",
     }
@@ -830,7 +834,7 @@ _SHARED_VENDOR_DISPATCH_MODULES: frozenset[str] = frozenset(
 # Non-4-role vendor-door dispatchers that own _nvidia/ and _amd/ backends (strict router-only rule).
 _VENDOR_DOOR_DISPATCH_MODULES: frozenset[str] = frozenset(
     {
-        "src/piper_kernels/weights/_convrot/int8/dispatch.py",
+        "src/piper_kernels/weights/_convrot/int8/_backend.py",
         "src/piper_kernels/weights/trellis/_decode/dispatch.py",
     }
 )

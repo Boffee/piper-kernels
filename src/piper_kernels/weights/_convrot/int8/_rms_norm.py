@@ -18,7 +18,7 @@ from piper_kernels._triton.runtime import launch_serialized_kernel as _launch_ke
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._tuning import row_reduction_num_warps
 
-from .dispatch import select_vendor_backend
+from ._backend import select_vendor_backend
 from .kernels.rms_norm import (
     convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel,
     convrot_int8_rms_norm_rotate_quantize_rows_kernel,

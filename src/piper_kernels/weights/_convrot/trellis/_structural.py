@@ -2,81 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any, Protocol, Self, cast
+from collections.abc import Sequence
+from typing import cast
 
 import torch
 
 from piper_kernels._validation import in_fake_mode, is_fake_tensor
 from piper_kernels.weights._convrot.validation import merge_act_per_tensor_scales
-from piper_kernels.weights._dispatch import (
-    ConcatSlotSpan,
-    QuantizedWeight,
-    SliceSpan,
-    SlotSpan,
-    StoragePlan,
-    StorageSlotSpec,
-    merge_slot_spec,
-    validate_cpu_slot_mapping,
-    validate_empty_cpu_slots,
-)
-from piper_kernels.weights.trellis._layout import trellis_slot_align
 
+from ._plans import (
+    merge_stacked_varrow_offsets,
+    merge_varrow_concat_offsets,
+    shared_uniform_width,
+)
 from .validation import (
-    _INT32_MAX,
-    _effective_uniform_width,
-    _materialize_uniform_row_offsets,
-    _materialize_uniform_slot_offsets,
-    _resolve_varrow_cpu_slots,
+    TrellisWeightLike,
     row_slice_byte_range,
-    validate_cpu_row_offsets,
     validate_row_offsets_values,
-    validate_stacked_cpu_slots,
     validate_storage,
 )
 
-
-class _TrellisWeightLike(Protocol):
-    bitstreams: torch.Tensor
-    block_scales: torch.Tensor
-    scale: torch.Tensor
-    row_offsets: torch.Tensor | None
-    slot_offsets: torch.Tensor | None
-    block_size: int
-    group_size: int
-    act_per_tensor_scale: torch.Tensor | None
-
-    @property
-    def _uniform_bpb(self) -> int | None: ...
-
-    @property
-    def dtype(self) -> torch.dtype: ...
-
-    @property
-    def device(self) -> torch.device: ...
-
-    @property
-    def ndim(self) -> int: ...
-
-    @property
-    def shape(self) -> torch.Size: ...
-
-    def __tensor_flatten__(self) -> tuple[list[str], dict[str, Any]]: ...
-
-    def _export_metadata(self) -> dict[str, object]: ...
-
-    def _export_storage_tensors(self) -> dict[str, torch.Tensor]: ...
-
-    @classmethod
-    def __tensor_unflatten__(
-        cls,
-        tensor_data_dict: Mapping[str, torch.Tensor],
-        tensor_attributes: Mapping[str, Any],
-        outer_size: object = None,
-        outer_stride: object = None,
-    ) -> Self: ...
-
-
+_INT32_MAX = (1 << 31) - 1
 _GPU_GATHER_CHUNK_BYTES = 2 * 1024 * 1024
 
 
@@ -178,7 +124,7 @@ def _gather_variable_row_blocks(
     return out
 
 
-def shard_trellis_weight[T: _TrellisWeightLike](
+def shard_trellis_weight[T: TrellisWeightLike](
     weight: T,
     dim: int,
     start: int,
@@ -301,58 +247,11 @@ def _fetch_tensors_cpu(
     return list(batched.split(lengths))
 
 
-def _is_unmaterialized_weights(weights: Sequence[_TrellisWeightLike]) -> bool:
+def _is_unmaterialized_weights(weights: Sequence[TrellisWeightLike]) -> bool:
     return weights[0].device.type == "meta" or in_fake_mode([w.bitstreams for w in weights])
 
 
-def _varrow_row_entry(
-    offsets_cpu: torch.Tensor, *, blocks_per_row: int
-) -> tuple[torch.Tensor, int, int]:
-    base = int(offsets_cpu[0].item())
-    span = int(offsets_cpu[-1].item()) - base
-    return (offsets_cpu[1:] - base).to(torch.int32), span, span * blocks_per_row
-
-
-def _merge_varrow_entries(
-    entries: Sequence[tuple[torch.Tensor, int, int]],
-    *,
-    total_rows: int,
-    blocks_per_row: int,
-) -> tuple[torch.Tensor, list[int], int]:
-    """Merge per-weight ``(rel_row_ends, width_span, byte_len)`` into concatenated offsets."""
-    out_offsets = torch.empty((total_rows + 1,), dtype=torch.int32)
-    out_offsets[0] = 0
-    byte_lens: list[int] = []
-    running_offset = 0
-    row_cursor = 0
-    for rel_ends, span, byte_len in entries:
-        if running_offset + span > _INT32_MAX:
-            raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
-        rows = int(rel_ends.numel())
-        if rows > 0:
-            out_offsets[row_cursor + 1 : row_cursor + rows + 1] = rel_ends + running_offset
-        byte_lens.append(byte_len)
-        row_cursor += rows
-        running_offset += span
-    total_bytes = running_offset * blocks_per_row
-    if total_bytes % 4 != 0:
-        raise ValueError(
-            f"ConvRot Trellis bitstreams byte length must be a multiple of 4, got {total_bytes}"
-        )
-    return out_offsets, byte_lens, total_bytes
-
-
-def _shared_uniform_width(weights: Sequence[_TrellisWeightLike]) -> int | None:
-    first_w = weights[0]._uniform_bpb
-    if first_w is not None and all(w._uniform_bpb == first_w for w in weights[1:]):
-        return first_w
-    return None
-
-
-def concat_trellis_rows[T: _TrellisWeightLike](
-    cls: type[T],
-    weights: Sequence[T],
-) -> T:
+def concat_trellis_rows[T: TrellisWeightLike](weights: Sequence[T]) -> T:
     """Concatenate compatible 2-D untransposed ConvRot Trellis weights along ``dim=0``."""
     if torch.compiler.is_compiling():
         raise NotImplementedError(
@@ -361,9 +260,10 @@ def concat_trellis_rows[T: _TrellisWeightLike](
         )
 
     first = weights[0]
+    cls = type(first)
     device = first.device
     _, metadata = first.__tensor_flatten__()
-    shared_uniform_w = _shared_uniform_width(weights)
+    shared_uniform_w = shared_uniform_width(weights)
     act_scale = merge_act_per_tensor_scales(
         [w.act_per_tensor_scale for w in weights], prefix=cls.__name__
     )
@@ -384,10 +284,10 @@ def concat_trellis_rows[T: _TrellisWeightLike](
                 [cast(torch.Tensor, w.row_offsets) for w in var_weights], device, torch.int64
             )
         )
-        entries: list[tuple[torch.Tensor, int, int]] = []
+        cpu_row_offsets: list[torch.Tensor | None] = []
         for weight in weights:
             if weight.row_offsets is None:
-                entries.append(_uniform_varrow_entry(weight, blocks_per_row=blocks_per_row))
+                cpu_row_offsets.append(None)
                 continue
             offsets_cpu = next(var_offsets_iter)
             validate_row_offsets_values(
@@ -396,9 +296,9 @@ def concat_trellis_rows[T: _TrellisWeightLike](
                 blocks_per_row=blocks_per_row,
                 bitstream_bytes=int(weight.bitstreams.numel()),
             )
-            entries.append(_varrow_row_entry(offsets_cpu, blocks_per_row=blocks_per_row))
-        out_offsets, byte_lens, _ = _merge_varrow_entries(
-            entries, total_rows=total_rows, blocks_per_row=blocks_per_row
+            cpu_row_offsets.append(offsets_cpu)
+        out_offsets, byte_lens, _ = merge_varrow_concat_offsets(
+            weights, cpu_row_offsets, total_rows=total_rows, blocks_per_row=blocks_per_row
         )
         bitstreams = _cat_or_clone(
             [
@@ -420,239 +320,20 @@ def concat_trellis_rows[T: _TrellisWeightLike](
     return cls.__tensor_unflatten__(tensors, metadata, None, None)
 
 
-def _uniform_varrow_entry(
-    weight: _TrellisWeightLike,
-    *,
-    blocks_per_row: int,
-) -> tuple[torch.Tensor, int, int]:
-    """Promote a uniform Trellis input to a relative variable-row entry."""
-    rows = int(weight.shape[0])
-    w_bpb = weight._uniform_bpb
-    assert w_bpb is not None
-    eff_w = _effective_uniform_width(w_bpb, rows, weight.block_size)
-    if rows * eff_w > _INT32_MAX:
-        raise ValueError("ConvRot Trellis concatenated row_offsets exceed int32 range")
-    rel_ends = torch.arange(1, rows + 1, dtype=torch.int32) * eff_w
-    return rel_ends, rows * eff_w, rows * w_bpb * blocks_per_row
-
-
-def _plan_varrow_concat_entry(
-    weight: _TrellisWeightLike,
-    cs: Mapping[str, torch.Tensor] | None,
-    *,
-    blocks_per_row: int,
-) -> tuple[torch.Tensor, int, int]:
-    """Return ``(relative_row_ends, width_span, bitstream_byte_len)`` for one cat_plan input."""
-    rows = int(weight.shape[0])
-    if weight.row_offsets is None:
-        validate_cpu_slot_mapping(
-            cast(QuantizedWeight, weight), {} if cs is None else cs, operation="cat_plan"
-        )
-        return _uniform_varrow_entry(weight, blocks_per_row=blocks_per_row)
-
-    resolved_cs = _resolve_varrow_cpu_slots(
-        weight, cs, expected_names=("row_offsets",), operation="cat_plan"
-    )
-    offsets_cpu = validate_cpu_row_offsets(
-        resolved_cs["row_offsets"],
-        rows=rows,
-        block_size=weight.block_size,
-        blocks_per_row=blocks_per_row,
-        bitstream_bytes=int(weight.bitstreams.numel()),
-        operation="cat_plan",
-    )
-    return _varrow_row_entry(offsets_cpu, blocks_per_row=blocks_per_row)
-
-
-def plan_concat_trellis_rows[T: _TrellisWeightLike](
-    cls: type[T],
-    weights: Sequence[T],
-    *,
-    cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
-) -> StoragePlan:
-    """Compute a zero-payload-I/O :class:`StoragePlan` concatenating 2-D Trellis rows."""
-    first = weights[0]
-    shared_uniform_w = _shared_uniform_width(weights)
-    act_scale = merge_act_per_tensor_scales(
-        [w.act_per_tensor_scale for w in weights], prefix=cls.__name__, clone=False
-    )
-    total_rows = sum(int(w.shape[0]) for w in weights)
-    blocks_per_row = int(first.block_scales.shape[1])
-    scale_tail = tuple(int(d) for d in first.scale.shape[1:])
-    bs_scale_spec = merge_slot_spec(
-        len(weights), total_dim0=total_rows, tail_shape=(blocks_per_row,), stack=False
-    )
-    scale_spec = merge_slot_spec(
-        len(weights), total_dim0=total_rows, tail_shape=scale_tail, stack=False
-    )
-
-    if shared_uniform_w is not None:
-        validate_empty_cpu_slots(
-            cast("Sequence[QuantizedWeight]", weights), cpu_slots, operation="cat_plan"
-        )
-        slots: dict[str, StorageSlotSpec] = {
-            "bitstreams": merge_slot_spec(
-                len(weights),
-                total_dim0=total_rows,
-                tail_shape=(shared_uniform_w * blocks_per_row,),
-                stack=False,
-            ),
-            "block_scales": bs_scale_spec,
-            "scale": scale_spec,
-        }
-    else:
-        entries = [
-            _plan_varrow_concat_entry(
-                weight,
-                None if cpu_slots is None else cpu_slots[idx],
-                blocks_per_row=blocks_per_row,
-            )
-            for idx, weight in enumerate(weights)
-        ]
-        out_offsets, byte_lens, total_bytes = _merge_varrow_entries(
-            entries, total_rows=total_rows, blocks_per_row=blocks_per_row
-        )
-        bs_parts: tuple[tuple[int, SliceSpan], ...] = tuple(
-            (idx, SlotSpan(0, (nb,))) for idx, nb in enumerate(byte_lens)
-        )
-        slots = {
-            "bitstreams": ConcatSlotSpan(bs_parts, (total_bytes,)),
-            "block_scales": bs_scale_spec,
-            "scale": scale_spec,
-            "row_offsets": out_offsets,
-        }
-    if act_scale is not None:
-        slots["act_per_tensor_scale"] = None
-    return StoragePlan(slots=slots, metadata=first._export_metadata())
-
-
-def _coalesce_slot_runs(
-    slot_offsets_cpu: torch.Tensor,
-    slot_byte_lens: torch.Tensor,
-    running_bytes: int,
-) -> tuple[list[tuple[int, int]], list[int], int]:
-    """Coalesce contiguous per-slot byte ranges and assign packed output slot offsets."""
-    runs: list[tuple[int, int]] = []
-    out_slot_offsets: list[int] = []
-    for src_off, nbytes in zip(slot_offsets_cpu.tolist(), slot_byte_lens.tolist(), strict=True):
-        out_slot_offsets.append(running_bytes)
-        if nbytes <= 0:
-            continue
-        if runs and runs[-1][0] + runs[-1][1] == src_off:
-            prev_off, prev_len = runs[-1]
-            runs[-1] = (prev_off, prev_len + nbytes)
-        else:
-            runs.append((src_off, nbytes))
-        running_bytes += nbytes
-    return runs, out_slot_offsets, running_bytes
-
-
-def _uniform_stacked_entry(
-    weight: _TrellisWeightLike,
-    *,
-    num_slots: int,
-    rows: int,
-    blocks_per_row: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build ``(row_offsets_2d, src_slot_offsets, slot_byte_lens)`` for a uniform input."""
-    w_bpb = weight._uniform_bpb
-    assert w_bpb is not None
-    eff_w = _effective_uniform_width(w_bpb, rows, weight.block_size)
-    ro_2d = _materialize_uniform_row_offsets(rows, eff_w, num_slots=num_slots)
-    slot_bytes = rows * w_bpb * blocks_per_row
-    src_so = _materialize_uniform_slot_offsets(num_slots, slot_bytes)
-    byte_lens = torch.full((num_slots,), slot_bytes, dtype=torch.int64)
-    return ro_2d, src_so, byte_lens
-
-
-def _varrow_3d_stacked_entry(
-    weight: _TrellisWeightLike,
-    ro_cpu: torch.Tensor,
-    so_cpu: torch.Tensor,
-    *,
-    weight_slot_offsets: torch.Tensor | None,
-    rows: int,
-    blocks_per_row: int,
-    operation: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    offsets_cpu, slot_offsets_cpu = validate_stacked_cpu_slots(
-        ro_cpu,
-        so_cpu,
-        weight_slot_offsets=weight_slot_offsets,
-        num_slots=int(weight.shape[0]),
-        rows=rows,
-        blocks_per_row=blocks_per_row,
-        block_size=weight.block_size,
-        bitstream_bytes=int(weight.bitstreams.numel()),
-        operation=operation,
-    )
-    assert slot_offsets_cpu is not None
-    return offsets_cpu.to(torch.int32), slot_offsets_cpu, offsets_cpu[:, -1] * blocks_per_row
-
-
-def _varrow_2d_stacked_entry(
-    offsets_cpu: torch.Tensor,
-    *,
-    blocks_per_row: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Rebase validated 2-D variable-row offsets into a 1-slot 3-D entry."""
-    base = int(offsets_cpu[0].item())
-    span = int(offsets_cpu[-1].item()) - base
-    return (
-        (offsets_cpu - base).to(torch.int32).unsqueeze(0),
-        torch.zeros((1,), dtype=torch.int64),
-        torch.tensor([span * blocks_per_row], dtype=torch.int64),
-    )
-
-
-def _merge_stacked_varrow_entries(
-    entries: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
-    *,
-    rows: int,
-    block_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int, int]], int]:
-    """Merge per-weight stacked variable-row entries into packed offsets and bitstream runs."""
-    row_offset_parts: list[torch.Tensor] = []
-    out_slot_offsets: list[int] = []
-    bs_runs: list[tuple[int, int, int]] = []
-    running_bytes = 0
-    for idx, (ro_2d, src_so, byte_lens) in enumerate(entries):
-        row_offset_parts.append(ro_2d)
-        runs, so_part, running_bytes = _coalesce_slot_runs(src_so, byte_lens, running_bytes)
-        out_slot_offsets.extend(so_part)
-        for off, length in runs:
-            bs_runs.append((idx, off, length))
-    slot_align = trellis_slot_align(block_size)
-    if running_bytes % 4 != 0 or any(off % slot_align != 0 for off in out_slot_offsets):
-        raise ValueError(
-            f"ConvRot Trellis 3-D bitstreams alignment violated for block size {block_size}"
-        )
-    merged_ro = (
-        torch.cat(row_offset_parts, dim=0)
-        if row_offset_parts
-        else torch.empty((0, rows + 1), dtype=torch.int32)
-    )
-    return merged_ro, torch.tensor(out_slot_offsets, dtype=torch.int64), bs_runs, running_bytes
-
-
-def _export_uniform_flat_bitstreams(weight: _TrellisWeightLike) -> torch.Tensor:
+def _export_uniform_flat_bitstreams(weight: TrellisWeightLike) -> torch.Tensor:
     return weight.bitstreams.contiguous().reshape(-1)
 
 
-def _collect_eager_stacked_entries(
-    weights: Sequence[_TrellisWeightLike],
+def _fetch_eager_stacked_slots(
+    weights: Sequence[TrellisWeightLike],
     *,
     device: torch.device,
-    rows: int,
-    blocks_per_row: int,
     stack: bool,
-) -> tuple[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]], list[torch.Tensor]]:
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor | None] | None], list[torch.Tensor]]:
     var_weights = [w for w in weights if w.row_offsets is not None]
     var_ro_iter = iter(
         _fetch_tensors_cpu(
-            [cast(torch.Tensor, w.row_offsets) for w in var_weights],
-            device,
-            torch.int64 if stack else torch.int32,
+            [cast(torch.Tensor, w.row_offsets) for w in var_weights], device, torch.int32
         )
     )
     var_so_iter = (
@@ -664,51 +345,19 @@ def _collect_eager_stacked_entries(
             )
         )
     )
-    entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    cpu_slots_per_weight: list[tuple[torch.Tensor, torch.Tensor | None] | None] = []
     src_bitstreams: list[torch.Tensor] = []
     for weight in weights:
         if weight.row_offsets is None:
-            entries.append(
-                _uniform_stacked_entry(
-                    weight,
-                    num_slots=1 if stack else int(weight.shape[0]),
-                    rows=rows,
-                    blocks_per_row=blocks_per_row,
-                )
-            )
+            cpu_slots_per_weight.append(None)
             src_bitstreams.append(_export_uniform_flat_bitstreams(weight))
             continue
-        ro_cpu = next(var_ro_iter)
-        if stack:
-            validate_row_offsets_values(
-                ro_cpu,
-                block_size=weight.block_size,
-                blocks_per_row=blocks_per_row,
-                bitstream_bytes=int(weight.bitstreams.numel()),
-            )
-            entries.append(_varrow_2d_stacked_entry(ro_cpu, blocks_per_row=blocks_per_row))
-        else:
-            entries.append(
-                _varrow_3d_stacked_entry(
-                    weight,
-                    ro_cpu,
-                    next(var_so_iter),
-                    weight_slot_offsets=None,
-                    rows=rows,
-                    blocks_per_row=blocks_per_row,
-                    operation="cat",
-                )
-            )
+        cpu_slots_per_weight.append((next(var_ro_iter), None if stack else next(var_so_iter)))
         src_bitstreams.append(weight.bitstreams)
-    return entries, src_bitstreams
+    return cpu_slots_per_weight, src_bitstreams
 
 
-def merge_trellis_slots[T: _TrellisWeightLike](
-    cls: type[T],
-    weights: Sequence[T],
-    *,
-    stack: bool,
-) -> T:
+def merge_trellis_slots[T: TrellisWeightLike](weights: Sequence[T], *, stack: bool) -> T:
     """Concatenate 3-D (``stack=False``) or stack 2-D (``stack=True``) Trellis weights on dim=0."""
     if torch.compiler.is_compiling():
         op_name, verb = ("stack", "stack") if stack else ("cat", "concatenate")
@@ -721,7 +370,7 @@ def merge_trellis_slots[T: _TrellisWeightLike](
 
     first = weights[0]
     device = first.device
-    shared_uniform_w = _shared_uniform_width(weights)
+    shared_uniform_w = shared_uniform_width(weights)
     total_slots = len(weights) if stack else sum(int(w.shape[0]) for w in weights)
     rows = int(first.shape[0 if stack else 1])
     blocks_per_row = int(first.block_scales.shape[1 if stack else 2])
@@ -741,11 +390,16 @@ def merge_trellis_slots[T: _TrellisWeightLike](
         row_offsets = first.bitstreams.new_empty((total_slots, rows + 1), dtype=torch.int32)
         slot_offsets = first.bitstreams.new_empty((total_slots,), dtype=torch.int64)
     else:
-        entries, src_bitstreams = _collect_eager_stacked_entries(
-            weights, device=device, rows=rows, blocks_per_row=blocks_per_row, stack=stack
+        cpu_slots_per_weight, src_bitstreams = _fetch_eager_stacked_slots(
+            weights, device=device, stack=stack
         )
-        merged_ro, merged_so, bs_runs, _ = _merge_stacked_varrow_entries(
-            entries, rows=rows, block_size=first.block_size
+        merged_ro, merged_so, bs_runs, _ = merge_stacked_varrow_offsets(
+            weights,
+            cpu_slots_per_weight,
+            rows=rows,
+            blocks_per_row=blocks_per_row,
+            stack=stack,
+            operation="stack" if stack else "cat",
         )
         bs_pieces = [src_bitstreams[idx].narrow(0, off, length) for idx, off, length in bs_runs]
         bitstreams = _cat_or_clone(bs_pieces) if bs_pieces else first.bitstreams.new_empty((0,))
@@ -762,129 +416,11 @@ def merge_trellis_slots[T: _TrellisWeightLike](
         assert slot_offsets is not None
         tensors["row_offsets"] = row_offsets
         tensors["slot_offsets"] = slot_offsets
-    return cls.__tensor_unflatten__(tensors, metadata, None, None)
-
-
-def _plan_stacked_entry(
-    weight: _TrellisWeightLike,
-    cs: Mapping[str, torch.Tensor] | None,
-    *,
-    rows: int,
-    blocks_per_row: int,
-    stack: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    operation = "stack_plan" if stack else "cat_plan"
-    if weight.row_offsets is None:
-        validate_cpu_slot_mapping(
-            cast(QuantizedWeight, weight), {} if cs is None else cs, operation=operation
-        )
-        return _uniform_stacked_entry(
-            weight,
-            num_slots=1 if stack else int(weight.shape[0]),
-            rows=rows,
-            blocks_per_row=blocks_per_row,
-        )
-    if stack:
-        resolved_cs = _resolve_varrow_cpu_slots(
-            weight, cs, expected_names=("row_offsets",), operation=operation
-        )
-        offsets_cpu = validate_cpu_row_offsets(
-            resolved_cs["row_offsets"],
-            rows=rows,
-            block_size=weight.block_size,
-            blocks_per_row=blocks_per_row,
-            bitstream_bytes=int(weight.bitstreams.numel()),
-            operation=operation,
-        )
-        return _varrow_2d_stacked_entry(offsets_cpu, blocks_per_row=blocks_per_row)
-    resolved_cs = _resolve_varrow_cpu_slots(
-        weight, cs, expected_names=("row_offsets", "slot_offsets"), operation=operation
-    )
-    return _varrow_3d_stacked_entry(
-        weight,
-        resolved_cs["row_offsets"],
-        resolved_cs["slot_offsets"],
-        weight_slot_offsets=weight.slot_offsets,
-        rows=rows,
-        blocks_per_row=blocks_per_row,
-        operation=operation,
-    )
-
-
-def plan_merge_trellis_slots[T: _TrellisWeightLike](
-    cls: type[T],
-    weights: Sequence[T],
-    *,
-    cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
-    stack: bool,
-) -> StoragePlan:
-    """Compute a zero-I/O :class:`StoragePlan` for 3-D ``cat_plan`` or 2-D ``stack_plan``."""
-    del cls
-    if stack and any(w.act_per_tensor_scale is not None for w in weights):
-        raise ValueError("ConvRot Trellis 3-D weights do not support act_per_tensor_scale")
-
-    first = weights[0]
-    shared_uniform_w = _shared_uniform_width(weights)
-    total_slots = len(weights) if stack else sum(int(w.shape[0]) for w in weights)
-    rows = int(first.shape[0 if stack else 1])
-    blocks_per_row = int(first.block_scales.shape[1 if stack else 2])
-    bs_scale_spec = merge_slot_spec(
-        len(weights), total_dim0=total_slots, tail_shape=(rows, blocks_per_row), stack=stack
-    )
-    scale_spec = merge_slot_spec(
-        len(weights), total_dim0=total_slots, tail_shape=(rows, 1), stack=stack
-    )
-
-    if shared_uniform_w is not None:
-        validate_empty_cpu_slots(
-            cast("Sequence[QuantizedWeight]", weights),
-            cpu_slots,
-            operation="stack_plan" if stack else "cat_plan",
-        )
-        slots: dict[str, StorageSlotSpec] = {
-            "bitstreams": merge_slot_spec(
-                len(weights),
-                total_dim0=total_slots,
-                tail_shape=(rows, shared_uniform_w * blocks_per_row),
-                stack=stack,
-            ),
-            "block_scales": bs_scale_spec,
-            "scale": scale_spec,
-        }
-        return StoragePlan(slots=slots, metadata=first._export_metadata())
-
-    entries = [
-        _plan_stacked_entry(
-            weight,
-            None if cpu_slots is None else cpu_slots[idx],
-            rows=rows,
-            blocks_per_row=blocks_per_row,
-            stack=stack,
-        )
-        for idx, weight in enumerate(weights)
-    ]
-    merged_ro, merged_so, bs_runs, total_bytes = _merge_stacked_varrow_entries(
-        entries, rows=rows, block_size=first.block_size
-    )
-    bs_parts: tuple[tuple[int, SliceSpan], ...] = (
-        tuple((idx, SlotSpan(off, (length,))) for idx, off, length in bs_runs)
-        if bs_runs
-        else ((0, SlotSpan(0, (0,))),)
-    )
-    slots = {
-        "bitstreams": ConcatSlotSpan(bs_parts, (total_bytes,)),
-        "block_scales": bs_scale_spec,
-        "scale": scale_spec,
-        "row_offsets": merged_ro,
-        "slot_offsets": merged_so,
-    }
-    return StoragePlan(slots=slots, metadata=first._export_metadata())
+    return type(first).__tensor_unflatten__(tensors, metadata, None, None)
 
 
 __all__ = [
     "concat_trellis_rows",
     "merge_trellis_slots",
-    "plan_concat_trellis_rows",
-    "plan_merge_trellis_slots",
     "shard_trellis_weight",
 ]

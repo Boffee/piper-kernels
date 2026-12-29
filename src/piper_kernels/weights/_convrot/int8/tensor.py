@@ -14,8 +14,9 @@ from piper_kernels.weights._convrot.validation import (
     validate_activation_scale,
     validate_group_size,
 )
-from piper_kernels.weights._dispatch import (
-    QuantizedWeight,
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._matmul import register_matrix_ops
+from piper_kernels.weights._storage import (
     SlotSpan,
     StoragePlan,
     StorageSlotSpec,
@@ -30,7 +31,6 @@ from piper_kernels.weights._dispatch import (
     validate_empty_cpu_slots,
     validate_row_slice_bounds,
 )
-from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._update import UpdatableWeightMixin, register_update_ops
 from piper_kernels.weights._views import register_view_ops
 
