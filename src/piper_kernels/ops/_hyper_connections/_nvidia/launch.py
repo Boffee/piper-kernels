@@ -66,6 +66,8 @@ def launch_int8_m1(
     pdl_opts: dict[str, object] = {"launch_pdl": True} if spec.use_pdl else {}
 
     with device_context(device):
+        # Primary-only PDL producer: emit gdc_launch_dependents without launch_pdl=True so
+        # Stage 1 never races ahead of an unrelated preceding PDL producer on the stream.
         hc_down_int8_m1_nvidia_kernel[
             (triton.cdiv(operands.n_down, spec.down_block_n), spec.active_split_k)
         ](
@@ -94,7 +96,6 @@ def launch_int8_m1(
             use_pdl=spec.use_pdl,
             num_warps=spec.down_num_warps,
             num_stages=spec.down_num_stages,
-            **pdl_opts,
         )
         hc_reduce_rot_quant_kernel[(1,)](
             partials,

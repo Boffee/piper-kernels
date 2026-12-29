@@ -495,6 +495,8 @@ def _launch_int8_tc(  # noqa: PLR0913
     sw_inj_row = inject_weight.stride(0) if has_unquantized_inj and inject_weight is not None else 0
 
     with device_context(device):
+        # Primary-only PDL producer: emit gdc_launch_dependents without launch_pdl=True so
+        # Stage 1 never races ahead of an unrelated preceding PDL producer on the stream.
         hc_prep_int8_streams_kernel[(prep_grid_x,)](
             x,
             residual if residual is not None else branch_in,
@@ -538,7 +540,6 @@ def _launch_int8_tc(  # noqa: PLR0913
             use_pdl=plan.use_pdl,
             num_warps=prep_warps,
             **hip_opts,
-            **pdl_opts,
         )
         down_n_tiles = triton.cdiv(rank, plan.down_block_n) + (
             triton.cdiv(num_streams, plan.down_block_n) if has_quant_inj else 0

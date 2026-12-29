@@ -42,6 +42,11 @@ from ._helpers import (
     shared_arch_predicate_hits,
     vendor_predicate_hits,
 )
+from ._pdl_audit import (
+    entries_from_sources,
+    find_primary_only_pdl_launch_violations,
+    src_module_entries,
+)
 from .test_archetypes import FOUR_ROLE_FEATURES
 
 # Explicit manifest of all torch.library.custom_op registrations in src/piper_kernels/.
@@ -761,6 +766,21 @@ def test_every_native_launch_and_descriptor_has_an_explicit_device_context() -> 
     assert not unguarded, unguarded
 
 
+def test_primary_only_pdl_kernels_never_pass_launch_pdl() -> None:
+    """Primary-only PDL producers (no transitive ``gdc_wait``) must never set ``launch_pdl=True``.
+
+    Audits unconditionally primary-only kernels and intra-procedural launch kwargs across
+    ``src/piper_kernels/``; conditionally-waiting entry kernels and cross-module plan-field
+    kwargs are verified by op-level PTX and GPU race tests.
+    """
+    checked_launches, offenders = find_primary_only_pdl_launch_violations(src_module_entries())
+    assert checked_launches > 0
+    assert not offenders, (
+        "Primary-only PDL kernels (gdc_launch_dependents without gdc_wait) must not pass "
+        f"launch_pdl=True: {offenders}"
+    )
+
+
 def test_no_host_readbacks_in_inference_modules() -> None:
     """Block .item()/.cpu()/.tolist()/.numpy() host readbacks outside constructor init helpers."""
     offenders: list[str] = []
@@ -1230,3 +1250,70 @@ def test_containment_detectors_catch_violations() -> None:
         inline_src, allow_dispatch_vendor_backend=True, allow_lazy_compile_hooks=True
     ) == [(4, "._nvidia.kernels")]
     assert exact_allowlist_violations({"a", "b"}, frozenset({"a"}), label="S", guidance="G")
+
+    pdl_checked, pdl_offenders = find_primary_only_pdl_launch_violations(
+        entries_from_sources(
+            {
+                "pkg/__init__.py": "",
+                "pkg/other.py": ("@triton.jit\ndef _helper():\n    gdc_wait(True)\n"),
+                "pkg/kernels.py": (
+                    "@triton.jit\n"
+                    "def _helper():\n"
+                    "    gdc_launch_dependents(True)\n"
+                    "@triton.jit\n"
+                    "def _waiter():\n"
+                    "    gdc_wait(True)\n"
+                    "@triton.jit\n"
+                    "def primary_k():\n"
+                    '    """Never calls griddepcontrol.wait."""\n'
+                    "    _helper()\n"
+                    "@triton.jit\n"
+                    "def waiting_k():\n"
+                    "    _waiter()\n"
+                    "    gdc_launch_dependents(True)\n"
+                ),
+                "pkg/dispatch.py": (
+                    "from .kernels import primary_k, waiting_k\n"
+                    "def _opts(use_pdl=False):\n"
+                    '    return {"launch_pdl": True} if use_pdl else {}\n'
+                    "def _pair_opts(use_pdl=False):\n"
+                    '    return {}, ({"launch_pdl": True} if use_pdl else {})\n'
+                    "def _bad(g):\n"
+                    "    primary_k[g](launch_pdl=True)\n"
+                    "    d1 = dict(launch_pdl=True)\n"
+                    "    primary_k[g](**d1)\n"
+                    "    d2 = {}\n"
+                    '    d2.update({"launch_pdl": True})\n'
+                    "    primary_k[g](**d2)\n"
+                    "    d3 = {}\n"
+                    '    d3 |= {"launch_pdl": True}\n'
+                    "    primary_k[g](**d3)\n"
+                    "    _, d4 = _pair_opts(True)\n"
+                    "    primary_k[g](**d4)\n"
+                    "    primary_k[g](**_opts(use_pdl=True))\n"
+                    "    _forward(primary_k, d1)\n"
+                    "def _ok(g):\n"
+                    '    outer = {"launch_pdl": True}\n'
+                    "    def _inner():\n"
+                    "        outer = {}\n"
+                    "        primary_k[g](**outer)\n"
+                    "    primary_k[g](launch_pdl=False)\n"
+                    '    primary_k[g](**{"launch_pdl": False})\n'
+                    '    stripped = {k: v for k, v in outer.items() if k != "launch_pdl"}\n'
+                    "    primary_k[g](**stripped)\n"
+                    "    primary_k[g](**_opts())\n"
+                    "    waiting_k[g](launch_pdl=True)\n"
+                ),
+            }
+        )
+    )
+    assert pdl_checked == 12
+    assert pdl_offenders == [
+        "pkg/dispatch.py:7 (primary_k)",
+        "pkg/dispatch.py:9 (primary_k)",
+        "pkg/dispatch.py:12 (primary_k)",
+        "pkg/dispatch.py:15 (primary_k)",
+        "pkg/dispatch.py:17 (primary_k)",
+        "pkg/dispatch.py:18 (primary_k)",
+        "pkg/dispatch.py:19 (primary_k)",
+    ]

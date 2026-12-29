@@ -484,6 +484,8 @@ def _launch_hc_prepare_m1(
     grid_up = (triton.cdiv(ops.hidden_dim, plan_m1.up_block_h),)
     pdl_opts: dict[str, object] = {"launch_pdl": True} if plan_m1.use_pdl else {}
     with device_context(device):
+        # Primary-only PDL producer: emit gdc_launch_dependents without launch_pdl=True so
+        # Stage 1 never races ahead of an unrelated preceding PDL producer on the stream.
         hc_down_m1_kernel[grid_down](
             ops.x,
             ops.down_weight,
@@ -501,7 +503,6 @@ def _launch_hc_prepare_m1(
             use_pdl=plan_m1.use_pdl,
             num_warps=plan_m1.down_num_warps,
             num_stages=plan_m1.down_num_stages,
-            **pdl_opts,
         )
         hc_up_mix_m1_kernel[grid_up](
             partials,
@@ -580,6 +581,8 @@ def _launch_hc_prepare_tc(
     pdl_opts: dict[str, object] = {"launch_pdl": True} if plan_tc.use_pdl else {}
     with device_context(device):
         done_cnt = acquire_last_cta_counters(device, m_tiles * n_tiles) if use_splitk else partials
+        # Primary-only PDL producer: emit gdc_launch_dependents without launch_pdl=True so
+        # Stage 1 never races ahead of an unrelated preceding PDL producer on the stream.
         hc_down_tc_kernel[grid_down](
             ops.x,
             ops.down_weight,
@@ -610,7 +613,6 @@ def _launch_hc_prepare_tc(
             use_pdl=plan_tc.use_pdl,
             num_warps=plan_tc.down_num_warps,
             num_stages=plan_tc.down_num_stages,
-            **pdl_opts,
         )
         hc_up_mix_packed_tc_kernel[grid_up](
             h_act,

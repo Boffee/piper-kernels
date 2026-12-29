@@ -1141,3 +1141,99 @@ def test_hc_prepare_shipped_wave_tiles_compile_zero_spills(target: GPUTarget) ->
                     attrs=_UP_MIX_INT8_TC_ATTRS if target.backend == "cuda" else None,
                     hip_fences=True,
                 )
+
+
+def test_sm120_hc_prepare_primary_only_entry_kernels_emit_pdl_without_launch_pdl() -> None:
+    """All 4 Stage-1 hc_prepare PDL producers emit launch_dependents with launch_pdl=False."""
+    accel = AcceleratorTarget.from_compiler_target(_SM120)
+    m1 = nv_backend.BACKEND.plan_m1(accel, _hc_inputs(rows=1), num_sms=_reference_sm_count(accel))
+    tc = nv_backend.BACKEND.plan_tc(accel, _hc_inputs(rows=4), num_sms=_reference_sm_count(accel))
+    int8_m1: Any = nv_backend.BACKEND.plan_int8_m1(
+        accel, _hc_inputs(rows=1), num_sms=_reference_sm_count(accel)
+    ).spec
+    assert int8_m1 is not None
+    int8_tc = nv_backend.BACKEND.plan_int8_tc(
+        accel, _hc_inputs(rows=4), num_sms=_reference_sm_count(accel)
+    )
+    assert (m1.use_pdl, tc.use_pdl, int8_m1.use_pdl, int8_tc.use_pdl) == (True, True, True, True)
+
+    down_m1 = _compile(
+        hc_down_m1_kernel,
+        _SM120,
+        {
+            "has_inj": True,
+            "split_k": m1.split_k,
+            "block_n": m1.down_block_n,
+            "block_k": m1.down_block_k,
+            "use_pdl": True,
+        },
+        m1.down_num_warps,
+        m1.down_num_stages,
+    )
+    tc_down_sig = (
+        "*bf16: x_ptr w_down_ptr w_inj_ptr down_bias_ptr inj_bias_ptr inj_out_ptr h_act_ptr; "
+        "*fp32: partials_ptr; *i32: done_cnt_ptr; "
+        "i32: total_rows rank num_streams flat_dim sx_row sw_down_row sw_inj_row; "
+        "fp32: down_scale"
+    )
+    down_tc = _compile(
+        hc_down_tc_kernel,
+        _SM120,
+        _flags(
+            "use_silu has_down_bias has_inj has_inj_bias",
+            split_k=tc.split_k,
+            block_m=tc.block_m,
+            block_n=tc.down_block_n,
+            block_k=tc.down_block_k,
+            accelerator_backend="cuda",
+            use_pdl=True,
+        ),
+        tc.down_num_warps,
+        tc.down_num_stages,
+        sig=tc_down_sig,
+        attrs=_DOWN_TC_ATTRS,
+    )
+    down_int8_m1 = _compile(
+        hc_down_int8_m1_nvidia_kernel,
+        _SM120,
+        {
+            "inject_mode": 2,
+            "has_static_scale": False,
+            "group_size": 64,
+            "inv_sqrt_g": 0.125,
+            "block_n": int8_m1.down_block_n,
+            "block_k": int8_m1.down_block_k,
+            "one_shot": int8_m1.down_one_shot,
+            "use_pdl": True,
+        },
+        int8_m1.down_num_warps,
+        int8_m1.down_num_stages,
+    )
+    prep_int8 = _compile(
+        hc_prep_int8_streams_kernel,
+        _SM120,
+        _flags(
+            "use_pdl",
+            "has_residual has_residual_scale res_scale_hc_sigmoid has_norm has_norm_weight "
+            "is_grouped_norm_weight has_norm_weight_offset write_y_norm has_static_scale "
+            "has_unquantized_inj use_warp32",
+            block_h=2048,
+            block_g=4,
+            group_size=64,
+            inv_sqrt_g=0.125,
+            accelerator_backend="cuda",
+        ),
+        int8_tc.prep_default_warps,
+    )
+
+    for label, comp in (
+        ("hc_down_m1", down_m1),
+        ("hc_down_tc", down_tc),
+        ("hc_down_int8_m1", down_int8_m1),
+        ("hc_prep_int8_streams", prep_int8),
+    ):
+        assert comp.metadata.launch_pdl is False, label
+        ptx = comp.asm["ptx"]
+        assert isinstance(ptx, str)
+        assert "griddepcontrol.launch_dependents" in ptx, label
+        assert "griddepcontrol.wait" not in ptx, label
