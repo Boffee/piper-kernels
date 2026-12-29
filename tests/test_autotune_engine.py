@@ -2441,83 +2441,102 @@ def test_two_term_calibrator_avoids_short_span_quantization_and_splitk_knee() ->
 
 
 def test_two_term_calibrator_aligns_splitk_to_multiple_of_three_occupancy() -> None:
-    """Multiple-of-3 occupancy rungs align Split-K to (6, 12, 24) without breaking pow2 or <48."""
-    assert _v2._splitk_probe_splits(6144, 64, cta_ms=260.0, wave_ms=89.0, wave_step=12) == (
+    """Empirical occupancy verification aligns 3/6/12-CTA/SM Split-K without breaking 4-CTA/SM."""
+    assert _v2._splitk_probe_splits(6144, 64, cta_ms=260.0, wave_ms=89.0, align_three=True) == (
         6,
         12,
         24,
     )
-    assert _v2._splitk_probe_splits(6144, 32, cta_ms=1100.0, wave_ms=85.0, wave_step=12) == (
+    assert _v2._splitk_probe_splits(6144, 32, cta_ms=1100.0, wave_ms=85.0, align_three=True) == (
         24,
         48,
     )
-    assert _v2._splitk_probe_splits(4096, 128, cta_ms=20.0, wave_ms=10.0, wave_step=12) == (
+    assert _v2._splitk_probe_splits(4096, 128, cta_ms=20.0, wave_ms=10.0, align_three=True) == (
         2,
         4,
         8,
     )
     # ref_k_tiles < 48 (e.g. 24 K-tiles) falls back to pow2 so s keeps >=4 K-tiles/CTA.
-    assert _v2._splitk_probe_splits(1536, 64, cta_ms=20.0, wave_ms=10.0, wave_step=12) == (2, 4)
+    assert _v2._splitk_probe_splits(1536, 64, cta_ms=20.0, wave_ms=10.0, align_three=True) == (2, 4)
 
-    probes_6: list[tuple[int, int, int | None]] = []
-
-    def _probe_occ6(
-        _cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
-    ) -> tuple[Callable[[], object], int]:
-        def _run() -> None:
-            probes_6.append((base_ctas, split_k, k))
-
-        return _run, 1
-
-    cal_occ6 = _v2.make_wave_calibrator(num_mps=170, make_probe=_probe_occ6, k_ref=6144)
     t_occ6 = TileConfig(16, 128, 64, num_warps=2, num_stages=1)
 
-    def _measure_occ6(fn: Callable[[], object]) -> float:
-        fn()
-        base_ctas, sk, raw_k = probes_6[-1]
-        waves = (base_ctas * sk) // 170
-        occ_batches = (waves + 5) // 6
-        k_ratio = 1.0 if raw_k is None else (raw_k / 6144.0)
-        # 6-CTA/SM decode model: w=1..4 sit inside 1 occupancy batch (t_4 < 1.6*t_1 so calibrator
-        # skips (4, 8) to (12, 24)); w=6, 12, 24 hit exact 1, 2, 4 batches; w=8 spikes at 2 batches.
-        raw_body = 0.260 if waves == 1 else (0.310 if waves <= 4 else occ_batches * 0.450)
-        body = raw_body * (k_ratio / sk)
-        red = 0.0 if (raw_k is None or sk == 1) else (0.002 + 0.0005 * sk)
-        return 0.004 + body + red
+    def _run_cal(
+        num_mps: int,
+        cost_fn: Callable[[int, int, int | None], float],
+    ) -> tuple[list[tuple[int, int, int | None]], engine.WaveTileCalibration]:
+        seen: list[tuple[int, int, int | None]] = []
 
-    res_occ6 = cal_occ6((16, 128), t_occ6, _measure_occ6)
-    assert [sk for _, sk, raw_k in probes_6 if raw_k is not None and sk > 1] == [6, 12, 24]
+        def _probe(
+            _cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
+        ) -> tuple[Callable[[], object], int]:
+            return (lambda: seen.append((base_ctas, split_k, k))), 1
+
+        def _measure(fn: Callable[[], object]) -> float:
+            fn()
+            base_ctas, sk, raw_k = seen[-1]
+            return cost_fn((base_ctas * sk) // num_mps, sk, raw_k)
+
+        cal = _v2.make_wave_calibrator(num_mps=num_mps, make_probe=_probe, k_ref=6144)
+        return seen, cal((16, 128), t_occ6, _measure)
+
+    # 1) 6-CTA/SM decode: w=1..4 share 1 batch (calibrator lands on rung 12), w=6 is exact while
+    #    w=8 spikes at 2 batches -> empirical w=6 vs w=8 confirms 3-aligned (6, 12, 24).
+    probes_6, res_occ6 = _run_cal(
+        170,
+        lambda w, sk, rk: (
+            0.004
+            + (0.260 if w == 1 else (0.310 if w <= 4 else ((w + 5) // 6) * 0.450))
+            * ((1.0 if rk is None else rk / 6144.0) / sk)
+            + (0.0 if (rk is None or sk == 1) else (0.002 + 0.0005 * sk))
+        ),
+    )
+    assert [sk for _, sk, rk in probes_6 if rk is not None and sk > 1] == [6, 12, 24]
     assert res_occ6.split_max_s == 24
     assert res_occ6.split_fixed_ms == pytest.approx(0.002, rel=1e-6)
     assert res_occ6.split_slope_ms == pytest.approx(0.0005, rel=1e-6)
 
-    # Fast 4-CTA/SM kernel widening (4, 8) -> (12, 24) for timer span must keep occ_step=4 so
-    # Split-K stays on pow2 (4, 8, 16) rather than switching to off-grid 3-aligned (6, 12, 24).
-    probes_4: list[tuple[int, int, int | None]] = []
+    # 2) 4-CTA/SM kernel whose w=4 sits near t_1 fails sat at (4, 8) and lands on rung (12, 24);
+    #    w=6 vs w=8 verification sees w=6 quantized (0.75x ratio) and keeps pow2 (4, 8, 16).
+    probes_4_unsat, res_occ4_unsat = _run_cal(
+        170,
+        lambda w, sk, rk: (
+            (((w + 3) // 4) * 0.100) * ((1.0 if rk is None else rk / 6144.0) / sk)
+            + (0.0 if (rk is None or sk == 1) else (0.002 + 0.0005 * sk))
+        ),
+    )
+    assert [sk for _, sk, rk in probes_4_unsat if rk is not None and sk > 1] == [4, 8, 16]
+    assert res_occ4_unsat.split_max_s == 16
+    assert res_occ4_unsat.split_fixed_ms == pytest.approx(0.002, rel=1e-6)
+    assert res_occ4_unsat.split_slope_ms == pytest.approx(0.0005, rel=1e-6)
 
-    def _probe_occ4(
-        _cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
-    ) -> tuple[Callable[[], object], int]:
-        def _run() -> None:
-            probes_4.append((base_ctas, split_k, k))
+    # 3) 12-CTA/SM kernel lands on rung (24, 48); cached w=12 vs w=16 detects 3-alignment with
+    #    zero extra wave probes and selects (12, 24) (skipping sub-knee s=6).
+    probes_12, res_occ12 = _run_cal(
+        170,
+        lambda w, sk, rk: (
+            (((w + 11) // 12) * 0.300) * ((1.0 if rk is None else rk / 6144.0) / sk)
+            + (0.0 if (rk is None or sk == 1) else (0.002 + 0.0005 * sk))
+        ),
+    )
+    assert [sk for _, sk, rk in probes_12 if rk is not None and sk > 1] == [12, 24]
+    assert all(ctas // 170 != 6 for ctas, _sk, rk in probes_12 if rk is None)
+    assert res_occ12.split_max_s == 24
+    assert res_occ12.split_fixed_ms == pytest.approx(0.002, rel=1e-6)
+    assert res_occ12.split_slope_ms == pytest.approx(0.0005, rel=1e-6)
 
-        return _run, 1
-
-    cal_occ4 = _v2.make_wave_calibrator(num_mps=32, make_probe=_probe_occ4, k_ref=6144)
-
-    def _measure_occ4(fn: Callable[[], object]) -> float:
-        fn()
-        base_ctas, sk, raw_k = probes_4[-1]
-        waves = (base_ctas * sk) // 32
-        k_ratio = 1.0 if raw_k is None else (raw_k / 6144.0)
-        # 5 us/wave: (4, 8) is sat+linear with 20 us < 60 us span -> widens to (12, 24).
-        body = max(0.012, waves * 0.005) * (k_ratio / sk)
-        red = 0.0 if (raw_k is None or sk == 1) else (0.001 + 0.0002 * sk)
-        return 0.001 + body + red
-
-    res_occ4 = cal_occ4((16, 128), t_occ6, _measure_occ4)
+    # 4) Fast 4-CTA/SM kernel widening (4, 8) -> (12, 24) for timer span keeps occ_step=4 so
+    #    Split-K stays on pow2 (4, 8, 16) without issuing an extra w=6 probe.
+    probes_4, res_occ4 = _run_cal(
+        32,
+        lambda w, sk, rk: (
+            0.001
+            + max(0.012, w * 0.005) * ((1.0 if rk is None else rk / 6144.0) / sk)
+            + (0.0 if (rk is None or sk == 1) else (0.001 + 0.0002 * sk))
+        ),
+    )
     assert max(ctas // 32 for ctas, sk, rk in probes_4 if rk is None and sk == 1) >= 24
-    assert [sk for _, sk, raw_k in probes_4 if raw_k is not None and sk > 1] == [4, 8, 16]
+    assert [sk for _, sk, rk in probes_4 if rk is not None and sk > 1] == [4, 8, 16]
     assert res_occ4.split_max_s == 16
 
     # build_wave_schedule projects split_slope with cal.split_max_s (24) rather than fallback 16.

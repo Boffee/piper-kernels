@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import itertools
 import statistics
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import cache
 from types import ModuleType
@@ -192,15 +192,14 @@ def _splitk_probe_splits(
     *,
     cta_ms: float,
     wave_ms: float,
-    wave_step: int = 1,
+    align_three: bool = False,
 ) -> tuple[int, ...]:
     """Return saturated occupancy-aligned Split-K probe points with >=4 K-tiles/CTA (min 2)."""
     ref_k_tiles = max(1, (k_ref + max(1, block_k) - 1) // max(1, block_k))
-    # When wave calibration discovered a multiple-of-3 occupancy rung (e.g. 3/6/12 CTAs/SM ->
-    # occ_step=12) and ref_k_tiles divides 6 cleanly with >=4 K-tiles/CTA at s=12 (ref_k_tiles>=48),
-    # probe {6, 12, 24} (never sub-knee s=3 < 4) so Split-K residuals stay free of off-grid
-    # occupancy quantization (e.g. ceil(8/6)=1.5x at s=8).
-    if wave_step % 3 == 0 and ref_k_tiles % 6 == 0 and ref_k_tiles >= 48:
+    # When occupancy verification confirmed multiple-of-3 alignment (e.g. 3/6/12 CTAs/SM) and
+    # ref_k_tiles divides 6 cleanly with >=4 K-tiles/CTA at s=12 (ref_k_tiles>=48), probe
+    # {6, 12, 24} (never sub-knee s=3 < 4) so Split-K stays free of off-grid quantization.
+    if align_three and ref_k_tiles % 6 == 0 and ref_k_tiles >= 48:
         grid: tuple[int, ...] = (6, 12, 24)
         ext = 48
     else:
@@ -214,6 +213,35 @@ def _splitk_probe_splits(
         legal = (*legal, ext)
         sat = tuple(s for s in legal if s * wave_ms >= cta_ms)
     return sat if len(sat) >= 2 else legal[-2:]
+
+
+def _detect_align_three(
+    step: int,
+    *,
+    k_ref: int,
+    block_k: int,
+    launch_ms: float,
+    measured_waves: Mapping[int, float],
+    time_wave: Callable[[int], float],
+) -> bool:
+    """Return True when ``w_2`` hits an occupancy cliff that 3-aligned ``w_3`` avoids.
+
+    For multiple-of-3 measurement rungs ``step in (12, 24)``, compare per-wave body cost at
+    ``w_3 = step // 2`` (6 or 12) vs ``w_2 = (step * 2) // 3`` (8 or 16, ratio ``4 / 3``).
+    Smooth or power-of-2 occupancies (1, 2, 4, 8, 16, 32) satisfy ``body(w_2)/w_2 <=
+    body(w_3)/w_3``; only multiple-of-3 occupancies (3, 6, 12) spike at ``w_2`` while staying
+    exact at ``w_3``.
+    """
+    ref_k_tiles = max(1, (k_ref + max(1, block_k) - 1) // max(1, block_k))
+    if step % 3 != 0 or ref_k_tiles % 6 != 0 or ref_k_tiles < 48:
+        return False
+    w_3 = step // 2
+    w_2 = (step * 2) // 3
+    t_w3 = measured_waves[w_3] if w_3 in measured_waves else time_wave(w_3)
+    t_w2 = measured_waves[w_2] if w_2 in measured_waves else time_wave(w_2)
+    body_w3 = max(1e-9, t_w3 - launch_ms)
+    body_w2 = max(1e-9, t_w2 - launch_ms)
+    return (body_w2 / w_2) > 1.05 * (body_w3 / w_3)
 
 
 def _has_split_cal(cal: WaveTileCalibration | None) -> bool:
@@ -254,7 +282,7 @@ def _calibrate_k_depth_and_splitk(
     k_ref: int,
     wave_ms: float,
     cta_ms: float,
-    wave_step: int,
+    align_three: bool,
     fit_splitk: bool,
 ) -> tuple[float, float | None, float | None, int | None]:
     """Refine ``cta_ms`` with ``w=1`` K-depth lower bound and fit N-point saturated Split-K."""
@@ -272,7 +300,9 @@ def _calibrate_k_depth_and_splitk(
         cta_ms = max(cta_ms, (t_kref_1 - t_kred_1) / (1.0 - k_red_tiles / ref_k_tiles))
     if not fit_splitk:
         return cta_ms, None, None, None
-    probe_s = _splitk_probe_splits(k_ref, bk, cta_ms=cta_ms, wave_ms=wave_ms, wave_step=wave_step)
+    probe_s = _splitk_probe_splits(
+        k_ref, bk, cta_ms=cta_ms, wave_ms=wave_ms, align_three=align_three
+    )
 
     def _body(s: int) -> float:
         # At base_ctas == eff_mps, sm_waves == s; Little's-Law roofline is max(cta, s*w).
@@ -316,6 +346,7 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
             return measure_ms(run_fn) / n, n
 
         t_1, _ = _time_with_launches(eff_mps, 1, None)
+        measured_waves: dict[int, float] = {1: t_1}
         fallback: tuple[int, int, float, float, bool] | None = None
         occ_step: int | None = None
         w_lo, w_hi = wave_pairs[0]
@@ -327,6 +358,8 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
                 continue
             t_lo, n_lo = _time_with_launches(w_lo * eff_mps, 1, None)
             t_hi, n_hi = _time_with_launches(w_hi * eff_mps, 1, None)
+            measured_waves[w_lo] = t_lo
+            measured_waves[w_hi] = t_hi
             # 1.6 = 8/5 is the exact 2-wave dual of linear's 1.75 = 7/4 at launch/cta = 2/3.
             sat = t_lo >= 1.6 * t_1
             linear = t_hi >= 1.75 * t_lo
@@ -351,6 +384,7 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
             launch_ms = max(0.0, t_lo - w_lo * wave_ms)
             cta_ms = max(wave_ms, t_1 - launch_ms)
         else:
+            launch_ms = 0.0
             wave_ms = t_hi / w_hi
             cta_ms = max(t_1, wave_ms)
 
@@ -358,6 +392,15 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
         split_slope_ms: float | None = None
         split_max_s: int | None = None
         if k_ref is not None:
+            fit_splitk = supports_split_k is None or supports_split_k(cfg)
+            align_three = fit_splitk and _detect_align_three(
+                occ_step if occ_step is not None else w_lo,
+                k_ref=k_ref,
+                block_k=cfg.block_k,
+                launch_ms=launch_ms,
+                measured_waves=measured_waves,
+                time_wave=lambda w: _time_with_launches(w * eff_mps, 1, None)[0],
+            )
             cta_ms, split_fixed_ms, split_slope_ms, split_max_s = _calibrate_k_depth_and_splitk(
                 lambda base_ctas, split_k, k: _time_with_launches(base_ctas, split_k, k)[0],
                 eff_mps=eff_mps,
@@ -365,8 +408,8 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
                 k_ref=k_ref,
                 wave_ms=wave_ms,
                 cta_ms=cta_ms,
-                wave_step=occ_step if occ_step is not None else w_lo,
-                fit_splitk=supports_split_k is None or supports_split_k(cfg),
+                align_three=align_three,
+                fit_splitk=fit_splitk,
             )
 
         return WaveTileCalibration(
