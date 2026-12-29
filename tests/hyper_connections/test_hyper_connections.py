@@ -11,7 +11,9 @@ from typing import Any
 
 import pytest
 import torch
-from _accelerators import mock_cuda_target
+import triton
+import triton.language as tl
+from _accelerators import mock_cuda_target, sm12x_available
 from _oracles import standard_dtype_tolerance
 from _triton_inspection import capture_triton_launches, record_triton_launches
 from torch._dynamo.backends.common import aot_autograd
@@ -2585,3 +2587,84 @@ def test_hyper_connections_empty_tensors_reject_unsupported_gpu(
     ):
         _expect_err("requires a supported CUDA or ROCm GPU", fn)
     assert out0._version == out_ver
+
+
+@triton.jit
+def _pdl_delayed_fill_bf16_kernel(out_ptr, numel, val, delay_ns, block: tl.constexpr) -> None:
+    """Signal PDL dependents, sleep, then materialize ``out_ptr`` (Blackwell race probe)."""
+    tl.extra.cuda.gdc_launch_dependents()
+    tl.inline_asm_elementwise(
+        asm="nanosleep.u32 $1;",
+        constraints="=r,r",
+        args=[delay_ns],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+    offs = tl.program_id(0) * block + tl.arange(0, block)
+    tl.store(out_ptr + offs, tl.full((block,), val, dtype=tl.bfloat16), mask=offs < numel)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sm12x_available(), reason="requires NVIDIA SM120+ PDL hardware")
+@pytest.mark.parametrize(
+    ("batch", "quantized", "expected_entry_kernel"),
+    [
+        pytest.param(1, False, "hc_down_m1_kernel", id="bf16-m1"),
+        pytest.param(4, False, "hc_down_tc_kernel", id="bf16-tc-m4"),
+        pytest.param(1, True, "hc_down_int8_m1_nvidia_kernel", id="int8-m1"),
+        pytest.param(4, True, "hc_prep_int8_streams_kernel", id="int8-tc-m4"),
+    ],
+)
+def test_gpu_hc_prepare_pdl_waits_for_preceding_pdl_producer(
+    batch: int, quantized: bool, expected_entry_kernel: str
+) -> None:
+    """Primary-only hc_prepare entry kernels must not launch early behind a PDL producer."""
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(9100 + batch * 17 + int(quantized))
+    g, h, rank = 4, 256, 64
+    w_down_hp = torch.randn((rank, g * h), device=dev, dtype=_BF16, generator=gen) * 0.1
+    w_up_hp = torch.randn((g * h, rank), device=dev, dtype=_BF16, generator=gen) * 0.1
+    if quantized:
+        w_down: Any = ConvRotInt8Tensor.from_hp(w_down_hp, group_size=64)
+        w_up: Any = ConvRotInt8Tensor.from_hp(w_up_hp, group_size=64)
+    else:
+        w_down, w_up = w_down_hp, w_up_hp
+
+    x = torch.zeros((batch, g, h), device=dev, dtype=_BF16)
+    with torch.inference_mode():
+        ref = hc_prepare(torch.ones_like(x), w_down, w_up)
+        zero_out = hc_prepare(torch.zeros_like(x), w_down, w_up)
+        assert isinstance(ref, torch.Tensor)
+        assert isinstance(zero_out, torch.Tensor)
+        assert not torch.equal(ref, zero_out)
+
+        block = 256
+        grid = ((x.numel() + block - 1) // block,)
+        _pdl_delayed_fill_bf16_kernel[grid](x, x.numel(), 1.0, 1, block=block)
+        with capture_triton_launches() as launched:
+            _ = hc_prepare(x, w_down, w_up)
+        assert launched[:1] == [expected_entry_kernel], launched
+        torch.cuda.synchronize()
+
+        for step in range(6):
+            x.zero_()
+            _pdl_delayed_fill_bf16_kernel[grid](x, x.numel(), 1.0, 500_000, block=block)
+            out = hc_prepare(x, w_down, w_up)
+            torch.cuda.synchronize()
+            assert isinstance(out, torch.Tensor)
+            assert torch.equal(out, ref), f"eager PDL race at step {step}"
+
+        graph_out = torch.empty_like(ref)
+        workspace = GraphWorkspace(dev)
+        graph = torch.cuda.CUDAGraph()
+        with workspace, torch.cuda.graph(graph):
+            x.zero_()
+            _pdl_delayed_fill_bf16_kernel[grid](x, x.numel(), 1.0, 500_000, block=block)
+            out_ = hc_prepare(x, w_down, w_up)
+            assert isinstance(out_, torch.Tensor)
+            graph_out.copy_(out_)
+        for step in range(6):
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(graph_out, ref), f"CUDA Graph PDL race at step {step}"

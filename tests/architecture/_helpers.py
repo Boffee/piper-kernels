@@ -150,13 +150,16 @@ def is_type_checking_guard(node: ast.If) -> bool:
 
 
 def is_jit_decorator(dec: ast.expr) -> bool:
+    if isinstance(dec, ast.Name) and dec.id == "jit":
+        return True
     if isinstance(dec, ast.Attribute) and dec.attr == "jit":
         return True
-    return (
-        isinstance(dec, ast.Call)
-        and isinstance(dec.func, ast.Attribute)
-        and dec.func.attr in ("jit", "autotune")
-    )
+    if isinstance(dec, ast.Call):
+        if isinstance(dec.func, ast.Name) and dec.func.id == "jit":
+            return True
+        if isinstance(dec.func, ast.Attribute) and dec.func.attr in ("jit", "autotune"):
+            return True
+    return False
 
 
 def is_device_dsl_decorator(dec: ast.expr) -> bool:

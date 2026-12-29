@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Fixed
 
+- `piper_kernels.ops.hc_prepare` (Blackwell primary-only PDL data race & repo-wide PDL guardrail):
+  removed `launch_pdl=True` from all four Stage-1 primary-only entry kernels
+  (`hc_down_m1_kernel`, `hc_down_tc_kernel`, `hc_down_int8_m1_nvidia_kernel`, and
+  `hc_prep_int8_streams_kernel`) while preserving `use_pdl=True` so internal Stage-1-to-Stage-2
+  PDL overlap stays intact without racing ahead of unrelated preceding PDL producers in eager
+  execution or CUDA Graphs (`39/40` corrupted reproductions on RTX 5090 -> `0/40`); added a
+  permanent static guardrail in `tests/architecture/test_containment.py` verifying that no
+  primary-only PDL producer across `src/` passes `launch_pdl=True`.
 - `piper_kernels.attention.sparse_indexer_topk` (Blackwell primary-only PDL data race): removed
   `launch_pdl=True` from all four entry kernels (`sparse_indexer_quantize_q_int8_kernel`,
   `sparse_indexer_zero_hist_kernel`, `sparse_indexer_score_hist_kernel` when not preceded by
