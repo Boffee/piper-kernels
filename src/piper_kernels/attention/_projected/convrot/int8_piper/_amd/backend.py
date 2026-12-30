@@ -112,22 +112,18 @@ class AmdSparseProjectionBackend:
             raise ValueError(f"Unsupported AMD sparse projection target: {target}")
         return arch
 
-    def _arch_for_device(
-        self,
-        device: torch.device,
-        *,
-        target: AcceleratorTarget | None = None,
-    ) -> AmdArchTuning:
-        if self._arch is not None:
-            return self._arch
-        resolved = AcceleratorTarget.from_device(device) if target is None else target
-        return self._arch_for_target(resolved)
+    @property
+    def overlap_streams(self) -> bool:
+        """Run multi-chunk attention and output projection sequentially on AMD RDNA4."""
+        return False
 
-    @staticmethod
-    def _plan_for_arch(
-        arch: AmdArchTuning,
+    def plan_projection(
+        self,
+        target: AcceleratorTarget,
         inputs: SparseProjectionInputs,
     ) -> SparseProjectionPlan:
+        """Resolve ``inputs`` into a complete AMD RDNA4 ``SparseProjectionPlan``."""
+        arch = self._arch_for_target(target)
         if inputs.head_dim not in HEAD_DIM_VALUES:
             raise ValueError(
                 f"Unsupported AMD sparse projection head_dim={inputs.head_dim} "
@@ -169,20 +165,6 @@ class AmdSparseProjectionBackend:
             waves_per_eu=None,
         )
 
-    @property
-    def overlap_streams(self) -> bool:
-        """Run multi-chunk attention and output projection sequentially on AMD RDNA4."""
-        return False
-
-    def plan_projection(
-        self,
-        target: AcceleratorTarget,
-        inputs: SparseProjectionInputs,
-    ) -> SparseProjectionPlan:
-        """Resolve ``inputs`` into a complete AMD RDNA4 ``SparseProjectionPlan``."""
-        arch = self._arch_for_target(target)
-        return self._plan_for_arch(arch, inputs)
-
     def _resolve_plan(
         self,
         input_qdata: torch.Tensor,
@@ -190,11 +172,10 @@ class AmdSparseProjectionBackend:
         *,
         operation: ProjectionOperation,
         head_dim: int,
+        target: AcceleratorTarget,
         rotary_dim: int = 0,
         storage_sequence_length: int | None = None,
-        target: AcceleratorTarget | None = None,
     ) -> SparseProjectionPlan:
-        arch = self._arch_for_device(input_qdata.device, target=target)
         resolved_storage = (
             ((input_qdata.shape[1] + amd_isa.TILE_ROWS - 1) // amd_isa.TILE_ROWS)
             * amd_isa.TILE_ROWS
@@ -220,7 +201,7 @@ class AmdSparseProjectionBackend:
                 head_dim=head_dim,
             ),
         )
-        return self._plan_for_arch(arch, inputs)
+        return self.plan_projection(target, inputs)
 
     def project_query(
         self,

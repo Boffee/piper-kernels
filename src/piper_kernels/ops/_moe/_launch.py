@@ -22,7 +22,6 @@ from piper_kernels._triton.compiler import (
     opt_ptr,
 )
 from piper_kernels._triton.compiler import build_kernel_source as _build_kernel_source
-from piper_kernels._triton.compiler import compile_gluon_kernel as _compile_gluon_kernel
 from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -113,20 +112,6 @@ def _default_arg_type(name: str) -> str:
     return "i32"
 
 
-def _with_trellis_offset_overrides(
-    kernel: JITKernel,
-    constexprs: Mapping[str, object],
-    overrides: Mapping[str, str | None] | None,
-) -> Mapping[str, str | None] | None:
-    if constexprs.get("has_row_offsets") is not False:
-        return overrides
-    merged: dict[str, str | None] = dict(overrides) if overrides is not None else {}
-    for name in _TRELLIS_OFFSET_PTR_ARGS:
-        if name in kernel.arg_names and name not in merged:
-            merged[name] = None
-    return merged
-
-
 def build_kernel_source(
     kernel: JITKernel,
     *,
@@ -137,10 +122,17 @@ def build_kernel_source(
     is_gluon: bool = False,
 ) -> ASTSource:
     """Build a MoE Triton or Gluon AST source with canonical pointer and scalar defaults."""
+    resolved_overrides = overrides
+    if constexprs.get("has_row_offsets") is False:
+        merged: dict[str, str | None] = dict(overrides) if overrides is not None else {}
+        for name in _TRELLIS_OFFSET_PTR_ARGS:
+            if name in kernel.arg_names and name not in merged:
+                merged[name] = None
+        resolved_overrides = merged
     return _build_kernel_source(
         kernel,
         constexprs=constexprs,
-        overrides=_with_trellis_offset_overrides(kernel, constexprs, overrides),
+        overrides=resolved_overrides,
         default_arg_type=_default_arg_type,
         div16_ints=div16_ints,
         align_ptrs=align_ptrs,
@@ -159,16 +151,16 @@ def compile_gluon(
     compile_fn: TritonCompileFn = default_triton_compile,
 ) -> triton.compiler.CompiledKernel:
     """Compile a MoE Gluon kernel offline with canonical pointer defaults and 16-byte alignment."""
-    return _compile_gluon_kernel(
+    src = build_kernel_source(
         kernel,
-        target,
         constexprs=constexprs,
-        overrides=_with_trellis_offset_overrides(kernel, constexprs, overrides),
-        default_arg_type=_default_arg_type,
-        options=options,
-        num_warps=num_warps,
-        compile_fn=compile_fn,
+        overrides=overrides,
+        align_ptrs=True,
+        is_gluon=True,
     )
+    resolved_options: dict[str, object] = dict(options) if options is not None else {}
+    resolved_options.setdefault("num_warps", 4 if num_warps is None else num_warps)
+    return compile_fn(src, target, resolved_options)
 
 
 def alloc_fused_splitk_scratch(

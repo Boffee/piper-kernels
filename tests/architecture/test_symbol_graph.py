@@ -1048,12 +1048,45 @@ def repo_symbol_graph_report() -> SymbolGraphReport:
     return analyze_symbol_graph()
 
 
+def partition_test_only_symbols(
+    symbols: tuple[str, ...],
+) -> tuple[list[str], list[str], list[str]]:
+    """Bucket test-only symbols into ``(offline_compile, reference, other)``."""
+    compile_only: list[str] = []
+    ref_only: list[str] = []
+    other: list[str] = []
+    for sid in symbols:
+        mod, _, sym = sid.partition(":")
+        lowered = sym.lower()
+        if (
+            mod.endswith("._compile")
+            or "compile" in lowered
+            or lowered.startswith(("_build_triton", "_default_arg_type", "build_kernel_source"))
+        ):
+            compile_only.append(sid)
+        elif mod.endswith((".reference", "_reference")):
+            ref_only.append(sid)
+        else:
+            other.append(sid)
+    return compile_only, ref_only, other
+
+
 def test_no_unreachable_symbols_in_src() -> None:
     """Block 0-caller dead functions, classes, and methods across src/piper_kernels/."""
     report = repo_symbol_graph_report()
     assert not report.unreachable_symbols, (
         "Unreachable symbols with 0 callers in src/, scripts/, benchmarks/, or tests/:\n"
         + "\n".join(f"  - {sid}" for sid in report.unreachable_symbols)
+    )
+
+
+def test_no_uncategorized_test_only_symbols_in_src() -> None:
+    """Keep non-compile, non-reference test-only src/ symbols at zero."""
+    report = repo_symbol_graph_report()
+    _, _, other = partition_test_only_symbols(report.test_only_symbols)
+    assert not other, (
+        "Uncategorized test-only symbols in src/ (wire into production, move to tests/, "
+        "or place in a *_reference/_compile module):\n" + "\n".join(f"  - {sid}" for sid in other)
     )
 
 
@@ -1262,6 +1295,9 @@ def test_symbol_graph_detectors_catch_violations(tmp_path: Path) -> None:
     assert "mini._mod_val:via_value" not in report.unreachable_symbols
     assert "mini._api:test_only_helper" not in report.unreachable_symbols
     assert "mini._api:test_only_helper" in report.test_only_symbols
+    assert partition_test_only_symbols(report.test_only_symbols)[2] == [
+        "mini._api:test_only_helper"
+    ]
     assert "mini._api:_op_fake" not in report.unreachable_symbols
     assert "mini._api:_fake_helper" not in report.unreachable_symbols
 

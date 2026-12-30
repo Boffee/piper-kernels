@@ -26,7 +26,11 @@ from .test_containment import (
     TRITON_ALWAYS_COMPILE_ALLOWLIST,
     find_import_cycles,
 )
-from .test_symbol_graph import SymbolGraphReport, repo_symbol_graph_report
+from .test_symbol_graph import (
+    SymbolGraphReport,
+    partition_test_only_symbols,
+    repo_symbol_graph_report,
+)
 
 ARCHITECTURE_DOC_PATH = REPO_ROOT / "ARCHITECTURE.md"
 
@@ -153,37 +157,6 @@ def _module_loc_map() -> dict[str, int]:
         mod = ".".join(("piper_kernels", *parts))
         loc[mod] = len(read_text(path).splitlines())
     return loc
-
-
-def _is_compile_helper_symbol(sid: str) -> bool:
-    mod, _, sym = sid.partition(":")
-    lowered = sym.lower()
-    return (
-        mod.endswith("._compile")
-        or "compile" in lowered
-        or lowered.startswith(("_build_triton", "_default_arg_type", "build_kernel_source"))
-    )
-
-
-def _is_reference_symbol(sid: str) -> bool:
-    mod = sid.partition(":")[0]
-    return mod.endswith((".reference", "_reference"))
-
-
-def _partition_test_only(
-    symbols: tuple[str, ...],
-) -> tuple[list[str], list[str], list[str]]:
-    compile_only: list[str] = []
-    ref_only: list[str] = []
-    other: list[str] = []
-    for sid in symbols:
-        if _is_compile_helper_symbol(sid):
-            compile_only.append(sid)
-        elif _is_reference_symbol(sid):
-            ref_only.append(sid)
-        else:
-            other.append(sid)
-    return compile_only, ref_only, other
 
 
 def _render_mermaid_dag(reduced: dict[str, set[str]]) -> list[str]:
@@ -515,7 +488,7 @@ def format_xray_report() -> str:
     max_internal_hops = max((max(0, len(p) - 1) for p in owner_chains.values()), default=0)
 
     sym = repo_symbol_graph_report()
-    test_only_buckets = _partition_test_only(sym.test_only_symbols)
+    test_only_buckets = partition_test_only_symbols(sym.test_only_symbols)
 
     lines = [
         *_format_scorecard(

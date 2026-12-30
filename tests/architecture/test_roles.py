@@ -754,6 +754,8 @@ def _classify_four_role_file(rel: Path) -> tuple[str | None, str | None, bool]:
             res = (None, v, False)
         return res
     if len(parts) == 1:
+        if rel.stem.endswith("_dispatch"):
+            return "dispatch", None, True
         return _FOUR_ROLE_ROOT_MAP.get(rel.stem), None, True
     return (
         ("shared_kernels", None, rel.name == "__init__.py")
@@ -819,9 +821,13 @@ def _audit_three_role_feature(feat_rel: str, four_role_dirs: tuple[Path, ...]) -
                 "common_validation"
                 if rel == Path("_common.py")
                 else (
-                    rel.stem
-                    if len(rel.parts) == 1 and rel.stem in ("ops", "validation", "dispatch")
-                    else None
+                    "dispatch"
+                    if len(rel.parts) == 1 and rel.stem.endswith("_dispatch")
+                    else (
+                        rel.stem
+                        if len(rel.parts) == 1 and rel.stem in ("ops", "validation", "dispatch")
+                        else None
+                    )
                 )
             )
         )

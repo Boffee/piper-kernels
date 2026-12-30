@@ -20,7 +20,7 @@ from piper_kernels.weights._convrot.validation import validate_group_size
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._storage import is_slot_contiguous as _is_slot_contiguous
 from piper_kernels.weights._storage import require_untransposed
-from piper_kernels.weights.trellis._layout import validate_block_size
+from piper_kernels.weights.trellis._layout import uniform_3d_span_bytes, validate_block_size
 
 from .contracts import MoEOperands, MoEWeightKind, MoEWeightOperands
 
@@ -684,8 +684,37 @@ def reject_weight_aliasing(ops: MoEOperands) -> None:
             raise ValueError("MoE out tensor must not alias weight storage")
 
 
+def is_trellis_qdata_aligned(
+    qdata: torch.Tensor,
+    *,
+    min_bytes: int = 4,
+    align_bytes: int = 4,
+) -> bool:
+    """Check whether Trellis 1-D or 3-D uniform bitstream storage meets kernel alignment."""
+    if qdata.ndim == 1:
+        if not qdata.is_contiguous():
+            return False
+        span_bytes = qdata.numel()
+    elif qdata.ndim == 3:
+        if not _is_slot_contiguous(qdata):
+            return False
+        if qdata.shape[0] > 1 and qdata.stride(0) % align_bytes != 0:
+            return False
+        span_bytes = uniform_3d_span_bytes(
+            qdata.shape[0], qdata.shape[1], qdata.shape[2], qdata.stride(0)
+        )
+    else:
+        return False
+    return (
+        span_bytes >= min_bytes
+        and span_bytes % align_bytes == 0
+        and qdata.data_ptr() % align_bytes == 0
+    )
+
+
 __all__ = [
     "extract_weight_storage",
+    "is_trellis_qdata_aligned",
     "reject_autograd",
     "reject_weight_aliasing",
     "unwrap_prepared_activation",

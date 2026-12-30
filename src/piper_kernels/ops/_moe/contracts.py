@@ -895,6 +895,29 @@ class MoEBackend(Protocol):
     ) -> tuple[MoECompileCandidate, ...]: ...
 
 
+type Int8InputPreparer = Callable[
+    [torch.Tensor, torch.Tensor | None],
+    tuple[torch.Tensor, torch.Tensor],
+]
+
+
+@dataclass(frozen=True, slots=True)
+class MoERunOperands:
+    """Resolved execution context shared across MoE decode and prefill chunk drivers."""
+
+    weights: MoEWeightOperands
+    expert_to_slot: torch.Tensor | None
+    target: AcceleratorTarget
+    backend: MoEBackend
+    accumulate: bool
+    active_slots_hint: int
+    num_slots: int
+    hidden_size: int
+    intermediate_size: int
+    gate_up_out: int
+    activation: Activation
+
+
 __all__ = [
     "ACTIVATE_BLOCK_SIZE",
     "ACTIVATE_NUM_WARPS",
@@ -914,6 +937,7 @@ __all__ = [
     "Int8ActivatePlan",
     "Int8GemvPlan",
     "Int8GemvTilePlan",
+    "Int8InputPreparer",
     "Int8MoEPlan",
     "Int8MoEPlanInputs",
     "Int8PrefillInputs",
@@ -922,6 +946,7 @@ __all__ = [
     "MoECompileCandidate",
     "MoECompileInputs",
     "MoEOperands",
+    "MoERunOperands",
     "MoEWeightKind",
     "MoEWeightOperands",
     "OfflineCompileFn",

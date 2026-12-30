@@ -59,21 +59,18 @@ class NvidiaSparseProjectionBackend:
             raise ValueError(f"Unsupported NVIDIA sparse projection target: {target}")
         return arch
 
-    def _resolve_target_and_arch(
-        self,
-        device: torch.device,
-        *,
-        target: AcceleratorTarget | None = None,
-    ) -> tuple[AcceleratorTarget, NvidiaArchTuning]:
-        resolved = AcceleratorTarget.from_device(device) if target is None else target
-        return resolved, self._arch_for_target(resolved)
+    @property
+    def overlap_streams(self) -> bool:
+        """Overlap multi-chunk attention and output projection on NVIDIA CUDA side streams."""
+        return True
 
-    @staticmethod
-    def _plan_for_arch(
+    def plan_projection(
+        self,
         target: AcceleratorTarget,
-        arch: NvidiaArchTuning,
         inputs: SparseProjectionInputs,
     ) -> SparseProjectionPlan:
+        """Resolve ``inputs`` into a complete NVIDIA ``SparseProjectionPlan``."""
+        arch = self._arch_for_target(target)
         if inputs.head_dim not in HEAD_DIM_VALUES:
             raise ValueError(
                 f"Unsupported NVIDIA sparse projection head_dim={inputs.head_dim} "
@@ -114,20 +111,6 @@ class NvidiaSparseProjectionBackend:
             waves_per_eu=None,
         )
 
-    @property
-    def overlap_streams(self) -> bool:
-        """Overlap multi-chunk attention and output projection on NVIDIA CUDA side streams."""
-        return True
-
-    def plan_projection(
-        self,
-        target: AcceleratorTarget,
-        inputs: SparseProjectionInputs,
-    ) -> SparseProjectionPlan:
-        """Resolve ``inputs`` into a complete NVIDIA ``SparseProjectionPlan``."""
-        arch = self._arch_for_target(target)
-        return self._plan_for_arch(target, arch, inputs)
-
     def _resolve_plan(
         self,
         input_qdata: torch.Tensor,
@@ -138,7 +121,9 @@ class NvidiaSparseProjectionBackend:
         rotary_dim: int = 0,
         target: AcceleratorTarget | None = None,
     ) -> SparseProjectionPlan:
-        resolved_target, arch = self._resolve_target_and_arch(input_qdata.device, target=target)
+        resolved_target = (
+            AcceleratorTarget.from_device(input_qdata.device) if target is None else target
+        )
         heads = (
             weight_qdata.shape[0] // head_dim
             if head_dim > 0 and weight_qdata.shape[0] % head_dim == 0
@@ -152,7 +137,7 @@ class NvidiaSparseProjectionBackend:
             rotary_dim=rotary_dim,
             operands_aligned=check_operands_aligned(input_qdata, weight_qdata),
         )
-        return self._plan_for_arch(resolved_target, arch, inputs)
+        return self.plan_projection(resolved_target, inputs)
 
     def project_query(
         self,

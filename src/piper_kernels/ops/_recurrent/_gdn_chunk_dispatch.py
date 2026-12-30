@@ -415,3 +415,11 @@ def launch_gdn_chunked(spec: GdnLaunchSpec) -> tuple[torch.Tensor, bool]:
             **fence_opts,
         )
     return output, fuse_norm
+
+
+__all__ = [
+    "GdnLaunchSpec",
+    "OutNormArgs",
+    "launch_gdn_chunked",
+    "unpack_out_norm",
+]
