@@ -544,6 +544,65 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
         amd_tuning.validate_tuning(
             replace(
                 amd_base,
+                tc_up=WaveSchedule(
+                    tiles=(
+                        WaveTile(
+                            config=TileConfig(
+                                block_m=64, block_n=128, block_k=64, num_warps=8, num_stages=1
+                            )
+                        ),
+                    )
+                ),
+            ),
+            arch="gfx1201",
+        )
+    amd_wide_bf16 = replace(
+        amd_base,
+        tc_down=WaveSchedule(
+            tiles=(
+                WaveTile(config=TileConfig(64, 32, 64, num_warps=8, num_stages=2)),
+                WaveTile(config=TileConfig(64, 16, 64, num_warps=8, num_stages=1)),
+            )
+        ),
+        tc_up=WaveSchedule(
+            tiles=(
+                WaveTile(config=TileConfig(32, 128, 64, num_warps=8, num_stages=1), wave_cost=1.1),
+                WaveTile(config=TileConfig(64, 64, 64, num_warps=8, num_stages=1), wave_cost=1.0),
+            )
+        ),
+    )
+    amd_tuning.validate_tuning(amd_wide_bf16, arch="gfx1201")
+    wide_bf16_be = amd_backend.make_backend(amd_wide_bf16)
+    wide_bf16_m32 = wide_bf16_be.plan_tc(
+        AcceleratorTarget("hip", "gfx1201"),
+        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=32),
+        num_sms=32,
+    )
+    assert (wide_bf16_m32.up_block_m, wide_bf16_m32.up_block_h, wide_bf16_m32.up_num_warps) == (
+        32,
+        32,
+        8,
+    )
+    wide_bf16_m64 = wide_bf16_be.plan_tc(
+        AcceleratorTarget("hip", "gfx1201"),
+        HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=64),
+        num_sms=32,
+    )
+    assert (wide_bf16_m64.block_m, wide_bf16_m64.down_block_n, wide_bf16_m64.down_num_warps) == (
+        64,
+        32,
+        8,
+    )
+    assert (wide_bf16_m64.up_block_m, wide_bf16_m64.up_block_h, wide_bf16_m64.up_num_warps) == (
+        64,
+        16,
+        8,
+    )
+
+    with pytest.raises(ValueError, match="<= 4096"):
+        amd_tuning.validate_tuning(
+            replace(
+                amd_base,
                 int8_tc_down=WaveSchedule(
                     tiles=(
                         WaveTile(

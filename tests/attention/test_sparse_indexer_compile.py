@@ -540,6 +540,15 @@ def test_nvidia_portable_lds_radix_kernels_compile_zero_spills(
             marks=REQUIRES_LINUX_HIP,
             id="gfx1201-h64-q16-qsubs4",
         ),
+        pytest.param(
+            hip_target("gfx1201"),
+            128,
+            16,
+            1,
+            1,
+            marks=REQUIRES_LINUX_HIP,
+            id="gfx1201-h128-q16-multih",
+        ),
     ],
 )
 def test_score_mtp_m32_and_partial_qsubs_compile_zero_spills(
