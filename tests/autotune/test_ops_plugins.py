@@ -179,6 +179,123 @@ def test_qkv_prepare_autotune_v2_stages(monkeypatch: pytest.MonkeyPatch) -> None
             assert harness.spills(trait_key, cfg) == 0, (trait_key, cfg)
 
 
+def test_sampling_make_verify_workload_and_rdna4_fallback_spills() -> None:
+    """Verify verify-workload ``draft_probs`` modes and live RDNA4 fallback spill detection."""
+    cpu = torch.device("cpu")
+    ctrl = sampling_harness.make_controls(temperature=0.8)
+    k = sampling_harness.VERIFY_DRAFT_TOKENS
+
+    dirac = sampling_harness.make_verify_workload(
+        cpu, batch_size=2, vocab_size=64, controls=ctrl, flat_zeros=False, seed=0
+    )
+    assert dirac.draft_probs is None
+    assert dirac.draft_prob_indices is None
+
+    dense = sampling_harness.make_verify_workload(
+        cpu,
+        batch_size=2,
+        vocab_size=64,
+        controls=ctrl,
+        flat_zeros=False,
+        seed=0,
+        draft_probs="dense",
+        block_verification=True,
+    )
+    assert dense.draft_probs is not None
+    assert dense.draft_probs.shape == (2, k, 64)
+    assert dense.draft_probs.dtype is torch.float32
+    assert dense.draft_prob_indices is None
+
+    sparse = sampling_harness.make_verify_workload(
+        cpu, batch_size=2, vocab_size=64, controls=ctrl, flat_zeros=False, seed=0, draft_probs=8
+    )
+    assert sparse.draft_probs is not None
+    assert sparse.draft_prob_indices is not None
+    assert sparse.draft_probs.shape == (2, k, 8)
+    assert sparse.draft_probs.dtype is torch.bfloat16
+    assert sparse.draft_prob_indices.shape == (2, k, 8)
+    assert sparse.draft_prob_indices.dtype is torch.int64
+
+    for bad in (0, -1, 65, True, False, "sparse"):
+        with pytest.raises(ValueError, match="draft_probs must be"):
+            sampling_harness.make_verify_workload(
+                cpu,
+                batch_size=2,
+                vocab_size=64,
+                controls=ctrl,
+                flat_zeros=False,
+                seed=0,
+                draft_probs=bad,  # type: ignore[arg-type]
+            )
+
+    if rdna4_available():
+        dev = torch.device("cuda:0")
+        live_target = AcceleratorTarget.from_device(dev)
+        fb_harness = amd_sampling_stages.FALLBACK.prepare(dev, live_target)
+        assert fb_harness.spills is not None
+        prod_fb = amd_sampling_stages.amd_tuning.resolve_arch_tuning(live_target).fallback
+        assert fb_harness.spills("fallback", prod_fb) == 0
+        assert fb_harness.spills("fallback", BlockConfig(4096, 8)) > 0
+
+
+def _light_sample_workload(
+    _dev: torch.device,
+    *,
+    batch_size: int,
+    vocab_size: int,
+    controls: Any,
+    flat_zeros: bool,
+    seed: int,
+    with_bitmask: bool = False,
+) -> sampling_harness.SampleWorkload:
+    del seed, with_bitmask
+    val = 0.0 if flat_zeros else 1.0
+    logits = torch.full((1, 1), val, dtype=torch.bfloat16).expand(batch_size, vocab_size)
+    return sampling_harness.SampleWorkload(logits=logits, controls=controls)
+
+
+def _light_verify_workload(
+    _dev: torch.device,
+    *,
+    batch_size: int,
+    vocab_size: int,
+    controls: Any,
+    flat_zeros: bool,
+    seed: int,
+    draft_probs: Any = None,
+    block_verification: bool = False,
+    **_unused: Any,
+) -> sampling_harness.VerifyWorkload:
+    del seed, _unused
+    num_draft = sampling_harness.VERIFY_DRAFT_TOKENS
+    val = 0.0 if flat_zeros else 1.0
+    target_logits = torch.full((1, 1, 1), val, dtype=torch.bfloat16).expand(
+        batch_size, num_draft + 1, vocab_size
+    )
+    draft_tokens = torch.empty((batch_size, num_draft), dtype=torch.int64, device="meta")
+    draft_probs_t: torch.Tensor | None = None
+    draft_prob_indices: torch.Tensor | None = None
+    if draft_probs == "dense":
+        draft_probs_t = torch.empty(
+            (batch_size, num_draft, vocab_size), dtype=torch.float32, device="meta"
+        )
+    elif isinstance(draft_probs, int) and not isinstance(draft_probs, bool) and draft_probs > 0:
+        draft_probs_t = torch.empty(
+            (batch_size, num_draft, draft_probs), dtype=torch.bfloat16, device="meta"
+        )
+        draft_prob_indices = torch.empty(
+            (batch_size, num_draft, draft_probs), dtype=torch.int64, device="meta"
+        )
+    return sampling_harness.VerifyWorkload(
+        target_logits=target_logits,
+        draft_tokens=draft_tokens,
+        controls=controls,
+        draft_probs=draft_probs_t,
+        draft_prob_indices=draft_prob_indices,
+        block_verification=block_verification,
+    )
+
+
 def test_sampling_autotune_stages_distinguish_all_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -193,46 +310,6 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
         (AcceleratorTarget("hip", "gfx1200"), 16, amd_sampling_stages),
         (AcceleratorTarget("hip", "gfx1201"), 32, amd_sampling_stages),
     )
-
-    def _light_sample_workload(
-        _dev: torch.device,
-        *,
-        batch_size: int,
-        vocab_size: int,
-        controls: Any,
-        flat_zeros: bool,
-        seed: int,
-        with_bitmask: bool = False,
-    ) -> sampling_harness.SampleWorkload:
-        del seed, with_bitmask
-        val = 0.0 if flat_zeros else 1.0
-        logits = torch.full((1, 1), val, dtype=torch.bfloat16).expand(batch_size, vocab_size)
-        return sampling_harness.SampleWorkload(logits=logits, controls=controls)
-
-    def _light_verify_workload(
-        _dev: torch.device,
-        *,
-        batch_size: int,
-        vocab_size: int,
-        controls: Any,
-        flat_zeros: bool,
-        seed: int,
-        block_verification: bool = False,
-        **_unused: Any,
-    ) -> sampling_harness.VerifyWorkload:
-        del seed, _unused
-        num_draft = sampling_harness.VERIFY_DRAFT_TOKENS
-        val = 0.0 if flat_zeros else 1.0
-        target_logits = torch.full((1, 1, 1), val, dtype=torch.bfloat16).expand(
-            batch_size, num_draft + 1, vocab_size
-        )
-        draft_tokens = torch.empty((batch_size, num_draft), dtype=torch.int64, device="meta")
-        return sampling_harness.VerifyWorkload(
-            target_logits=target_logits,
-            draft_tokens=draft_tokens,
-            controls=controls,
-            block_verification=block_verification,
-        )
 
     monkeypatch.setattr(sampling_harness, "make_sample_workload", _light_sample_workload)
     monkeypatch.setattr(sampling_harness, "make_verify_workload", _light_verify_workload)
@@ -266,24 +343,38 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
             )
             return torch.empty((logits.shape[0],), dtype=torch.int64), torch.empty((1,))
 
+        verify_modes: list[tuple[str, bool, bool]] = []
+
         def _capture_verify(
             target_logits: torch.Tensor,
             draft_tokens: torch.Tensor,
-            _draft_probs: Any,
+            draft_probs: torch.Tensor | None,
             controls: Any,
             *,
+            draft_prob_indices: torch.Tensor | None = None,
+            block_verification: bool = False,
             backend: Any,
             _t: AcceleratorTarget = target,
             _mps: int = mp_count,
             _out: list[Any] = captured,
+            _modes: list[tuple[str, bool, bool]] = verify_modes,
             **_kwargs: Any,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             total_steps = int(draft_tokens.shape[0]) * (int(draft_tokens.shape[1]) + 1)
+            vocab_size = int(target_logits.shape[-1])
             plan = backend.plan(
                 _t,
-                SamplingInputs(num_rows=total_steps, vocab_size=int(target_logits.shape[-1])),
+                SamplingInputs(num_rows=total_steps, vocab_size=vocab_size),
                 num_multiprocessors=_mps,
             )
+            if draft_probs is not None and draft_prob_indices is None:
+                assert draft_probs.shape == (*draft_tokens.shape, vocab_size)
+            dp_mode = (
+                "dirac"
+                if draft_probs is None
+                else ("dense" if draft_prob_indices is None else "sparse")
+            )
+            _modes.append((dp_mode, block_verification, vocab_size % 16 == 0))
             _out.append(
                 (
                     "verify",
@@ -367,12 +458,13 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
         # Verify AMD SGPR spill policy & kernel scoping: pipeline stages strictly check their
         # own kernels with 0 SGPR spills; fallback permits zero-scratch SGPR-to-VGPR spills.
         for stage_defn, exp_sgpr, exp_probes, exp_kernels in (
-            (mod.STATS, target.is_amd_hip, 5, sampling_harness._STATS_KERNELS),
-            (mod.COMPACT, target.is_amd_hip, 4, sampling_harness._COMPACT_KERNELS),
-            (mod.REDUCE, target.is_amd_hip, 5, sampling_harness._REDUCE_KERNELS),
-            (mod.FALLBACK, False, 4, sampling_harness._FALLBACK_KERNELS),
+            (mod.STATS, target.is_amd_hip, 6, sampling_harness._STATS_KERNELS),
+            (mod.COMPACT, target.is_amd_hip, 5, sampling_harness._COMPACT_KERNELS),
+            (mod.REDUCE, target.is_amd_hip, 6, sampling_harness._REDUCE_KERNELS),
+            (mod.FALLBACK, False, 5, sampling_harness._FALLBACK_KERNELS),
         ):
             probed: list[tuple[str, bool, int]] = []
+            verify_modes.clear()
             monkeypatch.setattr(
                 engine,
                 "triton_spills",
@@ -392,3 +484,8 @@ def test_sampling_autotune_stages_distinguish_all_candidates(
             assert harness.spills(shape, stage_defn.prod_cfg(arch_tbl, shape)) == 0
             exp_label = ",".join(getattr(k, "__name__", str(k)) for k in exp_kernels)
             assert probed == [(exp_label, exp_sgpr, exp_probes)]
+            assert verify_modes == [
+                ("dirac", False, True),
+                ("dense", True, False),
+                ("sparse", True, True),
+            ]

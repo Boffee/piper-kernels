@@ -17,9 +17,13 @@ from _trellis_fixtures import make_trellis_3d, uniform_to_variable
 from _triton_inspection import record_triton_launches
 
 from piper_kernels._triton.targets import AcceleratorTarget, device_last_level_cache_bytes
+from piper_kernels._tuning import DispatchThreshold
 from piper_kernels.ops import moe_ffn
 from piper_kernels.ops._linear.convrot.trellis.contracts import default_w8a8_scratch_budget
+from piper_kernels.ops._moe import contracts as moe_contracts
+from piper_kernels.ops._moe._amd import backend as amd_backend
 from piper_kernels.ops._moe._amd import tuning as amd_tuning
+from piper_kernels.ops._moe._nvidia import backend as nv_backend
 from piper_kernels.ops._moe._nvidia import tuning as nv_tuning
 from piper_kernels.weights import ConvRotTrellisTensor
 
@@ -330,15 +334,15 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing() -> None:
     def _scratch_budget(rows: int) -> int:
         return scratch_cap + rows * 56 * 1024
 
-    def _run_windowed(rows: int):
+    def _run_windowed(rows: int, *, backend: moe_contracts.MoEBackend | None = None):
         x = rand_x(rows, 4608, scale=1.0)
         ids = torch.zeros((rows, 1), device=device, dtype=torch.int64)
         wts = const_wts(rows, 1, 0.75)
-        _ = call_moe(x, weights, ids, wts)  # warm JIT/caches first
+        _ = call_moe(x, weights, ids, wts, backend=backend)  # warm JIT/caches first
         torch.cuda.synchronize()
         baseline = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
-        actual, launches = run_moe_and_record(x, weights, ids, wts)
+        actual, launches = run_moe_and_record(x, weights, ids, wts, backend=backend)
         torch.cuda.synchronize()
         return actual, x, ids, wts, launches, torch.cuda.max_memory_allocated() - baseline
 
@@ -358,13 +362,21 @@ def test_gpu_trellis_prefill_intra_expert_row_windowing() -> None:
         assert arch_cfg is not None
         if arch_cfg.trellis_gemm_max_avg_m.limit is not None:
             over_rows = arch_cfg.trellis_gemm_max_avg_m.limit + 8
-            actual_hi, x_hi, ids_hi, wts_hi, launches_hi, peak_hi = _run_windowed(over_rows)
-            dec_hi, grp_hi, gluon_hi = _prefill_launch_counts(launches_hi)
-            assert gluon_hi == 0
-            assert dec_hi > 2
-            assert grp_hi == dec_hi
-            assert peak_hi < _scratch_budget(over_rows)
-            assert_trellis_prefill_matches_oracle(actual_hi, x_hi, weights, ids_hi, wts_hi)
+            fb_backend: moe_contracts.MoEBackend | None = None
+        else:
+            over_rows = 24
+            fb_backend = (amd_backend if rdna4_available() else nv_backend).make_backend(
+                replace(arch_cfg, trellis_gemm_max_avg_m=DispatchThreshold(16))
+            )
+        actual_hi, x_hi, ids_hi, wts_hi, launches_hi, peak_hi = _run_windowed(
+            over_rows, backend=fb_backend
+        )
+        dec_hi, grp_hi, gluon_hi = _prefill_launch_counts(launches_hi)
+        assert gluon_hi == 0
+        assert dec_hi > 2
+        assert grp_hi == dec_hi
+        assert peak_hi < _scratch_budget(over_rows)
+        assert_trellis_prefill_matches_oracle(actual_hi, x_hi, weights, ids_hi, wts_hi)
         return
     assert n_dec > 2
     assert n_grp == n_dec

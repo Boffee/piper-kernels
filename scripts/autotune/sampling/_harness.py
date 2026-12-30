@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -163,7 +163,7 @@ class _VerifySpec:
     vocab_size: int
     controls: SamplingControls
     flat_zeros: bool = False
-    sparse_draft_k: int = 0
+    draft_probs: Literal["dense"] | int | None = None
     with_seen_mask: bool = False
     with_bitmask: bool = False
     block_verification: bool = False
@@ -245,12 +245,16 @@ def make_verify_workload(
     controls: SamplingControls,
     flat_zeros: bool,
     seed: int,
-    sparse_draft_k: int = 0,
+    draft_probs: Literal["dense"] | int | None = None,
     with_seen_mask: bool = False,
     with_bitmask: bool = False,
     block_verification: bool = False,
 ) -> VerifyWorkload:
-    """Allocate a synthetic speculative-verification workload on ``dev``."""
+    """Allocate a synthetic speculative-verification workload on ``dev``.
+
+    ``draft_probs`` selects the draft distribution representation: ``None`` for Dirac,
+    ``"dense"`` for full-vocab FP32 probabilities, or a positive ``int`` ``k`` for sparse top-k.
+    """
     num_draft = VERIFY_DRAFT_TOKENS
     target_logits = _make_logits(
         (batch_size, num_draft + 1, vocab_size), dev=dev, flat_zeros=flat_zeros, seed=seed
@@ -260,19 +264,35 @@ def make_verify_workload(
         0, vocab_size, (batch_size, num_draft), generator=gen, dtype=torch.int64
     ).to(dev)
     draft_prob_indices: torch.Tensor | None = None
-    draft_probs: torch.Tensor | None = None
-    if sparse_draft_k > 0:
+    draft_probs_t: torch.Tensor | None = None
+    if draft_probs == "dense":
+        draft_probs_t = torch.full(
+            (batch_size, num_draft, vocab_size),
+            1.0 / vocab_size,
+            device=dev,
+            dtype=torch.float32,
+        )
+    elif (
+        isinstance(draft_probs, int)
+        and not isinstance(draft_probs, bool)
+        and 0 < draft_probs <= vocab_size
+    ):
         draft_prob_indices = (
-            torch.arange(sparse_draft_k, dtype=torch.int64, device=dev)
-            .view(1, 1, sparse_draft_k)
-            .expand(batch_size, num_draft, sparse_draft_k)
+            torch.arange(draft_probs, dtype=torch.int64, device=dev)
+            .view(1, 1, draft_probs)
+            .expand(batch_size, num_draft, draft_probs)
             .contiguous()
         )
-        draft_probs = torch.full(
-            (batch_size, num_draft, sparse_draft_k),
-            1.0 / sparse_draft_k,
+        draft_probs_t = torch.full(
+            (batch_size, num_draft, draft_probs),
+            1.0 / draft_probs,
             device=dev,
             dtype=torch.bfloat16,
+        )
+    elif draft_probs is not None:
+        raise ValueError(
+            "draft_probs must be None, 'dense', or an int in 1..vocab_size, "
+            f"got {draft_probs!r} (vocab_size={vocab_size})"
         )
     packed_words = (vocab_size + 31) // 32
     seen_mask = (
@@ -289,7 +309,7 @@ def make_verify_workload(
         target_logits=target_logits,
         draft_tokens=draft_tokens,
         controls=controls,
-        draft_probs=draft_probs,
+        draft_probs=draft_probs_t,
         draft_prob_indices=draft_prob_indices,
         seen_mask=seen_mask,
         token_bitmask=token_bitmask,
@@ -330,7 +350,7 @@ def _materialize_spec(dev: torch.device, spec: _SamplingSpec, seed: int) -> _Sam
         controls=spec.controls,
         flat_zeros=spec.flat_zeros,
         seed=seed,
-        sparse_draft_k=spec.sparse_draft_k,
+        draft_probs=spec.draft_probs,
         with_seen_mask=spec.with_seen_mask,
         with_bitmask=spec.with_bitmask,
         block_verification=spec.block_verification,
@@ -384,15 +404,24 @@ def _spill_specs(*, include_k1: bool) -> tuple[_SamplingSpec, ...]:
         else ()
     )
     return (
-        _SampleSpec(16, PIPELINE_VOCAB_SIZE, _XFORM_CTRL, with_bitmask=True),
+        # Unaligned vocab (+1) disables divisible_by_16 load vectorization so sample_fallback
+        # and dense block-verify fallback match the unspecialized offline compile contract.
+        _SampleSpec(16, PIPELINE_VOCAB_SIZE + 1, _XFORM_CTRL, with_bitmask=True),
         *k1,
         _TopKSpec(16, PIPELINE_VOCAB_SIZE, k=16, logit_scale=0.5, logit_softcap=12.0),
         _VerifySpec(4, PIPELINE_VOCAB_SIZE, _VERIFY_CTRL),
         _VerifySpec(
             4,
+            PIPELINE_VOCAB_SIZE + 1,
+            _BLOCK_VERIFY_CTRL,
+            draft_probs="dense",
+            block_verification=True,
+        ),
+        _VerifySpec(
+            4,
             PIPELINE_VOCAB_SIZE,
             _BLOCK_VERIFY_CTRL,
-            sparse_draft_k=16,
+            draft_probs=16,
             with_seen_mask=True,
             with_bitmask=True,
             block_verification=True,

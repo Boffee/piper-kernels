@@ -15,7 +15,10 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.ops import Activation, PreparedActivation, moe_ffn, prepare_input
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
+from piper_kernels.ops._moe import contracts as moe_contracts
+from piper_kernels.ops._moe import dispatch as moe_dispatch
 from piper_kernels.ops._moe import reference as moe_reference
+from piper_kernels.ops._moe import validation as moe_validation
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 from piper_kernels.weights.trellis import TrellisLayout, resolve_block_size
 
@@ -252,8 +255,20 @@ def call_moe(
     weights: MoEFixture,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
+    *,
+    backend: moe_contracts.MoEBackend | None = None,
     **kwargs: Any,
 ) -> torch.Tensor:
+    if backend is not None:
+        if isinstance(x, PreparedActivation) or kwargs:
+            raise ValueError("backend override supports raw tensor inputs without extra kwargs")
+        storage, _, _, _, _ = moe_validation.extract_weight_storage(
+            weights.gate_up, weights.down, activation=weights.to_activation()
+        )
+        ops = moe_contracts.MoEOperands(
+            input=x, topk_ids=topk_ids, topk_weights=topk_weights, weights=storage
+        )
+        return moe_dispatch.run_moe_ffn(ops, backend=backend)
     return moe_ffn(
         x,
         weights.gate_up,

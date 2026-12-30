@@ -41,6 +41,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- AMD RDNA4 (`gfx1201`) `sampling` autotune refresh, dense block-verify spill probe, & MoE
+  fallback test coverage: added an unaligned-vocab (`PIPELINE_VOCAB_SIZE + 1`) dense
+  `block_verification=True` (`draft_probs="dense"`) probe and unaligned `_SampleSpec` probe to
+  `scripts/autotune/sampling/_harness.py` so `sampling.fallback` catches real VGPR /
+  private-scratch spills (`40B` scratch / `9` VGPR spills at `block_size=4096, num_warps=8` on
+  `gfx1201` and `sample_fallback` spills on `sm120` when `divisible_by_16` load vectorization is
+  unavailable, matching `tests/sampling/test_compile.py`), refreshed provenance across all 4
+  `sampling.*` stages after `#913` (retaining the existing zero-spill `gfx1201` configs and
+  bringing `gfx1201` back to 69/69 `FRESH`), and updated `tests/moe/test_trellis_amd.py`,
+  `tests/moe/test_trellis.py`, and `tests/moe/test_compile.py` to exercise the AMD
+  `trellis_gemm_max_avg_m` decoded-scratch fallback via an explicit backend threshold override.
 - NVIDIA Blackwell (`sm120` / RTX 5090) autotune refresh (`71/71` stages `FRESH`, zero-spill):
   re-tuned all 10 stale stages across `recurrent` (6 stages) and `sampling` (4 stages) on idle
   RTX 5090 hardware; `recurrent.gdn_recurrent[head_dim=64]` improved from `num_warps=8` to
