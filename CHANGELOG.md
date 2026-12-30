@@ -30,7 +30,7 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   shared `empty_active(torch.Tensor)` / `dequantize()` on `QuantizedWeight`, and added
   dense `torch.Tensor` transcoding with bounded scratch VRAM on `ConvRotInt8Tensor` (2-D, 3-D
   including outer-strided slabs, and 5-D Conv3D via zero-scratch fused Triton kernel
-  `convrot_dequantize_groups_kernel`) and `ConvRotTrellisTensor` (2-D and 3-D, uniform and
+  `convrot_int8_dequantize_groups_kernel`) and `ConvRotTrellisTensor` (2-D and 3-D, uniform and
   variable-row, <=16 MiB INT8 scratch on GPU) while preserving 2-D
   `ConvRotTrellisTensor -> ConvRotInt8Tensor` transcoding.
 - **Breaking (`piper_kernels.ops` normalization redesign & LayerNorm/AdaLN fusion):**

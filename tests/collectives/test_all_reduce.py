@@ -303,6 +303,21 @@ def test_mailbox_op_and_warmup_validation_with_fake_tensors(
 
         _expect_err("CollectiveMailbox", lambda: all_reduce(x, object()), TypeError)  # type: ignore[arg-type]
         _expect_err("autograd", lambda: _ar(_e(1, 64, requires_grad=True)), RuntimeError)
+        with torch.autograd.forward_ad.dual_level():
+            dx = torch.autograd.forward_ad.make_dual(_e(1, 64), _e(1, 64))
+            dres = torch.autograd.forward_ad.make_dual(_e(1, 64), _e(1, 64))
+            dw = torch.autograd.forward_ad.make_dual(_e(64), _e(64))
+            _expect_err("autograd", lambda: _ar(dx), RuntimeError)
+            _expect_err("autograd", lambda: reduce_scatter(dx, mb, dim=1), RuntimeError)
+            _expect_err("autograd", lambda: all_gather(dx, mb, dim=0), RuntimeError)
+            _expect_err("autograd", lambda: _ar(_e(1, 64), residual=dres), RuntimeError)
+            _expect_err("autograd", lambda: _ar(_e(1, 64), norm=Norm.rms(dw)), RuntimeError)
+            _expect_err(
+                "autograd",
+                lambda: _ar(_e(1, 64), residual=_e(1, 64), input_norm=Norm.rms(dw)),
+                RuntimeError,
+            )
+        _expect_err("negated or conjugated", lambda: _ar(residual=torch._neg_view(res)))
         _expect_err(
             "all_reduce input_norm must be a Norm",
             lambda: _ar(residual=res, input_norm=in_w),

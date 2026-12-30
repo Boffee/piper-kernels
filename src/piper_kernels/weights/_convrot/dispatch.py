@@ -11,7 +11,8 @@ import torch
 
 from piper_kernels._triton.runtime import device_context
 
-from .kernels import convrot_dequantize_groups_kernel, convrot_rotate_groups_kernel
+from .int8.kernels.dequantize import convrot_int8_dequantize_groups_kernel
+from .kernels import convrot_rotate_groups_kernel
 
 
 def dequantize_convrot_int8_out(
@@ -46,7 +47,7 @@ def dequantize_convrot_int8_out(
         s_slot_stride = 0
 
     with device_context(qdata.device):
-        convrot_dequantize_groups_kernel[(total_flat_rows * tiles_per_row,)](
+        convrot_int8_dequantize_groups_kernel[(total_flat_rows * tiles_per_row,)](
             qdata,
             scale,
             out,

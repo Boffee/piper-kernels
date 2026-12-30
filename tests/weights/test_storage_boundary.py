@@ -2592,7 +2592,7 @@ def test_dense_transcode_gpu_parity_kernels_and_cuda_graph() -> None:
         with capture_triton_launches() as launched:
             assert w.transcode(out=out) is out
         assert out.data_ptr() == ptr
-        assert any("convrot_dequantize_groups_kernel" in name for name in launched), launched
+        assert any("convrot_int8_dequantize_groups_kernel" in name for name in launched), launched
         torch.testing.assert_close(out.cpu(), cpu_ref, rtol=0, atol=0)
         torch.testing.assert_close(w.transcode(torch.Tensor).cpu(), cpu_ref, rtol=0, atol=0)
         torch.testing.assert_close(w.dequantize().cpu(), cpu_ref, rtol=0, atol=0)
