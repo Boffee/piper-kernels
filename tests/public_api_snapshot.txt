@@ -200,6 +200,7 @@ class Activation:
   classmethod gelu_tanh(cls, *, input_softcap: float | None = None) -> Activation
   classmethod relu2(cls, *, input_softcap: float | None = None) -> Activation
   classmethod swiglu(cls, *, up_first: bool = False, gate_bound: float | None = None, up_bound: float | None = None, gate_alpha: float | None = None, up_bias: float | None = None) -> Activation
+  def __call__(self, input: torch.Tensor) -> torch.Tensor
   def __init__(self) -> None
   property is_gated -> bool
   property name -> Literal['gelu_tanh', 'relu2', 'swiglu']

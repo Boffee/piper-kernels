@@ -55,6 +55,7 @@ _SUITE = (
     "tests/hyper_connections",
     "tests/recurrent",
     "tests/sampling",
+    "tests/test_activation.py",
     "tests/test_rms_norm.py",
     "tests/test_stochastic_quantization.py",
     "tests/triton/test_last_cta_gpu.py",

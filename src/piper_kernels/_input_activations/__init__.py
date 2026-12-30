@@ -14,8 +14,10 @@ from typing import Any, Literal, overload
 import torch
 
 from piper_kernels._validation import (
+    autocast_disabled,
     decode_compile_float,
     encode_compile_float,
+    require_strided,
     validate_finite_float,
     validate_positive_finite_float,
 )
@@ -29,6 +31,12 @@ LOGICAL_DTYPE_KINDS: dict[torch.dtype, str] = {
     torch.float32: "fp32",
 }
 
+_ACTIVATION_CALL_DTYPES: tuple[torch.dtype, ...] = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+)
 _INPUT_ACTIVATIONS = ("gelu_tanh", "relu2", "swiglu")
 _SUPPORTED_INPUT_ACTIVATIONS = (None, *_INPUT_ACTIVATIONS)
 
@@ -65,9 +73,11 @@ class Activation:
     """Immutable activation configuration for linear, FFN, and MoE operators.
 
     Construct via classmethod factories: :meth:`swiglu`, :meth:`gelu_tanh`, or
-    :meth:`relu2`. Modifier terms are consistent across activations: ``bound``
-    applies hard clipping (``min``/``clamp``) and ``softcap`` applies smooth
-    tanh capping (``c * tanh(x / c)``), prefixed by the operand they cap.
+    :meth:`relu2`. Instances are directly callable (``activation(input)``) for
+    portable PyTorch evaluation matching the fused operators' FP32 intermediate
+    math. Modifier terms are consistent across activations: ``bound`` applies
+    hard clipping (``min``/``clamp``) and ``softcap`` applies smooth tanh
+    capping (``c * tanh(x / c)``), prefixed by the operand they cap.
     """
 
     _name: Literal["gelu_tanh", "relu2", "swiglu"]
@@ -170,6 +180,46 @@ class Activation:
     def is_gated(self) -> bool:
         """Return whether this activation consumes paired ``2 * I`` gated inputs."""
         return self._name == "swiglu"
+
+    def __call__(
+        self,
+        input: torch.Tensor,  # noqa: A002 - match torch.nn.functional / piper_kernels.ops terminology
+    ) -> torch.Tensor:
+        """Apply this activation with FP32 intermediates (FP64 for ``float64``) in ``input.dtype``.
+
+        Accepts unquantized strided floating-point tensors in ``float16``,
+        ``bfloat16``, ``float32``, or ``float64`` on any device (CPU, CUDA/ROCm,
+        ``meta``, or ``FakeTensorMode``) with full autograd and ``torch.compile``
+        support. Evaluates with autocast disabled so intermediate math matches
+        the fused ``ffn``, ``moe_ffn``, and ``prepare_input`` contracts. For
+        gated activations (:attr:`is_gated`), ``input`` must have ``ndim >= 1``
+        and an even last dimension (halved in the output).
+        """
+        if getattr(type(input), "_is_piper_quantized_weight", False):
+            raise TypeError(
+                f"Activation input must be an unquantized torch.Tensor, got {type(input).__name__}"
+            )
+        tensor = require_strided(input, name="Activation input", allow_neg_conj=True)
+        if tensor.dtype not in _ACTIVATION_CALL_DTYPES:
+            raise ValueError(
+                "Activation input must have dtype float16, bfloat16, float32, or float64, "
+                f"got {tensor.dtype}"
+            )
+        if self.is_gated:
+            if tensor.ndim < 1:
+                raise ValueError(
+                    f"Activation.{self._name}() input must be at least 1-D, got 0-D tensor"
+                )
+            last_dim = tensor.shape[-1]
+            if isinstance(last_dim, torch.SymInt) or torch.compiler.is_compiling():
+                msg = f"Activation.{self._name}() input last dimension must be even"
+                torch._check(last_dim % 2 == 0, lambda: msg)
+            elif last_dim % 2 != 0:
+                raise ValueError(
+                    f"Activation.{self._name}() input last dimension must be even, got {last_dim}"
+                )
+        with autocast_disabled(tensor.device):
+            return apply_activation(tensor, self).to(dtype=tensor.dtype)
 
     def __repr__(self) -> str:
         args: list[str] = []
@@ -596,11 +646,12 @@ def apply_activation(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     activation: Activation | None,
 ) -> torch.Tensor:
-    """Apply a validated :class:`Activation` (or identity for ``None``) with FP32 intermediates."""
+    """Apply a validated :class:`Activation` (or identity) in FP32 (FP64 for ``float64``)."""
     if activation is None:
         return input
+    calc_dtype = torch.float64 if input.dtype is torch.float64 else torch.float32
     if activation.name in ("gelu_tanh", "relu2"):
-        values = input.float()
+        values = input.to(dtype=calc_dtype)
         softcap = activation._input_softcap_opt
         if softcap is not None:
             values = softcap * torch.tanh(values / softcap)
@@ -608,7 +659,7 @@ def apply_activation(
             return torch.nn.functional.gelu(values, approximate="tanh")
         values = torch.nn.functional.relu(values)
         return values * values
-    first, second = input.float().chunk(2, dim=-1)
+    first, second = input.to(dtype=calc_dtype).chunk(2, dim=-1)
     up, gate = (first, second) if activation._up_first else (second, first)
     gate_bound = activation._gate_bound_opt
     up_bound = activation._up_bound_opt

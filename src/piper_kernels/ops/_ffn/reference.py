@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels._input_activations import Activation, apply_activation
+from piper_kernels._input_activations import Activation
 from piper_kernels._residual import apply_optional_residual as apply_residual
 
 
@@ -17,9 +17,9 @@ def ffn_slice(
     down_bias: torch.Tensor | None,
     activation: Activation,
 ) -> torch.Tensor:
-    """Compute one unquantized FFN slice using FP32 activation math with full autograd support."""
+    """Compute one unquantized FFN slice with FP32 (FP64 for float64) activation math."""
     projected = F.linear(input_slice, gate_up_weight, gate_up_bias)
-    activated = apply_activation(projected, activation).to(projected.dtype)
+    activated = activation(projected)
     return F.linear(activated, down_weight, down_bias)
 
 

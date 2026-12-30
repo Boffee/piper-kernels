@@ -5,6 +5,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.ops.Activation`: made `Activation` instances directly callable
+  (`activation(input)`) to evaluate SwiGLU (including `up_first`, bounds, and affine terms),
+  `gelu_tanh`, and `relu2` (including `input_softcap`) with autocast-disabled FP32 intermediates
+  (`float64` for `float64` inputs) matching `ffn`, `moe_ffn`, and `prepare_input` while returning
+  `input.dtype`.
+
 ### Fixed
 
 - `piper_kernels.ops.vocab_topk` (fallback intra-CTA global-scratch race): eliminated the
