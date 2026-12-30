@@ -9,7 +9,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._rms_norm import collapse_outer_dims
+from piper_kernels._norm import collapse_outer_dims_with_residual
 from piper_kernels._triton.runtime import cdiv, device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget
 
@@ -227,7 +227,7 @@ def launch_causal_conv1d_impl(  # noqa: PLR0913 - validated causal_conv1d operan
 
 def can_launch_softplus_decay_gates(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Return whether ``softplus_decay_gates_kernel`` can launch zero-copy for ``a`` and ``b``."""
-    return a.shape[-1] > 0 and collapse_outer_dims(a, b) is not None
+    return a.shape[-1] > 0 and collapse_outer_dims_with_residual(a, b) is not None
 
 
 def launch_softplus_decay_gates(
@@ -242,9 +242,9 @@ def launch_softplus_decay_gates(
     """Launch fused pure-Triton decay and update gate computation on ``a.device``."""
     if not torch.compiler.is_compiling():
         require_recurrent_target(a.device, operator="softplus_decay_gates")
-    collapsed = collapse_outer_dims(a, b)
+    collapsed = collapse_outer_dims_with_residual(a, b)
     assert collapsed is not None
-    total_rows, is_2d_strided, n1, n2, sa0, sa1, sa2, sb0, sb1, sb2 = collapsed
+    total_rows, is_2d_strided, n1, n2, sa0, sa1, sa2, _sr0, _sr1, _sr2, sb0, sb1, sb2 = collapsed
     num_heads = int(a.shape[-1])
     g_out = torch.empty(a.shape, dtype=torch.float32, device=a.device)
     beta_out = torch.empty(b.shape, dtype=torch.float32, device=b.device)

@@ -294,9 +294,10 @@ def make_gdn_fixture(
         Norm.rms(
             (0.5 + torch.rand((spec.d_v,), generator=gen)).to(device=dev, dtype=dtype),
             eps=1e-6,
-            gate=(
-                torch.randn((spec.batch, spec.seq_len, spec.h_v, spec.d_v), generator=gen) * 0.25
-            ).to(device=dev, dtype=dtype),
+        ).gated(
+            (torch.randn((spec.batch, spec.seq_len, spec.h_v, spec.d_v), generator=gen) * 0.25).to(
+                device=dev, dtype=dtype
+            )
         )
         if spec.has_rms_norm
         else None

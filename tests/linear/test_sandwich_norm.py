@@ -12,7 +12,7 @@ from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels._rms_norm.reference import rms_norm_reference
+from piper_kernels._norm.reference import norm_reference
 from piper_kernels.ops import Activation, Norm, linear, linear_projections, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
@@ -30,18 +30,7 @@ def _sandwich_reference(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(output, updated_residual)`` without mutating ``residual``."""
     res_copy = residual.clone()
-    out = rms_norm_reference(
-        x,
-        None if norm is None else norm._weight,
-        gate=None if norm is None else norm._gate,
-        gate_type="silu" if norm is None else norm._gate_type,
-        norm_before_gate=True if norm is None else norm._norm_before_gate,
-        eps=1e-6 if norm is None else norm._eps_value,
-        weight_offset=0.0 if norm is None else norm._weight_offset_value,
-        residual=res_copy,
-        input_norm=input_norm,
-        has_rms_norm=norm is not None,
-    )
+    out = norm_reference(x, norm, residual=res_copy, input_norm=input_norm)
     return out, res_copy
 
 
@@ -60,10 +49,12 @@ def test_sandwich_input_norm_validation_errors() -> None:
         linear_projections(x, [w], input_norm=Norm.rms(in_w))
     with pytest.raises(TypeError, match="prepare_input input_norm must be a Norm"):
         prepare_input(x, w, residual=res, input_norm=in_w)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="does not support Norm\\.layer"):
-        prepare_input(x, w, residual=res, input_norm=Norm.layer(in_w))
+    with pytest.raises(ValueError, match="does not support modulated Norm"):
+        prepare_input(
+            x, w, residual=res, input_norm=Norm.layer(in_w).modulated(torch.ones_like(in_w))
+        )
     with pytest.raises(ValueError, match="does not support gated Norm"):
-        prepare_input(x, w, residual=res, input_norm=Norm.rms(in_w, gate=gate))
+        prepare_input(x, w, residual=res, input_norm=Norm.rms(in_w).gated(gate))
     with pytest.raises(ValueError, match="Cannot combine residual, norm, or input_gate"):
         prepare_input(
             x, w, residual=res, input_norm=Norm.rms(in_w), activation=Activation.gelu_tanh()
@@ -163,7 +154,7 @@ def test_sandwich_input_norm_meta_tracing() -> None:
 @_REQUIRES_INT8_LINEAR
 @pytest.mark.parametrize("hidden_dim", [256, 9216], ids=["single-pass", "two-pass"])
 def test_sandwich_input_norm_gpu_unquantized_and_empty_projections(hidden_dim: int) -> None:
-    """Verify fused L0 rms_norm_kernel handles dense norm=None, input_gate, and empty projs."""
+    """Verify fused L0 norm_kernel handles dense norm=None, input_gate, and empty projs."""
     device = "cuda"
     dtype = torch.bfloat16
     torch.manual_seed(2201 + hidden_dim)
@@ -181,7 +172,7 @@ def test_sandwich_input_norm_gpu_unquantized_and_empty_projections(hidden_dim: i
         res_a = res_base.clone()
         with capture_triton_launches() as launches_a:
             prep_a = prepare_input(x, w1, residual=res_a, input_norm=in_cfg)
-        assert launches_a == ["rms_norm_kernel"], launches_a
+        assert launches_a == ["norm_kernel"], launches_a
         assert prep_a.data is not res_a
         torch.testing.assert_close(res_a, exp_res, rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(
@@ -200,7 +191,7 @@ def test_sandwich_input_norm_gpu_unquantized_and_empty_projections(hidden_dim: i
                 input_gate=g,
                 input_gate_type="sigmoid",
             )
-        assert "rms_norm_kernel" in launches_g, launches_g
+        assert "norm_kernel" in launches_g, launches_g
         torch.testing.assert_close(res_g, exp_res, rtol=1e-2, atol=1e-2)
         gated_exp = (
             exp_a.float() * torch.sigmoid(g.float().repeat_interleave(hidden_dim // 8, dim=-1))
@@ -212,7 +203,7 @@ def test_sandwich_input_norm_gpu_unquantized_and_empty_projections(hidden_dim: i
         res_empty = res_base.clone()
         with capture_triton_launches() as launches_empty:
             assert linear_projections(x, [], residual=res_empty, input_norm=in_cfg) == ()
-        assert launches_empty == ["rms_norm_kernel"], launches_empty
+        assert launches_empty == ["norm_kernel"], launches_empty
         torch.testing.assert_close(res_empty, exp_res, rtol=1e-2, atol=1e-2)
 
 
@@ -268,7 +259,7 @@ def test_sandwich_input_norm_gpu_convrot_int8_and_trellis_fused(
                 norm=out_cfg,
                 norm_out=norm_out_buf,
             )
-        assert launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], launches
+        assert launches == ["convrot_int8_norm_rotate_quantize_rows_kernel"], launches
         torch.testing.assert_close(res_i8, exp_res, rtol=1e-2, atol=1e-2)
         if norm_out_buf is not None:
             torch.testing.assert_close(norm_out_buf, exp_normed, rtol=1e-2, atol=1e-2)
@@ -284,7 +275,7 @@ def test_sandwich_input_norm_gpu_convrot_int8_and_trellis_fused(
         res_tr = res_base.clone()
         with capture_triton_launches() as tr_launches:
             prep_tr = prepare_input(x, w_trellis, residual=res_tr, input_norm=in_cfg, norm=out_cfg)
-        assert tr_launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], tr_launches
+        assert tr_launches == ["convrot_int8_norm_rotate_quantize_rows_kernel"], tr_launches
         torch.testing.assert_close(res_tr, exp_res, rtol=1e-2, atol=1e-2)
         assert int((prep_tr.data.int() - ref_prep.data.int()).abs().max().item()) <= 1
         torch.testing.assert_close(
@@ -295,7 +286,7 @@ def test_sandwich_input_norm_gpu_convrot_int8_and_trellis_fused(
         res_moe = res_base.clone()
         with capture_triton_launches() as moe_launches:
             prep_moe = prepare_input(x, w_i8_3d, residual=res_moe, input_norm=in_cfg, norm=out_cfg)
-        assert moe_launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], moe_launches
+        assert moe_launches == ["convrot_int8_norm_rotate_quantize_rows_kernel"], moe_launches
         torch.testing.assert_close(res_moe, exp_res, rtol=1e-2, atol=1e-2)
         assert prep_moe.data.shape == x.shape
 
@@ -340,7 +331,7 @@ def test_sandwich_input_norm_gpu_input_gate_and_moe_trellis() -> None:
                 input_gate=g_ig,
                 input_gate_type="sigmoid",
             )
-        assert ig_launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], ig_launches
+        assert ig_launches == ["convrot_int8_norm_rotate_quantize_rows_kernel"], ig_launches
         torch.testing.assert_close(r_ig, exp_r_ig, rtol=1e-2, atol=1e-2)
         ref_prep_ig = prepare_input(exp_ig_gated, w_i8)
         torch.testing.assert_close(
@@ -368,7 +359,8 @@ def test_sandwich_input_norm_gpu_input_gate_and_moe_trellis() -> None:
                 out_w_d,
                 eps=1e-6,
                 weight_offset=1.0,
-                gate=gd,
+            ).gated(
+                gd,
                 gate_type="sigmoid",
                 norm_before_gate=False,
             )
@@ -381,7 +373,7 @@ def test_sandwich_input_norm_gpu_input_gate_and_moe_trellis() -> None:
             rd = rd0.clone()
             with capture_triton_launches() as d_launches:
                 p_d = prepare_input(xd, w_static, residual=rd, input_norm=in_d, norm=out_d)
-            assert d_launches == ["convrot_int8_rms_norm_rotate_quantize_rows_kernel"], d_launches
+            assert d_launches == ["convrot_int8_norm_rotate_quantize_rows_kernel"], d_launches
             exp_d, exp_rd = _sandwich_reference(xd, rd0, in_d, out_d)
             ref_d = prepare_input(exp_d, w_static)
             torch.testing.assert_close(rd, exp_rd, rtol=1e-2, atol=1e-2)

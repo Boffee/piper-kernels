@@ -12,8 +12,8 @@ from typing import Literal
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels._rms_norm.reference import NormGateType, rms_norm_reference
-from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
+from piper_kernels._norm.reference import NormGateType, norm_reference
+from piper_kernels._norm.validation import Norm, validate_norm_instance
 from piper_kernels._validation import autocast_disabled
 
 
@@ -558,15 +558,7 @@ def gated_delta_net_reference(  # noqa: PLR0913 - schema matches public gated_de
                 outputs.append(o_t if has_rms_norm else o_t.to(query.dtype))
             output = torch.stack(outputs, dim=1)
             if resolved_norm is not None:
-                output = rms_norm_reference(
-                    output,
-                    resolved_norm._weight,
-                    gate=resolved_norm._gate,
-                    gate_type=resolved_norm._gate_type,
-                    norm_before_gate=resolved_norm._norm_before_gate,
-                    eps=resolved_norm._eps_value,
-                    weight_offset=resolved_norm._weight_offset_value,
-                ).to(query.dtype)
+                output = norm_reference(output, resolved_norm).to(query.dtype)
 
         if (
             state is not None
@@ -620,7 +612,7 @@ __all__ = [
     "NormGateType",
     "causal_conv1d_reference",
     "gated_delta_net_reference",
-    "rms_norm_reference",
+    "norm_reference",
     "softplus_decay_gates_reference",
     "update_gdn_pending_buffers",
 ]

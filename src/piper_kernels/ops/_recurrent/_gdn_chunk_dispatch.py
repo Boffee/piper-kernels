@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._rms_norm import Norm
+from piper_kernels._norm import Norm
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import cdiv, device_context
 from piper_kernels._triton.targets import AcceleratorTarget

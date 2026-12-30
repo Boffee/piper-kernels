@@ -10,7 +10,7 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-from piper_kernels.ops import Norm, linear, linear_projections, prepare_input, rms_norm
+from piper_kernels.ops import Norm, linear, linear_projections, norm, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
 
 
@@ -474,10 +474,10 @@ def test_gpu_mixed_formats_views_duplicate_weights_and_autograd() -> None:
     outs = linear_projections(x, [wt0, wi0, wf0, wt1, wi1, wf1], norm=Norm.rms(nw, eps=1e-6))
     assert [o.shape for o in outs] == [(2, 256), (2, 192), (2, 32), (2, 128), (2, 64), (2, 32)]
 
-    # Mixed quantized + dense formats fuse rms_norm + norm_out + ConvRot into one pass.
+    # Mixed quantized + dense formats fuse norm + norm_out + ConvRot into one pass.
     x_norm = torch.empty_like(x)
     p_t = prepare_input(x, wt0, norm=Norm.rms(nw, eps=1e-6), norm_out=x_norm)
-    torch.testing.assert_close(x_norm, rms_norm(x, nw, eps=1e-6), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(x_norm, norm(x, Norm.rms(nw, eps=1e-6)), atol=1e-2, rtol=1e-2)
     assert torch.equal(outs[0], linear(p_t, wt0))
     assert torch.equal(outs[1], linear(p_t, wi0))
     assert torch.equal(outs[3], linear(p_t, wt1))
@@ -726,8 +726,8 @@ def test_gpu_mixed_quantized_and_narrow_dense_fused_norm_out_dispatch(
                 residual=res,
                 norm=Norm.rms(nw, eps=1e-6),
             )
-        assert launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, launches
-        assert not any("rms_norm_kernel" in n for n in launches), launches
+        assert launches.count("convrot_int8_norm_rotate_quantize_rows_kernel") == 1, launches
+        assert not any("norm_kernel" in n for n in launches), launches
         assert not any(n == "convrot_int8_rotate_quantize_rows_kernel" for n in launches), launches
         assert "linear_unquantized_multi_gemv_kernel" in launches, launches
 
@@ -758,10 +758,8 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     _ = linear_projections(x1, [wq, w_wide], norm=Norm.rms(nw, eps=1e-6))
     with capture_triton_launches() as wide_launches:
         ow0, ow_d = linear_projections(x1, [wq, w_wide], norm=Norm.rms(nw, eps=1e-6))
-    assert wide_launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, (
-        wide_launches
-    )
-    assert not any("rms_norm_kernel" in n for n in wide_launches), wide_launches
+    assert wide_launches.count("convrot_int8_norm_rotate_quantize_rows_kernel") == 1, wide_launches
+    assert not any("norm_kernel" in n for n in wide_launches), wide_launches
     assert "linear_unquantized_multi_gemv_kernel" not in wide_launches, wide_launches
     x_norm1 = torch.empty_like(x1)
     p1 = prepare_input(x1, wq, norm=Norm.rms(nw, eps=1e-6), norm_out=x_norm1)
@@ -776,8 +774,8 @@ def test_gpu_mixed_wide_dense_fuses_norm_out_without_narrow_gemv() -> None:
     _ = linear_projections(x_8k, [wq_8k, wd_8k], norm=Norm.rms(nw_8k, eps=1e-6))
     with capture_triton_launches() as launches_8k:
         linear_projections(x_8k, [wq_8k, wd_8k], norm=Norm.rms(nw_8k, eps=1e-6))
-    assert launches_8k.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, launches_8k
-    assert not any("rms_norm_kernel" in n for n in launches_8k), launches_8k
+    assert launches_8k.count("convrot_int8_norm_rotate_quantize_rows_kernel") == 1, launches_8k
+    assert not any("norm_kernel" in n for n in launches_8k), launches_8k
     assert "linear_unquantized_multi_gemv_kernel" not in launches_8k, launches_8k
 
 
@@ -805,11 +803,11 @@ def test_gpu_mixed_norm_out_narrow_dense_torch_compile_fullgraph_dynamic() -> No
             res_e = res_c.clone()
             with capture_triton_launches() as launches:
                 o0, o1, o_ab = compiled(x, res_c)
-            assert launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 1, (
+            assert launches.count("convrot_int8_norm_rotate_quantize_rows_kernel") == 1, (
                 m,
                 launches,
             )
-            assert not any("rms_norm_kernel" in n for n in launches), (m, launches)
+            assert not any("norm_kernel" in n for n in launches), (m, launches)
             # w_ab=(64, 512): padded_rows * 64 * 512 < 2^21 for m <= 60 (CUDA) / <= 64 (ROCm).
             expect_fused = m <= 16 or (m == 64 and torch.version.hip is not None)
             assert ("linear_unquantized_multi_gemv_kernel" in launches) is expect_fused, (

@@ -10,11 +10,11 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._rms_norm import (
+from piper_kernels._norm import (
     Norm,
-    can_launch_rms_norm,
-    rms_norm_reference,
-    rms_norm_triton,
+    can_launch_norm,
+    norm_reference,
+    norm_triton,
 )
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import acquire_last_cta_counters, cdiv, device_context
@@ -104,27 +104,10 @@ def _apply_out_norm_fallback(
 ) -> torch.Tensor:
     """Apply FP32 output RMSNorm + optional gate before casting to ``output_dtype``."""
     gate = out_norm._gate
-    if (gate is None or gate.stride(-1) == 1) and can_launch_rms_norm(raw_output, gate, None):
+    if (gate is None or gate.stride(-1) == 1) and can_launch_norm(raw_output, gate, None):
         output = torch.empty(raw_output.shape, dtype=output_dtype, device=raw_output.device)
-        return rms_norm_triton(
-            raw_output,
-            out_norm._weight,
-            gate=gate,
-            gate_type=out_norm._gate_type,
-            norm_before_gate=out_norm._norm_before_gate,
-            eps=out_norm._eps_value,
-            weight_offset=out_norm._weight_offset_value,
-            out=output,
-        )
-    return rms_norm_reference(
-        raw_output,
-        out_norm._weight,
-        gate=gate,
-        gate_type=out_norm._gate_type,
-        norm_before_gate=out_norm._norm_before_gate,
-        eps=out_norm._eps_value,
-        weight_offset=out_norm._weight_offset_value,
-    ).to(output_dtype)
+        return norm_triton(raw_output, out_norm, out=output)
+    return norm_reference(raw_output, out_norm).to(output_dtype)
 
 
 def _launch_gdn_recurrent(

@@ -28,7 +28,7 @@ from piper_kernels.collectives import (
     reduce_scatter,
 )
 from piper_kernels.collectives._collectives.reference import all_reduce_reference
-from piper_kernels.ops import Norm, linear, linear_projections, prepare_input, rms_norm
+from piper_kernels.ops import Norm, linear, linear_projections, norm, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
@@ -322,7 +322,7 @@ def test_mailbox_op_and_warmup_validation_with_fake_tensors(
             _expect_err(match, lambda _kw=kw: _ar(**_kw))
         for match, in_n, out_t in (
             (r"does not support Norm\.layer", Norm.layer(in_w), None),
-            ("does not support gated Norm", Norm.rms(in_w, gate=x), None),
+            ("does not support gated Norm", Norm.rms(in_w).gated(x), None),
             (r"input_norm\.weight must have shape", Norm.rms(_e(64)), None),
             (r"residual must be disjoint from input_norm\.weight", Norm.rms(res[0]), None),
             (r"out must be disjoint from input_norm\.weight", Norm.rms(out_a[0]), out_a),
@@ -681,7 +681,7 @@ def test_mailbox_warmup_only_preloads_fused_all_reduce_and_prepare_without_launc
         return ar_out, linear(prep, w1) if run_gemm else None, lp_f, lp_m
 
     with mbs[0].warmup_only(), torch.no_grad():
-        g1_norm = Norm.rms(nw, eps=1e-5, weight_offset=1.0, gate=gate1, gate_type="silu")
+        g1_norm = Norm.rms(nw, eps=1e-5, weight_offset=1.0).gated(gate1, gate_type="silu")
         _, _, lp_fused, lp_mixed = _call_fused(
             x1, mbs[0], (res_p,) * 4, norm_p, g1_norm, out=out_p, run_gemm=False
         )
@@ -699,7 +699,7 @@ def test_mailbox_warmup_only_preloads_fused_all_reduce_and_prepare_without_launc
     )
     res_ranks = [[res_base.clone() for _ in range(4)] for _ in range(2)]
     norm_outs = [torch.empty_like(res_base) for _ in range(2)]
-    gated_norm = Norm.rms(nw, eps=1e-5, weight_offset=1.0, gate=gates[0], gate_type="silu")
+    gated_norm = Norm.rms(nw, eps=1e-5, weight_offset=1.0).gated(gates[0], gate_type="silu")
     with torch.inference_mode():
         linear_projections(xs[0], [w_dense, w1, w2])
         linear(prepare_input(xs[0], w1), w1)
@@ -909,8 +909,11 @@ def test_all_reduce_and_prepare_input_sandwich_input_norm_single_gpu(rows: int) 
         _call_sandwich(xs[0], mbs[0], (res_p,) * 4, norm_p, run_gemm=False)
     assert torch.equal(res_p, res_base)
     with torch.inference_mode():
-        rms_norm(
-            xs[0], out_w, eps=1e-6, weight_offset=1.0, residual=res_base.clone(), input_norm=in_cfg
+        norm(
+            xs[0],
+            Norm.rms(out_w, eps=1e-6, weight_offset=1.0),
+            residual=res_base.clone(),
+            input_norm=in_cfg,
         )
         linear_projections(xs[0], [], residual=res_base.clone(), input_norm=in_cfg)
         linear(
@@ -927,12 +930,12 @@ def test_all_reduce_and_prepare_input_sandwich_input_norm_single_gpu(rows: int) 
         )
     fused_k = (
         "collective_all_reduce_fused_rows_kernel",
-        "convrot_int8_all_reduce_rms_norm_rotate_quantize_rows_kernel",
+        "convrot_int8_all_reduce_norm_rotate_quantize_rows_kernel",
     )
     chunk_k = (
         "collective_chunked_kernel",
-        "rms_norm_kernel",
-        "convrot_int8_rms_norm_rotate_quantize_rows_kernel",
+        "norm_kernel",
+        "convrot_int8_norm_rotate_quantize_rows_kernel",
     )
     assert all(k in launches for k in (fused_k if rows == 2 else chunk_k)), launches
 
@@ -950,6 +953,89 @@ def test_all_reduce_and_prepare_input_sandwich_input_norm_single_gpu(rows: int) 
             *((g, exp_res, 1e-2) for g in res_ranks[r]),
             (ar_out, exp_normed, 1e-2),
             (norm_outs[r], exp_normed, 1e-2),
+            (prep_y, exp_i8, 2e-2),
+            (lp_y[0], exp_dense, 2e-2),
+            (lp_y[1], exp_i8, 2e-2),
+        ):
+            torch.testing.assert_close(got, exp, rtol=tol, atol=tol)
+
+
+@REQUIRES_GPU
+@pytest.mark.parametrize("rows", [4, 6], ids=["fused-decode", "chunked-fallback"])
+@pytest.mark.parametrize("mode", ["adaln-indexed", "adaln-bcast-sandwich"])
+def test_all_reduce_prepare_input_layernorm_and_adaln_single_gpu(rows: int, mode: str) -> None:
+    """Verify mailbox-fused LayerNorm, indexed/broadcast AdaLN, and sandwich input_norm=layer."""
+    hidden = 512
+    dev, mbs, streams, _bufs, _ = _setup_same_device(
+        2, transport="p2p_push", slot_bytes=64 * 1024, num_slots=2, max_blocks=4
+    )
+    torch.manual_seed(2600 + rows * 10 + (1 if mode == "adaln-indexed" else 2))
+
+    def _r(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, dtype=_BF16, device=dev)
+
+    x_shape = (rows, hidden) if mode == "adaln-indexed" else (2, rows // 2, hidden)
+    xs = [_r(*x_shape) * 0.5 + 8.0 for _ in range(2)]
+    res_base = _r(*x_shape) * 0.5
+    nw, nb = _r(hidden) * 0.3 + 1.0, _r(hidden) * 0.2
+    in_cfg: Norm | None = None
+    if mode == "adaln-indexed":
+        scale, shift = _r(3, hidden) * 0.3, _r(3, hidden) * 0.2
+        idx = torch.tensor([-1, 0, 2, 1, -2, 0][:rows], device=dev, dtype=torch.int32)
+        out_norm = Norm.layer(nw, nb, eps=1e-5).modulated(scale, shift, indices=idx)
+    else:
+        in_cfg = Norm.layer(_r(hidden) * 0.2 + 1.0, _r(hidden) * 0.1, eps=1e-5)
+        scale, shift = _r(2, 1, hidden) * 0.3, _r(2, 1, hidden) * 0.2
+        out_norm = Norm.layer(nw, nb, eps=1e-5).modulated(scale, shift)
+    kw: dict[str, Any] = {"input_norm": in_cfg, "norm": out_norm}
+    w_hp = _r(32, hidden) * 0.05
+    w_i8 = ConvRotInt8Tensor.from_hp(w_hp, group_size=256)
+
+    def _call(
+        x: torch.Tensor,
+        mb: CollectiveMailbox,
+        res2: Sequence[torch.Tensor],
+        n_out: torch.Tensor,
+        *,
+        run_gemm: bool = True,
+    ) -> Any:
+        prep = prepare_input(x, w_i8, residual=res2[0], norm_out=n_out, mailbox=mb, **kw)
+        lp_y = linear_projections(x, [w_hp, w_i8], residual=res2[1], mailbox=mb, **kw)
+        return linear(prep, w_i8) if run_gemm else None, lp_y
+
+    res_p, norm_p = res_base.clone(), torch.empty_like(res_base)
+    with mbs[0].warmup_only(), torch.inference_mode():
+        _call(xs[0], mbs[0], (res_p, res_p), norm_p, run_gemm=False)
+    assert torch.equal(res_p, res_base)
+    with torch.inference_mode():
+        linear(prepare_input(xs[0], w_i8, residual=res_base.clone(), norm_out=norm_p, **kw), w_i8)
+        linear_projections(xs[0], [w_hp, w_i8], residual=res_base.clone(), **kw)
+    torch.cuda.synchronize(dev)
+
+    res_ranks = [[res_base.clone(), res_base.clone()] for _ in range(2)]
+    norm_outs = [torch.empty_like(res_base) for _ in range(2)]
+    with capture_triton_launches() as launches:
+        results = _run_on_streams(
+            dev, streams, lambda r: _call(xs[r], mbs[r], res_ranks[r], norm_outs[r])
+        )
+    if rows == 4:
+        assert "convrot_int8_all_reduce_norm_rotate_quantize_rows_kernel" in launches, launches
+    else:
+        assert "collective_chunked_kernel" in launches, launches
+        assert "convrot_int8_norm_rotate_quantize_rows_kernel" in launches, launches
+
+    _assert_all_ok(mbs)
+    reduced = (xs[0].float() + xs[1].float()).to(_BF16)
+    exp_res = res_base.clone()
+    exp_normed = norm(reduced, out_norm, residual=exp_res, input_norm=in_cfg)
+    exp_i8 = linear(prepare_input(exp_normed, w_i8), w_i8)
+    exp_dense = torch.nn.functional.linear(exp_normed, w_hp)
+    for r, (prep_y, lp_y) in enumerate(results):
+        assert prep_y is not None
+        for got, exp, tol in (
+            (res_ranks[r][0], exp_res, 1e-2),
+            (res_ranks[r][1], exp_res, 1e-2),
+            (norm_outs[r], exp_normed, 2e-2),
             (prep_y, exp_i8, 2e-2),
             (lp_y[0], exp_dense, 2e-2),
             (lp_y[1], exp_i8, 2e-2),

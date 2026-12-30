@@ -295,7 +295,7 @@ def _bench_gated_delta_net(opts: _BenchOpts) -> None:
                     beta,
                     a_log=a_log,
                     dt_bias=dt_bias,
-                    norm=Norm.rms(nw, eps=1e-6, gate=z[s]),
+                    norm=Norm.rms(nw, eps=1e-6).gated(z[s]),
                     state=state,
                     state_indices=sidx[s],
                     pending_key=None if pk is None else pk[s],

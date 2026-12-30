@@ -14,6 +14,7 @@ from piper_kernels._input_activations import (
     apply_activation,
     pack_activation_op_params,
 )
+from piper_kernels._norm import plan_mod_launch
 from piper_kernels._triton import runtime
 from piper_kernels._triton.grid import can_fuse_all_reduce_rows
 from piper_kernels._validation import (
@@ -22,11 +23,14 @@ from piper_kernels._validation import (
     is_fake_or_compiling,
 )
 from piper_kernels.collectives import all_reduce
-from piper_kernels.weights._convrot.int8._rms_norm import (
-    all_reduce_rms_norm_rotate_quantize_input,
-    rms_norm_rotate_quantize_input,
+from piper_kernels.weights._convrot.int8._norm import (
+    all_reduce_norm_rotate_quantize_input,
+    norm_rotate_quantize_input,
 )
-from piper_kernels.weights._convrot.int8.validation import can_fuse_grouped_in_row
+from piper_kernels.weights._convrot.int8.validation import (
+    FUSED_NORM_SINGLE_PASS_MAX_WIDTH,
+    can_fuse_grouped_in_row,
+)
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from ._common import cast_for_autocast
@@ -123,8 +127,12 @@ def _try_fused_convrot_int8_collective(
         or in_fake_mode((x,))
         or isinstance(rows, torch.SymInt)
         or isinstance(in_features, torch.SymInt)
-        or (norm_spec is not None and norm_spec.weight is not None and norm_spec.weight.ndim == 2)
-        or (norm_spec is not None and not norm_spec.has_rms_norm and norm_spec.gate is not None)
+        or (
+            norm_spec is not None
+            and norm_spec.affine_ref is not None
+            and norm_spec.affine_ref.ndim == 2
+        )
+        or (norm_spec is not None and not norm_spec.has_norm and norm_spec.gate is not None)
         or not runtime.supports_device(x.device)
     ):
         return None
@@ -153,6 +161,13 @@ def _try_fused_convrot_int8_collective(
         return None
 
     inp_2d = as_2d_view(x, rows, in_features)
+    mod_plan = plan_mod_launch(
+        None if norm_spec is None else norm_spec.norm,
+        leading_shape,
+        inp_2d,
+    )
+    if mod_plan is None:
+        return None
     res_2d = (
         None
         if (norm_spec is None or norm_spec.residual is None)
@@ -176,7 +191,7 @@ def _try_fused_convrot_int8_collective(
         else as_2d_view(norm_spec.norm_out, rows, in_features)
     )
     with autocast_disabled(x.device):
-        q_2d, s_1d = all_reduce_rms_norm_rotate_quantize_input(
+        q_2d, s_1d = all_reduce_norm_rotate_quantize_input(
             inp_2d,
             group_size,
             mb.data_ptrs,
@@ -189,15 +204,11 @@ def _try_fused_convrot_int8_collective(
             flag_row_stride=mb.specs.flag_row_stride,
             is_p2p_push=mb.transport == "p2p_push",
             timeout_ns=collective_spec.timeout_ns,
+            norm=None if norm_spec is None else norm_spec.norm,
             residual_2d=res_2d,
             input_norm=None if norm_spec is None else norm_spec.input_norm,
-            has_rms_norm=False if norm_spec is None else norm_spec.has_rms_norm,
-            norm_weight=None if norm_spec is None else norm_spec.weight,
-            norm_eps=1e-6 if norm_spec is None else norm_spec.eps,
-            norm_weight_offset=0.0 if norm_spec is None else norm_spec.weight_offset,
-            norm_gate_2d=gate_2d,
-            norm_gate_type="silu" if norm_spec is None else norm_spec.gate_type,
-            norm_before_gate=True if norm_spec is None else norm_spec.norm_before_gate,
+            gate_2d=gate_2d,
+            mod_plan=mod_plan,
             norm_out_2d=norm_out_2d,
             input_scale=input_scale_source,
             warmup_only=warmup_only,
@@ -234,16 +245,26 @@ def _try_fused_convrot_int8_norm(
     is_standalone_fake = (not is_compiling) and in_fake_mode((x,))
     flatten_groups = norm_spec.flatten_groups
     grouped_ok = True
-    if norm_spec.weight is not None and norm_spec.weight.ndim == 2:
-        g_dim, h_dim = norm_spec.weight.shape
+    affine_ref = norm_spec.affine_ref
+    if affine_ref is not None and affine_ref.ndim == 2:
+        g_dim, h_dim = affine_ref.shape
         if isinstance(g_dim, torch.SymInt) or isinstance(h_dim, torch.SymInt):
             grouped_ok = False
         elif norm_spec.grouped_in_row:
             grouped_ok = can_fuse_grouped_in_row(g_dim, h_dim, group_size)
         else:
             grouped_ok = g_dim > 0 and h_dim > 0
+    out_norm = norm_spec.norm
+    needs_single_pass = (
+        out_norm is not None and (out_norm.name == "layer" or out_norm.is_modulated)
+    ) or (norm_spec.input_norm is not None and norm_spec.input_norm.name == "layer")
+    width_ok = (not needs_single_pass) or (
+        not isinstance(in_features, torch.SymInt)
+        and int(in_features) <= FUSED_NORM_SINGLE_PASS_MAX_WIDTH
+    )
     triton_ok = (
         grouped_ok
+        and width_ok
         and x.device.type == "cuda"
         and not is_standalone_fake
         and not isinstance(in_features, torch.SymInt)
@@ -259,38 +280,25 @@ def _try_fused_convrot_int8_norm(
         )
     )
     if triton_ok and not is_compiling:
-        read_tensors = tuple(
-            t
-            for t in (
-                x,
-                norm_spec.weight,
-                norm_spec.input_norm_weight,
-                norm_spec.gate,
-                input_scale_source,
-            )
-            if t is not None
+        read_tensors = (
+            x,
+            *(t for _, t in norm_spec.iter_read_tensors()),
+            *((input_scale_source,) if input_scale_source is not None else ()),
         )
         if any(t.is_neg() or t.is_conj() for t in read_tensors):
             triton_ok = False
     if not (triton_ok and (is_compiling or runtime.supports_device(x.device))):
         return None
     inp = torch.resolve_neg(torch.resolve_conj(x)) if is_compiling else x
-    n_weight = (
-        torch.resolve_neg(torch.resolve_conj(norm_spec.weight))
-        if is_compiling and norm_spec.weight is not None
-        else norm_spec.weight
-    )
-    n_gate = (
-        torch.resolve_neg(torch.resolve_conj(norm_spec.gate))
-        if is_compiling and norm_spec.gate is not None
-        else norm_spec.gate
-    )
-    static_scale = (
-        torch.resolve_neg(torch.resolve_conj(input_scale_source))
-        if is_compiling and input_scale_source is not None
-        else input_scale_source
-    )
     inp_2d = as_2d_view(inp, rows, in_features, flatten_groups=flatten_groups)
+    mod_plan = plan_mod_launch(
+        out_norm,
+        leading_shape,
+        inp_2d,
+        resolve_views=is_compiling,
+    )
+    if mod_plan is None:
+        return None
     res_2d = (
         None
         if norm_spec.residual is None
@@ -303,8 +311,8 @@ def _try_fused_convrot_int8_norm(
     )
     gate_2d = (
         None
-        if n_gate is None
-        else as_2d_view(n_gate, rows, gate_cols, flatten_groups=flatten_groups)
+        if norm_spec.gate is None
+        else as_2d_view(norm_spec.gate, rows, gate_cols, flatten_groups=flatten_groups)
     )
     norm_out_2d = (
         None
@@ -312,21 +320,18 @@ def _try_fused_convrot_int8_norm(
         else as_2d_view(norm_spec.norm_out, rows, in_features, flatten_groups=flatten_groups)
     )
     with autocast_disabled(x.device):
-        q_2d, s_1d = rms_norm_rotate_quantize_input(
+        q_2d, s_1d = norm_rotate_quantize_input(
             inp_2d,
             group_size,
+            norm=out_norm,
             residual_2d=res_2d,
             input_norm=norm_spec.input_norm,
-            has_rms_norm=norm_spec.has_rms_norm,
-            norm_weight=n_weight,
-            norm_eps=norm_spec.eps,
-            norm_weight_offset=norm_spec.weight_offset,
-            norm_gate_2d=gate_2d,
-            norm_gate_type=norm_spec.gate_type,
-            norm_before_gate=norm_spec.norm_before_gate,
+            gate_2d=gate_2d,
+            gate_type=norm_spec.gate_type,
             gate_broadcast_width=norm_spec.gate_broadcast_width,
+            mod_plan=mod_plan,
             norm_out_2d=norm_out_2d,
-            input_scale=static_scale,
+            input_scale=input_scale_source,
             grouped_in_row=norm_spec.grouped_in_row,
         )
     if not is_compiling:
@@ -651,7 +656,7 @@ def prepare_projection_inputs(
     prep_norm_spec = norm_spec
     prep_collective_spec = collective_spec
     if (norm_spec is not None or collective_spec is not None) and num_unique_descriptors > 1:
-        can_fuse_norm_out = norm_spec is not None and norm_spec.has_rms_norm and activation is None
+        can_fuse_norm_out = norm_spec is not None and norm_spec.has_norm and activation is None
         quant_spec = (
             next((s for s in prepared_specs if s[3][0] == "convrot_int8"), None)
             if can_fuse_norm_out

@@ -22,7 +22,7 @@ from piper_kernels.attention._piper.validation import validate_output_dtype
 from piper_kernels.attention._validation import validate_attention_sinks
 from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
-from piper_kernels.weights._convrot.int8._rms_norm import rms_norm_rotate_quantize_input
+from piper_kernels.weights._convrot.int8._norm import norm_rotate_quantize_input
 
 from ... import _pipeline as output_pipeline
 from .._validation import resolve_head_dim
@@ -655,12 +655,11 @@ def prepare_chunk_projector(
                     attn_gate[batch_index, start : start + rows],
                     head_dim=chunk_b.shape[2],
                 )
-                rms_norm_rotate_quantize_input(
+                norm_rotate_quantize_input(
                     chunk_2d,
                     group_size,
-                    has_rms_norm=False,
-                    norm_gate_2d=gate_2d,
-                    norm_gate_type="sigmoid",
+                    gate_2d=gate_2d,
+                    gate_type="sigmoid",
                     gate_broadcast_width=gate_broadcast,
                     input_scale=output_input_scale,
                     out=prepared,

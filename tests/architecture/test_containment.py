@@ -113,7 +113,7 @@ _BLESSED_L0_AND_LAYOUT_SEAMS: frozenset[str] = frozenset(
     {
         "piper_kernels._input_activations",
         "piper_kernels._residual",
-        "piper_kernels._rms_norm",
+        "piper_kernels._norm",
         "piper_kernels._stochastic_quantization",
         "piper_kernels._triton._amd.accumulator_seed",
         "piper_kernels._triton._nvidia.tma",

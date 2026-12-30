@@ -33,7 +33,7 @@ L0_SHARED_MODULES: frozenset[str] = frozenset(
     {
         "_input_activations",
         "_residual",
-        "_rms_norm",
+        "_norm",
         "_source_hash",
         "_stochastic_quantization",
         "_triton",
@@ -56,7 +56,7 @@ SHARED_INTERNAL_TOOLBOXES: frozenset[str] = frozenset(
     {
         "piper_kernels._input_activations",
         "piper_kernels._residual",
-        "piper_kernels._rms_norm",
+        "piper_kernels._norm",
         "piper_kernels._source_hash",
         "piper_kernels._stochastic_quantization",
         "piper_kernels._triton",

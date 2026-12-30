@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import torch
 import triton
 
-from piper_kernels._rms_norm.validation import Norm
+from piper_kernels._norm.validation import Norm
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count

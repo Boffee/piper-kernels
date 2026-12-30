@@ -6,8 +6,8 @@ from collections.abc import Sequence
 
 import torch
 
-from piper_kernels._rms_norm.reference import rms_norm_reference
-from piper_kernels._rms_norm.validation import Norm, validate_input_norm, validate_norm_instance
+from piper_kernels._norm.reference import norm_reference
+from piper_kernels._norm.validation import Norm, validate_input_norm, validate_norm_instance
 
 
 def _validate_same_shape_dtype(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -54,23 +54,13 @@ def all_reduce_reference(
     reduced = acc.to(dtype=first.dtype)
     if residual is None and resolved_norm is None:
         return reduced
-    return rms_norm_reference(
+    return norm_reference(
         reduced,
-        None
-        if (resolved_norm is None or resolved_norm._weight is None)
-        else resolved_norm._weight.to(device=first.device),
-        gate=None
-        if (resolved_norm is None or resolved_norm._gate is None)
-        else resolved_norm._gate.to(device=first.device),
-        gate_type="silu" if resolved_norm is None else resolved_norm._gate_type,
-        norm_before_gate=True if resolved_norm is None else resolved_norm._norm_before_gate,
-        eps=1e-6 if resolved_norm is None else resolved_norm._eps_value,
-        weight_offset=0.0 if resolved_norm is None else resolved_norm._weight_offset_value,
+        resolved_norm,
         residual=None
         if residual is None
         else residual.to(device=first.device, dtype=first.dtype, copy=True),
         input_norm=resolved_input_norm,
-        has_rms_norm=resolved_norm is not None,
     )
 
 

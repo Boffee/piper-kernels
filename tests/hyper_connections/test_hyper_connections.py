@@ -903,7 +903,7 @@ def test_mhc_and_stream_validation_aliasing_and_cpu_rejection() -> None:
         (r"does not support Norm\.layer", partial(stream_combine, cx, chpre, norm=Norm.layer(cnw))),
         (
             "does not support gated Norm",
-            partial(stream_combine, cx, chpre, norm=Norm.rms(cnw, gate=cb)),
+            partial(stream_combine, cx, chpre, norm=Norm.rms(cnw).gated(cb)),
         ),
         (
             r"norm\.weight must have shape",
@@ -1011,7 +1011,7 @@ def test_stream_combine_matches_reference(
         if norm_cfg is None
         else ["stream_combine_norm_kernel"]
         if hidden_dim <= 8192
-        else ["stream_combine_kernel", "rms_norm_kernel"]
+        else ["stream_combine_kernel", "norm_kernel"]
     )
     assert launches == expected
     rtol, atol = standard_dtype_tolerance(dtype)
@@ -1097,7 +1097,7 @@ def test_stream_step_all_modes_and_shortcut_moe(
     expected = (
         ["stream_step_kernel"]
         if norm_count == 0
-        else ["stream_step_kernel"] + ["rms_norm_kernel"] * norm_count
+        else ["stream_step_kernel"] + ["norm_kernel"] * norm_count
         if res_variant in ("static-full", "token-full")
         else ["stream_step_norm_kernel"]
     )
@@ -1134,7 +1134,7 @@ def test_stream_step_wide_two_pass_and_autograd(device: str) -> None:
             partial(stream_step, s_in, branch, h_res, h_post, h_pre, out=s_in, **kw)
         )
         ref_9k = stream_step_reference(streams, branch, h_res, h_post, h_pre, **kw)
-    assert launches == ["stream_step_kernel", "rms_norm_kernel", "rms_norm_kernel"]
+    assert launches == ["stream_step_kernel", "norm_kernel", "norm_kernel"]
     _assert_close(res_9k, ref_9k, rtol=1e-2, atol=1e-2)
 
     h_full = torch.softmax(torch.randn(3, 3, device=device), dim=-1)
@@ -1851,7 +1851,7 @@ def test_hc_prepare_validation_and_cpu_rejection() -> None:
         (cpu_msg, {"x_i": cx_b, **pro_kw}),
         ("residual_scale requires residual", {"x_i": cx_b, "residual_scale": crscale}),
         (r"does not support Norm\.layer", {"norm": Norm.layer(cnw)}),
-        ("does not support gated Norm", {"norm": Norm.rms(cnw, gate=torch.ones_like(cx))}),
+        ("does not support gated Norm", {"norm": Norm.rms(cnw).gated(torch.ones_like(cx))}),
         ("residual_scale_mode", {"x_i": cx_b, **res_kw, "residual_scale_mode": "bad"}),
         ("autograd", {"x_i": cx_b.clone().requires_grad_(True), "exc": RuntimeError, **res_kw}),
         (

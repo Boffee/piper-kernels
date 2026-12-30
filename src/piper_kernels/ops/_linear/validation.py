@@ -13,13 +13,13 @@ from piper_kernels._input_activations import (
     PreparedActivation,
     activation_width,
 )
-from piper_kernels._rms_norm.validation import (
+from piper_kernels._norm.validation import (
     Norm,
     NormGateType,
     validate_input_norm,
+    validate_norm,
     validate_norm_instance,
-    validate_rms_norm,
-    validate_rms_norm_residual,
+    validate_norm_residual,
 )
 from piper_kernels._validation import (
     check_tensor_mutability,
@@ -64,7 +64,7 @@ type ValidatedProjectionSpec = tuple[
 
 @dataclass(frozen=True, slots=True)
 class NormSpec:
-    """Validated optional sandwich-norm, residual-add, RMSNorm, and input-gate spec."""
+    """Validated optional sandwich-norm, residual-add, norm (RMS/Layer/AdaLN), and input-gate."""
 
     residual: torch.Tensor | None
     norm: Norm | None
@@ -77,29 +77,14 @@ class NormSpec:
     gate_broadcast_width: int = 1
 
     @property
-    def input_norm_weight(self) -> torch.Tensor | None:
-        """Optional pre-residual RMSNorm scale tensor."""
-        return None if self.input_norm is None else self.input_norm._weight
-
-    @property
-    def has_rms_norm(self) -> bool:
-        """Whether RMSNorm is enabled."""
+    def has_norm(self) -> bool:
+        """Whether post-residual normalization is enabled."""
         return self.norm is not None
 
     @property
-    def weight(self) -> torch.Tensor | None:
-        """Optional RMSNorm scale tensor."""
-        return None if self.norm is None else self.norm._weight
-
-    @property
-    def eps(self) -> float:
-        """RMSNorm variance stabilization epsilon."""
-        return 1e-6 if self.norm is None else self.norm._eps_value
-
-    @property
-    def weight_offset(self) -> float:
-        """Additive offset applied to ``weight``."""
-        return 0.0 if self.norm is None else self.norm._weight_offset_value
+    def affine_ref(self) -> torch.Tensor | None:
+        """Primary affine tensor (``weight`` if present, else ``bias``) for grouped-shape checks."""
+        return None if self.norm is None else self.norm._affine_ref
 
     @property
     def gate(self) -> torch.Tensor | None:
@@ -111,10 +96,27 @@ class NormSpec:
         """Effective gate activation type."""
         return self.input_gate_type if self.norm is None else self.norm._gate_type
 
-    @property
-    def norm_before_gate(self) -> bool:
-        """Whether RMSNorm precedes gating."""
-        return True if self.norm is None else self.norm._norm_before_gate
+    def iter_read_tensors(
+        self, *, include_indices: bool = False
+    ) -> tuple[tuple[str, torch.Tensor], ...]:
+        """Return ``(name, tensor)`` pairs for all read-only norm/gate tensors."""
+        return (
+            *(
+                self.input_norm._iter_tensors(prefix="input_norm.")
+                if self.input_norm is not None
+                else ()
+            ),
+            *(
+                self.norm._iter_tensors(prefix="norm.", include_indices=include_indices)
+                if self.norm is not None
+                else ()
+            ),
+            *(
+                (("input_gate", self.input_gate),)
+                if (self.norm is None and self.input_gate is not None)
+                else ()
+            ),
+        )
 
 
 def is_convrot_int8(weight: object) -> TypeGuard[ConvRotInt8Tensor]:
@@ -156,37 +158,49 @@ def check_norm_options(
     input_gate_type: str = "sigmoid",
     operator: str = "prepare_input",
 ) -> tuple[bool, Norm | None, Norm | None]:
-    """Validate mutual-exclusion rules for sandwich norm, residual, RMSNorm, and input-gate."""
+    """Validate mutual-exclusion rules for sandwich norm, residual, norm, and input-gate."""
     if input_gate_type not in _VALID_NORM_GATE_TYPES:
         raise ValueError(
             f"input_gate_type must be one of {sorted(_VALID_NORM_GATE_TYPES)}, "
             f"got {input_gate_type!r}"
         )
-    resolved_input_norm = validate_input_norm(input_norm, residual, operator=operator)
+    resolved_input_norm = validate_input_norm(
+        input_norm, residual, operator=operator, allowed_names=("rms", "layer")
+    )
     resolved_norm = (
         None
         if norm is None
-        else validate_norm_instance(norm, operator=operator, allowed_names=("rms",))
+        else validate_norm_instance(
+            norm,
+            operator=operator,
+            allowed_names=("rms", "layer"),
+            allow_gate=True,
+            allow_modulation=True,
+        )
     )
     if norm_out is not None and resolved_norm is None:
         raise ValueError("norm_out requires norm to be provided")
     if input_gate is not None and resolved_norm is not None:
         raise ValueError(
-            "Cannot combine input_gate with norm; use Norm.rms(..., gate=...) for gated RMSNorm"
+            "Cannot combine input_gate with norm; use norm.gated(...) for gated normalization"
         )
     has_any = resolved_norm is not None or residual is not None or input_gate is not None
     if not has_any:
         return False, None, None
     if activation is not None:
         raise ValueError("Cannot combine residual, norm, or input_gate options with activation")
-    input_norm_weight = None if resolved_input_norm is None else resolved_input_norm._weight
-    norm_weight = None if resolved_norm is None else resolved_norm._weight
-    norm_gate = None if resolved_norm is None else resolved_norm._gate
     for name, tensor in (
         ("residual", residual),
-        ("input_norm.weight", input_norm_weight),
-        ("norm.weight", norm_weight),
-        ("norm.gate", norm_gate),
+        *(
+            resolved_input_norm._iter_tensors(prefix="input_norm.")
+            if resolved_input_norm is not None
+            else ()
+        ),
+        *(
+            resolved_norm._iter_tensors(prefix="norm.", include_indices=True)
+            if resolved_norm is not None
+            else ()
+        ),
         ("norm_out", norm_out),
         ("input_gate", input_gate),
     ):
@@ -196,8 +210,13 @@ def check_norm_options(
             raise TypeError(
                 f"{name} must be an unquantized torch.Tensor, got {type(tensor).__name__}"
             )
-    if resolved_input_norm is not None and norm_weight is not None and norm_weight.ndim == 2:
-        raise ValueError("input_norm cannot be combined with 2-D grouped norm weight")
+    if (
+        resolved_input_norm is not None
+        and resolved_norm is not None
+        and resolved_norm._affine_ref is not None
+        and resolved_norm._affine_ref.ndim == 2
+    ):
+        raise ValueError("input_norm cannot be combined with 2-D grouped norm weight or bias")
     return True, resolved_norm, resolved_input_norm
 
 
@@ -224,9 +243,8 @@ def _validate_norm_out(
     *,
     x: torch.Tensor,
     residual: torch.Tensor | None,
-    input_norm_weight: torch.Tensor | None,
-    norm_weight: torch.Tensor | None,
-    norm_gate: torch.Tensor | None,
+    input_norm: Norm | None,
+    norm: Norm | None,
 ) -> None:
     require_strided(norm_out, name="norm_out", allow_neg_conj=False)
     if norm_out.device != x.device:
@@ -256,9 +274,8 @@ def _validate_norm_out(
         norm_out,
         (
             ("residual", residual),
-            ("input_norm.weight", input_norm_weight),
-            ("norm.weight", norm_weight),
-            ("norm.gate", norm_gate),
+            *(input_norm._iter_tensors(prefix="input_norm.") if input_norm is not None else ()),
+            *(norm._iter_tensors(prefix="norm.", include_indices=True) if norm is not None else ()),
         ),
     )
     if not torch.compiler.is_compiling():
@@ -327,14 +344,14 @@ def parse_norm_spec(  # noqa: PLR0913 - bundles validated prepare_input norm kwa
     reject_autograd: bool,
     operator: str,
 ) -> NormSpec:
-    """Validate and bundle optional sandwich-norm, residual, RMSNorm, and input-gate options."""
-    norm_weight = None if norm is None else norm._weight
+    """Validate and bundle optional sandwich-norm, residual, norm, and input-gate options."""
+    norm_affine = None if norm is None else norm._affine_ref
     norm_gate = None if norm is None else norm._gate
-    input_norm_weight = None if input_norm is None else input_norm._weight
     if grouped_in_row and not flatten_groups:
-        assert norm_weight is not None
-        assert norm_weight.ndim == 2
-        g, h = norm_weight.shape
+        assert norm is not None
+        assert norm_affine is not None
+        assert norm_affine.ndim == 2
+        g, h = norm_affine.shape
         if norm_gate is not None:
             require_strided(norm_gate, name="gate", allow_neg_conj=True)
             if tuple(norm_gate.shape) != tuple(input.shape):
@@ -342,25 +359,27 @@ def parse_norm_spec(  # noqa: PLR0913 - bundles validated prepare_input norm kwa
                     f"gate shape {tuple(norm_gate.shape)} must match x shape {tuple(input.shape)}"
                 )
         if residual is not None:
-            validate_rms_norm_residual(residual, x=input)
+            validate_norm_residual(residual, x=input)
         val_x = input.unflatten(-1, (g, h))
         val_gate = None if norm_gate is None else norm_gate.unflatten(-1, (g, h))
         val_res = None if residual is None else residual.unflatten(-1, (g, h))
+        val_norm: Norm | None = (
+            norm
+            if val_gate is None
+            else norm._clone_base().gated(
+                val_gate, gate_type=norm._gate_type, norm_before_gate=norm._norm_before_gate
+            )
+        )
     else:
-        val_x, val_gate, val_res = input, norm_gate, residual
+        val_x, val_res, val_norm = input, residual, norm
     gate_broadcast_width = 1
     if norm is not None or residual is not None:
-        validate_rms_norm(
+        validate_norm(
             val_x,
-            None if norm is None else norm._weight,
-            val_gate,
-            "silu" if norm is None else norm._gate_type,
-            None if norm is None else norm._eps_value,
-            None if norm is None else norm._weight_offset_value,
-            val_res,
-            norm_before_gate=True if norm is None else norm._norm_before_gate,
+            val_norm,
+            residual=val_res,
             input_norm=input_norm,
-            has_rms_norm=norm is not None,
+            operator=operator,
         )
     if norm is None and input_gate is not None:
         gate_broadcast_width = _validate_input_gate(input, input_gate, residual=residual)
@@ -369,9 +388,8 @@ def parse_norm_spec(  # noqa: PLR0913 - bundles validated prepare_input norm kwa
             norm_out,
             x=input,
             residual=residual,
-            input_norm_weight=input_norm_weight,
-            norm_weight=norm_weight,
-            norm_gate=norm_gate,
+            input_norm=input_norm,
+            norm=norm,
         )
     spec = NormSpec(
         residual=residual,
@@ -387,9 +405,7 @@ def parse_norm_spec(  # noqa: PLR0913 - bundles validated prepare_input norm kwa
     if reject_autograd or residual is not None or norm_out is not None:
         _reject_autograd(
             input,
-            spec.weight,
-            spec.input_norm_weight,
-            spec.gate,
+            *(t for _, t in spec.iter_read_tensors()),
             residual,
             norm_out,
             operator=operator,
@@ -446,7 +462,7 @@ def _resolve_input_layout(
         ):
             return tuple(input.shape[:-1]), True, False
         raise ValueError(
-            f"Linear input shape {tuple(input.shape)} with grouped norm_weight "
+            f"Linear input shape {tuple(input.shape)} with grouped norm affine "
             f"{tuple(norm_weight.shape)} is incompatible with in_features {in_features}"
         )
     expected_features = in_features * activation_width(activation)

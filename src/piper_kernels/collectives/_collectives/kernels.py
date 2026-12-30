@@ -19,7 +19,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.kernels import apply_rms_norm_residual_tile, eval_norm_gate
+from piper_kernels._norm.kernels import apply_norm_residual_tile, eval_norm_gate
 from piper_kernels._triton.collectives import (
     _advance_step,
     _aligned_ptrs,
@@ -1206,14 +1206,16 @@ def collective_all_reduce_fused_rows_kernel(
             is_p2p_push,
             is_vec16,
         )
-        # Round reduced sum to x.dtype before epilogue to match unfused all_reduce + rms_norm.
+        # Round reduced sum to x.dtype before epilogue to match unfused all_reduce + norm.
         vals = acc.to(elem_ty).to(tl.float32)
-        vals = apply_rms_norm_residual_tile(
+        vals = apply_norm_residual_tile(
             vals,
             res_ptr,
             row * sr_row,
             in_w_ptr,
+            in_w_ptr,
             offs,
+            in_sw,
             in_sw,
             mask,
             row_width,

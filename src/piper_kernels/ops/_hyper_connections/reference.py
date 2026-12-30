@@ -12,7 +12,7 @@ from typing import Literal, overload
 import torch
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels._rms_norm.validation import Norm, validate_norm_instance
+from piper_kernels._norm.validation import Norm, validate_norm_instance
 from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight

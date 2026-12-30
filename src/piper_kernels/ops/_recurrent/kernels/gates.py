@@ -8,7 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.kernels import eval_norm_gate
+from piper_kernels._norm.kernels import eval_norm_gate
 
 
 @triton.jit

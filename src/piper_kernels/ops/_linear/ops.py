@@ -12,7 +12,7 @@ from piper_kernels._input_activations import (
     PreparedActivation,
     parse_activation,
 )
-from piper_kernels._rms_norm.validation import Norm, NormGateType
+from piper_kernels._norm.validation import Norm, NormGateType
 from piper_kernels._validation import reject_autograd
 from piper_kernels.collectives import CollectiveMailbox
 from piper_kernels.weights._dispatch import QuantizedWeight
@@ -89,12 +89,14 @@ def prepare_input(  # noqa: PLR0913 - public input-preparation signature
     enabling a single preparation pass to feed sibling projections, dense FFNs,
     and routed MoE experts.
 
-    When ``residual`` and/or ``norm`` (:meth:`Norm.rms`) is provided (mutually
-    exclusive with ``activation`` and ``input_gate``), applies optional in-place
-    FP32-accumulated residual addition (``residual = (residual + input).to(residual.dtype)``,
-    or ``residual = (residual + input_norm(input)).to(residual.dtype)`` when an
-    ungated :meth:`Norm.rms` ``input_norm`` is also supplied for sandwich norm)
-    and optional generalized RMSNorm before encoding the snapshot.
+    When ``residual`` and/or ``norm`` (:meth:`Norm.rms` or :meth:`Norm.layer`,
+    optionally chained with :meth:`Norm.gated` or :meth:`Norm.modulated`) is
+    provided (mutually exclusive with ``activation`` and ``input_gate``), applies
+    optional in-place FP32-accumulated residual addition
+    (``residual = (residual + input).to(residual.dtype)``, or
+    ``residual = (residual + input_norm(input)).to(residual.dtype)`` when an
+    ungated, unmodulated ``input_norm`` is also supplied for sandwich norm)
+    and optional generalized normalization before encoding the snapshot.
     Alternatively, optional ``input_gate`` (mutually exclusive with ``norm`` and
     ``activation``) applies ungated ``x * sigmoid(input_gate)``
     (``input_gate_type="sigmoid"``) or ``x * silu(input_gate)``
@@ -102,20 +104,22 @@ def prepare_input(  # noqa: PLR0913 - public input-preparation signature
     before encoding, supporting elementwise ``[..., K]`` or per-group scalar
     broadcast ``[..., G]`` (where ``K % G == 0``) gates in a single fused
     ``ConvRot + INT8`` pass on GPU.
-    The ``weight`` passed to :meth:`Norm.rms` may be 1-D ``[H]`` or grouped 2-D ``[G, H]``;
-    grouped weights normalize each group independently over ``H`` and compose with both per-group
-    ``[out, H]`` and flattened ``[out, G * H]`` weights (accepting ``[..., G, H]``
-    or flattened ``[..., G * H]`` inputs). Optional ``norm_out`` (requires ``norm``)
-    writes the pre-rotation normalized hidden state into caller-owned storage (e.g.
-    to feed an MoE router or Hyper-Connections gate mix while reusing the rotated
-    INT8 snapshot for projections/experts). ``residual`` and ``norm_out`` must have no
-    internal element aliasing and must not overlap weights, biases, norm weights/gates,
-    each other, or partial views of ``input`` (an identical full alias with ``input`` is
-    allowed; validated eagerly, caller precondition under ``torch.compile``). When ``mailbox`` (a
+    The ``weight`` / ``bias`` passed to :meth:`Norm.rms` or :meth:`Norm.layer` may
+    be 1-D ``[H]`` or grouped 2-D ``[G, H]``; grouped affine parameters normalize
+    each group independently over ``H`` and compose with both per-group ``[out, H]``
+    and flattened ``[out, G * H]`` weights (accepting ``[..., G, H]`` or flattened
+    ``[..., G * H]`` inputs). Optional ``norm_out`` (requires ``norm``) writes the
+    pre-rotation normalized (and gated/modulated) hidden state into caller-owned
+    storage (e.g. to feed an MoE router or Hyper-Connections gate mix while reusing
+    the rotated INT8 snapshot for projections/experts). ``residual`` and ``norm_out``
+    must have no internal element aliasing and must not overlap weights, biases,
+    norm affine/gate/modulation tensors, each other, or partial views of ``input``
+    (an identical full alias with ``input`` is allowed; validated eagerly, caller
+    precondition under ``torch.compile``). When ``mailbox`` (a
     :class:`~piper_kernels.collectives.CollectiveMailbox`) is provided, performs an
     FP32-accumulated SUM ``all_reduce`` across ranks before input_norm/residual/norm/encoding;
     for decode shapes fitting one mailbox slot with ``rows <= mailbox.specs.max_blocks``
-    and ``hidden_dim <= 8192``, ``all_reduce (+ input_norm + residual_add) (+ rms_norm)
+    and ``hidden_dim <= 8192``, ``all_reduce (+ input_norm + residual_add) (+ norm)
     (+ norm_out) + ConvRot + INT8 quantize`` runs as a single fused Triton kernel.
     """
     validated_input = validate_input_metadata(input, "prepare_input")
@@ -149,14 +153,14 @@ def prepare_input(  # noqa: PLR0913 - public input-preparation signature
             f"{validated_input.dtype} to {input_dtype}"
         )
     weight_dtype = autocast_effective_dtype(weight, validated_input.device.type, autocast_dtype)
-    norm_weight = None if resolved_norm is None else resolved_norm._weight
+    norm_affine = None if resolved_norm is None else resolved_norm._affine_ref
     in_features, leading_shape, grouped_in_row, flatten_groups = validate_prepare_metadata(
         validated_input,
         weight,
         input_dtype=input_dtype,
         weight_dtype=weight_dtype,
         activation=validated_activation,
-        norm_weight=norm_weight,
+        norm_weight=norm_affine,
         min_leading_dims=1 if is_stacked else 0,
     )
     if not is_stacked:
@@ -289,18 +293,19 @@ def linear_projections(
     (including mixed ``ConvRotInt8Tensor`` and ``ConvRotTrellisTensor`` weights with
     matching ``group_size``) share a single input preparation call.
 
-    Optional ``residual``, ``input_norm`` (ungated :meth:`Norm.rms` requiring
-    ``residual`` for sandwich norm), ``norm`` (:meth:`Norm.rms`, including grouped
-    2-D ``weight: [G, H]``), ``input_gate`` / ``input_gate_type``, and ``mailbox``
-    / ``collective_timeout_ns`` arguments follow the same contract as
-    :func:`prepare_input` (including disjoint ``residual`` storage from sibling
-    weights, biases, and ``input_gate``): when all siblings share one preparation
-    descriptor, ``(all_reduce +) (input_norm + residual_add +) (rms_norm | input_gate)``
-    fuses directly into that single preparation pass; when siblings span multiple
-    preparation formats, the collective, input norm, residual update, and norm/gate
-    still run once (fusing ``norm_out`` into the first ``ConvRot`` preparation pass
-    whenever ``norm`` is active) so neither ``mailbox`` nor ``residual`` is ever
-    applied twice.
+    Optional ``residual``, ``input_norm`` (ungated, unmodulated :meth:`Norm.rms` or
+    :meth:`Norm.layer` requiring ``residual`` for sandwich norm), ``norm``
+    (:meth:`Norm.rms` or :meth:`Norm.layer`, including grouped 2-D ``[G, H]``,
+    :meth:`Norm.gated`, and :meth:`Norm.modulated`), ``input_gate`` /
+    ``input_gate_type``, and ``mailbox`` / ``collective_timeout_ns`` arguments follow
+    the same contract as :func:`prepare_input` (including disjoint ``residual``
+    storage from sibling weights, biases, and ``input_gate``): when all siblings share
+    one preparation descriptor, ``(all_reduce +) (input_norm + residual_add +)
+    (norm | input_gate)`` fuses directly into that single preparation pass; when
+    siblings span multiple preparation formats, the collective, input norm, residual
+    update, and norm/gate still run once (fusing ``norm_out`` into the first
+    ``ConvRot`` preparation pass whenever ``norm`` is active) so neither ``mailbox``
+    nor ``residual`` is ever applied twice.
     """
     if isinstance(input, PreparedActivation):
         if any(
@@ -345,7 +350,7 @@ def linear_projections(
         )
 
     # Validate all sibling metadata up front before mutating, allocating, or casting any tensor.
-    norm_weight = None if resolved_norm is None else resolved_norm._weight
+    norm_affine = None if resolved_norm is None else resolved_norm._affine_ref
     validated_specs, any_quantized, leading_shape, grouped_in_row, flatten_groups = (
         validate_projection_siblings(
             validated_input,
@@ -353,7 +358,7 @@ def linear_projections(
             autocast_dtype=autocast_dtype,
             input_dtype=input_dtype,
             activation=validated_activation,
-            norm_weight=norm_weight,
+            norm_weight=norm_affine,
         )
     )
     converted_input = cast_for_autocast(validated_input, input_dtype)

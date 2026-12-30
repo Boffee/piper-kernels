@@ -21,7 +21,7 @@ from ._helpers import (
 
 KERNEL_PREFIXES_BY_OWNER: dict[str, tuple[str, ...]] = {
     "_residual": ("residual_",),
-    "_rms_norm": ("rms_norm_",),
+    "_norm": ("norm_",),
     "cache/_slot_cache": ("slot_cache_",),
     "collectives/_collectives": ("collective_",),
     "weights/_convrot/int8": ("convrot_int8_",),

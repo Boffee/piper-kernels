@@ -8,7 +8,7 @@ from typing import Any, NoReturn, cast, overload
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._rms_norm.validation import Norm
+from piper_kernels._norm.validation import Norm
 from piper_kernels._validation import PrevalidationSlot, is_fake_or_compiling, reject_autograd
 from piper_kernels.weights._convrot._prepare import wrap_prepared_activation
 

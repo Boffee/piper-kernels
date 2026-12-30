@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import torch
 import triton
 
-from piper_kernels._rms_norm import Norm, collapse_2d_row_stride, rms_norm_triton
+from piper_kernels._norm import Norm, collapse_2d_row_stride, norm_triton
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._tuning import clamp_pow2_block_size, row_reduction_num_warps
@@ -102,15 +102,7 @@ def _apply_composed_rms_norm(
 ) -> torch.Tensor:
     """Normalize an exact FP32 stream-read buffer directly into ``out_dtype``."""
     out = torch.empty(x_f32.shape, dtype=out_dtype, device=x_f32.device)
-    return rms_norm_triton(
-        x_f32,
-        norm._weight,
-        gate=None,
-        gate_type="silu",
-        eps=norm._eps_value,
-        weight_offset=norm._weight_offset_value,
-        out=out,
-    )
+    return norm_triton(x_f32, norm, out=out)
 
 
 def can_launch_stream_combine(

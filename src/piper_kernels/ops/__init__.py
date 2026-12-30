@@ -7,7 +7,7 @@ from piper_kernels._input_activations import (
     PreparedActivation,
     PreparedActivationFormat,
 )
-from piper_kernels._rms_norm import Norm, NormGateType, rms_norm
+from piper_kernels._norm import Norm, NormGateType, norm
 from piper_kernels._triton.runtime import GraphWorkspace
 
 from ._candidate_selector import candidate_selector
@@ -59,8 +59,8 @@ __all__ = [
     "mhc_prepare",
     "moe_ffn",
     "moe_router",
+    "norm",
     "prepare_input",
-    "rms_norm",
     "softplus_decay_gates",
     "speculative_verify",
     "stream_combine",

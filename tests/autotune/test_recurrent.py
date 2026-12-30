@@ -102,9 +102,10 @@ def test_recurrent_autotune_stages_distinguish_all_candidates(
             recurrent_harness.Norm.rms(
                 torch.empty((spec.d_v,), dtype=dtype, device=meta),
                 eps=1e-6,
-                gate=torch.empty(
+            ).gated(
+                torch.empty(
                     (spec.batch, spec.seq_len, spec.h_v, spec.d_v), dtype=dtype, device=meta
-                ),
+                )
             )
             if spec.has_rms_norm
             else None

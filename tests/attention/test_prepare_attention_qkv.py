@@ -379,7 +379,7 @@ def test_validation_errors_on_meta() -> None:
         (ValueError, "key is required", (q,), {"k_norm": Norm.rms()}),
         (TypeError, "must be a Norm or None", (q,), {"q_norm": w}),
         (ValueError, r"does not support Norm\.layer", (q,), {"q_norm": Norm.layer(w)}),
-        (ValueError, "does not support gated Norm", (q,), {"q_norm": Norm.rms(w, gate=q)}),
+        (ValueError, "does not support gated Norm", (q,), {"q_norm": Norm.rms(w).gated(q)}),
         (
             ValueError,
             r"does not support Norm\.layer",
@@ -390,7 +390,7 @@ def test_validation_errors_on_meta() -> None:
             ValueError,
             "does not support gated Norm",
             (q, k),
-            {"k_norm": Norm.rms(w, gate=k), "return_k": True},
+            {"k_norm": Norm.rms(w).gated(k), "return_k": True},
         ),
         (ValueError, r"must have shape \(64,\)", (q,), {"q_norm": Norm.rms(m(8, 64))}),
         (

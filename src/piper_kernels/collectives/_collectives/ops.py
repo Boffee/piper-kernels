@@ -12,7 +12,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._rms_norm.validation import Norm
+from piper_kernels._norm.validation import Norm
 from piper_kernels._triton.grid import can_fuse_all_reduce_rows
 from piper_kernels._validation import INT64_MAX, is_fake_tensor, require_int_in_range
 

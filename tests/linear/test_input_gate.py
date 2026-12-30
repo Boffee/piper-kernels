@@ -52,7 +52,7 @@ def test_input_gate_validation_errors() -> None:
     with pytest.raises(ValueError, match="Cannot combine input_gate with norm"):
         prepare_input(x, w, input_gate=g, norm=Norm.rms(eps=1e-5))
     with pytest.raises(ValueError, match="Cannot combine input_gate with norm"):
-        prepare_input(x, w, input_gate=g, norm=Norm.rms(gate=g))
+        prepare_input(x, w, input_gate=g, norm=Norm.rms().gated(g))
     with pytest.raises(ValueError, match="Cannot combine residual, norm, or input_gate"):
         prepare_input(x, w, input_gate=g, activation=Activation.gelu_tanh())
     with pytest.raises(ValueError, match="Cannot combine residual, norm, or input_gate"):
@@ -235,7 +235,7 @@ def test_gpu_convrot_int8_fused_input_gate_parity_and_launch(
             out_fused = linear(prep_fused, w, b)
             torch.cuda.synchronize()
 
-        assert any("convrot_int8_rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
+        assert any("convrot_int8_norm_rotate_quantize_rows_kernel" in name for name in launches)
         gated_ref = _reference_gate(x, gate, gate_type)
         out_ref = linear(prepare_input(gated_ref, w), w, b)
         (out_proj,) = linear_projections(x, [(w, b)], input_gate=gate, input_gate_type=gate_type)
@@ -270,7 +270,7 @@ def test_gpu_qsa_decode_trellis_int8_parity_and_stacked() -> None:
             prep_trellis = prepare_input(x_dec, w_trellis, input_gate=gate_dec)
             prep_int8 = prepare_input(x_dec, w_i8, input_gate=gate_dec)
             torch.cuda.synchronize()
-        assert launches.count("convrot_int8_rms_norm_rotate_quantize_rows_kernel") == 2
+        assert launches.count("convrot_int8_norm_rotate_quantize_rows_kernel") == 2
         assert torch.equal(prep_trellis.data, prep_int8.data)
         assert prep_trellis.scale is not None
         assert prep_int8.scale is not None

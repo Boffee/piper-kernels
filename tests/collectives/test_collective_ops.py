@@ -26,7 +26,7 @@ from piper_kernels.collectives._collectives.reference import (
     all_reduce_reference,
     reduce_scatter_reference,
 )
-from piper_kernels.ops import Norm, linear, linear_projections, prepare_input, rms_norm
+from piper_kernels.ops import Norm, linear, linear_projections, norm, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
 
 from ._helpers import (
@@ -234,7 +234,7 @@ def test_collective_ops_validation_with_fake_tensors(monkeypatch: pytest.MonkeyP
             ("ndim >= 1", lambda: _ar(_e(), norm=Norm.rms(eps=1e-5))),
             ("weight_offset requires weight", lambda: Norm.rms(weight_offset=1.0)),
             ("eps must be non-negative", lambda: Norm.rms(eps=-1e-5)),
-            ("gate_type", lambda: Norm.rms(w, gate_type="gelu")),  # type: ignore[arg-type]
+            ("gate_type", lambda: Norm.rms(w).gated(x, gate_type="gelu")),  # type: ignore[arg-type]
             (r"does not support Norm\.layer", lambda: _ar(norm=Norm.layer(w))),
             ("must have shape", lambda: _ar(norm=Norm.rms(_e(32)))),
             ("disjoint from residual", lambda: _ar(residual=res, norm=nw, out=res)),
@@ -478,13 +478,14 @@ def test_fused_all_reduce_residual_rms_norm_same_device(
         gate = _sample(shape, dtype, dev, 9300 + idx) if (with_norm and gtype is not None) else None
         gt = "sigmoid" if gtype == "sigmoid" else "silu"
         off_v = off if nw is not None else 0.0
-        norm_spec = (
-            Norm.rms(
-                nw, eps=1e-5, weight_offset=off_v, gate=gate, gate_type=gt, norm_before_gate=nbg
+        norm_spec: Norm | None = None
+        if with_norm:
+            base_norm = Norm.rms(nw, eps=1e-5, weight_offset=off_v)
+            norm_spec = (
+                base_norm
+                if gate is None
+                else base_norm.gated(gate, gate_type=gt, norm_before_gate=nbg)
             )
-            if with_norm
-            else None
-        )
         outs = _run_on_streams(
             dev,
             streams,
@@ -566,7 +567,7 @@ def test_prepare_input_and_linear_projections_with_mailbox_same_device(
         _assert_all_ok(mbs)
         ref_red, ref_res = all_reduce_reference(xs), res0.clone()
         with torch.inference_mode():
-            ref_norm = rms_norm(ref_red, nw, eps=1e-5, weight_offset=1.0, residual=ref_res)
+            ref_norm = norm(ref_red, Norm.rms(nw, eps=1e-5, weight_offset=1.0), residual=ref_res)
             ref_prep = prepare_input(ref_red, w_obj, residual=res0.clone(), norm=n_off)
         for r, prep_r in enumerate(preps):
             assert (res_r[r]._version > res_v[r], norm_o[r]._version > norm_v[r]) == (True, True)

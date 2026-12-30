@@ -36,8 +36,8 @@ from piper_kernels.ops import (
     linear_projections,
     moe_ffn,
     moe_router,
+    norm,
     prepare_input,
-    rms_norm,
     stream_step,
 )
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor
@@ -703,11 +703,14 @@ def _bench_prepare_input(cfg: _BenchConfig) -> None:
             if res is not None:
                 kw["residual"] = res
             if nw is not None:
-                kw["norm"] = Norm.rms(
-                    nw,
-                    eps=1e-6,
-                    gate=gate,
-                    gate_type="sigmoid" if case.gate_type == "sigmoid" else "silu",
+                base_norm = Norm.rms(nw, eps=1e-6)
+                kw["norm"] = (
+                    base_norm
+                    if gate is None
+                    else base_norm.gated(
+                        gate,
+                        gate_type="sigmoid" if case.gate_type == "sigmoid" else "silu",
+                    )
                 )
             elif gate is not None:
                 kw["input_gate"] = gate
@@ -1032,7 +1035,9 @@ def _make_gdn_unfused_call(
 ) -> Callable[[], object]:
     case = inp.case
     qk_dim = case.h_k * case.d_k
-    norm = Norm.rms(inp.nw, eps=1e-6, gate=inp.z) if case.with_norm else None
+    gdn_norm = (
+        Norm.rms(inp.nw, eps=1e-6).gated(inp.z) if case.with_norm and inp.z is not None else None
+    )
 
     def _call() -> torch.Tensor:
         y = causal_conv1d(
@@ -1049,7 +1054,7 @@ def _make_gdn_unfused_call(
             inp.beta,
             a_log=inp.a_log,
             dt_bias=inp.dt_bias,
-            norm=norm,
+            norm=gdn_norm,
             state=state,
             commit=case.commit,
         )
@@ -1064,7 +1069,11 @@ def _make_gdn_fused_call(
     cs_ring: torch.Tensor,
     state: torch.Tensor,
 ) -> Callable[[], object]:
-    norm = Norm.rms(inp.nw, eps=1e-6, gate=inp.z) if inp.case.with_norm else None
+    gdn_norm = (
+        Norm.rms(inp.nw, eps=1e-6).gated(inp.z)
+        if inp.case.with_norm and inp.z is not None
+        else None
+    )
     return lambda: gated_delta_net(
         inp.q,
         inp.k,
@@ -1073,7 +1082,7 @@ def _make_gdn_fused_call(
         inp.beta,
         a_log=inp.a_log,
         dt_bias=inp.dt_bias,
-        norm=norm,
+        norm=gdn_norm,
         state=state,
         conv_weight=cw,
         conv_bias=cb,
@@ -1453,7 +1462,7 @@ def _make_hc_prepare_callables(
         def _call() -> object:
             scale = 2.0 * torch.sigmoid(inj_prev.float() / float(st.shape[-2]))
             updated = stream_step(st, branch_out, None, scale, out=st)
-            normed = rms_norm(updated, nw, eps=1e-6)
+            normed = norm(updated, Norm.rms(nw, eps=1e-6))
             return hc_prepare(normed, wd, wu, inject_weight=wi)
 
         return _call
