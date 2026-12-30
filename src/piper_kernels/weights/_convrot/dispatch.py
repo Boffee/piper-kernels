@@ -5,11 +5,61 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 from piper_kernels._triton.runtime import device_context
 
-from .kernels import convrot_rotate_groups_kernel
+from .kernels import convrot_dequantize_groups_kernel, convrot_rotate_groups_kernel
+
+
+def dequantize_convrot_int8_out(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    group_size: int,
+    out: torch.Tensor,
+) -> None:
+    """Dequantize and inverse-rotate 2-D, 3-D, or 5-D ConvRot INT8 directly into ``out``."""
+    if out.numel() == 0:
+        return
+    row_width = int(qdata.shape[-1])
+    tile_cols = math.gcd(row_width, 256)
+    tiles_per_row = row_width // tile_cols
+    if qdata.ndim == 2:
+        total_flat_rows = int(qdata.shape[0])
+        rows_per_slot = total_flat_rows
+        q_slot_stride = 0
+        s_slot_stride = 0
+        spatial_size = 1
+    elif qdata.ndim == 3:
+        num_slots, rows_per_slot = int(qdata.shape[0]), int(qdata.shape[1])
+        total_flat_rows = num_slots * rows_per_slot
+        q_slot_stride = int(qdata.stride(0))
+        s_slot_stride = int(scale.stride(0))
+        spatial_size = 1
+    else:
+        spatial_size = math.prod(int(d) for d in qdata.shape[1:4])
+        total_flat_rows = int(qdata.shape[0]) * spatial_size
+        rows_per_slot = total_flat_rows
+        q_slot_stride = 0
+        s_slot_stride = 0
+
+    with device_context(qdata.device):
+        convrot_dequantize_groups_kernel[(total_flat_rows * tiles_per_row,)](
+            qdata,
+            scale,
+            out,
+            row_width,
+            rows_per_slot,
+            tiles_per_row,
+            q_slot_stride,
+            s_slot_stride,
+            tile_cols=tile_cols,
+            group_size=group_size,
+            spatial_size=spatial_size,
+            num_warps=4,
+        )
 
 
 def rotate_input(
@@ -33,4 +83,7 @@ def rotate_input(
         )
 
 
-__all__ = ["rotate_input"]
+__all__ = [
+    "dequantize_convrot_int8_out",
+    "rotate_input",
+]

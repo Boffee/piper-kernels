@@ -17,6 +17,7 @@ from typing import cast
 import torch
 from torch._guards import detect_fake_mode  # noqa: TID251 - canonical FakeTensor boundary
 from torch._subclasses.fake_tensor import FakeTensor  # noqa: TID251 - canonical FakeTensor boundary
+from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.autograd import forward_ad
 
 _CONCRETE_ADDRESS_SPACE = object()
@@ -261,6 +262,17 @@ def in_fake_mode(tensors: Sequence[torch.Tensor | None] = ()) -> bool:
     )
 
 
+def unwrap_functional(tensor: torch.Tensor) -> torch.Tensor:
+    """Unwrap PyTorch ``FunctionalTensor`` wrappers down to their underlying tensor."""
+    if torch.compiler.is_dynamo_compiling():
+        return tensor
+    while isinstance(tensor, FunctionalTensor):
+        tensor = tensor.elem
+    while torch._is_functional_tensor(tensor):
+        tensor = torch._from_functional_tensor(tensor)
+    return tensor
+
+
 def is_fake_or_compiling(tensors: Sequence[torch.Tensor | None] = ()) -> bool:
     """Return whether execution is under Dynamo compilation or ``FakeTensorMode``."""
     return torch.compiler.is_compiling() or in_fake_mode(tensors)
@@ -485,6 +497,7 @@ def tensors_may_overlap(
         base_a = a._base if a._base is not None else a
         base_b = b._base if b._base is not None else b
         return base_a is base_b
+    a, b = unwrap_functional(a), unwrap_functional(b)
     a_id = _overlap_storage_identity(a)
     b_id = _overlap_storage_identity(b)
     if a_id is None or b_id is None or a_id[0] != b_id[0]:
@@ -529,6 +542,7 @@ __all__ = [
     "strided_byte_span",
     "tensor_storage_key",
     "tensors_may_overlap",
+    "unwrap_functional",
     "validate_finite_float",
     "validate_nonnegative_finite_float",
     "validate_nonnegative_int",

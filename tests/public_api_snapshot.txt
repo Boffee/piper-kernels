@@ -276,7 +276,6 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):
   classmethod from_quantized(cls, qdata: torch.Tensor, scale: torch.Tensor, *, group_size: int, logical_dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotInt8Tensor
   def __init__(self, qdata: torch.Tensor, scale: torch.Tensor, group_size: int, dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None, transposed: bool = False) -> None
   def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
-  def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor
   def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
   field act_per_tensor_scale: torch.Tensor | None
   field format_id: ClassVar[str]
@@ -301,10 +300,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
   classmethod from_hp(cls, hp_tensor: torch.Tensor, *, group_size: int, code_bits: float | torch.Tensor, block_size: int | None = None, hessian: torch.Tensor | TrellisHessian | None = None, hessian_damping: float | None = None, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotTrellisTensor
   classmethod from_quantized(cls, bitstreams: torch.Tensor, block_scales: torch.Tensor, scale: torch.Tensor, row_offsets: torch.Tensor | None = None, *, block_size: int, group_size: int, logical_dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None, slot_offsets: torch.Tensor | None = None) -> ConvRotTrellisTensor
   def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
-  def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor
-  def empty_active(self, target_type: type[TargetTensor], *, device: torch.device | str) -> TargetTensor
   def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
-  def transcode_into(self, target: torch.Tensor) -> None
   def validate_cpu_slots(self, cpu_slots: Mapping[str, torch.Tensor]) -> None
   field act_per_tensor_scale: torch.Tensor | None
   field bitstreams: torch.Tensor
@@ -345,11 +341,12 @@ class QuantizedWeight(Tensor):
   def align_storage_layout_plan(self, target: QuantizedWeight) -> StoragePlan | None
   def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, object]]
   def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
+  def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor
   def empty_active(self, target_type: type[TargetTensor], *, device: torch.device | str) -> TargetTensor
   def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
   def slot_slice_plans(self, indices: Sequence[int] | None = None, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> tuple[StoragePlan, ...]
   def to(self, *args: object, **kwargs: object) -> Self
-  def transcode_into(self, target: torch.Tensor) -> None
+  def transcode(self, target_type: type[torch.Tensor] | None = None, *, out: torch.Tensor | None = None) -> torch.Tensor
   def validate_cpu_slots(self, cpu_slots: Mapping[str, torch.Tensor]) -> None
   field cpu_validated_slots: ClassVar[tuple[str, ...]]
   field format_id: ClassVar[str]

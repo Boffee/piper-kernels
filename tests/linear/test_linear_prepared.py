@@ -155,10 +155,7 @@ def _make_trellis(
 
 
 def _decode_trellis_as_int8(weight: ConvRotTrellisTensor) -> ConvRotInt8Tensor:
-    target = weight.empty_active(ConvRotInt8Tensor, device=weight.device)
-    assert isinstance(target, ConvRotInt8Tensor)
-    weight.transcode_into(target)
-    return target
+    return weight.transcode(ConvRotInt8Tensor)
 
 
 def _record_launches[T](fn: Callable[[], T]) -> tuple[T, list[str]]:

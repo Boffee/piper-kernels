@@ -5,26 +5,31 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload
 
 import torch
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from piper_kernels._source_hash import package_source_digest
+from piper_kernels._validation import (
+    SUPPORTED_LOGICAL_DTYPES,
+    in_fake_mode,
+    reject_autograd,
+)
 from piper_kernels.weights._storage import (
     StoragePlan,
     WeightCapabilities,
+    is_plain_tensor,
     merge_kind,
     normalize_slot_indices,
     parse_storage_metadata,
     parse_storage_tensors,
     require_untransposed,
     validate_cpu_slot_mapping,
-    validate_empty_active_args,
     validate_merge_shapes,
     validate_plan_inputs,
     validate_shared_merge_attrs,
-    validate_transcode_target_type,
+    validate_transcode_target,
 )
 
 if TYPE_CHECKING:
@@ -333,7 +338,8 @@ class QuantizedWeight(torch.Tensor):
     offline host validation (:meth:`validate_cpu_slots`), zero-I/O storage planning
     (:meth:`row_slice_plan`, :meth:`col_slice_plan`, :meth:`slot_slice_plans`,
     :meth:`cat_plan`, :meth:`stack_plan`, :meth:`align_storage_layout_plan`),
-    :meth:`align_storage_layout`, and :meth:`empty_active` / :meth:`transcode_into`.
+    :meth:`align_storage_layout`, :meth:`dequantize`, and :meth:`empty_active` /
+    :meth:`transcode`.
 
     Compatible untransposed 2-D/3-D weights support ``torch.cat`` / ``torch.stack`` along
     ``dim=0`` (owning copy; ``ConvRotTrellisTensor`` rejects ``cat``/``stack`` inside
@@ -349,6 +355,7 @@ class QuantizedWeight(torch.Tensor):
     optional_tensor_attribute_names: ClassVar[tuple[str, ...]] = ()
     cpu_validated_slots: ClassVar[tuple[str, ...]] = ()
     variable_storage_slots: ClassVar[tuple[tuple[str, str], ...]] = ()
+    _transcode_targets: ClassVar[tuple[type[torch.Tensor], ...]] = ()
     format_id: ClassVar[str] = ""
 
     _format_name: ClassVar[str]
@@ -655,16 +662,34 @@ class QuantizedWeight(torch.Tensor):
                 f"{type(self).__name__} {operation} requires matching quantization "
                 f"metadata: {weight_meta} vs {target_meta}"
             )
+        if self.ndim != target.ndim and {self.ndim, target.ndim} != {2, 3}:
+            raise ValueError(
+                f"{type(self).__name__} {operation} cannot align {self.ndim}-D weight "
+                f"to {target.ndim}-D target"
+            )
+        variable_slots = {
+            slot for pair in type(self).variable_storage_slots for slot in pair
+        } | set(type(self).cpu_validated_slots)
+        self_fixed = set(self._export_storage_tensors()) - variable_slots
+        target_fixed = set(target._export_storage_tensors()) - variable_slots
+        if self_fixed != target_fixed:
+            diff = ", ".join(sorted(self_fixed ^ target_fixed))
+            raise ValueError(
+                f"{type(self).__name__} {operation} requires matching {diff} "
+                "presence between weight and target"
+            )
 
     def _align_storage_layout(self, target: QuantizedWeight) -> Self:
         del target
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement storage layout alignment"
-        )
+        return self
 
     def align_storage_layout(self, target: QuantizedWeight) -> Self:
         """Return a weight sharing this weight's storage aligned to ``target``'s storage layout."""
-        if type(self)._align_storage_layout is QuantizedWeight._align_storage_layout:
+        is_default = type(self)._align_storage_layout is QuantizedWeight._align_storage_layout
+        has_variable_layout = bool(
+            type(self).variable_storage_slots or type(self).cpu_validated_slots
+        )
+        if not hasattr(self, "tensor_data_names") or (has_variable_layout and is_default):
             raise NotImplementedError(
                 f"{type(self).__name__} does not implement storage layout alignment"
             )
@@ -673,13 +698,17 @@ class QuantizedWeight(torch.Tensor):
 
     def _align_storage_layout_plan(self, target: QuantizedWeight) -> StoragePlan | None:
         del target
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement declarative storage layout alignment"
-        )
+        return None
 
     def align_storage_layout_plan(self, target: QuantizedWeight) -> StoragePlan | None:
         """Return a zero-I/O :class:`StoragePlan` aligning storage to ``target``, or ``None``."""
-        if type(self)._align_storage_layout_plan is QuantizedWeight._align_storage_layout_plan:
+        is_default = (
+            type(self)._align_storage_layout_plan is QuantizedWeight._align_storage_layout_plan
+        )
+        has_variable_layout = bool(
+            type(self).variable_storage_slots or type(self).cpu_validated_slots
+        )
+        if not hasattr(self, "tensor_data_names") or (has_variable_layout and is_default):
             raise NotImplementedError(
                 f"{type(self).__name__} does not implement declarative storage layout alignment"
             )
@@ -756,25 +785,177 @@ class QuantizedWeight(torch.Tensor):
         """Compute a zero-I/O :class:`StoragePlan` stacking 2-D weights into 3-D on ``dim=0``."""
         return cls._merge_plan(weights, dim, cpu_slots=cpu_slots, stack=True)
 
+    def _is_unmaterialized(self, *extra: torch.Tensor) -> bool:
+        """Return whether storage is meta or standalone FakeTensor (outside torch.compile)."""
+        if self.device.type == "meta":
+            return True
+        return (
+            in_fake_mode((*extra, *self._storage_tensors())) and not torch.compiler.is_compiling()
+        )
+
+    def _transcode_into(self, target: torch.Tensor) -> None:
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support transcoding into {type(target).__name__}"
+        )
+
+    def _empty_active_target(
+        self,
+        target_type: type[torch.Tensor],
+        *,
+        device: torch.device,
+    ) -> torch.Tensor:
+        del device
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support transcoding to {target_type.__name__}"
+        )
+
+    def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor:
+        """Recover the logical weight as a floating-point tensor in ``output_dtype``."""
+        if torch.Tensor not in self._transcode_targets:
+            raise NotImplementedError(f"{type(self).__name__} does not implement dequantization")
+        resolved_dtype = self.dtype if output_dtype is None else output_dtype
+        if resolved_dtype not in SUPPORTED_LOGICAL_DTYPES:
+            raise ValueError(
+                f"{self._format_name} dequantization output dtype must be float16, bfloat16, or "
+                f"float32, got {resolved_dtype}"
+            )
+        canonical = self._transpose() if self.transposed else self
+        canonical._validate_storage_for_export()
+        reject_autograd(
+            canonical,
+            *canonical._storage_tensors(),
+            operator=f"{type(self).__name__}.dequantize",
+        )
+        out = torch.empty(tuple(canonical.shape), dtype=resolved_dtype, device=canonical.device)
+        if out.numel() > 0 and not canonical._is_unmaterialized(out):
+            canonical._transcode_into(out)
+        return out.t() if self.transposed else out
+
+    def _resolve_transcode_target_type(
+        self, target_type: object, *, operation: str
+    ) -> type[torch.Tensor]:
+        if not isinstance(target_type, type) or not issubclass(target_type, torch.Tensor):
+            raise TypeError(
+                f"{type(self).__name__} {operation} target_type must be a torch.Tensor "
+                f"subclass, got {target_type!r}"
+            )
+        if target_type not in self._transcode_targets:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support transcoding to {target_type.__name__}"
+            )
+        return target_type
+
+    def _validate_transcode_target_out(self, target: torch.Tensor) -> None:
+        del target
+
+    def _validate_transcode_out(self, out: object) -> torch.Tensor:
+        if not isinstance(out, torch.Tensor):
+            raise TypeError(
+                f"{type(self).__name__} transcode out must be a torch.Tensor, "
+                f"got {type(out).__name__}"
+            )
+        out_type = torch.Tensor if is_plain_tensor(out) else type(out)
+        if out_type not in self._transcode_targets:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support transcoding into {type(out).__name__}"
+            )
+        if out_type is torch.Tensor:
+            validate_transcode_target(self, out)
+        else:
+            self._validate_transcode_target_out(out)
+        return out
+
     def empty_active[TargetTensor: torch.Tensor](
         self,
         target_type: type[TargetTensor],
         *,
         device: torch.device | str,
     ) -> TargetTensor:
-        """Allocate an uninitialized active target tensor compatible with ``transcode_into``.
+        """Allocate an uninitialized active target tensor compatible with ``transcode(out=...)``.
 
-        ``target_type=torch.Tensor`` denotes a contiguous unquantized tensor in this weight's
-        logical dtype. Subclasses raise ``NotImplementedError`` for unsupported targets.
+        ``target_type=torch.Tensor`` allocates a contiguous unquantized tensor in this weight's
+        logical dtype and shape (supporting ``"meta"``, ``"cpu"``, CUDA, and ROCm). Subclasses
+        raise ``NotImplementedError`` for unsupported targets. Compiled graphs should preallocate
+        targets outside ``torch.compile`` and pass them to ``transcode(out=...)``.
         """
-        validate_empty_active_args(self, target_type, device)
-        raise NotImplementedError(
-            f"{type(self).__name__} does not support transcoding to {target_type.__name__}"
-        )
+        require_untransposed(self, "empty_active")
+        self._validate_storage_for_export()
+        resolved = self._resolve_transcode_target_type(target_type, operation="empty_active")
+        if not isinstance(device, (torch.device, str)):
+            raise TypeError(
+                f"{type(self).__name__} empty_active device must be torch.device or str, "
+                f"got {type(device).__name__}"
+            )
+        try:
+            target_device = torch.device(device)
+        except (RuntimeError, ValueError) as error:
+            raise ValueError(
+                f"{type(self).__name__} empty_active invalid device: {device!r}"
+            ) from error
+        if resolved is torch.Tensor:
+            return cast(
+                TargetTensor,
+                torch.empty(tuple(self.shape), dtype=self.dtype, device=target_device),
+            )
+        return cast(TargetTensor, self._empty_active_target(resolved, device=target_device))
 
-    def transcode_into(self, target: torch.Tensor) -> None:
-        """Transcode this weight's storage into a preallocated compatible ``target`` in place."""
-        validate_transcode_target_type(self, target, supported_types=())
+    @overload
+    def transcode[TargetTensor: torch.Tensor](
+        self,
+        target_type: type[TargetTensor],
+        *,
+        out: None = None,
+    ) -> TargetTensor: ...
+
+    @overload
+    def transcode[TargetTensor: torch.Tensor](
+        self,
+        target_type: None = None,
+        *,
+        out: TargetTensor,
+    ) -> TargetTensor: ...
+
+    def transcode(
+        self,
+        target_type: type[torch.Tensor] | None = None,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Transcode this weight into ``target_type`` or in place into a preallocated ``out``.
+
+        Pass either ``target_type`` (allocating via :meth:`empty_active` on ``self.device``) or
+        keyword-only ``out`` (mutating a compatible preallocated target in place with zero
+        additional output allocation and zero GPU host synchronization), not both. Inside
+        ``torch.compile(fullgraph=True)``, use :meth:`dequantize` or preallocated
+        ``transcode(out=...)`` (Dynamo rejects ``type`` arguments on tensor subclass methods).
+        """
+        if (target_type is None) == (out is None):
+            if out is None:
+                raise TypeError(
+                    f"{type(self).__name__} transcode requires either target_type or out"
+                )
+            raise ValueError(
+                f"{type(self).__name__} transcode accepts either target_type or out, not both"
+            )
+        require_untransposed(self, "transcode")
+        self._validate_storage_for_export()
+        if out is None:
+            resolved = self._resolve_transcode_target_type(target_type, operation="transcode")
+            reject_autograd(
+                self, *self._storage_tensors(), operator=f"{type(self).__name__}.transcode"
+            )
+            if resolved is torch.Tensor:
+                target = torch.empty(tuple(self.shape), dtype=self.dtype, device=self.device)
+            else:
+                target = self._empty_active_target(resolved, device=self.device)
+        else:
+            target = self._validate_transcode_out(out)
+        if is_plain_tensor(target):
+            if target.numel() > 0 and not self._is_unmaterialized(target):
+                self._transcode_into(target)
+        else:
+            self._transcode_into(target)
+        return target
 
     def _export_storage_tensors(self) -> dict[str, torch.Tensor]:
         names, _ = self.__tensor_flatten__()

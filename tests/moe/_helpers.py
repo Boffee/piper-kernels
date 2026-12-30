@@ -475,10 +475,7 @@ def decode_trellis_moe_weights_to_int8(weights: MoEFixture) -> MoEFixture:
         decoded: list[torch.Tensor] = []
         for slot in range(weights.num_slots):
             slot_t = _trellis_slot_tensor(proj, slot)
-            active = slot_t.empty_active(ConvRotInt8Tensor, device=slot_t.device)
-            assert isinstance(active, ConvRotInt8Tensor)
-            slot_t.transcode_into(active)
-            decoded.append(active.qdata)
+            decoded.append(slot_t.transcode(ConvRotInt8Tensor).qdata)
         return ConvRotInt8Tensor.from_quantized(
             torch.stack(decoded).contiguous(),
             scale.contiguous(),

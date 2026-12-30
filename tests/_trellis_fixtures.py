@@ -30,10 +30,7 @@ def decode_trellis_to_int8(
         group_size=group_size,
         logical_dtype=logical_dtype,
     )
-    target = trellis.empty_active(ConvRotInt8Tensor, device=trellis.device)
-    assert isinstance(target, ConvRotInt8Tensor)
-    trellis.transcode_into(target)
-    return target
+    return trellis.transcode(ConvRotInt8Tensor)
 
 
 def _resolve_generator(seed: int, generator: torch.Generator | None) -> torch.Generator:
