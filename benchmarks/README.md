@@ -24,6 +24,9 @@ uv run python benchmarks/benchmark.py --family attention --json artifacts/attent
 
 # Run the entire standard suite.
 uv run python benchmarks/benchmark.py --jsonl artifacts/operators.jsonl
+
+# Cold-DRAM continuous-batching decode/verify microbenchmarks (B=1..96).
+uv run python benchmarks/bench_batched_decode.py --cudagraph
 ```
 
 `--case` accepts an identity or a quoted shell-style pattern. Repeat `--case`,

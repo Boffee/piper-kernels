@@ -152,8 +152,10 @@ TC_SPILL_SPECS: tuple[RouterWorkloadSpec, ...] = (
     RouterWorkloadSpec(rows=16, num_experts=256, hidden_size=4096, top_k=8),
     RouterWorkloadSpec(rows=32, num_experts=256, hidden_size=4096, top_k=8),
     RouterWorkloadSpec(rows=16, num_experts=512, hidden_size=4096, top_k=8, convrot_group_size=256),
+    # M=256 drops split_k to 8 on sm120 (and <=8 past M=64 on gfx1201) so PDL peeling probes
+    # num_stages=2 on block_k=128 tiles alongside piggybacked ConvRot prep.
     RouterWorkloadSpec(
-        rows=64,
+        rows=256,
         num_experts=256,
         hidden_size=4096,
         top_k=8,
@@ -275,6 +277,7 @@ TOPK_WORKLOADS: tuple[RouterWorkloadSpec, ...] = (
         top_k=8,
         num_shared_gates=1,
         has_bias=True,
+        convrot_group_size=256,
     ),
     RouterWorkloadSpec(
         rows=1,
@@ -690,12 +693,14 @@ def _simt_max_rows_specs(rows: int) -> tuple[RouterWorkloadSpec, ...]:
             top_k=8,
             num_shared_gates=1,
             fp32_weight=True,
+            convrot_group_size=256,
         ),
         RouterWorkloadSpec(
             rows=rows,
             num_experts=256,
-            hidden_size=2048,
+            hidden_size=4096,
             top_k=8,
+            num_shared_gates=1,
             fp32_weight=True,
         ),
     )
