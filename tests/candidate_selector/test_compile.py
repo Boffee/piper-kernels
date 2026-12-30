@@ -7,7 +7,7 @@ import sys
 import pytest
 import torch
 from _compile_matrix import arch_covering_params
-from _compile_resources import assert_amdgcn_clean, cuda_target, hip_target
+from _compile_resources import assert_amdgcn_clean, assert_lds_only_fences, cuda_target, hip_target
 from _nvidia_resources import compile_with_spill_stores
 from triton.backends.compiler import GPUTarget
 
@@ -40,8 +40,10 @@ _CORE_MODES: tuple[_Case, ...] = (
     (16, 256, torch.bfloat16, torch.int64, False, False, True),
     (16, 256, torch.bfloat16, torch.int64, True, False, False),
     (16, 256, torch.bfloat16, torch.int64, True, True, True),
+    (16, 256, torch.bfloat16, torch.int32, True, True, True),
     (1, 64, torch.float16, torch.int32, False, False, False),
     (12, 192, torch.float32, torch.int32, True, True, True),
+    (32, 256, torch.bfloat16, torch.int64, False, False, False),
     (32, 256, torch.bfloat16, torch.int64, True, True, True),
     (64, 256, torch.bfloat16, torch.int64, False, False, False),
     (64, 512, torch.bfloat16, torch.int64, True, True, True),
@@ -130,3 +132,4 @@ def test_candidate_selector_compile_zero_spills(
         compile_fn=default_triton_compile,
     )
     assert_amdgcn_clean(compiled, max_sgpr_spills=0, check_global_scratch=True)
+    assert_lds_only_fences(compiled.asm["amdgcn"])
