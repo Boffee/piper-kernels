@@ -21,7 +21,7 @@ from piper_kernels._triton.targets import (
     AcceleratorTarget,
     device_multiprocessor_count,
 )
-from piper_kernels._tuning import BlockConfig, TraitTable
+from piper_kernels._tuning import BlockConfig, TileConfig, TraitTable, WaveSchedule, WaveTile
 from piper_kernels.attention import prepare_attention_qkv, ring_kv_attention
 from piper_kernels.attention._ring_kv import dispatch as _ring_kv_dispatch
 from piper_kernels.attention._ring_kv._amd import tuning as _ring_kv_amd_tuning
@@ -471,6 +471,21 @@ def test_schedule_selection_splits_and_direct_paths() -> None:
         )
         with pytest.raises(ValueError, match="num_warps <= block_size"):
             mod.validate_tuning(bad_tbl, arch=arch)
+
+    # AMD RDNA4 head_dim=256 caps zero-spill tiles at block_m <= 32.
+    amd_base = _ring_kv_amd_tuning.ARCH_TUNINGS["gfx1201"]
+    bad_d256 = replace(
+        amd_base,
+        attn_d256=WaveSchedule(
+            tiles=(
+                WaveTile(
+                    TileConfig(block_m=64, block_n=256, block_k=16, num_warps=8, num_stages=1)
+                ),
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="block_m"):
+        _ring_kv_amd_tuning.validate_tuning(bad_d256, arch="gfx1201")
 
 
 # ---------------------------------------------------------------------------

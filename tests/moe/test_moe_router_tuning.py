@@ -18,12 +18,31 @@ from piper_kernels.ops._moe_router.contracts import TRITON_MAX_EXPERTS, MoERoute
 def test_production_plans_across_all_seven_canonical_gpus() -> None:
     """Verify PDL gating, AMD flags, TC/SIMT/BLAS crossovers, and overrides across all 7 GPUs."""
     nv_pdl = {"sm80": False, "sm86": False, "sm89": False, "sm120": True, "sm121": True}
-    for arch, exp_pdl in nv_pdl.items():
-        tgt = AcceleratorTarget("cuda", arch)
-        cfg = nv_tuning.ARCH_TUNINGS[arch]
-
+    canonical_targets = (
+        *(
+            (
+                AcceleratorTarget("cuda", arch),
+                nv_backend.BACKEND,
+                nv_tuning.ARCH_TUNINGS[arch],
+                exp_pdl,
+                False,
+            )
+            for arch, exp_pdl in nv_pdl.items()
+        ),
+        *(
+            (
+                AcceleratorTarget("hip", arch),
+                amd_backend.BACKEND,
+                amd_tuning.ARCH_TUNINGS[arch],
+                False,
+                True,
+            )
+            for arch in SUPPORTED_AMD_ARCHITECTURES
+        ),
+    )
+    for tgt, backend, cfg, exp_pdl, is_amd in canonical_targets:
         # Decode M=1 uses 1-launch fused SIMT; E=2048 uses 2-stage SIMT + topk.
-        p_m1 = nv_backend.BACKEND.plan(
+        p_m1 = backend.plan(
             tgt, MoERouterInputs(rows=1, num_experts=256, hidden_size=4096, top_k=8)
         )
         assert p_m1.splitk is not None
@@ -34,20 +53,24 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
             True,
             exp_pdl,
         )
-        assert not p_m1.lds_only_fences
-        assert not p_m1.wave32_prep_grid
+        assert p_m1.lds_only_fences is is_amd
+        assert p_m1.wave32_prep_grid is is_amd
 
         # Multi-row BF16 uses Split-K TC up to tc_max_rows, then BLAS + topk.
         tc_rows = 256 if cfg.tc_max_rows.limit is None else cfg.tc_max_rows.limit
-        p_tc = nv_backend.BACKEND.plan(
+        p_tc = backend.plan(
             tgt,
             MoERouterInputs(rows=tc_rows, num_experts=256, hidden_size=4096, top_k=8),
         )
         assert p_tc.splitk is not None
         assert p_tc.splitk.mode == "tc"
         assert p_tc.use_pdl is exp_pdl
+        assert p_tc.lds_only_fences is is_amd
+        assert p_tc.wave32_prep_grid is is_amd
+        assert p_tc.topk is not None
+        assert p_tc.topk.num_warps == cfg.topk.num_warps
         if cfg.tc_max_rows.limit is not None:
-            p_blas = nv_backend.BACKEND.plan(
+            p_blas = backend.plan(
                 tgt,
                 MoERouterInputs(
                     rows=cfg.tc_max_rows.limit + 1, num_experts=256, hidden_size=4096, top_k=8
@@ -59,7 +82,7 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
 
         # FP32 weights use Split-K SIMT up to simt_max_rows, then BLAS + topk.
         simt_rows = 32 if cfg.simt_max_rows.limit is None else cfg.simt_max_rows.limit
-        p_fp32 = nv_backend.BACKEND.plan(
+        p_fp32 = backend.plan(
             tgt,
             MoERouterInputs(
                 rows=simt_rows,
@@ -74,7 +97,7 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
         assert p_fp32.splitk.mode == "simt"
         assert p_fp32.splitk.block_k == cfg.simt.block_size
         if cfg.simt_max_rows.limit is not None:
-            p_fp32_blas = nv_backend.BACKEND.plan(
+            p_fp32_blas = backend.plan(
                 tgt,
                 MoERouterInputs(
                     rows=cfg.simt_max_rows.limit + 1,
@@ -89,26 +112,12 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
             assert p_fp32_blas.topk is not None
 
         # Beyond register-resident top-k caps falls back to BLAS + reference top-k.
-        p_over = nv_backend.BACKEND.plan(
+        p_over = backend.plan(
             tgt,
             MoERouterInputs(rows=16, num_experts=TRITON_MAX_EXPERTS + 1, hidden_size=2048, top_k=8),
         )
         assert p_over.splitk is None
         assert p_over.topk is None
-
-    for arch in SUPPORTED_AMD_ARCHITECTURES:
-        tgt = AcceleratorTarget("hip", arch)
-        cfg = amd_tuning.ARCH_TUNINGS[arch]
-        p_tc = amd_backend.BACKEND.plan(
-            tgt, MoERouterInputs(rows=16, num_experts=256, hidden_size=4096, top_k=8)
-        )
-        assert p_tc.splitk is not None
-        assert p_tc.splitk.mode == "tc"
-        assert not p_tc.use_pdl
-        assert p_tc.lds_only_fences
-        assert p_tc.wave32_prep_grid
-        assert p_tc.topk is not None
-        assert p_tc.topk.num_warps == cfg.topk.num_warps
 
 
 def test_make_backend_overrides_and_cu_scaling() -> None:

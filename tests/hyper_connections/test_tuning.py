@@ -175,7 +175,18 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
             amd_spec.up_num_warps,
             amd_spec.up_num_stages,
             amd_spec.num_wgps,
-        ) == (8, 4, 2048, 8, 1, 8, 64, 1, 1, target.default_multiprocessor_count)
+        ) == (
+            8,
+            tbl.int8_m1_down.block_n,
+            tbl.int8_m1_down.block_k,
+            tbl.int8_m1_down.num_warps,
+            tbl.int8_m1_down.num_stages,
+            tbl.int8_m1_up.block_size // 4,
+            64,
+            tbl.int8_m1_up.num_warps,
+            tbl.int8_m1_up.num_stages,
+            target.default_multiprocessor_count,
+        )
         int8_m1_live: Any = amd_backend.BACKEND.plan_int8_m1(
             target,
             HcPrepareInputs(num_streams=4, hidden_dim=2048, rank=256, n_down=260, total_rows=1),

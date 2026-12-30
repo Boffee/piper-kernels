@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -13,6 +14,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import DispatchThreshold
 from piper_kernels.ops import (
     GraphWorkspace,
     MoERouterScoring,
@@ -24,8 +26,12 @@ from piper_kernels.ops import (
     prepare_input,
     rms_norm,
 )
-from piper_kernels.ops._moe_router.contracts import MoERouterInputs
-from piper_kernels.ops._moe_router.dispatch import select_moe_router_plan
+from piper_kernels.ops._moe_router._amd import backend as amd_backend
+from piper_kernels.ops._moe_router._amd import tuning as amd_tuning
+from piper_kernels.ops._moe_router._nvidia import backend as nv_backend
+from piper_kernels.ops._moe_router._nvidia import tuning as nv_tuning
+from piper_kernels.ops._moe_router.contracts import MoERouterBackend, MoERouterInputs
+from piper_kernels.ops._moe_router.dispatch import moe_router_dispatch, select_moe_router_plan
 from piper_kernels.ops._moe_router.reference import (
     moe_router_reference,
     moe_router_topk_reference,
@@ -952,10 +958,50 @@ def test_gpu_m1_launches_single_splitk_kernel() -> None:
         lambda: moe_router(xs[8], w.float(), top_k=8, shared_gate_weight=sw1)
     )
     assert fp32_launches == [_SIMT_KERNEL, _REDUCE_KERNEL]
-    _, blas_launches = _run_and_capture_launches(
-        lambda: moe_router(xs[512], w, top_k=8, shared_gate_weight=sw1)
+    # Exercise the exact BLAS + reduce crossover past tc_max_rows (or explicit cap if unbounded).
+    arch_cfg = (
+        amd_tuning.resolve_arch_tuning(tgt)
+        if tgt.is_amd_hip
+        else nv_tuning.resolve_arch_tuning(tgt)
     )
+    assert arch_cfg is not None
+    tc_limit = arch_cfg.tc_max_rows.limit
+    if tc_limit is not None:
+        x_blas = _cuda_randn(tc_limit + 1, 2048)
+        (ids_blas, wts_blas), blas_launches = _run_and_capture_launches(
+            lambda: moe_router(x_blas, w, top_k=8, shared_gate_weight=sw1)
+        )
+    else:
+        x_blas = xs[32]
+        if tgt.is_amd_hip:
+            amd_cfg = amd_tuning.resolve_arch_tuning(tgt)
+            assert amd_cfg is not None
+            capped_be: MoERouterBackend = amd_backend.make_backend(
+                replace(
+                    amd_cfg,
+                    tc_max_rows=DispatchThreshold(0),
+                    fused_simt_max_rows=DispatchThreshold(1),
+                )
+            )
+        else:
+            nv_cfg = nv_tuning.resolve_arch_tuning(tgt)
+            assert nv_cfg is not None
+            capped_be = nv_backend.make_backend(
+                replace(
+                    nv_cfg,
+                    tc_max_rows=DispatchThreshold(0),
+                    fused_simt_max_rows=DispatchThreshold(1),
+                )
+            )
+        (ids_blas, wts_blas, _, _), blas_launches = _run_and_capture_launches(
+            lambda: moe_router_dispatch(
+                x_blas, w, top_k=8, num_shared_experts=1, shared_gate_weight=sw1, backend=capped_be
+            )
+        )
     assert blas_launches == [_REDUCE_KERNEL]
+    _assert_router_matches(
+        ids_blas, wts_blas, *moe_router_reference(x_blas, w, top_k=8, shared_gate_weight=sw1)
+    )
 
     for m in (4, 12, 72):
         x_k = _cuda_randn(m, 140)[:, 1:129:2]
