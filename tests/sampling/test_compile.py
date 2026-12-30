@@ -348,7 +348,6 @@ def _sampling_kernel_cases(
         sampling_topk_fallback_kernel,
         {
             "fast_k": FAST_TOP_K,
-            "compact_cap": COMPACT_CAP,
             "block_v": plan.fallback_block_v,
             "radix_bins": RADIX_BINS,
         },
