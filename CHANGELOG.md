@@ -7,6 +7,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- AMD RDNA4 (`gfx1201` / RX 9070 XT) `ring_kv` V2 calibration + `hyper_connections` & `moe_router`
+  autotune refresh (`73/73` stages `FRESH`, zero-spill):
+  - `ring_kv_attention`: capped `src/piper_kernels/attention/_ring_kv/_amd/tuning.py` `attn_d256`
+    to `block_m_values=(16, 32)` (all `block_m=64` candidates spill on RDNA4) and natively
+    autotuned + 2-term calibrated all 4 `ring_kv.*` stages (`reduce` `num_warps: 4 -> 2`,
+    `1.07-1.22x`; `attn_d64` `1.43-1.50x` on `bm=32/64`; `attn_d128` `1.30x` on `bm=64`;
+    `attn_d256` pruned wave-dominated `bm=32`, `k_ref=6144`, `split_fixed=0.032`).
+  - `hyper_connections`: refreshed all 11 stale stages after `#920` (`tc_max_rows: 640 -> null`,
+    `1.03x` at `M=2048` and `1.17x` at `M=4096`; `int8_m1_up` `num_stages: 1 -> 2`, `1.06x`).
+  - `moe_router`: re-tuned all 6 stages against `#922`'s updated workloads (`tc (32, 16)`
+    `block_k: 128 -> 64` `1.03x`, `simt` `block_size: 512 -> 256` `1.03x`, `tc_max_rows:
+    448 -> 512` `1.02x`).
 - Architecture & host dispatch cleanup:
   - Eliminated the last 6 non-compile/non-reference test-only `src/` symbols (now enforced at `0`
     by `tests/architecture/test_symbol_graph.py::test_no_uncategorized_test_only_symbols_in_src`):

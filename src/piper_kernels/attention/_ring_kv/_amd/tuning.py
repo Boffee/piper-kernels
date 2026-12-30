@@ -43,9 +43,12 @@ class AmdArchTuning:
 
 
 def _attn_spec(head_dim: int) -> WaveScheduleSpec:
+    # RDNA4 VGPR budget caps zero-spill head_dim=256 tiles at block_m <= 32 (all block_m=64
+    # candidates spill on pack-partials or unpack-partials).
+    block_m_values = (16, 32) if head_dim == 256 else ATTN_BLOCK_M_VALUES
     return WaveScheduleSpec(
         tile=TileSpec(
-            block_m_values=ATTN_BLOCK_M_VALUES,
+            block_m_values=block_m_values,
             block_n_values=(head_dim,),
             block_k_values=ATTN_KV_BLOCK_VALUES,
             num_warps_values=ATTN_NUM_WARPS_VALUES,
