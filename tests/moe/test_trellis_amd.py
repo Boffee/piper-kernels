@@ -9,7 +9,10 @@ import pytest
 import torch
 from _trellis_fixtures import make_trellis_3d, uniform_to_variable
 
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import DispatchThreshold
 from piper_kernels.ops import moe_ffn
+from piper_kernels.ops._moe._amd import backend as amd_backend
 from piper_kernels.ops._moe._amd import tuning as amd_tuning
 
 from ._helpers import (
@@ -154,16 +157,18 @@ def test_gpu_rdna4_trellis_prefill_gluon_w8a8_bit_exact() -> None:
     assert torch.equal(out_miss, torch.full_like(x_acc, 1.25))
 
     # avg_m > trellis_gemm_max_avg_m falls back to decoded INT8 scratch grouped GEMM bit-exactly.
-    amd_gemm_lim = amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit
-    if amd_gemm_lim is not None:
-        over_rows = (amd_gemm_lim + 8) * 2
-        x_fb = rand_x(over_rows, 256)
-        ids_fb, wts_fb = randint_ids(over_rows, 2, 4), rand_wts(over_rows, 2)
-        actual_fb, launches_fb = run_moe_and_record(x_fb, w_acc, ids_fb, wts_fb)
-        assert not any(_GEMM in n for n in launches_fb)
-        assert sum(_DECODE_I8 in n for n in launches_fb) >= 2
-        assert sum(_I8_GROUPED in n for n in launches_fb) >= 2
-        assert torch.equal(actual_fb, call_moe(x_fb, w_acc_i8, ids_fb, wts_fb))
+    over_rows = 48  # avg_m = 48 * 2 / 4 = 24 (> 16 cap, > decode max_avg_m)
+    x_fb = rand_x(over_rows, 256)
+    ids_fb, wts_fb = randint_ids(over_rows, 2, 4), rand_wts(over_rows, 2)
+    arch_fb = amd_tuning.resolve_arch_tuning(AcceleratorTarget.from_device(x_fb.device))
+    capped_be = amd_backend.make_backend(
+        replace(arch_fb, trellis_gemm_max_avg_m=DispatchThreshold(16))
+    )
+    actual_fb, launches_fb = run_moe_and_record(x_fb, w_acc, ids_fb, wts_fb, backend=capped_be)
+    assert not any(_GEMM in n for n in launches_fb)
+    assert sum(_DECODE_I8 in n for n in launches_fb) >= 2
+    assert sum(_I8_GROUPED in n for n in launches_fb) >= 2
+    assert torch.equal(actual_fb, call_moe(x_fb, w_acc_i8, ids_fb, wts_fb))
 
 
 def test_gpu_rdna4_trellis_decode_int8_dot4_edge_cases() -> None:

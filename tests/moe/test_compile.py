@@ -28,7 +28,7 @@ from triton.backends.compiler import GPUTarget
 
 from piper_kernels._triton.compiler import default_triton_compile
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning import WarpTileConfig, WaveSchedule, WaveTile
+from piper_kernels._tuning import DispatchThreshold, WarpTileConfig, WaveSchedule, WaveTile
 from piper_kernels.ops import Activation
 from piper_kernels.ops._moe import contracts as moe_contracts
 from piper_kernels.ops._moe._amd import backend as amd_backend
@@ -574,32 +574,50 @@ def _plan_amd_decode(
     return dp, dp.launch_up.keywords["spec"], dp.launch_down.keywords["spec"]
 
 
+def _plan_trellis_gluon_prefill_case(
+    target: GPUTarget,
+    rows: int,
+    bs: int,
+    *,
+    backend: moe_contracts.MoEBackend | None = None,
+) -> moe_contracts.TrellisGluonPrefillPlan | None:
+    """Resolve the Trellis Gluon prefill plan for a canonical 8-slot, top_k=2 test shape."""
+    accel = AcceleratorTarget.from_compiler_target(target)
+    resolved_be = (
+        (nv_backend.BACKEND if accel.is_nvidia_cuda else amd_backend.BACKEND)
+        if backend is None
+        else backend
+    )
+    plan = _plan_trellis_moe(
+        resolved_be, accel, rows=rows, top_k=2, num_slots=8, shape=(256, 256), block_size=bs
+    )
+    assert plan.kind == "prefill"
+    return resolved_be.plan_trellis_gluon_prefill(
+        moe_contracts.TrellisGluonPrefillInputs(
+            target=accel,
+            chunk_rows=plan.chunk_rows,
+            top_k=2,
+            num_slots=8,
+            active_slots_hint=0,
+            fallback_block_m=16,
+            hidden_size=256,
+            intermediate_size=256,
+            gate_up_out=512,
+            up_block_size=bs,
+            down_block_size=bs,
+        )
+    )
+
+
 def _assert_trellis_gluon_prefill_excluded(
-    target: GPUTarget, cases: tuple[tuple[int, int], ...]
+    target: GPUTarget,
+    cases: tuple[tuple[int, int], ...],
+    *,
+    backend: moe_contracts.MoEBackend | None = None,
 ) -> None:
     """Assert policy routes excluded (rows, block_size) shapes to decoded scratch grouped GEMM."""
-    accel = AcceleratorTarget.from_compiler_target(target)
-    backend = nv_backend.BACKEND if accel.is_nvidia_cuda else amd_backend.BACKEND
     for rows, bs in cases:
-        plan = _plan_trellis_moe(
-            backend, accel, rows=rows, top_k=2, num_slots=8, shape=(256, 256), block_size=bs
-        )
-        assert plan.kind == "prefill"
-        gluon = backend.plan_trellis_gluon_prefill(
-            moe_contracts.TrellisGluonPrefillInputs(
-                target=accel,
-                chunk_rows=plan.chunk_rows,
-                top_k=2,
-                num_slots=8,
-                active_slots_hint=0,
-                fallback_block_m=16,
-                hidden_size=256,
-                intermediate_size=256,
-                gate_up_out=512,
-                up_block_size=bs,
-                down_block_size=bs,
-            )
-        )
+        gluon = _plan_trellis_gluon_prefill_case(target, rows, bs, backend=backend)
         assert gluon is None or (gluon.up_plan is None and gluon.down_plan is None)
 
 
@@ -1090,11 +1108,17 @@ def test_offline_rdna4_trellis_moe_fast_paths_dense_batched_and_exclusions() -> 
         assert ("bucket" in compiled) == (rows > 1)
         _assert_amd_trellis_compiled_kernels(compiled, "gfx1201")
 
-    amd_gemm_lim = amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit
-    ex_cases: tuple[tuple[int, int], ...] = (
-        ((32, 32),) if amd_gemm_lim is None else (((amd_gemm_lim + 1) * 4, 64), (32, 32))
+    _assert_trellis_gluon_prefill_excluded(_GFX1201, ((32, 32),))
+    capped_amd_be = amd_backend.make_backend(
+        replace(amd_tuning.ARCH_TUNINGS["gfx1201"], trellis_gemm_max_avg_m=DispatchThreshold(64))
     )
-    _assert_trellis_gluon_prefill_excluded(_GFX1201, ex_cases)
+    at_cap_gluon = _plan_trellis_gluon_prefill_case(_GFX1201, 64 * 4, 64, backend=capped_amd_be)
+    assert at_cap_gluon is not None
+    assert at_cap_gluon.up_plan is not None
+    assert at_cap_gluon.down_plan is not None
+    _assert_trellis_gluon_prefill_excluded(
+        _GFX1201, ((65 * 4, 64), (65 * 4, 256)), backend=capped_amd_be
+    )
     compiled_ex = _trellis(_GFX1201, 32, 2, slots=8, bs=32, group_size=16, fns=set())
     _assert_keys(compiled_ex, _SCRATCH_KEYS, _AMD_TRELLIS_GEMV_KEYS | _TRELLIS_GLUON_KEYS)
 
