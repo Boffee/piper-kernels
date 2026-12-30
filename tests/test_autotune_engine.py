@@ -779,21 +779,31 @@ def test_zero_spill_benchmarking_context_and_provenance_status(
         cuda_graph=True,
     )
     assert (prov["src_hash"], prov["zero_spill"], prov["cuda_graph"]) == (src_hash, True, True)
-    statuses = engine.stage_provenance_status("sm120", selectors=["trellis_kv.frozen_d128"])
-    assert (len(statuses), statuses[0]["stage_id"]) == (1, "trellis_kv.frozen_d128")
+    sm121_inherited = {
+        s["stage_id"]
+        for s in engine.stage_provenance_status("sm121")
+        if s["status"] == "INHERITED" and s["detail"] == "from sm120"
+    }
+    fresh_stage = next(
+        s["stage_id"]
+        for s in engine.stage_provenance_status("sm120")
+        if s["status"] == "FRESH" and s["stage_id"] in sm121_inherited
+    )
+    statuses = engine.stage_provenance_status("sm120", selectors=[fresh_stage])
+    assert (len(statuses), statuses[0]["stage_id"]) == (1, fresh_stage)
     assert statuses[0]["status"] == "FRESH"
     # Cross-host torch tags (+rocm vs +cu) with the same base version must not cause false STALE.
     base_torch = torch.__version__.partition("+")[0]
     cross_host = engine.stage_provenance_status(
-        "sm120", selectors=["trellis_kv.frozen_d128"], torch_version=f"{base_torch}+rocm10.2.0"
+        "sm120", selectors=[fresh_stage], torch_version=f"{base_torch}+rocm10.2.0"
     )
     assert cross_host[0]["status"] == "FRESH"
     # Base version mismatch must mark both parent and inheriting child STALE.
     stale_parent = engine.stage_provenance_status(
-        "sm120", selectors=["trellis_kv.frozen_d128"], torch_version="9.99.0+cu132"
+        "sm120", selectors=[fresh_stage], torch_version="9.99.0+cu132"
     )
     stale_child = engine.stage_provenance_status(
-        "sm121", selectors=["trellis_kv.frozen_d128"], torch_version="9.99.0+cu132"
+        "sm121", selectors=[fresh_stage], torch_version="9.99.0+cu132"
     )
     assert stale_parent[0]["status"] == "STALE"
     assert stale_child[0]["status"] == "STALE"

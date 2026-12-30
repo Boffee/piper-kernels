@@ -67,7 +67,7 @@ REDUCE_SIG: dict[str, str] = {
             ("i64", "gate_sb gate_sq gate_sh gate_sd"),
             (
                 "i32",
-                "sinks_stride num_q_heads num_kv_heads seq_q m_pad split_k m_pad_tail tail_split_k",
+                "sinks_stride num_q_heads num_kv_heads seq_q m_pad split_k tail_split_k",
             ),
         )
     ),
@@ -88,7 +88,7 @@ LIVE_TAIL_SIG: dict[str, str] = build_sig(
             "q_sb q_sh q_ss tk_sb tk_sh tk_st tv_sb tv_sh tv_st "
             "tail_left tail_right tm_sb tm_sh tm_sq",
         ),
-        ("i32", "seq_q tail_cap m_pad_tail tail_split_k num_eff_heads mask_words"),
+        ("i32", "seq_q tail_cap m_real_tail tail_split_k num_eff_heads mask_words"),
         ("fp32", "sm_scale"),
     )
 )

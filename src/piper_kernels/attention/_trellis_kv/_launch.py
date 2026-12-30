@@ -626,13 +626,14 @@ def launch_separate_tail_stage(
     inp = ctx.inp
     plan = ctx.plan
     tm = ctx.tail_mask
+    m_real_tail = (plan.gqa * inp.seq_q) if plan.pack_gqa_tail else inp.seq_q
     tail_out = torch.empty(
-        (inp.batch, plan.h_eff_tail, plan.tail_split_k, plan.m_pad_tail, inp.head_dim),
+        (inp.batch, plan.h_eff_tail, plan.tail_split_k, m_real_tail, inp.head_dim),
         dtype=torch.float32,
         device=dev,
     )
     tail_lse = torch.empty(
-        (inp.batch, plan.h_eff_tail, plan.tail_split_k, plan.m_pad_tail),
+        (inp.batch, plan.h_eff_tail, plan.tail_split_k, m_real_tail),
         dtype=torch.float32,
         device=dev,
     )
@@ -657,7 +658,7 @@ def launch_separate_tail_stage(
             _stride_if(tail.value, 1, inp.tail_cap > 1),
             inp.seq_q,
             inp.tail_cap,
-            plan.m_pad_tail,
+            m_real_tail,
             plan.tail_split_k,
             plan.h_eff_tail,
             ctx.scale,
@@ -798,7 +799,6 @@ def launch_reduce_and_epilogue_stage(
             inp.seq_q,
             reduce_m_out,
             reduce_split_k,
-            plan.m_pad_tail,
             plan.tail_split_k,
             gqa=plan.gqa,
             pack_gqa=plan.pack_gqa_tail,

@@ -133,7 +133,6 @@ class PreparedStages:
     eff_split_k: int
     tail_cfg: TileConfig
     use_fused_small_tail: bool
-    m_pad_tail: int
     m_blocks_tail: int
     tail_split_k: int
 
@@ -679,11 +678,10 @@ def prepare_attention_stages(
             max_splits=_TAIL_MAX_SPLITS,
             target_warps_per_mp=tail_target_warps_per_mp,
         )
-        m_pad_tail = cdiv(base.m_real_tail, tail_cfg.block_m) * tail_cfg.block_m
-        m_blocks_tail = m_pad_tail // tail_cfg.block_m
+        m_blocks_tail = cdiv(base.m_real_tail, tail_cfg.block_m)
     else:
         tail_cfg = tail_schedule.tiles[0].config
-        m_pad_tail, m_blocks_tail, tail_split_k = 1, 0, 1
+        m_blocks_tail, tail_split_k = 0, 1
 
     return PreparedStages(
         base=base,
@@ -693,7 +691,6 @@ def prepare_attention_stages(
         eff_split_k=eff_split_k,
         tail_cfg=tail_cfg,
         use_fused_small_tail=use_fused_small_tail,
-        m_pad_tail=m_pad_tail,
         m_blocks_tail=m_blocks_tail,
         tail_split_k=tail_split_k,
     )
@@ -753,7 +750,6 @@ def build_attention_plan(  # noqa: PLR0913 - final plan assembly
         tail_block_n=tail.block_k,
         tail_num_warps=tail.num_warps,
         tail_num_stages=tail.num_stages,
-        m_pad_tail=prep.m_pad_tail,
         m_blocks_tail=prep.m_blocks_tail,
         tail_split_k=prep.tail_split_k,
         reduce_block_s=reduce_block_s,

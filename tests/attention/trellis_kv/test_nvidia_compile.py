@@ -733,43 +733,64 @@ def test_trellis_kv_nvidia_prefill_split_k_do_not_specialize() -> None:
 # Live-Tail, Query Prep, Split-KV Reduce, Quantize, and Sparse Union Coverage
 # ---------------------------------------------------------------------------
 
-_TRELLIS_LIVE_TAIL_CASES = arch_covering_params(
-    [
-        (d, tile, st, pq)
-        for d, tile in _cs.unique_wave_tiles(
-            _nv_t.ARCH_TUNINGS["sm120"].tail_d128, _nv_t.ARCH_TUNINGS["sm120"].tail_d256
-        )
-        for st, pq in _cs.LIVE_TAIL_SPARSE_MODES
-    ],
-    primary=120,
-    canaries=[
-        (a, (d, tile, *_cs.LIVE_TAIL_SPARSE_MODES[i % 3]))
-        for a in (80, 89)
-        for i, (d, tile) in enumerate(
-            _cs.unique_wave_tiles(
-                _nv_t.ARCH_TUNINGS[f"sm{a}"].tail_d128, _nv_t.ARCH_TUNINGS[f"sm{a}"].tail_d256
+_TRELLIS_LIVE_TAIL_CASES = [
+    *arch_covering_params(
+        [
+            (d, tile, st, pq, tile.block_m < 64)
+            for d, tile in _cs.unique_wave_tiles(
+                _nv_t.ARCH_TUNINGS["sm120"].tail_d128, _nv_t.ARCH_TUNINGS["sm120"].tail_d256
             )
-        )
-    ],
-    id_fn=lambda a, c: f"sm{a}-d{c[0]}-m{c[1].block_m}-k{c[1].block_k}-st{int(c[2])}-pq{int(c[3])}",
-)
+            for st, pq in _cs.LIVE_TAIL_SPARSE_MODES
+        ],
+        primary=120,
+        canaries=[
+            *(
+                (a, (d, tile, *_cs.LIVE_TAIL_SPARSE_MODES[i % 3], tile.block_m < 64))
+                for a in (80, 89)
+                for i, (d, tile) in enumerate(
+                    _cs.unique_wave_tiles(
+                        _nv_t.ARCH_TUNINGS[f"sm{a}"].tail_d128,
+                        _nv_t.ARCH_TUNINGS[f"sm{a}"].tail_d256,
+                    )
+                )
+            ),
+            # Unpacked (pack_gqa=False, seq_q >= 64) D=256 canaries guard epilogue-only m_real_tail.
+            (
+                120,
+                (256, _nv_t.ARCH_TUNINGS["sm120"].tail_d256.tiles[0].config, False, False, False),
+            ),
+            (120, (256, _nv_t.ARCH_TUNINGS["sm120"].tail_d256.tiles[0].config, True, True, False)),
+            (89, (256, _nv_t.ARCH_TUNINGS["sm89"].tail_d256.tiles[0].config, True, True, False)),
+        ],
+        id_fn=lambda a, c: (
+            f"sm{a}-d{c[0]}-m{c[1].block_m}-k{c[1].block_k}"
+            f"-st{int(c[2])}-pq{int(c[3])}-pk{int(c[4])}"
+        ),
+    )
+]
 
 
 @pytest.mark.parametrize(
-    ("arch", "head_dim", "tile", "sparse_tail", "sparse_pq"), _TRELLIS_LIVE_TAIL_CASES
+    ("arch", "head_dim", "tile", "sparse_tail", "sparse_pq", "pack_gqa"), _TRELLIS_LIVE_TAIL_CASES
 )
 def test_trellis_kv_nvidia_live_tail_zero_spills(
-    arch: int, head_dim: int, tile: TileConfig, sparse_tail: bool, sparse_pq: bool
+    arch: int,
+    head_dim: int,
+    tile: TileConfig,
+    sparse_tail: bool,
+    sparse_pq: bool,
+    pack_gqa: bool,
 ) -> None:
-    _compile_live_tail_tile(
+    compiled = _compile_live_tail_tile(
         arch,
         head_dim=head_dim,
         tail=tile,
-        pack_gqa=tile.block_m < 64,
+        pack_gqa=pack_gqa,
         sparse_tail=sparse_tail,
         sparse_per_head=sparse_tail,
         sparse_per_query=sparse_pq,
     )
+    assert "st.global.v4." in compiled.asm["ptx"]
 
 
 _PREP_Q_MODES = (

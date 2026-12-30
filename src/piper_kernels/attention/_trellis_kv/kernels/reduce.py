@@ -307,7 +307,6 @@ def trellis_kv_split_reduce_unrotate_kernel(
     seq_q,
     m_pad,
     split_k,
-    m_pad_tail,
     tail_split_k,
     gqa: tl.constexpr,
     pack_gqa: tl.constexpr,
@@ -390,9 +389,11 @@ def trellis_kv_split_reduce_unrotate_kernel(
         g_t = hq % gqa
         m_t = g_t * seq_q + sq
         bh_t = b * num_kv_heads + h_eff_t
+        m_real_tail = gqa * seq_q
     else:
         m_t = sq
         bh_t = b * num_q_heads + hq
+        m_real_tail = seq_q
 
     if frozen_flat:
         bh_f = pid
@@ -533,23 +534,23 @@ def trellis_kv_split_reduce_unrotate_kernel(
                 block_tokens=block_tokens,
             )
         elif tail_split_k == 1:
-            lse_t = tl.load(tail_lse_ptr + bh_t * m_pad_tail + m_t)
-            acc_t = tl.load(tail_out_ptr + (bh_t * m_pad_tail + m_t) * head_dim + d)
+            lse_t = tl.load(tail_lse_ptr + bh_t * m_real_tail + m_t)
+            acc_t = tl.load(tail_out_ptr + (bh_t * m_real_tail + m_t) * head_dim + d)
         else:
             max_lse_t = -float("inf")
             for s in range(tail_split_k):
-                lse_s = tl.load(tail_lse_ptr + (bh_t * tail_split_k + s) * m_pad_tail + m_t)
+                lse_s = tl.load(tail_lse_ptr + (bh_t * tail_split_k + s) * m_real_tail + m_t)
                 max_lse_t = tl.maximum(max_lse_t, lse_s)
             has_t = max_lse_t > -float("inf")
             safe_mt = tl.where(has_t, max_lse_t, 0.0)
             acc_t = tl.zeros((head_dim,), dtype=tl.float32)
             den_t = 0.0
             for s in range(tail_split_k):
-                lse_s = tl.load(tail_lse_ptr + (bh_t * tail_split_k + s) * m_pad_tail + m_t)
+                lse_s = tl.load(tail_lse_ptr + (bh_t * tail_split_k + s) * m_real_tail + m_t)
                 w = tl.where(lse_s > -float("inf"), tl.math.exp2(lse_s - safe_mt), 0.0)
                 den_t += w
                 o_s = tl.load(
-                    tail_out_ptr + ((bh_t * tail_split_k + s) * m_pad_tail + m_t) * head_dim + d
+                    tail_out_ptr + ((bh_t * tail_split_k + s) * m_real_tail + m_t) * head_dim + d
                 )
                 acc_t += o_s * w
             inv_t, lse_t = _finalize_lse(max_lse_t, den_t)

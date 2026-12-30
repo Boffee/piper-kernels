@@ -158,7 +158,6 @@ class AttentionPlan:
     tail_block_n: int
     tail_num_warps: int
     tail_num_stages: int
-    m_pad_tail: int
     m_blocks_tail: int
     tail_split_k: int
     # Reduce + ConvRot quant stage

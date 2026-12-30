@@ -10,7 +10,7 @@ from _accelerators import rdna4_available
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 
-from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.attention import (
     SparseIndexerKeyCache,
     TrellisKVPagePool,
@@ -19,10 +19,13 @@ from piper_kernels.attention import (
     trellis_attention,
     update_sparse_indexer_keys_,
 )
+from piper_kernels.attention._trellis_kv._amd import backend as _trellis_kv_amd_backend
 from piper_kernels.attention._trellis_kv._amd.tuning import resolve_arch_tuning as resolve_amd_arch
+from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_kv_nv_backend
 from piper_kernels.attention._trellis_kv._nvidia.tuning import (
     resolve_arch_tuning as resolve_nvidia_arch,
 )
+from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
 from piper_kernels.attention._trellis_kv.reference import (
     decode_trellis_kv_pool,
     trellis_kv_attention_reference,
@@ -814,6 +817,102 @@ def test_trellis_fused_small_live_tail_sparse_and_window_parity(head_dim: int) -
         assert "trellis_kv_live_tail_attn_kernel" not in launches4
         ref4, rlse4 = trellis_kv_attention_reference(q4, pool, pt, np_t, **mtp_kw)
         _assert_convrot_parity(prep4, lse4, ref4, rlse4, o_w, lse_tol=3e-2, lin_tol=1.2e-1)
+
+
+@pytest.mark.gpu
+@REQUIRE_TRELLIS_KV_GPU
+@pytest.mark.parametrize(
+    (
+        "batch",
+        "seq_q",
+        "q_heads",
+        "kv_heads",
+        "head_dim",
+        "tail_cap",
+        "is_causal",
+        "expect_pack",
+        "expect_multi_split",
+    ),
+    [
+        # pack_gqa=True, unaligned m_real_tail = 6 (% block_m != 0), multi-split on all 7 GPUs
+        (2, 3, 4, 2, 128, 512, True, True, True),
+        # pack_gqa=True, seq_q > FUSED_TAIL_MAX_SEQ_Q (8) & tail_cap=16 -> 1-split on all 7 GPUs
+        (2, 9, 4, 2, 128, 16, True, True, False),
+        # pack_gqa=False (seq_q >= 64), m_real_tail = 67 (% block_m != 0), multi-split on all 7 GPUs
+        (2, 67, 4, 2, 128, 512, True, False, True),
+        # pack_gqa=False, tail_cap=16 -> 1-split on all 7 GPUs (non-causal keeps all 67 rows live)
+        (2, 67, 4, 2, 128, 16, False, False, False),
+        # D=256, m_real_tail = 1 (16x compact-partials savings corner), bh_t > 0, multi-split
+        (2, 1, 2, 2, 256, 512, True, True, True),
+    ],
+)
+def test_trellis_compact_tail_partials_unaligned_m_real(
+    batch: int,
+    seq_q: int,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    tail_cap: int,
+    is_causal: bool,
+    expect_pack: bool,
+    expect_multi_split: bool,
+) -> None:
+    """Verify separate live-tail compact [..., m_real_tail, D] partials across split/pack modes."""
+    dev = torch.device("cuda:0")
+    target = AcceleratorTarget.from_device(dev)
+    mps = device_multiprocessor_count(dev)
+    inp = AttentionInputs(
+        batch=batch,
+        seq_q=seq_q,
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        page_tokens=16,
+        max_pages=0,
+        max_blocks=0,
+        tail_cap=tail_cap,
+        has_frozen=False,
+        has_tail=True,
+        is_sparse=False,
+        sparse_per_query=False,
+        has_sparse_window=False,
+        frozen_left=-1,
+        needs_rot_buf=False,
+        block_tokens=1,
+    )
+    plan = (
+        _trellis_kv_amd_backend.BACKEND.plan(target, inp, num_wgps=mps)
+        if rdna4_available()
+        else _trellis_kv_nv_backend.BACKEND.plan(target, inp, num_sms=mps)
+    )
+    m_real_tail = (seq_q * (q_heads // kv_heads)) if expect_pack else seq_q
+    assert plan.use_fused_small_tail is False
+    assert plan.pack_gqa_tail is expect_pack
+    assert (plan.tail_split_k > 1) is expect_multi_split
+    assert m_real_tail % plan.tail_block_m != 0
+
+    torch.manual_seed(9940 + batch * 13 + seq_q + head_dim + tail_cap)
+    empty_pool = TrellisKVPagePool.empty(0, kv_heads, head_dim, device=dev)
+    empty_pt = torch.empty((batch, 0), dtype=_I32, device=dev)
+    zero_np = torch.zeros((batch,), dtype=_I32, device=dev)
+    q = torch.randn((batch, seq_q, q_heads, head_dim), dtype=_BF16, device=dev) * 0.4
+    tk, tv = _rand_tail(batch, tail_cap, kv_heads, head_dim, dev, scale=0.3)
+    tl = _i32([max(1, tail_cap - ((i * 7) % max(1, min(19, tail_cap)))) for i in range(batch)], dev)
+    kw: dict[str, Any] = {
+        "tail_key": tk,
+        "tail_value": tv,
+        "tail_len": tl,
+        "is_causal": is_causal,
+    }
+    with torch.inference_mode():
+        with capture_triton_launches() as launches:
+            out, lse = trellis_attention(q, empty_pool, empty_pt, zero_np, return_lse=True, **kw)
+        assert list(launches) == [
+            "trellis_kv_live_tail_attn_kernel",
+            "trellis_kv_split_reduce_unrotate_kernel",
+        ]
+        ref, rlse = trellis_kv_attention_reference(q, empty_pool, empty_pt, zero_np, **kw)
+        assert_sparse_parity(out, lse, ref, rlse)
 
 
 @pytest.mark.gpu
