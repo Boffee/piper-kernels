@@ -817,8 +817,9 @@ def register_threshold_stage(  # noqa: PLR0913
     disable_reason: str = "disable gated fast path",
     use_cuda_graph: bool = True,
     cold_l2: bool = True,
+    register: bool = True,
 ) -> StageDefinition[int, bool]:
-    """Register an adaptive crossover ``DispatchThreshold`` V2 stage driven by ``ThresholdSpec``."""
+    """Build (and by default register) an adaptive ``DispatchThreshold`` V2 stage."""
     spec = _require_stage_spec(tuning, stage_field, ThresholdSpec)
     search = AdaptiveThresholdSearch(
         min_limit=spec.min_limit,
@@ -841,28 +842,27 @@ def register_threshold_stage(  # noqa: PLR0913
             label=stage_id,
         )
 
-    return register_stage(
-        StageDefinition[int, bool](
-            stage_id=stage_id,
-            backends=backends,
-            description=description,
-            tuning=tuning,
-            patch_field=stage_field,
-            shapes=endpoint_shapes,
-            candidates=lambda _target, _pt: (False, True),
-            describe_space=spec_desc,
-            spill_key=lambda pt, enabled: (pt, enabled),
-            prod_cfg=lambda arch, pt: getattr(arch, stage_field).allows(
-                pt, min_value=spec.min_limit + 1
-            ),
-            build_patch=lambda rep: search.resolve_patch(rep.results),
-            validate_candidate=_validate,
-            prepare=prepare,
-            use_cuda_graph=use_cuda_graph,
-            cold_l2=cold_l2,
-            threshold_search=search,
-        )
+    defn = StageDefinition[int, bool](
+        stage_id=stage_id,
+        backends=backends,
+        description=description,
+        tuning=tuning,
+        patch_field=stage_field,
+        shapes=endpoint_shapes,
+        candidates=lambda _target, _pt: (False, True),
+        describe_space=spec_desc,
+        spill_key=lambda pt, enabled: (pt, enabled),
+        prod_cfg=lambda arch, pt: getattr(arch, stage_field).allows(
+            pt, min_value=spec.min_limit + 1
+        ),
+        build_patch=lambda rep: search.resolve_patch(rep.results),
+        validate_candidate=_validate,
+        prepare=prepare,
+        use_cuda_graph=use_cuda_graph,
+        cold_l2=cold_l2,
+        threshold_search=search,
     )
+    return register_stage(defn) if register else defn
 
 
 __all__ = [
