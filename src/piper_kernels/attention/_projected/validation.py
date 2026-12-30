@@ -8,6 +8,7 @@ from typing import Literal, TypeGuard, cast
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
+from piper_kernels._norm.validation import Norm, validate_norm_instance
 from piper_kernels._validation import (
     tensors_may_overlap,
     validate_positive_finite_float,
@@ -98,13 +99,10 @@ class WeightsSpec:
 
 @dataclass(frozen=True, slots=True)
 class TransformSpec:
-    """Validated per-head Q/K RMSNorm and split-half RoPE parameters."""
+    """Validated per-head Q/K normalization and split-half RoPE parameters."""
 
-    q_norm_weight: torch.Tensor | None
-    k_norm_weight: torch.Tensor | None
-    q_use_norm: bool
-    k_use_norm: bool
-    norm_eps: float
+    q_norm: Norm | None
+    k_norm: Norm | None
     cos: torch.Tensor | None
     sin: torch.Tensor | None
     k_cos: torch.Tensor | None
@@ -268,12 +266,36 @@ def _validate_rope_pair(
         )
 
 
+def _validate_side_norm(
+    spec: Norm | None,
+    *,
+    name: str,
+    head_dim: int,
+    device: torch.device,
+) -> Norm | None:
+    if spec is None:
+        return None
+    resolved = validate_norm_instance(
+        spec,
+        operator="projected_attention",
+        arg_name=name,
+        allowed_names=("rms", "layer"),
+        allow_gate=False,
+        allow_modulation=False,
+    )
+    for field_name, tensor in resolved._iter_tensors(prefix=f"{name}."):
+        if not _is_strided_float(tensor, device=device, shape=(head_dim,)):
+            raise ValueError(
+                f"projected_attention {field_name} must be a 1-D strided floating-point tensor "
+                f"of length {head_dim} on {device}"
+            )
+    return resolved
+
+
 def _validate_transform(  # noqa: PLR0913
     *,
-    q_norm_weight: torch.Tensor | None,
-    k_norm_weight: torch.Tensor | None,
-    qk_norm: bool,
-    norm_eps: float,
+    q_norm: Norm | None,
+    k_norm: Norm | None,
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
     kv_cos: torch.Tensor | None,
@@ -284,27 +306,8 @@ def _validate_transform(  # noqa: PLR0913
     head_dim: int,
     device: torch.device,
 ) -> TransformSpec:
-    if not isinstance(qk_norm, bool):
-        raise TypeError("projected_attention qk_norm must be boolean")
-    q_use_norm = qk_norm or (q_norm_weight is not None)
-    k_use_norm = qk_norm or (k_norm_weight is not None)
-    for name, tensor in (
-        ("q_norm_weight", q_norm_weight),
-        ("k_norm_weight", k_norm_weight),
-    ):
-        if tensor is None:
-            continue
-        if not isinstance(tensor, torch.Tensor):
-            raise TypeError(f"projected_attention {name} must be a torch.Tensor or None")
-        if not _is_strided_float(tensor, device=device, shape=(head_dim,)):
-            raise ValueError(
-                f"projected_attention {name} must be a 1-D strided floating-point tensor "
-                f"of length {head_dim} on {device}"
-            )
-    if q_use_norm or k_use_norm:
-        validate_positive_finite_float(
-            norm_eps, "projected_attention norm_eps must be finite and positive"
-        )
+    resolved_q = _validate_side_norm(q_norm, name="q_norm", head_dim=head_dim, device=device)
+    resolved_k = _validate_side_norm(k_norm, name="k_norm", head_dim=head_dim, device=device)
     if (cos is None) != (sin is None):
         raise ValueError("projected_attention cos and sin must both be provided or both None")
     if (kv_cos is None) != (kv_sin is None):
@@ -314,11 +317,8 @@ def _validate_transform(  # noqa: PLR0913
     _validate_rope_pair("Q", cos, sin, expected_seq=seq_q, head_dim=head_dim, device=device)
     _validate_rope_pair("K", k_cos, k_sin, expected_seq=seq_kv, head_dim=head_dim, device=device)
     return TransformSpec(
-        q_norm_weight=q_norm_weight,
-        k_norm_weight=k_norm_weight,
-        q_use_norm=q_use_norm,
-        k_use_norm=k_use_norm,
-        norm_eps=norm_eps,
+        q_norm=resolved_q,
+        k_norm=resolved_k,
         cos=cos,
         sin=sin,
         k_cos=k_cos,
@@ -806,10 +806,8 @@ def validate_projected_attention(  # noqa: PLR0913
     *,
     head_dim: int,
     kv_input: torch.Tensor | None,
-    q_norm_weight: torch.Tensor | None,
-    k_norm_weight: torch.Tensor | None,
-    qk_norm: bool,
-    norm_eps: float,
+    q_norm: Norm | None,
+    k_norm: Norm | None,
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
     kv_cos: torch.Tensor | None,
@@ -896,10 +894,8 @@ def validate_projected_attention(  # noqa: PLR0913
         )
     )
     transform = _validate_transform(
-        q_norm_weight=q_norm_weight,
-        k_norm_weight=k_norm_weight,
-        qk_norm=qk_norm,
-        norm_eps=norm_eps,
+        q_norm=q_norm,
+        k_norm=k_norm,
         cos=cos,
         sin=sin,
         kv_cos=kv_cos,
@@ -986,8 +982,8 @@ def validate_projected_attention(  # noqa: PLR0913
         weights.k_bias,
         weights.v_bias,
         weights.o_bias,
-        transform.q_norm_weight,
-        transform.k_norm_weight,
+        *(t for _, t in (transform.q_norm._iter_tensors() if transform.q_norm is not None else ())),
+        *(t for _, t in (transform.k_norm._iter_tensors() if transform.k_norm is not None else ())),
         cos,
         sin,
         kv_cos,

@@ -155,11 +155,6 @@ def stream_combine_triton(
         eps = norm._eps_value
         weight_offset = norm._weight_offset_value
         has_weight = weight is not None
-        has_weight_offset = has_weight and (
-            torch.compiler.is_compiling()
-            or isinstance(weight_offset, torch.SymFloat)
-            or weight_offset != 0.0
-        )
         sw = weight.stride(0) if weight is not None else 0
         block_h, num_warps = _select_norm_row_schedule(hidden_dim)
         with device_context(streams.device):
@@ -181,7 +176,6 @@ def stream_combine_triton(
                 weight_offset,
                 static_streams=static_streams,
                 has_weight=has_weight,
-                has_weight_offset=has_weight_offset,
                 block_h=block_h,
                 num_warps=num_warps,
             )
@@ -385,16 +379,9 @@ def _launch_stream_step_norm(ops: _StreamStepOperands) -> None:
     weight_offset = 0.0 if norm is None else norm._weight_offset_value
     aux_eps = 1e-6 if norm_aux is None else norm_aux._eps_value
     aux_weight_offset = 0.0 if norm_aux is None else norm_aux._weight_offset_value
-    is_compiling = torch.compiler.is_compiling()
     has_aux_read = ops.h_pre_aux is not None
     has_norm_weight = nw is not None
-    has_norm_offset = has_norm_weight and (
-        is_compiling or isinstance(weight_offset, torch.SymFloat) or weight_offset != 0.0
-    )
     has_aux_norm_weight = aux_nw is not None
-    has_aux_norm_offset = has_aux_norm_weight and (
-        is_compiling or isinstance(aux_weight_offset, torch.SymFloat) or aux_weight_offset != 0.0
-    )
     block_h, num_warps = _select_norm_row_schedule(ops.hidden_dim, dual_read=has_aux_read)
 
     with device_context(ops.streams.device):
@@ -439,10 +426,8 @@ def _launch_stream_step_norm(ops: _StreamStepOperands) -> None:
             has_aux_read=has_aux_read,
             has_norm=norm is not None,
             has_norm_weight=has_norm_weight,
-            has_norm_offset=has_norm_offset,
             has_aux_norm=norm_aux is not None,
             has_aux_norm_weight=has_aux_norm_weight,
-            has_aux_norm_offset=has_aux_norm_offset,
             block_h=block_h,
             num_warps=num_warps,
         )

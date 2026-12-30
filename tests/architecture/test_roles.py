@@ -814,9 +814,10 @@ def _audit_three_role_feature(feat_rel: str, four_role_dirs: tuple[Path, ...]) -
         rel = path.relative_to(fdir)
         if len(rel.parts) >= 2 and rel.parts[0] == "convrot":
             continue
+        is_kernels_pkg = len(rel.parts) == 2 and rel.parts[0] == "kernels"
         role = (
             "shared_kernels"
-            if rel == Path("kernels.py")
+            if (rel == Path("kernels.py") or is_kernels_pkg)
             else (
                 "common_validation"
                 if rel == Path("_common.py")
@@ -833,15 +834,16 @@ def _audit_three_role_feature(feat_rel: str, four_role_dirs: tuple[Path, ...]) -
         )
         if role is None:
             if has_jit_decorator(parse_file_ast(path)):
-                issues.append(f"{rel.as_posix()}: contains @jit/@autotune outside kernels.py")
+                issues.append(f"{rel.as_posix()}: contains @jit/@autotune outside kernels")
             continue
+        is_entry = (not is_kernels_pkg) or rel.name == "__init__.py"
         issues.extend(
             f"{rel.as_posix()}: {m}"
             for m in _check_role_source(
                 read_text(path),
                 role,
                 feature_rel=feat_rel,
-                is_entry_module=True,
+                is_entry_module=is_entry,
                 import_targets=resolve_src_import_targets(path),
                 filename=path.relative_to(SRC_ROOT).as_posix(),
             )

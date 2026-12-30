@@ -7,6 +7,23 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking (`projected_attention` `Norm` migration & generalized `all_reduce` / norm cleanup):**
+  - Replaced `projected_attention`'s loose `q_norm_weight`, `k_norm_weight`, `qk_norm`, and
+    `norm_eps` keyword arguments with `q_norm: Norm | None = None` and
+    `k_norm: Norm | None = None` (matching `prepare_attention_qkv`), supporting ungated,
+    unmodulated `Norm.rms` (including `weight_offset`) and `Norm.layer` on the general path while
+    preserving the fused ConvRot INT8 Q/K projection fast path for `Norm.rms` (`weight_offset=0`,
+    `eps > 0`).
+  - Generalized `piper_kernels.collectives.all_reduce` and `all_reduce_reference` to fuse
+    `Norm.layer`, `.modulated(...)` (AdaLN / FiLM / AdaRMSNorm), and sandwich
+    `input_norm=Norm.layer(...)` via shared `_norm` device helpers, removing the RMS-only
+    epilogue duplication in `collectives` and the LayerNorm/AdaLN bypass in `ops/_linear`.
+  - Shared `apply_core_norm` from `_norm/reference.py` across `qkv_prepare`, `sparse_indexer`,
+    `hyper_connections`, and `projected_attention` references, and dropped the redundant
+    `has_weight_offset` constexpr from `apply_norm_weight`, `hyper_connections`, and
+    `collectives` kernels (refreshing `src_hash` entries in
+    `ops/_hyper_connections/_{nvidia,amd}/tuning.json` and
+    `ops/_recurrent/_{nvidia,amd}/tuning.json`).
 - `piper_kernels.weights`: replaced `QuantizedWeight.transcode_into(target)` with polymorphic
   `QuantizedWeight.transcode(target_type=..., *, out=None)` (supporting both allocating
   `w.transcode(TargetType)` and zero-alloc, zero-sync in-place `w.transcode(out=target)`),

@@ -42,11 +42,19 @@ def all_reduce_reference(
     reduced tensor (normalized in FP32 by ``input_norm`` when provided).
     """
     first = _validate_same_shape_dtype(tensors)
-    resolved_input_norm = validate_input_norm(input_norm, residual, operator="all_reduce_reference")
+    resolved_input_norm = validate_input_norm(
+        input_norm, residual, operator="all_reduce_reference", allowed_names=("rms", "layer")
+    )
     resolved_norm = (
         None
         if norm is None
-        else validate_norm_instance(norm, operator="all_reduce_reference", allowed_names=("rms",))
+        else validate_norm_instance(
+            norm,
+            operator="all_reduce_reference",
+            allowed_names=("rms", "layer"),
+            allow_gate=True,
+            allow_modulation=True,
+        )
     )
     acc = torch.zeros_like(first, dtype=torch.float32)
     for rank_tensor in tensors:

@@ -56,10 +56,8 @@ def _cpu_sdpa_oracle(  # noqa: PLR0913
     k_bias: torch.Tensor | None = None,
     v_bias: torch.Tensor | None = None,
     o_bias: torch.Tensor | None = None,
-    q_norm_weight: torch.Tensor | None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    qk_norm: bool = False,
-    norm_eps: float = 1e-5,
+    q_norm: Norm | None = None,
+    k_norm: Norm | None = None,
     cos: torch.Tensor | None = None,
     sin: torch.Tensor | None = None,
     kv_cos: torch.Tensor | None = None,
@@ -76,18 +74,18 @@ def _cpu_sdpa_oracle(  # noqa: PLR0913
 
     def _xform(
         t: torch.Tensor,
-        use_n: bool,
-        nw: torch.Tensor | None,
+        spec: Norm | None,
         c: torch.Tensor | None,
         s: torch.Tensor | None,
     ) -> torch.Tensor:
-        out = (
-            functional.rms_norm(
-                t.float(), (head_dim,), None if nw is None else nw.float(), norm_eps
-            )
-            if use_n
-            else t.float()
-        )
+        out = t.float()
+        if spec is not None:
+            nw = None if spec._weight is None else spec._weight.float() + spec._weight_offset_value
+            if spec.name == "layer":
+                nb = None if spec._bias is None else spec._bias.float()
+                out = functional.layer_norm(out, (head_dim,), nw, nb, spec._eps_value)
+            else:
+                out = functional.rms_norm(out, (head_dim,), nw, spec._eps_value)
         if c is not None:
             assert s is not None
             rd = c.shape[1]
@@ -109,20 +107,8 @@ def _cpu_sdpa_oracle(  # noqa: PLR0913
     def _fl(src: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
         return functional.linear(src.float(), w.float(), None if bias is None else bias.float())
 
-    q = _xform(
-        _fl(x, q_w, q_bias).view(b, sq, qh, head_dim),
-        qk_norm or q_norm_weight is not None,
-        q_norm_weight,
-        cos,
-        sin,
-    )
-    k = _xform(
-        _fl(kv_src, k_w, k_bias).view(b, sk, kvh, head_dim),
-        qk_norm or k_norm_weight is not None,
-        k_norm_weight,
-        k_cos,
-        k_sin,
-    )
+    q = _xform(_fl(x, q_w, q_bias).view(b, sq, qh, head_dim), q_norm, cos, sin)
+    k = _xform(_fl(kv_src, k_w, k_bias).view(b, sk, kvh, head_dim), k_norm, k_cos, k_sin)
     v = _fl(kv_src, v_w, v_bias).view(b, sk, kvh, head_dim)
     if qh != kvh:
         k, v = k.repeat_interleave(qh // kvh, dim=2), v.repeat_interleave(qh // kvh, dim=2)
@@ -285,10 +271,10 @@ class _AttnFixture:
             "v_bias": self.vb,
             "o_bias": self.ob,
         }
-        if "q_norm_weight" not in kwargs and "qk_norm" not in kwargs and self.qn is not None:
-            kw["q_norm_weight"] = self.qn
-        if "k_norm_weight" not in kwargs and "qk_norm" not in kwargs and self.kn is not None:
-            kw["k_norm_weight"] = self.kn
+        if "q_norm" not in kwargs and self.qn is not None:
+            kw["q_norm"] = Norm.rms(self.qn, eps=1e-5)
+        if "k_norm" not in kwargs and self.kn is not None:
+            kw["k_norm"] = Norm.rms(self.kn, eps=1e-5)
         kw.update(kwargs)
         return projected_attention(x, *ws, **kw)
 
@@ -296,10 +282,23 @@ class _AttnFixture:
         def _f(t: torch.Tensor | None) -> torch.Tensor | None:
             return None if t is None else t.float()
 
+        def _fnorm(spec: Norm | None, fallback: torch.Tensor | None) -> Norm | None:
+            if spec is not None:
+                w = _f(spec._weight)
+                b = _f(spec._bias)
+                return (
+                    Norm.layer(w, b, eps=spec._eps_opt, weight_offset=spec._weight_offset_opt)
+                    if spec.name == "layer"
+                    else Norm.rms(w, eps=spec._eps_opt, weight_offset=spec._weight_offset_opt)
+                )
+            return None if fallback is None else Norm.rms(_f(fallback), eps=1e-5)
+
         kw = {
             k: (v.float() if isinstance(v, torch.Tensor) and v.is_floating_point() else v)
             for k, v in kwargs.items()
         }
+        q_norm_arg = _fnorm(kw.pop("q_norm", None), None if "q_norm" in kwargs else self.qn)
+        k_norm_arg = _fnorm(kw.pop("k_norm", None), None if "k_norm" in kwargs else self.kn)
         out = projected_attention(
             x.float(),
             self.qw_hp.float(),
@@ -311,8 +310,8 @@ class _AttnFixture:
             k_bias=_f(self.kb),
             v_bias=_f(self.vb),
             o_bias=_f(self.ob),
-            q_norm_weight=kw.pop("q_norm_weight", _f(self.qn)) if not kw.get("qk_norm") else None,
-            k_norm_weight=kw.pop("k_norm_weight", _f(self.kn)) if not kw.get("qk_norm") else None,
+            q_norm=q_norm_arg,
+            k_norm=k_norm_arg,
             attention="sdpa",
             **kw,
         )
@@ -338,10 +337,8 @@ class _AttnFixture:
             ),
             head_dim=self.head_dim,
             kv_input=None,
-            q_norm_weight=self.qn,
-            k_norm_weight=self.kn,
-            qk_norm=False,
-            norm_eps=1e-5,
+            q_norm=None if self.qn is None else Norm.rms(self.qn, eps=1e-5),
+            k_norm=None if self.kn is None else Norm.rms(self.kn, eps=1e-5),
             cos=kwargs.get("cos"),
             sin=kwargs.get("sin"),
             kv_cos=None,
@@ -523,8 +520,13 @@ def test_dense_self_attention_cpu_parity(
     qw, kw, vw, ow, qb, kb, vb, ob = _make_dense_weights(
         dim, q_heads, kv_heads, head_dim, dim, with_bias=True, seed=19
     )
-    q_norm = torch.randn(head_dim) * 0.2 + 1.0 if norm_mode == "affine" else None
-    k_norm = torch.randn(head_dim) * 0.2 + 1.0 if norm_mode == "affine" else None
+    if norm_mode == "affine":
+        q_norm: Norm | None = Norm.rms(torch.randn(head_dim) * 0.2 + 1.0, eps=1e-5)
+        k_norm: Norm | None = Norm.rms(torch.randn(head_dim) * 0.2 + 1.0, eps=1e-5)
+    elif norm_mode == "weightless":
+        q_norm = k_norm = Norm.rms(eps=1e-5)
+    else:
+        q_norm = k_norm = None
     cos, sin = (
         (None, None) if rotary_fraction == 0.0 else make_rope(seq, int(head_dim * rotary_fraction))
     )
@@ -534,9 +536,8 @@ def test_dense_self_attention_cpu_parity(
         "k_bias": kb,
         "v_bias": vb,
         "o_bias": ob,
-        "q_norm_weight": q_norm,
-        "k_norm_weight": k_norm,
-        "qk_norm": norm_mode == "weightless",
+        "q_norm": q_norm,
+        "k_norm": k_norm,
         "cos": cos,
         "sin": sin,
         "is_causal": is_causal,
@@ -561,7 +562,8 @@ def test_dense_cross_attention_and_sliding_window_cpu() -> None:
         "k_bias": kb,
         "v_bias": vb,
         "o_bias": ob,
-        "qk_norm": True,
+        "q_norm": Norm.rms(eps=1e-5),
+        "k_norm": Norm.rms(eps=1e-5),
         "cos": cos,
         "sin": sin,
         "kv_cos": kv_cos,
@@ -621,7 +623,8 @@ def test_dense_residual_and_out_contracts_cpu(gate_kind: str, out_mode: str) -> 
         "k_bias": kb,
         "v_bias": vb,
         "o_bias": ob,
-        "qk_norm": True,
+        "q_norm": Norm.rms(eps=1e-5),
+        "k_norm": Norm.rms(eps=1e-5),
         "cos": cos,
         "sin": sin,
         "residual_gate": gate,
@@ -662,9 +665,12 @@ def test_dense_autograd_cpu() -> None:
     qw, kw, vw, ow, qb, kb, vb, ob = _make_dense_weights(h, 4, 2, 8, h, with_bias=True, seed=43)
     qn = (torch.randn(8) * 0.1 + 1.0).requires_grad_(True)
     kn = (torch.randn(8) * 0.1 + 1.0).requires_grad_(True)
+    kb_ln = (torch.randn(8) * 0.1).requires_grad_(True)
     res = torch.randn(b, s, h, requires_grad=True)
     gate = torch.randn(b, 1, h, requires_grad=True)
-    leaves = [t for t in (x, qw, kw, vw, ow, qb, kb, vb, ob, qn, kn, res, gate) if t is not None]
+    leaves = [
+        t for t in (x, qw, kw, vw, ow, qb, kb, vb, ob, qn, kn, kb_ln, res, gate) if t is not None
+    ]
     for t in leaves:
         t.requires_grad_(True)
     cos, sin = make_rope(s, 8)
@@ -675,8 +681,8 @@ def test_dense_autograd_cpu() -> None:
         "k_bias": kb,
         "v_bias": vb,
         "o_bias": ob,
-        "q_norm_weight": qn,
-        "k_norm_weight": kn,
+        "q_norm": Norm.rms(qn, eps=1e-5),
+        "k_norm": Norm.layer(kn, kb_ln, eps=1e-5),
         "cos": cos,
         "sin": sin,
         "is_causal": True,
@@ -703,7 +709,8 @@ def test_dense_prepared_input_and_fp32_bias_cpu() -> None:
     opts: dict[str, Any] = {
         "head_dim": 8,
         "o_bias": o_bias_f32,
-        "qk_norm": True,
+        "q_norm": Norm.rms(eps=1e-5),
+        "k_norm": Norm.rms(eps=1e-5),
         "cos": cos,
         "sin": sin,
         "attention": "sdpa",
@@ -730,10 +737,29 @@ def test_meta_and_eager_compile_cpu() -> None:
 
     for out in (
         projected_attention(
-            x_m, qw_m, qw_m, qw_m, qw_m, head_dim=64, qk_norm=True, cos=c_m, sin=s_m
+            x_m,
+            qw_m,
+            qw_m,
+            qw_m,
+            qw_m,
+            head_dim=64,
+            q_norm=Norm.rms(eps=1e-5),
+            k_norm=Norm.rms(eps=1e-5),
+            cos=c_m,
+            sin=s_m,
         ),
         projected_attention(
-            x_m, dm, dm, dm, dm, head_dim=64, qk_norm=True, cos=c_m, sin=s_m, attention="piper"
+            x_m,
+            dm,
+            dm,
+            dm,
+            dm,
+            head_dim=64,
+            q_norm=Norm.rms(eps=1e-5),
+            k_norm=Norm.rms(eps=1e-5),
+            cos=c_m,
+            sin=s_m,
+            attention="piper",
         ),
         projected_attention(x_m, dm, dm, dm, dm, head_dim=32, attention="sdpa"),
     ):
@@ -759,7 +785,17 @@ def test_meta_and_eager_compile_cpu() -> None:
     @torch.compile(backend="eager", fullgraph=True, dynamic=True)
     def fn(inp: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
         return projected_attention(
-            inp, qw, kw, vw, ow, head_dim=8, qk_norm=True, cos=c, sin=s, attention="sdpa"
+            inp,
+            qw,
+            kw,
+            vw,
+            ow,
+            head_dim=8,
+            q_norm=Norm.rms(eps=1e-5),
+            k_norm=Norm.rms(eps=1e-5),
+            cos=c,
+            sin=s,
+            attention="sdpa",
         )
 
     for seq in (6, 10):
@@ -768,7 +804,17 @@ def test_meta_and_eager_compile_cpu() -> None:
         torch.testing.assert_close(
             fn(inp, c, s),
             projected_attention(
-                inp, qw, kw, vw, ow, head_dim=8, qk_norm=True, cos=c, sin=s, attention="sdpa"
+                inp,
+                qw,
+                kw,
+                vw,
+                ow,
+                head_dim=8,
+                q_norm=Norm.rms(eps=1e-5),
+                k_norm=Norm.rms(eps=1e-5),
+                cos=c,
+                sin=s,
+                attention="sdpa",
             ),
         )
 
@@ -863,10 +909,40 @@ def test_validation_errors_and_backend_contracts_cpu() -> None:
             (x, *ws),
             {"head_dim": 8, "attention": "sdpa", "sparse": sparse, "sparse_key_blocks": 1},
         ),
+        (
+            TypeError,
+            "q_norm must be a Norm or None",
+            (x, *ws),
+            {"head_dim": 8, "attention": "sdpa", "q_norm": torch.ones(8)},
+        ),
+        (
+            ValueError,
+            "does not support gated Norm",
+            (x, *ws),
+            {"head_dim": 8, "attention": "sdpa", "q_norm": Norm.rms().gated(torch.ones(8))},
+        ),
+        (
+            ValueError,
+            "does not support modulated Norm",
+            (x, *ws),
+            {"head_dim": 8, "attention": "sdpa", "k_norm": Norm.layer().modulated(torch.ones(8))},
+        ),
     ]
     for exc_type, pattern, args, kwargs in cases:
         with pytest.raises(exc_type, match=pattern):
             projected_attention(*args, **kwargs)
+
+    # LayerNorm and weight_offset Q/K norms match CPU oracle on the general SDPA path.
+    qn_ln = Norm.layer(torch.randn(8) * 0.2 + 1.0, torch.randn(8) * 0.1, eps=1e-5)
+    kn_off = Norm.rms(torch.randn(8) * 0.2, eps=1e-5, weight_offset=1.0)
+    torch.testing.assert_close(
+        projected_attention(
+            x, *ws, head_dim=8, q_norm=qn_ln, k_norm=kn_off, cos=cos, sin=sin, attention="sdpa"
+        ),
+        _cpu_sdpa_oracle(x, *ws, head_dim=8, q_norm=qn_ln, k_norm=kn_off, cos=cos, sin=sin),
+        rtol=1e-4,
+        atol=1e-4,
+    )
 
     # Default attention="piper" rejects FP32, unsupported head_dim, and CPU before mutating out.
     x_fp32, w_fp32 = torch.randn(1, 8, 128), torch.randn(128, 128)
@@ -983,6 +1059,13 @@ def test_windowed_dense_fp64_and_fully_masked_autograd_cpu() -> None:
         )
         assert torch.isfinite(y64).all()
         torch.testing.assert_close(y64, x64, rtol=1e-12, atol=0.0)
+    qn64 = Norm.layer(torch.ones(8, dtype=torch.float64), torch.zeros(8, dtype=torch.float64))
+    kn64 = Norm.rms(torch.ones(8, dtype=torch.float64), eps=1e-6)
+    y64_n = projected_attention(
+        x64, eye, eye, eye, eye, head_dim=8, q_norm=qn64, k_norm=kn64, attention="sdpa"
+    )
+    assert y64_n.dtype is torch.float64
+    assert torch.isfinite(y64_n).all()
 
     torch.manual_seed(89)
     q_in = torch.randn(1, 2, 16, requires_grad=True)
@@ -1053,7 +1136,8 @@ def test_gpu_convrot_int8_dense_cross_attn_head_slices_and_residuals() -> None:
     kv_cos, kv_sin = make_rope(sk, 64, device="cuda")
     common: dict[str, Any] = {
         "kv_input": kv,
-        "qk_norm": True,
+        "q_norm": Norm.rms(eps=1e-5),
+        "k_norm": Norm.rms(eps=1e-5),
         "cos": cos,
         "sin": sin,
         "kv_cos": kv_cos,
@@ -1325,7 +1409,12 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
 
     # 1) ConvRotTrellisTensor weights (general GPU path + head_slices ignore + eager compile)
     fix_t = _make_fixture(256, 4, 4, 64, kind="trellis", seed=303, with_norm=False)
-    kw: dict[str, Any] = {"qk_norm": True, "cos": cos, "sin": sin}
+    kw: dict[str, Any] = {
+        "q_norm": Norm.rms(eps=1e-5),
+        "k_norm": Norm.rms(eps=1e-5),
+        "cos": cos,
+        "sin": sin,
+    }
     out_t = fix_t.call(x, **kw)
     _assert_close_cos(out_t, fix_t.sdpa_ref(x, **kw), cos_min=0.99, rtol=None, atol=None)
     torch.testing.assert_close(fix_t.call(x, head_slices=2, **kw), out_t, rtol=0, atol=0)
@@ -1364,6 +1453,45 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
         atol=8e-2,
     )
 
+    # 3) ConvRot INT8 fast-path (differing eps / mixed weighted+weightless) vs general fallbacks.
+    fix_i8 = _make_fixture(256, 4, 4, 64, seed=307, with_bias=False, with_norm=False)
+    nw = torch.randn(64, device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0
+    nb = torch.randn(64, device="cuda", dtype=torch.bfloat16) * 0.1
+    with torch.no_grad(), _CapturePiperOps() as cap_fast:
+        out_fast = fix_i8.call(
+            x,
+            q_norm=Norm.rms(nw, eps=1e-5),
+            k_norm=Norm.rms(eps=1e-6),
+            cos=cos,
+            sin=sin,
+        )
+    assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap_fast.ops)
+    _assert_close_cos(
+        out_fast,
+        fix_i8.sdpa_ref(
+            x, q_norm=Norm.rms(nw, eps=1e-5), k_norm=Norm.rms(eps=1e-6), cos=cos, sin=sin
+        ),
+        cos_min=0.99,
+        rtol=8e-2,
+        atol=8e-2,
+    )
+    for qn_fb, kn_fb in (
+        (Norm.layer(nw, nb, eps=1e-5), Norm.layer(nw, nb, eps=1e-5)),
+        (Norm.rms(nw, eps=1e-5, weight_offset=0.5), Norm.rms(nw, eps=1e-5)),
+        (Norm.rms(nw, eps=0.0), Norm.rms(nw, eps=1e-5)),
+        (Norm.rms(nw, eps=1e-5), None),
+    ):
+        with torch.no_grad(), _CapturePiperOps() as cap_fb:
+            out_fb = fix_i8.call(x, q_norm=qn_fb, k_norm=kn_fb, cos=cos, sin=sin)
+        assert not any("convrot_int8_piper" in op for op in cap_fb.ops)
+        _assert_close_cos(
+            out_fb,
+            fix_i8.sdpa_ref(x, q_norm=qn_fb, k_norm=kn_fb, cos=cos, sin=sin),
+            cos_min=0.99,
+            rtol=8e-2,
+            atol=8e-2,
+        )
+
 
 @_gpu
 @pytest.mark.gpu
@@ -1401,7 +1529,12 @@ def test_gpu_convrot_int8_noncontiguous_residual_and_sparse_out_mutation_safety(
     sparse = SparsePiperConfig([0.5] * 4, routing="minmax")
     strided_res = (torch.randn(b, s * 2, dim, device="cuda", dtype=torch.bfloat16) * 0.3)[:, ::2, :]
     assert not strided_res.is_contiguous()
-    kw = {"q_norm_weight": ones, "k_norm_weight": ones, "cos": cos, "sin": sin}
+    kw = {
+        "q_norm": Norm.rms(ones, eps=1e-5),
+        "k_norm": Norm.rms(ones, eps=1e-5),
+        "cos": cos,
+        "sin": sin,
+    }
 
     with torch.no_grad():
         for sp_kw in ({}, {"sparse": sparse, "sparse_key_blocks": 2}):
@@ -1444,8 +1577,8 @@ def test_gpu_fp32_broadcast_gate_no_narrowing_and_general_sparse_head_slice_budg
     with torch.no_grad():
         got16 = fix16.call(
             x16,
-            q_norm_weight=ones16,
-            k_norm_weight=ones16,
+            q_norm=Norm.rms(ones16, eps=1e-5),
+            k_norm=Norm.rms(ones16, eps=1e-5),
             cos=cos,
             sin=sin,
             residual=res16,
@@ -1459,7 +1592,8 @@ def test_gpu_fp32_broadcast_gate_no_narrowing_and_general_sparse_head_slice_budg
     fix_d = _make_fixture(256, 4, 4, 64, kind="dense", seed=437, with_bias=False, with_norm=False)
     cos_sp, sin_sp = make_rope(192, 64, device="cuda")
     sp_kw = {
-        "qk_norm": True,
+        "q_norm": Norm.rms(eps=1e-5),
+        "k_norm": Norm.rms(eps=1e-5),
         "cos": cos_sp,
         "sin": sin_sp,
         "sparse": SparsePiperConfig([0.5, 0.5, 0.5, 0.5], routing="minmax"),
@@ -1585,8 +1719,8 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
             if torch.version.hip is None
             else fix_t.sdpa_ref(
                 x,
-                q_norm_weight=fix.qn,
-                k_norm_weight=fix.kn,
+                q_norm=Norm.rms(fix.qn, eps=1e-5),
+                k_norm=Norm.rms(fix.kn, eps=1e-5),
                 cos=cos,
                 sin=sin,
                 residual=residual,
@@ -1595,8 +1729,8 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
         with _CapturePiperOps() as cap_t:
             out_t = fix_t.call(
                 x,
-                q_norm_weight=fix.qn,
-                k_norm_weight=fix.kn,
+                q_norm=Norm.rms(fix.qn, eps=1e-5),
+                k_norm=Norm.rms(fix.kn, eps=1e-5),
                 cos=cos,
                 sin=sin,
                 attention="sdpa",
@@ -1808,11 +1942,13 @@ def test_gpu_torch_compile_dynamic_auto_chunk_rows_varying_batch_and_seq(use_spa
     sparse = SparsePiperConfig([0.5] * 4, routing="minmax") if use_sparse else None
     sp_kw = {"sparse": sparse, "sparse_key_blocks": 2 if use_sparse else None}
 
+    norm_ones = Norm.rms(ones, eps=1e-5)
+
     def _compiled(
         inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor, res: torch.Tensor
     ) -> torch.Tensor:
         return fix.call(
-            inp, q_norm_weight=ones, k_norm_weight=ones, cos=c, sin=sn, residual=res, **sp_kw
+            inp, q_norm=norm_ones, k_norm=norm_ones, cos=c, sin=sn, residual=res, **sp_kw
         )
 
     def _eager(
@@ -1820,8 +1956,8 @@ def test_gpu_torch_compile_dynamic_auto_chunk_rows_varying_batch_and_seq(use_spa
     ) -> torch.Tensor:
         return fix.call(
             inp,
-            q_norm_weight=ones,
-            k_norm_weight=ones,
+            q_norm=norm_ones,
+            k_norm=norm_ones,
             cos=c,
             sin=sn,
             residual=res,

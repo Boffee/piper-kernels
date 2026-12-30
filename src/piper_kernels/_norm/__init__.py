@@ -29,7 +29,7 @@ from .kernels import (
     norm_kernel,
     resolve_mod_row_offsets,
 )
-from .reference import NormGateType, norm_reference
+from .reference import NormGateType, apply_core_norm, norm_reference
 from .validation import (
     InputNormLaunchArgs,
     Norm,
@@ -48,6 +48,7 @@ __all__ = [
     "Norm",
     "NormGateType",
     "NormName",
+    "apply_core_norm",
     "apply_norm_affine_and_post",
     "apply_norm_residual_tile",
     "apply_norm_weight",

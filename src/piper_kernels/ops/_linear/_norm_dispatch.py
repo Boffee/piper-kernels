@@ -253,21 +253,12 @@ def apply_collective_norm_or_residual(
     mb = collective_spec.mailbox
     if norm_spec is None:
         return all_reduce(x, mb, timeout_ns=collective_spec.timeout_ns)
-    in_is_layer = norm_spec.input_norm is not None and norm_spec.input_norm.name == "layer"
-    out_norm = norm_spec.norm
-    needs_unfused_epilogue = in_is_layer or (
-        not residual_only
-        and (
-            (norm_spec.affine_ref is not None and norm_spec.affine_ref.ndim == 2)
-            or (out_norm is not None and (out_norm.name == "layer" or out_norm.is_modulated))
-        )
-    )
-    if needs_unfused_epilogue:
+    if not residual_only and norm_spec.affine_ref is not None and norm_spec.affine_ref.ndim == 2:
         reduced = all_reduce(x, mb, timeout_ns=collective_spec.timeout_ns)
         return (
-            (reduced.flatten(-2) if (not residual_only and norm_spec.flatten_groups) else reduced)
+            (reduced.flatten(-2) if norm_spec.flatten_groups else reduced)
             if mb._is_warmup_only()
-            else apply_norm_or_residual_fallback(reduced, norm_spec, residual_only=residual_only)
+            else apply_norm_or_residual_fallback(reduced, norm_spec, residual_only=False)
         )
     if residual_only or (not norm_spec.has_norm and norm_spec.gate is not None):
         reduced = all_reduce(

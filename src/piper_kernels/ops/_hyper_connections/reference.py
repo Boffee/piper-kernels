@@ -12,6 +12,7 @@ from typing import Literal, overload
 import torch
 from torch.nn import functional as F  # noqa: N812
 
+from piper_kernels._norm.reference import apply_core_norm
 from piper_kernels._norm.validation import Norm, validate_norm_instance
 from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
@@ -26,24 +27,6 @@ def _weight_as_fp32(weight: torch.Tensor) -> torch.Tensor:
     if isinstance(weight, QuantizedWeight):
         return weight.dequantize().to(torch.float32)
     return weight.to(torch.float32)
-
-
-def _apply_optional_rms_norm_f32(
-    x_f32: torch.Tensor,
-    norm: Norm | None,
-) -> torch.Tensor:
-    if norm is None:
-        return x_f32
-    inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + norm._eps_value)
-    out = x_f32 * inv_rms
-    weight = norm._weight
-    if weight is not None:
-        scale = weight.to(torch.float32)
-        offset = norm._weight_offset_value
-        if torch.compiler.is_compiling() or offset != 0.0:
-            scale = scale + offset
-        out = out * scale
-    return out
 
 
 def apply_hc_residual_combine_reference(
@@ -96,7 +79,7 @@ def hc_prologue_reference(
                 return residual
         else:
             x_f32 = x.to(torch.float32)
-        return _apply_optional_rms_norm_f32(x_f32, norm).to(x.dtype)
+        return (x_f32 if norm is None else apply_core_norm(x_f32, norm)).to(x.dtype)
 
 
 def hc_gate_mix_reference(
@@ -317,7 +300,9 @@ def stream_combine_reference(
                 out = out + resolved_norm._weight.to(torch.float32) * 0.0
             return out.to(streams.dtype)
         y_f32 = (h_pre.to(torch.float32).unsqueeze(-1) * streams.to(torch.float32)).sum(dim=-2)
-        return _apply_optional_rms_norm_f32(y_f32, resolved_norm).to(streams.dtype)
+        return (y_f32 if resolved_norm is None else apply_core_norm(y_f32, resolved_norm)).to(
+            streams.dtype
+        )
 
 
 @overload

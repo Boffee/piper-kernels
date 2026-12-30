@@ -1,6 +1,6 @@
 """Direct format-polymorphic projected attention for stateless DiT and encoder blocks.
 
-Unifies dense and sparse attention projections (Q/K/V/O, optional per-head Q/K RMSNorm
+Unifies dense and sparse attention projections (Q/K/V/O, optional per-head Q/K norm
 and split-half RoPE, optional coarse sparse residual, optional gated/indexed in-place
 residual updates, bounded query-window chunking, and head slicing) behind one direct
 operator without FX graph pattern matching.
@@ -11,6 +11,7 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
+from piper_kernels._norm.validation import Norm
 from piper_kernels.attention._piper import SparsePiperConfig
 
 from .dispatch import dispatch_projected_attention
@@ -35,10 +36,8 @@ def projected_attention(  # noqa: PLR0913
     k_bias: torch.Tensor | None = None,
     v_bias: torch.Tensor | None = None,
     o_bias: torch.Tensor | None = None,
-    q_norm_weight: torch.Tensor | None = None,
-    k_norm_weight: torch.Tensor | None = None,
-    qk_norm: bool = False,
-    norm_eps: float = 1e-5,
+    q_norm: Norm | None = None,
+    k_norm: Norm | None = None,
     cos: torch.Tensor | None = None,
     sin: torch.Tensor | None = None,
     kv_cos: torch.Tensor | None = None,
@@ -85,12 +84,15 @@ def projected_attention(  # noqa: PLR0913
       quantized, and mixed weights (FP16/BF16, ``head_dim`` 64, 128, or 256, inference-only,
       supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU; ``meta`` and CUDA ``FakeTensorMode``
       tracing supported). When all weights are eligible ``ConvRotInt8Tensor`` (``head_dim``
-      64 or 128) with per-head Q/K RMSNorm and split-half RoPE on supported NVIDIA
-      (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``) or AMD RDNA4 GPUs,
-      dispatches directly to fused direct-to-INT8 Q/K/V projection, bounded ``chunk_rows``
-      query-window attention-to-output projection, optional ``head_slices`` K/V slicing
-      (ignored on ``ConvRotTrellisTensor`` weights after head-divisibility validation),
-      and fused in-place gated residual updates (when ``out is residual``). Multi-chunk
+      64 or 128) on supported NVIDIA (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``) or
+      AMD RDNA4 GPUs with per-head Q/K :meth:`Norm.rms` (zero ``weight_offset``, positive
+      ``eps``) and split-half RoPE, dispatches directly to fused direct-to-INT8 Q/K/V
+      projection, bounded ``chunk_rows`` query-window attention-to-output projection,
+      optional ``head_slices`` K/V slicing (ignored on ``ConvRotTrellisTensor`` weights
+      after head-divisibility validation), and fused in-place gated residual updates (when
+      ``out is residual``). Ungated, unmodulated :meth:`Norm.layer`, non-zero
+      ``weight_offset``, or single-side ``q_norm``/``k_norm`` run on the general path.
+      Multi-chunk
       fused paths and ``SparsePiperConfig`` disable automatic Inductor CUDA graph capture
       (``cudagraph_unsafe``); use explicit CUDA graphs when shapes/profiles are fixed.
     - ``"sdpa"``: runs floating-point PyTorch SDPA (unquantized, quantized, or mixed weights;
@@ -127,10 +129,8 @@ def projected_attention(  # noqa: PLR0913
         ),
         head_dim=head_dim,
         kv_input=kv_input,
-        q_norm_weight=q_norm_weight,
-        k_norm_weight=k_norm_weight,
-        qk_norm=qk_norm,
-        norm_eps=norm_eps,
+        q_norm=q_norm,
+        k_norm=k_norm,
         cos=cos,
         sin=sin,
         kv_cos=kv_cos,

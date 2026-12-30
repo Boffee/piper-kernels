@@ -449,15 +449,15 @@ def test_stream_norm_kernels_compile_zero_spills(
         _compile(
             stream_combine_norm_kernel,
             target,
-            _flags("has_weight has_weight_offset", static_streams=static_streams, block_h=block_h),
+            _flags("has_weight", static_streams=static_streams, block_h=block_h),
             num_warps,
         )
     consts = _flags(
-        "has_norm has_norm_weight has_norm_offset",
+        "has_norm has_norm_weight",
         res_mode=res_mode,
         static_streams=static_streams,
         block_h=block_h,
-        **_fill(has_aux, "has_aux_read has_aux_norm has_aux_norm_weight has_aux_norm_offset"),
+        **_fill(has_aux, "has_aux_read has_aux_norm has_aux_norm_weight"),
     )
     _compile(stream_step_norm_kernel, target, consts, num_warps)
 
@@ -482,7 +482,7 @@ def test_hc_prologue_kernel_compiles_zero_spills(
         single_pass=single_pass,
         block_d=block_d,
         apply_norm=apply_norm,
-        **_fill(apply_norm, "has_weight is_grouped_weight has_weight_offset"),
+        **_fill(apply_norm, "has_weight is_grouped_weight"),
     )
     _compile(hc_prologue_kernel, target, consts, num_warps)
 
@@ -548,7 +548,7 @@ def test_stream_and_hc_prologue_kernels_ttir_writes() -> None:
         **_fill(1, "snw saux_nw"),
         **_fill(1e-5, "eps aux_eps"),
         **_fill(0.0, "weight_offset aux_weight_offset"),
-        **_flags("has_norm has_norm_weight", "has_norm_offset has_aux_norm_offset", block_h=4096),
+        **_flags("has_norm has_norm_weight", block_h=4096),
     }
     for has_aux in (False, True):
         kw = {
@@ -578,7 +578,7 @@ def test_stream_and_hc_prologue_kernels_ttir_writes() -> None:
             **_fill(px, "x_ptr w_ptr"),
             **_flags(
                 "is_2d_strided",
-                "has_weight is_grouped_weight has_weight_offset",
+                "has_weight is_grouped_weight",
                 res_ptr=pres,
                 res_scale_ptr=prs,
                 num_groups=4,
@@ -643,7 +643,7 @@ def test_stream_and_hc_prologue_kernels_ttir_writes() -> None:
                     **_fill(
                         False,
                         "has_residual has_residual_scale res_scale_hc_sigmoid has_norm "
-                        "has_norm_weight is_grouped_norm_weight has_norm_weight_offset "
+                        "has_norm_weight is_grouped_norm_weight "
                         "write_y_norm has_static_scale use_pdl",
                     ),
                     "has_unquantized_inj": has_uinj,
@@ -969,7 +969,7 @@ def test_hc_prepare_int8_tc_kernels_compile_zero_spills(
             target,
             _flags(
                 "has_residual has_residual_scale res_scale_hc_sigmoid has_norm has_norm_weight "
-                "is_grouped_norm_weight has_norm_weight_offset write_y_norm has_unquantized_inj "
+                "is_grouped_norm_weight write_y_norm has_unquantized_inj "
                 "use_warp32",
                 "has_static_scale",
                 block_h=bh,
@@ -1349,7 +1349,7 @@ def test_sm120_hc_prepare_primary_only_entry_kernels_emit_pdl_without_launch_pdl
         _flags(
             "use_pdl",
             "has_residual has_residual_scale res_scale_hc_sigmoid has_norm has_norm_weight "
-            "is_grouped_norm_weight has_norm_weight_offset write_y_norm has_static_scale "
+            "is_grouped_norm_weight write_y_norm has_static_scale "
             "has_unquantized_inj use_warp32",
             block_h=2048,
             block_g=4,

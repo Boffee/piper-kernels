@@ -251,16 +251,13 @@ def apply_norm_weight(
     d_mask,
     weight_offset,
     has_weight: tl.constexpr,
-    has_weight_offset: tl.constexpr = True,
     w_is_unit_stride: tl.constexpr = False,
 ):
     """Apply optional FP32 weight (+ offset) scaling to a normalized tile."""
     if has_weight:
         w_offs = offs_d if w_is_unit_stride else (offs_d.to(tl.int64) * sw)
         w_val = tl.load((w_ptr + w_group_off) + w_offs, mask=d_mask, other=0.0).to(tl.float32)
-        if has_weight_offset:
-            w_val = w_val + weight_offset
-        out = out * w_val
+        out = out * (w_val + weight_offset)
     return out
 
 
@@ -302,7 +299,6 @@ def apply_norm_affine_and_post(
         d_mask,
         weight_offset,
         has_weight=has_weight,
-        has_weight_offset=True,
         w_is_unit_stride=affine_unit_stride,
     )
     if has_bias:

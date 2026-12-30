@@ -321,11 +321,12 @@ def test_mailbox_op_and_warmup_validation_with_fake_tensors(
         ):
             _expect_err(match, lambda _kw=kw: _ar(**_kw))
         for match, in_n, out_t in (
-            (r"does not support Norm\.layer", Norm.layer(in_w), None),
+            ("does not support modulated Norm", Norm.layer(in_w).modulated(in_w), None),
             ("does not support gated Norm", Norm.rms(in_w).gated(x), None),
             (r"input_norm\.weight must have shape", Norm.rms(_e(64)), None),
             (r"residual must be disjoint from input_norm\.weight", Norm.rms(res[0]), None),
             (r"out must be disjoint from input_norm\.weight", Norm.rms(out_a[0]), out_a),
+            (r"out must be disjoint from input_norm\.bias", Norm.layer(in_w, out_a[0]), out_a),
         ):
             _expect_err(match, lambda _n=in_n, _o=out_t: _ar(out=_o, residual=res, input_norm=_n))
         for bad_t in (-5, 1 << 63):
@@ -960,6 +961,7 @@ def test_all_reduce_and_prepare_input_sandwich_input_norm_single_gpu(rows: int) 
             torch.testing.assert_close(got, exp, rtol=tol, atol=tol)
 
 
+@pytest.mark.gpu
 @REQUIRES_GPU
 @pytest.mark.parametrize("rows", [4, 6], ids=["fused-decode", "chunked-fallback"])
 @pytest.mark.parametrize("mode", ["adaln-indexed", "adaln-bcast-sandwich"])
@@ -994,50 +996,113 @@ def test_all_reduce_prepare_input_layernorm_and_adaln_single_gpu(rows: int, mode
     def _call(
         x: torch.Tensor,
         mb: CollectiveMailbox,
-        res2: Sequence[torch.Tensor],
+        res3: Sequence[torch.Tensor],
         n_out: torch.Tensor,
         *,
         run_gemm: bool = True,
     ) -> Any:
-        prep = prepare_input(x, w_i8, residual=res2[0], norm_out=n_out, mailbox=mb, **kw)
-        lp_y = linear_projections(x, [w_hp, w_i8], residual=res2[1], mailbox=mb, **kw)
-        return linear(prep, w_i8) if run_gemm else None, lp_y
+        ar_y = all_reduce(x, mb, residual=res3[0], **kw)
+        prep = prepare_input(x, w_i8, residual=res3[1], norm_out=n_out, mailbox=mb, **kw)
+        lp_y = linear_projections(x, [w_hp, w_i8], residual=res3[2], mailbox=mb, **kw)
+        return ar_y, linear(prep, w_i8) if run_gemm else None, lp_y
 
     res_p, norm_p = res_base.clone(), torch.empty_like(res_base)
     with mbs[0].warmup_only(), torch.inference_mode():
-        _call(xs[0], mbs[0], (res_p, res_p), norm_p, run_gemm=False)
+        _call(xs[0], mbs[0], (res_p, res_p, res_p), norm_p, run_gemm=False)
     assert torch.equal(res_p, res_base)
     with torch.inference_mode():
         linear(prepare_input(xs[0], w_i8, residual=res_base.clone(), norm_out=norm_p, **kw), w_i8)
         linear_projections(xs[0], [w_hp, w_i8], residual=res_base.clone(), **kw)
     torch.cuda.synchronize(dev)
 
-    res_ranks = [[res_base.clone(), res_base.clone()] for _ in range(2)]
+    res_ranks = [[res_base.clone(), res_base.clone(), res_base.clone()] for _ in range(2)]
     norm_outs = [torch.empty_like(res_base) for _ in range(2)]
     with capture_triton_launches() as launches:
         results = _run_on_streams(
             dev, streams, lambda r: _call(xs[r], mbs[r], res_ranks[r], norm_outs[r])
         )
     if rows == 4:
+        assert "collective_all_reduce_fused_rows_kernel" in launches, launches
         assert "convrot_int8_all_reduce_norm_rotate_quantize_rows_kernel" in launches, launches
     else:
         assert "collective_chunked_kernel" in launches, launches
         assert "convrot_int8_norm_rotate_quantize_rows_kernel" in launches, launches
 
     _assert_all_ok(mbs)
-    reduced = (xs[0].float() + xs[1].float()).to(_BF16)
     exp_res = res_base.clone()
-    exp_normed = norm(reduced, out_norm, residual=exp_res, input_norm=in_cfg)
-    exp_i8 = linear(prepare_input(exp_normed, w_i8), w_i8)
-    exp_dense = torch.nn.functional.linear(exp_normed, w_hp)
-    for r, (prep_y, lp_y) in enumerate(results):
+    exp_normed = norm(
+        (xs[0].float() + xs[1].float()).to(_BF16), out_norm, residual=exp_res, input_norm=in_cfg
+    )
+    exp_ar_ref = all_reduce_reference(xs, residual=res_base, input_norm=in_cfg, norm=out_norm)
+    exp_i8, exp_dense = (
+        linear(prepare_input(exp_normed, w_i8), w_i8),
+        torch.nn.functional.linear(exp_normed, w_hp),
+    )
+    for r, (ar_y, prep_y, lp_y) in enumerate(results):
         assert prep_y is not None
         for got, exp, tol in (
             (res_ranks[r][0], exp_res, 1e-2),
             (res_ranks[r][1], exp_res, 1e-2),
+            (res_ranks[r][2], exp_res, 1e-2),
+            (ar_y, exp_ar_ref, 2e-2),
             (norm_outs[r], exp_normed, 2e-2),
             (prep_y, exp_i8, 2e-2),
             (lp_y[0], exp_dense, 2e-2),
             (lp_y[1], exp_i8, 2e-2),
         ):
             torch.testing.assert_close(got, exp, rtol=tol, atol=tol)
+
+
+@pytest.mark.gpu
+@REQUIRES_GPU
+def test_all_reduce_decode_fallbacks_and_strided_affine_single_gpu() -> None:
+    """Verify decode-shape 2-D grouped / uncollapsible mod fallbacks and non-unit affine strides."""
+    hidden = 256
+    dev, mbs, streams, _bufs, _ = _setup_same_device(
+        2, transport="p2p_push", slot_bytes=64 * 1024, num_slots=2, max_blocks=4
+    )
+    torch.manual_seed(2701)
+
+    def _r(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, dtype=_BF16, device=dev)
+
+    xs = [_r(2, 2, hidden) * 0.5 + 4.0 for _ in range(2)]
+    res_base = _r(2, 2, hidden) * 0.5
+    # 1) Decode-shape fallbacks: 2-D grouped LayerNorm and mismatched broadcast scale/shift.
+    grp_norm = Norm.layer(_r(2, hidden) * 0.2 + 1.0, _r(2, hidden) * 0.1, eps=1e-5)
+    mis_norm = Norm.layer().modulated(_r(2, 1, hidden) * 0.2, _r(1, 2, hidden) * 0.2)
+    for spec in (grp_norm, mis_norm):
+        out_p, res_p = _r(2, 2, hidden), res_base.clone()
+        out_snap = out_p.clone()
+        with mbs[0].warmup_only(), torch.inference_mode():
+            all_reduce(xs[0], mbs[0], out=out_p, residual=res_p, norm=spec)
+        assert torch.equal(out_p, out_snap)
+        assert torch.equal(res_p, res_base)
+        outs = [torch.empty_like(res_base) for _ in range(2)]
+        res_ranks = [res_base.clone() for _ in range(2)]
+        with capture_triton_launches() as launches:
+            _run_on_streams(
+                dev,
+                streams,
+                lambda r, _s=spec, _o=outs, _rr=res_ranks: all_reduce(
+                    xs[r], mbs[r], out=_o[r], residual=_rr[r], norm=_s
+                ),
+            )
+        assert "collective_chunked_kernel" in launches
+        assert "collective_all_reduce_fused_rows_kernel" not in launches
+        _assert_all_ok(mbs)
+        exp = all_reduce_reference(xs, residual=res_base, norm=spec)
+        for r in range(2):
+            torch.testing.assert_close(outs[r], exp, rtol=2e-2, atol=2e-2)
+
+    # 2) Non-unit-stride affine weight/bias still hits the fused decode kernel cleanly.
+    sw_norm = Norm.layer(_r(hidden * 2)[::2] * 0.2 + 1.0, _r(hidden * 2)[::2] * 0.1, eps=1e-5)
+    with capture_triton_launches() as fused_launches:
+        fused_outs = _run_on_streams(
+            dev, streams, lambda r: all_reduce(xs[r], mbs[r], norm=sw_norm)
+        )
+    assert "collective_all_reduce_fused_rows_kernel" in fused_launches
+    _assert_all_ok(mbs)
+    exp_sw = all_reduce_reference(xs, norm=sw_norm)
+    for out_r in fused_outs:
+        torch.testing.assert_close(out_r, exp_sw, rtol=2e-2, atol=2e-2)

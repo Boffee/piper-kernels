@@ -235,7 +235,7 @@ def test_collective_ops_validation_with_fake_tensors(monkeypatch: pytest.MonkeyP
             ("weight_offset requires weight", lambda: Norm.rms(weight_offset=1.0)),
             ("eps must be non-negative", lambda: Norm.rms(eps=-1e-5)),
             ("gate_type", lambda: Norm.rms(w).gated(x, gate_type="gelu")),  # type: ignore[arg-type]
-            (r"does not support Norm\.layer", lambda: _ar(norm=Norm.layer(w))),
+            ("must have shape", lambda: _ar(norm=Norm.layer(_e(32)))),
             ("must have shape", lambda: _ar(norm=Norm.rms(_e(32)))),
             ("disjoint from residual", lambda: _ar(residual=res, norm=nw, out=res)),
             ("norm_out requires norm", lambda: _pi(norm_out=_e(2, 64))),
@@ -521,8 +521,10 @@ def test_fused_all_reduce_residual_rms_norm_same_device(
     )
     states[0].zero_()
     _expect_err(
-        r"does not support Norm\.layer",
-        lambda: all_reduce(ones, mbs[0], out=out_p, residual=res_p, norm=Norm.layer()),
+        "disjoint from norm.bias",
+        lambda: all_reduce(
+            ones, mbs[0], out=out_p, residual=res_p, norm=Norm.layer(None, out_p[0])
+        ),
     )
     _expect_err(
         "norm must be a Norm or None", lambda: all_reduce(ones, mbs[0], norm="rms"), TypeError

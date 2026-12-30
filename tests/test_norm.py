@@ -1380,7 +1380,6 @@ def test_norm_op_rejections_across_all_operators() -> None:
     for fn in (
         lambda: gated_delta_net(q, k, v, None, beta, norm=layer_spec),
         lambda: hc_prepare(hc_x, hc_dw, hc_uw, norm=layer_spec),
-        lambda: all_reduce_reference([x_cpu], norm=layer_spec),
     ):
         _expect_err(r"does not support Norm\.layer", fn)
 
@@ -1389,12 +1388,21 @@ def test_norm_op_rejections_across_all_operators() -> None:
     for fn in (
         lambda: gated_delta_net(q, k, v, None, beta, norm=mod_rms),
         lambda: hc_prepare(hc_x, hc_dw, hc_uw, norm=mod_rms),
-        lambda: all_reduce_reference([x_cpu], norm=mod_rms),
         lambda: update_sparse_indexer_keys_(
             idx_rk, idx_cache, start_pos=idx_pos, norm=Norm.layer(idx_w).modulated(idx_w)
         ),
     ):
         _expect_err("does not support modulated Norm", fn)
+
+    # all_reduce_reference supports Norm.layer and modulated Norm matching norm_reference.
+    torch.testing.assert_close(
+        all_reduce_reference([x_cpu], norm=layer_spec),
+        norm_reference(x_cpu, layer_spec),
+    )
+    torch.testing.assert_close(
+        all_reduce_reference([x_cpu], norm=mod_rms),
+        norm_reference(x_cpu, mod_rms),
+    )
 
     # Meta tracing succeeds for Norm.layer + modulated in prepare_input and sparse_indexer.
     assert prepare_input(

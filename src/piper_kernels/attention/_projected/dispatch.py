@@ -9,6 +9,7 @@ from typing import cast
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
+from piper_kernels._norm.validation import Norm
 from piper_kernels._residual import (
     ResidualAdd,
     apply_optional_residual,
@@ -235,11 +236,23 @@ def _prepare_int8_source(
     return pair
 
 
+def _is_fast_qk_norm(spec: Norm | None) -> bool:
+    if spec is None or spec.name != "rms":
+        return False
+    eps = spec._eps_value
+    offset = spec._weight_offset_value
+    return (
+        not isinstance(eps, torch.SymFloat)
+        and eps > 0.0
+        and not isinstance(offset, torch.SymFloat)
+        and offset == 0.0
+        and (spec._weight is None or spec._weight.dtype in _FAST_NORM_AND_BIAS_DTYPES)
+    )
+
+
 def _has_common_fast_path_prereqs(plan: ProjectedAttentionPlan) -> bool:
     t = plan.transform
     optional_tensors = (
-        t.q_norm_weight,
-        t.k_norm_weight,
         plan.weights.q_bias,
         plan.weights.k_bias,
         plan.weights.v_bias,
@@ -248,8 +261,8 @@ def _has_common_fast_path_prereqs(plan: ProjectedAttentionPlan) -> bool:
     )
     return (
         plan.dtype in ACTIVATION_DTYPES
-        and t.q_use_norm
-        and t.k_use_norm
+        and _is_fast_qk_norm(t.q_norm)
+        and _is_fast_qk_norm(t.k_norm)
         and t.cos is not None
         and t.sin is not None
         and t.k_cos is not None
@@ -279,8 +292,12 @@ def _run_dense_slices(
 ) -> torch.Tensor:
     w = plan.weights
     assert isinstance(w.o, ConvRotInt8Tensor)
-    q_norm = _optional_contiguous(plan.transform.q_norm_weight)
-    k_norm = _optional_contiguous(plan.transform.k_norm_weight)
+    assert plan.transform.q_norm is not None
+    assert plan.transform.k_norm is not None
+    q_norm = _optional_contiguous(plan.transform.q_norm._weight)
+    k_norm = _optional_contiguous(plan.transform.k_norm._weight)
+    q_eps = plan.transform.q_norm._eps_value
+    k_eps = plan.transform.k_norm._eps_value
     slice_chunk_rows = (
         None if resolved_chunk_rows is None else resolved_chunk_rows * plan.head_slices
     )
@@ -297,7 +314,7 @@ def _run_dense_slices(
             k_norm,
             fast.k_cos_f32,
             fast.k_sin_f32,
-            plan.transform.norm_eps,
+            k_eps,
             0,
             None,
             s.kb,
@@ -322,7 +339,7 @@ def _run_dense_slices(
                 q_norm,
                 fast.cos_f32,
                 fast.sin_f32,
-                plan.transform.norm_eps,
+                q_eps,
                 plan.eff_scale,
                 key_q,
                 key_s,
@@ -365,7 +382,7 @@ def _run_dense_slices(
             q_norm,
             fast.cos_f32,
             fast.sin_f32,
-            plan.transform.norm_eps,
+            q_eps,
             plan.eff_scale,
             key_q,
             key_s,
@@ -478,8 +495,12 @@ def _run_sparse_slices(
     assert sp.key_blocks is not None
     assert sp.coarse_gate_weight is None or isinstance(sp.coarse_gate_weight, ConvRotInt8Tensor)
 
-    q_norm = _optional_contiguous(plan.transform.q_norm_weight)
-    k_norm = _optional_contiguous(plan.transform.k_norm_weight)
+    assert plan.transform.q_norm is not None
+    assert plan.transform.k_norm is not None
+    q_norm = _optional_contiguous(plan.transform.q_norm._weight)
+    k_norm = _optional_contiguous(plan.transform.k_norm._weight)
+    q_eps = plan.transform.q_norm._eps_value
+    k_eps = plan.transform.k_norm._eps_value
     cg_bias = _optional_contiguous(sp.coarse_gate_bias)
     slices = plan.head_slices
     routing_mode = sp.config._routing_mode
@@ -533,7 +554,7 @@ def _run_sparse_slices(
             k_norm,
             fast.cos_f32,
             fast.sin_f32,
-            plan.transform.norm_eps,
+            k_eps,
             routing_mode,
             sp.block_lengths,
             s.kb,
@@ -557,7 +578,7 @@ def _run_sparse_slices(
                 q_norm,
                 fast.cos_f32,
                 fast.sin_f32,
-                plan.transform.norm_eps,
+                q_eps,
                 plan.eff_scale,
                 key_q,
                 key_s,
@@ -608,7 +629,7 @@ def _run_sparse_slices(
             q_norm,
             fast.cos_f32,
             fast.sin_f32,
-            plan.transform.norm_eps,
+            q_eps,
             plan.eff_scale,
             key_q,
             key_s,

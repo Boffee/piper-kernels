@@ -10,6 +10,7 @@ from typing import Literal, overload
 
 import torch
 
+from piper_kernels._norm.reference import apply_core_norm
 from piper_kernels._norm.validation import Norm, validate_norm_instance
 from piper_kernels._validation import autocast_disabled
 
@@ -23,10 +24,7 @@ def _apply_norm_rope_fp32(
 ) -> torch.Tensor:
     out = x.to(torch.float32)
     if norm is not None:
-        inv_rms = torch.rsqrt(out.pow(2).mean(dim=-1, keepdim=True) + norm._eps_value)
-        out = out * inv_rms
-        if norm._weight is not None:
-            out = out * (norm._weight.to(torch.float32) + norm._weight_offset_value)
+        out = apply_core_norm(out, norm)
 
     if cos is None or sin is None:
         return out
