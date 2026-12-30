@@ -60,6 +60,7 @@ FOUR_ROLE_EXTRA_PRIVATE_FILES: dict[str, frozenset[str]] = {
     "attention/_sparse_indexer": frozenset({"_cache.py"}),
     "attention/_trellis_kv": frozenset({"_overlap.py", "_pool.py"}),
     "ops/_hyper_connections": frozenset({"_hc_int8_dispatch.py", "_stream_dispatch.py"}),
+    "ops/_moe": frozenset({"_decode_dispatch.py", "_prefill_dispatch.py"}),
     "ops/_recurrent": frozenset({"_conv1d_dispatch.py", "_gdn_chunk_dispatch.py"}),
 }
 _FOUR_ROLE_VENDOR_DIRS: frozenset[str] = frozenset({"kernels", "launch"})
@@ -75,7 +76,10 @@ THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "ops/_candidate_selector": (frozenset(), frozenset()),
     "ops/_conv3d": (frozenset({"convrot"}), frozenset()),
     "ops/_dynamic_conv": (frozenset(), frozenset()),
-    "ops/_linear": (frozenset({"convrot"}), frozenset({"_common.py", "_storage.py"})),
+    "ops/_linear": (
+        frozenset({"convrot"}),
+        frozenset({"_common.py", "_norm_dispatch.py", "_prepare_dispatch.py", "_storage.py"}),
+    ),
     "attention/_projected": (frozenset({"convrot"}), frozenset({"_pipeline.py"})),
 }
 _THREE_ROLE_REQUIRED_FILES: frozenset[str] = frozenset(

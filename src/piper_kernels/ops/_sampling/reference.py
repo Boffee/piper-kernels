@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from piper_kernels._triton.philox import philox4x32_10_uniforms
+from piper_kernels._triton.philox_reference import philox4x32_10_uniforms
 
 from .validation import (
     SamplingControls,

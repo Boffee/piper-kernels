@@ -289,3 +289,14 @@ def launch_softplus_decay_gates(
             num_warps=gate_warps,
         )
     return g_out, beta_out
+
+
+__all__ = [
+    "can_launch_softplus_decay_gates",
+    "launch_causal_conv1d_impl",
+    "launch_softplus_decay_gates",
+    "pack_qkv_for_conv",
+    "require_recurrent_target",
+    "stride0",
+    "strides",
+]

@@ -17,6 +17,8 @@ from piper_kernels._validation import reject_autograd
 from piper_kernels.collectives import CollectiveMailbox
 from piper_kernels.weights._dispatch import QuantizedWeight
 
+from . import _norm_dispatch as norm_dispatch
+from . import _prepare_dispatch as prepare_dispatch
 from . import dispatch
 from ._common import (
     autocast_effective_dtype,
@@ -188,14 +190,14 @@ def prepare_input(  # noqa: PLR0913 - public input-preparation signature
         if has_norm_or_residual
         else None
     )
-    collective_spec = dispatch.parse_collective_spec(
+    collective_spec = norm_dispatch.parse_collective_spec(
         converted_input,
         mailbox=mailbox,
         collective_timeout_ns=collective_timeout_ns,
         norm_spec=norm_spec,
     )
     converted_weight = weight if is_stacked else cast_for_autocast(weight, weight_dtype)
-    return dispatch.prepare_validated_input(
+    return prepare_dispatch.prepare_validated_input(
         converted_input,
         converted_weight,
         leading_shape,
@@ -252,10 +254,10 @@ def _run_prepared_linear_projections(
         )
         validated_specs.append((v_weight, weight_dtype, v_bias, bias_dtype, prepared.in_features))
     if any_quantized:
-        dispatch.require_quantized_linear_device(prepared.data)
+        prepare_dispatch.require_quantized_linear_device(prepared.data)
     if not normalized:
         return ()
-    prepared_specs, _ = dispatch.convert_projection_specs(validated_specs)
+    prepared_specs, _ = prepare_dispatch.convert_projection_specs(validated_specs)
     prepared_per_spec = [(0, prepared) for _ in prepared_specs]
     return dispatch.execute_batched_projections(
         prepared_specs,
@@ -371,28 +373,28 @@ def linear_projections(
         if has_norm_or_residual
         else None
     )
-    collective_spec = dispatch.parse_collective_spec(
+    collective_spec = norm_dispatch.parse_collective_spec(
         converted_input,
         mailbox=mailbox,
         collective_timeout_ns=collective_timeout_ns,
         norm_spec=norm_spec,
     )
     if any_quantized:
-        dispatch.require_quantized_linear_device(validated_input)
+        prepare_dispatch.require_quantized_linear_device(validated_input)
     if not normalized:
         if collective_spec is not None or (
             norm_spec is not None and norm_spec.residual is not None
         ):
-            dispatch.apply_collective_norm_or_residual(
+            norm_dispatch.apply_collective_norm_or_residual(
                 converted_input, collective_spec, norm_spec, residual_only=True
             )
         return ()
 
     warmup_only = collective_spec is not None and collective_spec.mailbox._is_warmup_only()
-    prepared_specs, num_unique_descriptors = dispatch.convert_projection_specs(
+    prepared_specs, num_unique_descriptors = prepare_dispatch.convert_projection_specs(
         validated_specs, warmup_only=warmup_only
     )
-    prepared_per_spec = dispatch.prepare_projection_inputs(
+    prepared_per_spec = prepare_dispatch.prepare_projection_inputs(
         converted_input,
         prepared_specs,
         num_unique_descriptors,

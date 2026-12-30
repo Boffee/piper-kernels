@@ -5,6 +5,28 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- Architecture & host dispatch cleanup:
+  - Eliminated the last 6 non-compile/non-reference test-only `src/` symbols (now enforced at `0`
+    by `tests/architecture/test_symbol_graph.py::test_no_uncategorized_test_only_symbols_in_src`):
+    routed `attention._projected.convrot.int8_piper._{nvidia,amd}.backend._resolve_plan` directly
+    through `plan_projection` (dropping redundant `_plan_for_arch` / `_resolve_target_and_arch` /
+    `_arch_for_device` helpers), delegated `ops._moe._launch.compile_gluon` to
+    `build_kernel_source` (inlining `_with_trellis_offset_overrides`), and renamed
+    `_triton/philox.py` to `_triton/philox_reference.py`.
+  - Split `ops/_moe/dispatch.py` (`1,350` LOC) into `dispatch.py` (`351` LOC),
+    `_decode_dispatch.py` (`485` LOC), and `_prefill_dispatch.py` (`507` LOC) with
+    `MoERunOperands` / `Int8InputPreparer` in `contracts.py` and `is_trellis_qdata_aligned` in
+    `validation.py`.
+  - Split `ops/_linear/dispatch.py` (`1,341` LOC) into `dispatch.py` (`374` LOC),
+    `_prepare_dispatch.py` (`714` LOC), and `_norm_dispatch.py` (`331` LOC) with zero
+    cross-imports back from `dispatch.py` into preparation helpers.
+  - Tightened `tests/architecture/test_roles.py` so `*_dispatch.py` split modules satisfy
+    `ROLE_SPECS["dispatch"]` (adding `__all__` to `ops/_recurrent/_{conv1d,gdn_chunk}_dispatch.py`),
+    regenerated `ARCHITECTURE.md`, and refreshed unchanged-kernel `src_hash` provenance entries in
+    `ops/_moe/_{nvidia,amd}/tuning.json` and `int8_piper/_{nvidia,amd}/tuning.json`.
+
 ## [0.12.0] - 2026-12-30
 
 ### Added
