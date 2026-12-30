@@ -20,9 +20,10 @@ from piper_kernels.attention._validation import (
 )
 from piper_kernels.weights._convrot._prepare import validate_convrot_prep_args
 
+from .contracts import HEAD_DIMS
+
 _OP = "ring_kv_attention"
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
-_SUPPORTED_HEAD_DIMS = (64, 128, 256)
 _CACHE_LEN_DTYPES = (torch.int32, torch.int64)
 
 
@@ -179,8 +180,8 @@ def validate_ring_kv_attention_inputs(  # noqa: PLR0913, PLR0917 - matches custo
 
     _require_4d_kv_tensor("k_cache", k_cache, device=dev, dtype=dtype)
     _require_4d_kv_tensor("v_cache", v_cache, device=dev, dtype=dtype)
-    if head_dim not in _SUPPORTED_HEAD_DIMS:
-        raise ValueError(f"{_OP} supports head_dim in (64, 128, 256), got {head_dim}")
+    if head_dim not in HEAD_DIMS:
+        raise ValueError(f"{_OP} supports head_dim in {HEAD_DIMS}, got {head_dim}")
     if seq_q < 1:
         raise ValueError(f"{_OP} query sequence length must be >= 1, got {seq_q}")
     if k_cache.shape != v_cache.shape:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+from dataclasses import replace
 
 import pytest
 import torch
@@ -14,9 +15,18 @@ from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.autograd import forward_ad
 
-from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
+from piper_kernels._triton.targets import (
+    SUPPORTED_AMD_ARCHITECTURES,
+    SUPPORTED_NVIDIA_ARCHITECTURES,
+    AcceleratorTarget,
+    device_multiprocessor_count,
+)
+from piper_kernels._tuning import BlockConfig, TraitTable
 from piper_kernels.attention import prepare_attention_qkv, ring_kv_attention
 from piper_kernels.attention._ring_kv import dispatch as _ring_kv_dispatch
+from piper_kernels.attention._ring_kv._amd import tuning as _ring_kv_amd_tuning
+from piper_kernels.attention._ring_kv._nvidia import tuning as _ring_kv_nv_tuning
+from piper_kernels.attention._ring_kv.contracts import CONVROT_LAST_CTA_MIN_WARPS, RingKVInputs
 from piper_kernels.attention._ring_kv.reference import ring_kv_attention_reference
 from piper_kernels.ops import GraphWorkspace, Norm, PreparedActivation, linear, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -322,48 +332,145 @@ def test_meta_and_fake_tensor_tracing() -> None:
 
 
 def test_schedule_selection_splits_and_direct_paths() -> None:
+    target = AcceleratorTarget("cuda", "sm120")
     # B=1 Muse Glimmer DFlash2 (D=128, Hq=32, Hkv=2, seq_q=16, window=2048) splits for saturation.
-    s_draft = _ring_kv_dispatch.select_schedule(
-        batch=1,
-        seq_q=16,
-        q_heads=32,
-        kv_heads=2,
-        head_dim=128,
-        cache_cap=2048,
-        seq_extra=16,
-        eff_left=2047,
-        num_sms=64,
+    s_draft = _ring_kv_dispatch.select_plan(
+        target,
+        RingKVInputs(
+            batch=1,
+            seq_q=16,
+            q_heads=32,
+            kv_heads=2,
+            head_dim=128,
+            cache_cap=2048,
+            seq_extra=16,
+            eff_left=2047,
+        ),
+        num_multiprocessors=64,
     )
     assert s_draft.pack_gqa is True
     assert s_draft.split_k > 1
 
     # Large batch / short cache stays single-kernel (split_k == 1).
-    s_direct = _ring_kv_dispatch.select_schedule(
-        batch=8,
-        seq_q=64,
-        q_heads=16,
-        kv_heads=2,
-        head_dim=128,
-        cache_cap=64,
-        seq_extra=0,
-        eff_left=None,
-        num_sms=64,
+    s_direct = _ring_kv_dispatch.select_plan(
+        target,
+        RingKVInputs(
+            batch=8,
+            seq_q=64,
+            q_heads=16,
+            kv_heads=2,
+            head_dim=128,
+            cache_cap=64,
+            seq_extra=0,
+            eff_left=None,
+        ),
+        num_multiprocessors=64,
     )
     assert s_direct.split_k == 1
 
+    # Continuous-batching B=64 decode saturates SM waves at split_k == 1 without over-splitting.
+    s_batched = _ring_kv_dispatch.select_plan(
+        target,
+        RingKVInputs(
+            batch=64,
+            seq_q=4,
+            q_heads=32,
+            kv_heads=4,
+            head_dim=128,
+            cache_cap=512,
+            seq_extra=0,
+            eff_left=None,
+        ),
+        num_multiprocessors=170,
+    )
+    assert s_batched.pack_gqa is True
+    assert s_batched.split_k == 1
+
     # Non-power-of-2 GQA disables pack_gqa so div/mod stay out of the direct-store loop.
-    s_nonpow2 = _ring_kv_dispatch.select_schedule(
-        batch=1,
-        seq_q=16,
-        q_heads=24,
-        kv_heads=8,
-        head_dim=128,
-        cache_cap=256,
-        seq_extra=16,
-        eff_left=None,
-        num_sms=64,
+    s_nonpow2 = _ring_kv_dispatch.select_plan(
+        target,
+        RingKVInputs(
+            batch=1,
+            seq_q=16,
+            q_heads=24,
+            kv_heads=8,
+            head_dim=128,
+            cache_cap=256,
+            seq_extra=16,
+            eff_left=None,
+        ),
+        num_multiprocessors=64,
     )
     assert s_nonpow2.pack_gqa is False
+
+    # Pure-CPU 7-target planner invariants: direct short-cache path, multi-chunk Split-KV,
+    # vendor LDS-only fence flag, and ConvRot last-CTA warp floor across all NVIDIA/AMD targets.
+    all_targets = [
+        *(AcceleratorTarget("cuda", a) for a in SUPPORTED_NVIDIA_ARCHITECTURES),
+        *(AcceleratorTarget("hip", a) for a in SUPPORTED_AMD_ARCHITECTURES),
+    ]
+    for tgt in all_targets:
+        short = _ring_kv_dispatch.select_plan(
+            tgt,
+            RingKVInputs(
+                batch=2,
+                seq_q=4,
+                q_heads=8,
+                kv_heads=1,
+                head_dim=128,
+                cache_cap=32,
+                eff_left=511,
+            ),
+        )
+        assert short.split_k == 1
+        assert short.reduce_block_s == 1
+        assert short.lds_only_fences is tgt.is_amd_hip
+
+        direct_d64 = _ring_kv_dispatch.select_plan(
+            tgt,
+            RingKVInputs(
+                batch=2,
+                seq_q=4,
+                q_heads=16,
+                kv_heads=4,
+                head_dim=64,
+                cache_cap=64,
+            ),
+        )
+        assert direct_d64.split_k == 1
+
+        split_plan = _ring_kv_dispatch.select_plan(
+            tgt,
+            RingKVInputs(
+                batch=2,
+                seq_q=4,
+                q_heads=8,
+                kv_heads=1,
+                head_dim=128,
+                cache_cap=4096,
+                eff_left=4095,
+                reduce_min_warps=CONVROT_LAST_CTA_MIN_WARPS,
+            ),
+        )
+        assert split_plan.split_k > split_plan.reduce_block_s
+        assert split_plan.reduce_num_warps >= CONVROT_LAST_CTA_MIN_WARPS
+
+    with pytest.raises(ValueError, match="no native backend"):
+        _ring_kv_dispatch.select_plan(
+            AcceleratorTarget("cpu", "cpu"),
+            RingKVInputs(batch=1, seq_q=1, q_heads=8, kv_heads=2, head_dim=128, cache_cap=64),
+        )
+
+    # Reduce schema rejects unreachable duplicate num_warps > block_size configs on both vendors.
+    for mod, arch in ((_ring_kv_nv_tuning, "sm120"), (_ring_kv_amd_tuning, "gfx1201")):
+        base_tbl = mod.ARCH_TUNINGS[arch]
+        bad_entries = dict(base_tbl.reduce.entries)
+        bad_entries[(256,)] = BlockConfig(block_size=4, num_warps=8)
+        bad_tbl = replace(
+            base_tbl, reduce=TraitTable(traits=base_tbl.reduce.traits, entries=bad_entries)
+        )
+        with pytest.raises(ValueError, match="num_warps <= block_size"):
+            mod.validate_tuning(bad_tbl, arch=arch)
 
 
 # ---------------------------------------------------------------------------
@@ -522,9 +629,10 @@ def test_gpu_target_workloads_and_kernel_dispatch(  # noqa: PLR0913, PLR0917 - p
 @pytest.mark.parametrize("gate_mode", ["none", "scalar", "elementwise"])
 def test_gpu_sinks_attn_gate_and_empty_windows(force_split: bool, gate_mode: str) -> None:
     """Verify sinks (including -inf) + scalar/elementwise attn_gate on both direct & split paths."""
-    # B=2, seq_q=4, Hq=8, Hkv=1 -> base_ctas=2; window_left=4095 triggers split_k > block_s=16
-    # (multi-chunk reduce) down to 9 SMs/WGPs, while cap=64 uses the 1-split (block_s == 1) path.
-    cache_cap = 4096 if force_split else 64
+    # B=2, seq_q=4, Hq=8, Hkv=1 -> base_ctas=2; window_left=4095 triggers split_k > block_s
+    # (multi-chunk reduce), while cap=32 fits in one KV tile and uses the 1-split (block_s == 1)
+    # epilogue path across all NVIDIA and AMD tuning tables.
+    cache_cap = 4096 if force_split else 32
     window_left = 4095 if force_split else 511
     q, kc, vc, cl, ke, ve = _make_inputs(
         batch=2,
@@ -539,16 +647,19 @@ def test_gpu_sinks_attn_gate_and_empty_windows(force_split: bool, gate_mode: str
         device="cuda",
         seed=333,
     )
-    sched = _ring_kv_dispatch.select_schedule(
-        batch=2,
-        seq_q=4,
-        q_heads=8,
-        kv_heads=1,
-        head_dim=128,
-        cache_cap=cache_cap,
-        seq_extra=0,
-        eff_left=window_left,
-        num_sms=device_multiprocessor_count(q.device),
+    sched = _ring_kv_dispatch.select_plan(
+        AcceleratorTarget.from_device(q.device),
+        RingKVInputs(
+            batch=2,
+            seq_q=4,
+            q_heads=8,
+            kv_heads=1,
+            head_dim=128,
+            cache_cap=cache_cap,
+            seq_extra=0,
+            eff_left=window_left,
+        ),
+        num_multiprocessors=device_multiprocessor_count(q.device),
     )
     if force_split:
         assert sched.split_k > sched.reduce_block_s

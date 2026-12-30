@@ -17,21 +17,38 @@ from _compile_resources import (
 )
 from triton.backends.compiler import GPUTarget
 
-from piper_kernels._triton.compiler import build_kernel_source
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.compiler import (
+    TRITON_FLOAT_POINTER_TYPES,
+    TritonCompileFn,
+    build_kernel_source,
+    opt_ptr,
+)
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import TileConfig
 from piper_kernels.attention._ring_kv import dispatch as _ring_kv_dispatch
+from piper_kernels.attention._ring_kv._amd import tuning as _amd_tuning
+from piper_kernels.attention._ring_kv._nvidia import tuning as _nv_tuning
+from piper_kernels.attention._ring_kv.contracts import (
+    CONVROT_LAST_CTA_MIN_WARPS,
+    HEAD_DIMS,
+    RingKVInputs,
+)
+from piper_kernels.attention._ring_kv.kernels import (
+    ring_kv_attention_kernel,
+    ring_kv_split_reduce_kernel,
+)
 from piper_kernels.weights._convrot import kernels as _convrot_kernels
+from piper_kernels.weights._convrot.int8.dispatch import plan_convrot_head_epilogue
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="offline compiler coverage on Linux"
 )
 
-type _AttnCase = tuple[
-    int,
-    int,
+type _AttnVariant = tuple[
     int,
     bool,
     torch.dtype,
-    bool,
     bool,
     bool,
     bool,
@@ -43,20 +60,207 @@ type _ReduceCase = tuple[
 ]
 
 _DTYPE_TAGS = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
+_STRICT_COMPILE_FN = functools.partial(
+    compile_and_assert_zero_spills,
+    max_sgpr_spills=0,
+    check_global_scratch=True,
+)
 
 
-def _attn_case_id(target: GPUTarget, case: _AttnCase) -> str:
-    d, m, gqa, pack, dt, extra, wl, wr, partials, lse, wide = case
-    flags = (
-        ("p" if pack else "")
-        + ("e" if extra else "")
-        + ("l" if wl else "")
-        + ("r" if wr else "")
-        + ("P" if partials else "d")
-        + ("L" if lse else "")
-        + ("W" if wide else "")
+def _target_for_arch(backend: str, arch: str) -> GPUTarget:
+    if backend == "cuda":
+        return cuda_target(int(arch.removeprefix("sm")))
+    return hip_target(arch)
+
+
+def _compile_attention_tile(  # noqa: PLR0913 - offline compile probe parameters
+    target: GPUTarget,
+    tile: TileConfig,
+    *,
+    gqa: int = 8,
+    pack_gqa: bool = True,
+    float_dtype: torch.dtype = torch.bfloat16,
+    cache_len_dtype: torch.dtype = torch.int32,
+    window_i64: bool = False,
+    has_extra: bool = True,
+    has_left: bool = True,
+    has_right: bool = True,
+    emit_partials: bool = True,
+    store_lse: bool = False,
+    compile_fn: TritonCompileFn = _STRICT_COMPILE_FN,
+):
+    fp_ptr = TRITON_FLOAT_POINTER_TYPES[float_dtype]
+    cl_ptr = "*i64" if cache_len_dtype is torch.int64 else "*i32"
+    overrides: dict[str, str | None] = {
+        "q_ptr": fp_ptr,
+        "kc_ptr": fp_ptr,
+        "vc_ptr": fp_ptr,
+        "cache_len_ptr": cl_ptr,
+        "ke_ptr": opt_ptr(has_extra, fp_ptr),
+        "ve_ptr": opt_ptr(has_extra, fp_ptr),
+        "out_ptr": "*fp32" if emit_partials else fp_ptr,
+        "lse_ptr": opt_ptr(emit_partials or store_lse, "*fp32"),
+        "sm_scale": "fp32",
+    }
+    if window_i64:
+        overrides["win_left"] = "i64"
+        overrides["win_right"] = "i64"
+    constexprs: dict[str, object] = {
+        "gqa": gqa,
+        "pack_gqa": pack_gqa,
+        "has_extra": has_extra,
+        "has_left": has_left,
+        "has_right": has_right,
+        "emit_partials": emit_partials,
+        "store_lse": store_lse and not emit_partials,
+        "block_m": tile.block_m,
+        "block_n": tile.block_k,
+        "head_dim": tile.block_n,
+    }
+    src = build_kernel_source(ring_kv_attention_kernel, constexprs=constexprs, overrides=overrides)
+    compiled = compile_fn(
+        src,
+        target,
+        {
+            "num_warps": tile.num_warps,
+            "num_stages": tile.num_stages,
+            **lds_only_fence_options(target.backend == "hip"),
+        },
     )
-    return f"{target.backend}-{target.arch}-d{d}-m{m}-g{gqa}-{_DTYPE_TAGS[dt]}-{flags}"
+    if target.backend == "hip":
+        assert_lds_only_fences(compiled.asm["amdgcn"])
+    return compiled
+
+
+def _compile_split_reduce(  # noqa: PLR0913 - offline compile probe parameters
+    target: GPUTarget,
+    *,
+    head_dim: int,
+    gqa: int = 1,
+    pack_gqa: bool = False,
+    float_dtype: torch.dtype = torch.bfloat16,
+    block_s: int | None = None,
+    store_lse: bool = True,
+    has_sinks: bool = True,
+    sinks_dtype: torch.dtype = torch.float32,
+    has_gate: bool = True,
+    gate_is_scalar: bool = False,
+    gate_dtype: torch.dtype | None = None,
+    convrot_group_size: int = 0,
+    has_static_scale: bool = False,
+    use_last_cta_quant: bool = False,
+    num_heads_pad: int = 1,
+    compile_fn: TritonCompileFn = _STRICT_COMPILE_FN,
+):
+    fp_ptr = TRITON_FLOAT_POINTER_TYPES[float_dtype]
+    sinks_ptr = TRITON_FLOAT_POINTER_TYPES[sinks_dtype]
+    gate_ptr = TRITON_FLOAT_POINTER_TYPES[float_dtype if gate_dtype is None else gate_dtype]
+    accel = AcceleratorTarget.from_compiler_target(target)
+    epilogue = plan_convrot_head_epilogue(
+        batch=1,
+        seq_q=1,
+        q_heads=max(1, num_heads_pad),
+        head_dim=head_dim,
+        group_size=convrot_group_size,
+        has_input_scale=has_static_scale,
+        target=accel,
+        use_last_cta=use_last_cta_quant,
+    )
+    if convrot_group_size > 0 and not epilogue.use_fused:
+        raise ValueError(
+            "_compile_split_reduce requested non-fused ConvRot epilogue "
+            f"(head_dim={head_dim}, group_size={convrot_group_size}, num_heads_pad={num_heads_pad})"
+        )
+    min_warps = CONVROT_LAST_CTA_MIN_WARPS if epilogue.use_last_cta else 1
+    # Derive reduce launch knobs through the public dispatch planner seam (no private imports).
+    plan = _ring_kv_dispatch.select_plan(
+        accel,
+        RingKVInputs(
+            batch=1,
+            seq_q=1,
+            q_heads=max(1, gqa),
+            kv_heads=1,
+            head_dim=head_dim,
+            cache_cap=1 if block_s == 1 else 4096,
+            reduce_min_warps=min_warps,
+        ),
+        num_multiprocessors=64,
+    )
+    resolved_block_s = plan.reduce_block_s if block_s is None else block_s
+    num_warps = (
+        plan.reduce_num_warps
+        if block_s in (None, 1)
+        else max(min_warps, min(plan.reduce_num_warps, block_s))
+    )
+    overrides: dict[str, str | None] = {
+        "split_out_ptr": "*fp32",
+        "split_lse_ptr": "*fp32",
+        "sinks_ptr": opt_ptr(has_sinks, sinks_ptr),
+        "gate_ptr": opt_ptr(has_gate, gate_ptr),
+        "out_ptr": "*i8" if epilogue.use_fused else fp_ptr,
+        "lse_ptr": opt_ptr(store_lse, "*fp32"),
+        "rot_buf_ptr": opt_ptr(epilogue.use_fused, "*fp32"),
+        "grp_amax_ptr": opt_ptr(epilogue.use_fused, "*fp32"),
+        "done_cnt_ptr": opt_ptr(epilogue.use_last_cta, "*i32"),
+        "static_scale_ptr": opt_ptr(epilogue.use_fused, "*fp32"),
+        "scale_ptr": opt_ptr(epilogue.use_fused, "*fp32"),
+    }
+    constexprs: dict[str, object] = {
+        "gqa": gqa if pack_gqa else 1,
+        "pack_gqa": pack_gqa,
+        "store_lse": store_lse,
+        "has_sinks": has_sinks,
+        "has_gate": has_gate,
+        "gate_is_scalar": gate_is_scalar,
+        "block_s": resolved_block_s,
+        "head_dim": head_dim,
+        **epilogue.reduce_constexprs(),
+    }
+    src = build_kernel_source(
+        ring_kv_split_reduce_kernel, constexprs=constexprs, overrides=overrides
+    )
+    return compile_fn(
+        src,
+        target,
+        {"num_warps": num_warps, **lds_only_fence_options(plan.lds_only_fences)},
+    )
+
+
+def _tuned_attn_cases() -> list[pytest.param]:
+    """Enumerate every shipped V2 WaveSchedule tile across all 7 NVIDIA/AMD architectures."""
+    params = []
+    # Cover both worst-case Split-KV + DFlash2 extra (BF16) and direct + LSE (FP16) regimes.
+    modes: tuple[tuple[str, _AttnVariant], ...] = (
+        ("pack-partials", (8, True, torch.bfloat16, True, True, True, True, False)),
+        ("pack-direct-fp16", (4, True, torch.float16, True, True, True, False, True)),
+        ("unpack-partials", (3, False, torch.bfloat16, False, True, True, True, False)),
+    )
+    for backend, tunings in (
+        ("cuda", _nv_tuning.ARCH_TUNINGS),
+        ("hip", _amd_tuning.ARCH_TUNINGS),
+    ):
+        for arch, tbl in sorted(tunings.items()):
+            tgt = _target_for_arch(backend, arch)
+            for hd in HEAD_DIMS:
+                sched = getattr(tbl, f"attn_d{hd}")
+                for entry in sched.tiles:
+                    cfg = entry.config
+                    tile_tag = f"bm{cfg.block_m}-bn{cfg.block_k}-w{cfg.num_warps}-s{cfg.num_stages}"
+                    # Primary targets (sm120, sm89, sm80, gfx1201) compile all 3 modes; canary
+                    # sibling arches (sm86, sm121, gfx1200) verify worst-case pack-partials.
+                    arch_modes = (
+                        modes if arch in ("sm120", "sm89", "sm80", "gfx1201") else modes[:1]
+                    )
+                    for m_tag, variant in arch_modes:
+                        params.append(
+                            pytest.param(
+                                tgt,
+                                cfg,
+                                *variant,
+                                id=f"{backend}-{arch}-d{hd}-{tile_tag}-{m_tag}",
+                            )
+                        )
+    return params
 
 
 def _reduce_case_id(target: GPUTarget, case: _ReduceCase) -> str:
@@ -71,21 +275,6 @@ def _reduce_case_id(target: GPUTarget, case: _ReduceCase) -> str:
     return f"{target.backend}-{target.arch}-d{d}-g{gqa}-{_DTYPE_TAGS[dt]}-{flags}"
 
 
-# Cover D=64/128/256, BF16/FP16, pack_gqa, direct output + LSE, and Split-KV/epilogue partials
-# (bm=16 decode, bm=32 draft, bm=64 wide prefill) with DFlash2 and SWA window bounds.
-_ATTN_CORE: tuple[_AttnCase, ...] = (
-    (64, 16, 4, True, torch.float16, True, True, True, False, True, False),
-    (64, 32, 8, True, torch.bfloat16, True, True, True, False, True, False),
-    (64, 64, 1, False, torch.bfloat16, False, True, False, True, False, False),
-    (128, 16, 16, True, torch.bfloat16, False, True, True, True, False, False),
-    (128, 32, 16, True, torch.bfloat16, True, True, False, True, False, False),
-    (128, 128, 16, True, torch.bfloat16, True, True, True, False, True, False),
-    (128, 64, 1, False, torch.float16, False, True, True, True, False, True),
-    (256, 32, 4, True, torch.bfloat16, True, True, False, True, False, False),
-    (256, 16, 4, True, torch.bfloat16, True, True, True, False, True, False),
-    (256, 64, 3, False, torch.float16, False, True, True, True, False, False),
-)
-
 _REDUCE_CORE: tuple[_ReduceCase, ...] = (
     (64, 4, True, torch.float16, None, True, True, True, True, None),
     (128, 16, True, torch.bfloat16, 1, True, True, True, False, torch.float32),
@@ -94,31 +283,6 @@ _REDUCE_CORE: tuple[_ReduceCase, ...] = (
     (256, 4, True, torch.bfloat16, 1, True, True, True, False, torch.float32),
     (256, 4, True, torch.bfloat16, None, True, True, True, False, torch.float32),
 )
-
-_ATTN_COMPILE_CASES = [
-    *arch_covering_params(
-        _ATTN_CORE,
-        primary=cuda_target(120),
-        split=(cuda_target(89), cuda_target(80)),
-        both=(1, 5, 8),
-        canaries=(
-            (cuda_target(86), _ATTN_CORE[5]),
-            (cuda_target(86), _ATTN_CORE[8]),
-            (cuda_target(121), _ATTN_CORE[5]),
-            (cuda_target(121), _ATTN_CORE[8]),
-        ),
-        id_fn=_attn_case_id,
-    ),
-    *arch_covering_params(
-        _ATTN_CORE,
-        primary=hip_target("gfx1201"),
-        canaries=(
-            (hip_target("gfx1200"), _ATTN_CORE[5]),
-            (hip_target("gfx1200"), _ATTN_CORE[8]),
-        ),
-        id_fn=_attn_case_id,
-    ),
-]
 
 _REDUCE_COMPILE_CASES = [
     *arch_covering_params(
@@ -144,18 +308,11 @@ _REDUCE_COMPILE_CASES = [
     ),
 ]
 
-_STRICT_COMPILE_FN = functools.partial(
-    compile_and_assert_zero_spills,
-    max_sgpr_spills=0,
-    check_global_scratch=True,
-)
-
 
 @pytest.mark.parametrize(
     (
         "target",
-        "head_dim",
-        "m_real",
+        "tile",
         "gqa",
         "pack_gqa",
         "float_dtype",
@@ -164,14 +321,12 @@ _STRICT_COMPILE_FN = functools.partial(
         "has_right",
         "emit_partials",
         "store_lse",
-        "prefer_wide_m",
     ),
-    _ATTN_COMPILE_CASES,
+    _tuned_attn_cases(),
 )
-def test_ring_kv_attention_compile_zero_spills(  # noqa: PLR0913, PLR0917 - parametrized probe
+def test_ring_kv_attention_compile_zero_spills(
     target: GPUTarget,
-    head_dim: int,
-    m_real: int,
+    tile: TileConfig,
     gqa: int,
     pack_gqa: bool,
     float_dtype: torch.dtype,
@@ -180,12 +335,10 @@ def test_ring_kv_attention_compile_zero_spills(  # noqa: PLR0913, PLR0917 - para
     has_right: bool,
     emit_partials: bool,
     store_lse: bool,
-    prefer_wide_m: bool,
 ) -> None:
-    _ring_kv_dispatch.compile_ring_kv_attention_kernel(
+    _compile_attention_tile(
         target,
-        head_dim=head_dim,
-        m_real=m_real,
+        tile,
         gqa=gqa,
         pack_gqa=pack_gqa,
         float_dtype=float_dtype,
@@ -194,8 +347,6 @@ def test_ring_kv_attention_compile_zero_spills(  # noqa: PLR0913, PLR0917 - para
         has_right=has_right,
         emit_partials=emit_partials,
         store_lse=store_lse,
-        prefer_wide_m=prefer_wide_m,
-        compile_fn=_STRICT_COMPILE_FN,
     )
 
 
@@ -228,7 +379,7 @@ def test_ring_kv_split_reduce_compile_zero_spills(  # noqa: PLR0913, PLR0917 - p
     gate_is_scalar: bool,
     gate_dtype: torch.dtype | None,
 ) -> None:
-    _ring_kv_dispatch.compile_ring_kv_split_reduce_kernel(
+    _compile_split_reduce(
         target,
         head_dim=head_dim,
         gqa=gqa,
@@ -240,7 +391,6 @@ def test_ring_kv_split_reduce_compile_zero_spills(  # noqa: PLR0913, PLR0917 - p
         has_gate=has_gate,
         gate_is_scalar=gate_is_scalar,
         gate_dtype=gate_dtype,
-        compile_fn=_STRICT_COMPILE_FN,
     )
 
 
@@ -255,22 +405,28 @@ def test_ring_kv_split_reduce_compile_zero_spills(  # noqa: PLR0913, PLR0917 - p
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_ring_kv_i64_and_narrow_sinks_compile_zero_spills(target: GPUTarget, head_dim: int) -> None:
     """Cover int64 cache_len/window bounds and BF16 sinks + small-block_s reduce codegen."""
-    _ring_kv_dispatch.compile_ring_kv_attention_kernel(
-        target,
-        head_dim=head_dim,
-        m_real=32,
-        gqa=4,
-        pack_gqa=True,
-        float_dtype=torch.bfloat16,
-        cache_len_dtype=torch.int64,
-        window_i64=True,
-        has_extra=True,
-        has_left=True,
-        has_right=True,
-        emit_partials=True,
-        compile_fn=_STRICT_COMPILE_FN,
+    accel = AcceleratorTarget.from_compiler_target(target)
+    tbl = (
+        _nv_tuning.resolve_arch_tuning(accel)
+        if accel.is_nvidia_cuda
+        else _amd_tuning.resolve_arch_tuning(accel)
     )
-    _ring_kv_dispatch.compile_ring_kv_split_reduce_kernel(
+    assert tbl is not None
+    for entry in getattr(tbl, f"attn_d{head_dim}").tiles:
+        _compile_attention_tile(
+            target,
+            entry.config,
+            gqa=4,
+            pack_gqa=True,
+            float_dtype=torch.bfloat16,
+            cache_len_dtype=torch.int64,
+            window_i64=True,
+            has_extra=True,
+            has_left=True,
+            has_right=True,
+            emit_partials=True,
+        )
+    _compile_split_reduce(
         target,
         head_dim=head_dim,
         gqa=1,
@@ -283,7 +439,6 @@ def test_ring_kv_i64_and_narrow_sinks_compile_zero_spills(target: GPUTarget, hea
         has_gate=True,
         gate_is_scalar=False,
         gate_dtype=torch.float16,
-        compile_fn=_STRICT_COMPILE_FN,
     )
 
 
@@ -334,7 +489,7 @@ def test_ring_kv_convrot_epilogue_compile_zero_spills(
     block_s: int | None,
 ) -> None:
     """Audit zero spills, LDS-only fences, arrive_last_cta ordering, and RDNA4 D=256 warp32 H4."""
-    compiled = _ring_kv_dispatch.compile_ring_kv_split_reduce_kernel(
+    compiled = _compile_split_reduce(
         target,
         head_dim=head_dim,
         gqa=8,
@@ -349,7 +504,6 @@ def test_ring_kv_convrot_epilogue_compile_zero_spills(
         has_static_scale=static_scale,
         use_last_cta_quant=use_last_cta,
         num_heads_pad=32 if head_dim == 128 else 16,
-        compile_fn=_STRICT_COMPILE_FN,
     )
     if target.backend == "cuda" and target.arch == 120:
         ptx = compiled.asm["ptx"]
