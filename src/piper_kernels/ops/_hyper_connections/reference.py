@@ -17,7 +17,7 @@ from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
-from .validation import ResidualScaleMode
+from .validation import ResidualScaleMode, SinkhornMode
 
 
 def _weight_as_fp32(weight: torch.Tensor) -> torch.Tensor:
@@ -252,6 +252,7 @@ def mhc_prepare_reference(
     norm_eps: float = 1e-6,
     sinkhorn_iters: int = 20,
     sinkhorn_eps: float = 1e-6,
+    sinkhorn_mode: SinkhornMode = "softmax_row_col",
     post_scale: float = 2.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Portable FP32 reference for Manifold-Constrained Hyper-Connections preparation."""
@@ -275,11 +276,13 @@ def mhc_prepare_reference(
             layer_in = (h_pre.unsqueeze(-1) * x_f32).sum(dim=-2).to(x.dtype)
             return layer_in, res_logits, h_post
 
-        mat_max = res_logits.amax(dim=(-2, -1), keepdim=True)
-        m = torch.exp(res_logits - mat_max)
-        for _ in range(sinkhorn_iters):
+        m = torch.softmax(res_logits, dim=-1) + sinkhorn_eps
+        m = m / (m.sum(dim=-2, keepdim=True) + sinkhorn_eps)
+        for _ in range(sinkhorn_iters - 1):
             m = m / (m.sum(dim=-1, keepdim=True) + sinkhorn_eps)
             m = m / (m.sum(dim=-2, keepdim=True) + sinkhorn_eps)
+        if sinkhorn_mode == "softmax_col_row":
+            m = m / (m.sum(dim=-1, keepdim=True) + sinkhorn_eps)
 
         layer_in = (h_pre.unsqueeze(-1) * x_f32).sum(dim=-2).to(x.dtype)
         return layer_in, m, h_post

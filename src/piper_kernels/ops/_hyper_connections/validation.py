@@ -33,10 +33,12 @@ from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._storage import require_untransposed
 
 type ResidualScaleMode = Literal["identity", "hc_sigmoid"]
+type SinkhornMode = Literal["softmax_row_col", "softmax_col_row"]
 type StreamResMode = Literal["identity", "diag", "full"]
 
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _VALID_RESIDUAL_SCALE_MODES = frozenset({"identity", "hc_sigmoid"})
+_VALID_SINKHORN_MODES = frozenset({"softmax_row_col", "softmax_col_row"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -613,9 +615,10 @@ def validate_mhc_prepare(
     norm_eps: float | None,
     sinkhorn_iters: int | None,
     sinkhorn_eps: float | None,
+    sinkhorn_mode: object,
     post_scale: float | None,
-) -> tuple[float, int, float, float]:
-    """Validate metadata for :func:`mhc_prepare` and return resolved scalar parameters."""
+) -> tuple[float, int, float, SinkhornMode, float]:
+    """Validate metadata for :func:`mhc_prepare` and return resolved scalar/mode parameters."""
     num_streams, hidden_dim = _validate_stream_tensor(x, op="mhc_prepare")
     device = x.device
     dtype = x.dtype
@@ -669,12 +672,26 @@ def validate_mhc_prepare(
             raise ValueError(
                 f"mhc_prepare sinkhorn_eps must be non-negative, got {resolved_sinkhorn_eps}"
             )
+    if not isinstance(sinkhorn_mode, str) or sinkhorn_mode not in _VALID_SINKHORN_MODES:
+        raise ValueError(
+            f"mhc_prepare sinkhorn_mode must be one of {sorted(_VALID_SINKHORN_MODES)}, "
+            f"got {sinkhorn_mode!r}"
+        )
+    resolved_sinkhorn_mode: SinkhornMode = (
+        "softmax_col_row" if sinkhorn_mode == "softmax_col_row" else "softmax_row_col"
+    )
     resolved_post_scale = (
         2.0
         if post_scale is None
         else validate_finite_float(post_scale, "mhc_prepare post_scale must be a finite float")
     )
-    return resolved_norm_eps, resolved_iters, resolved_sinkhorn_eps, resolved_post_scale
+    return (
+        resolved_norm_eps,
+        resolved_iters,
+        resolved_sinkhorn_eps,
+        resolved_sinkhorn_mode,
+        resolved_post_scale,
+    )
 
 
 def require_supported_hyper_connections_device(
@@ -928,6 +945,7 @@ __all__ = [
     "HcPrepareSpec",
     "HcPrologue",
     "ResidualScaleMode",
+    "SinkhornMode",
     "StreamResMode",
     "StreamStepSpec",
     "require_supported_hyper_connections_device",

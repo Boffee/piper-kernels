@@ -23,6 +23,7 @@ from .validation import (
     HcPrepareSpec,
     HcPrologue,
     ResidualScaleMode,
+    SinkhornMode,
     StreamStepSpec,
     require_supported_hyper_connections_device,
     require_supported_hyper_connections_target,
@@ -698,6 +699,7 @@ def mhc_prepare(
     norm_eps: float | None = None,
     sinkhorn_iters: int | None = None,
     sinkhorn_eps: float | None = None,
+    sinkhorn_mode: SinkhornMode = "softmax_row_col",
     post_scale: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute Manifold-Constrained Hyper-Connections (mHC) routing coefficients and branch input.
@@ -705,7 +707,8 @@ def mhc_prepare(
     Fuses flat ``RMSNorm(G * H)`` + routing projection ``[G * (G + 2), G * H]`` in a
     single read of ``input`` (never materializing a normalized ``[..., G, H]`` copy), runs
     register-resident ``sinkhorn_iters`` Sinkhorn-Knopp normalization on each token's
-    ``[G, G]`` residual mixing matrix, and collapses streams into the branch input
+    ``[G, G]`` residual mixing matrix starting from ``softmax(res_logits, dim=-1) +
+    sinkhorn_eps``, and collapses streams into the branch input
     ``sum_g(h_pre[..., g] * input[..., g, :])``.
 
     Models with separate per-channel ``norm_weight`` and per-head ``alpha_*`` scalars
@@ -722,9 +725,22 @@ def mhc_prepare(
         bias: Optional packed additive logit bias ``[G * (G + 2)]`` matching ``input.dtype``
             or in ``float32`` with the same ``[pre | post | res]`` layout.
         norm_eps: Positive finite epsilon added inside flat RMSNorm (default ``1e-6``).
-        sinkhorn_iters: Number of alternating row/column Sinkhorn-Knopp steps
+        sinkhorn_iters: Number of alternating row/column Sinkhorn-Knopp iterations
             (``>= 1``, default ``20``).
-        sinkhorn_eps: Non-negative finite epsilon added to row/column sums (default ``1e-6``).
+        sinkhorn_eps: Non-negative finite epsilon added as the post-softmax positivity floor
+            and to row/column sums (default ``1e-6``).
+        sinkhorn_mode: Sinkhorn-Knopp schedule initialized from
+            ``m = softmax(res_logits, dim=-1) + sinkhorn_eps``:
+
+            - ``"softmax_row_col"`` (default): applies one column normalization followed by
+              ``sinkhorn_iters - 1`` alternating ``row -> col`` iterations (``2 * sinkhorn_iters``
+              half-steps, ending on column normalization; matches DeepSeek-V4 / GLM-5-Next /
+              ERNIE-5.5 / Xing-4.0—pass ``h_res.transpose(-1, -2)`` to :func:`stream_step` for
+              ``comb^T @ streams``).
+            - ``"softmax_col_row"``: applies ``sinkhorn_iters`` alternating ``col -> row``
+              iterations (``2 * sinkhorn_iters + 1`` half-steps, ending on row normalization;
+              matches MAGI-2—pass ``h_res`` directly to :func:`stream_step` for
+              ``h_res @ streams``).
         post_scale: Finite scalar multiplying ``sigmoid(post_logits)`` (default ``2.0``).
 
     Returns:
@@ -734,16 +750,21 @@ def mhc_prepare(
         order).
     """
     x = input
-    resolved_norm_eps, resolved_iters, resolved_sinkhorn_eps, resolved_post_scale = (
-        validate_mhc_prepare(
-            x,
-            weight,
-            bias,
-            norm_eps=norm_eps,
-            sinkhorn_iters=sinkhorn_iters,
-            sinkhorn_eps=sinkhorn_eps,
-            post_scale=post_scale,
-        )
+    (
+        resolved_norm_eps,
+        resolved_iters,
+        resolved_sinkhorn_eps,
+        resolved_sinkhorn_mode,
+        resolved_post_scale,
+    ) = validate_mhc_prepare(
+        x,
+        weight,
+        bias,
+        norm_eps=norm_eps,
+        sinkhorn_iters=sinkhorn_iters,
+        sinkhorn_eps=sinkhorn_eps,
+        sinkhorn_mode=sinkhorn_mode,
+        post_scale=post_scale,
     )
     leading = x.shape[:-2]
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
@@ -774,6 +795,7 @@ def mhc_prepare(
             norm_eps=resolved_norm_eps,
             sinkhorn_iters=resolved_iters,
             sinkhorn_eps=resolved_sinkhorn_eps,
+            sinkhorn_mode=resolved_sinkhorn_mode,
             post_scale=resolved_post_scale,
         )
     return mhc_prepare_reference(
@@ -783,6 +805,7 @@ def mhc_prepare(
         norm_eps=resolved_norm_eps,
         sinkhorn_iters=resolved_iters,
         sinkhorn_eps=resolved_sinkhorn_eps,
+        sinkhorn_mode=resolved_sinkhorn_mode,
         post_scale=resolved_post_scale,
     )
 

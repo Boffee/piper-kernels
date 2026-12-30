@@ -18,10 +18,11 @@ File map:
 from __future__ import annotations
 
 from .ops import hc_gate_mix, hc_prepare, mhc_prepare, stream_combine, stream_step
-from .validation import ResidualScaleMode
+from .validation import ResidualScaleMode, SinkhornMode
 
 __all__ = [
     "ResidualScaleMode",
+    "SinkhornMode",
     "hc_gate_mix",
     "hc_prepare",
     "mhc_prepare",
