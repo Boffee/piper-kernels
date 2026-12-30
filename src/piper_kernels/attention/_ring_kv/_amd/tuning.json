@@ -1,0 +1,43 @@
+{
+  "gfx1201": {
+    "provenance": {
+      "source": "manual",
+      "notes": "Zero-spill (0 VGPR + 0 SGPR) RDNA4 seed tiles verified offline; re-tune natively on gfx1201 for 2-term calibration"
+    },
+    "attn_d64": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 64, "block_k": 32, "num_warps": 4, "num_stages": 1}},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 32, "num_warps": 8, "num_stages": 1}},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 32, "num_warps": 8, "num_stages": 1}}
+      ]
+    },
+    "attn_d128": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 128, "block_k": 16, "num_warps": 4, "num_stages": 1}},
+        {"config": {"block_m": 32, "block_n": 128, "block_k": 16, "num_warps": 4, "num_stages": 1}},
+        {"config": {"block_m": 64, "block_n": 128, "block_k": 16, "num_warps": 8, "num_stages": 1}}
+      ]
+    },
+    "attn_d256": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 256, "block_k": 16, "num_warps": 4, "num_stages": 1}},
+        {"config": {"block_m": 32, "block_n": 256, "block_k": 16, "num_warps": 8, "num_stages": 1}}
+      ]
+    },
+    "reduce": {
+      "traits": ["head_dim"],
+      "entries": {
+        "head_dim=64": {"block_size": 16, "num_warps": 4},
+        "head_dim=128": {"block_size": 16, "num_warps": 4},
+        "head_dim=256": {"block_size": 8, "num_warps": 4}
+      }
+    }
+  },
+  "gfx1200": {
+    "inherits": "gfx1201",
+    "provenance": {
+      "source": "manual",
+      "notes": "Inherits gfx1201 RDNA4 tuning until natively autotuned on gfx1200"
+    }
+  }
+}

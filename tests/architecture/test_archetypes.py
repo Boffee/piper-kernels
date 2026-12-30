@@ -26,6 +26,7 @@ FOUR_ROLE_FEATURES: frozenset[str] = frozenset(
         "attention/_piper",
         "attention/_projected/convrot/int8_piper",
         "attention/_qkv_prepare",
+        "attention/_ring_kv",
         "attention/_sparse_indexer",
         "attention/_trellis_kv",
         "cache/_slot_cache",
@@ -69,7 +70,6 @@ _FOUR_ROLE_VENDOR_FILES: frozenset[str] = frozenset(
 # Tuning-free 3-role features / format routers: rel -> (allowed_subdirs, extra_private_files).
 THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "attention/_lse_merge": (frozenset(), frozenset()),
-    "attention/_ring_kv": (frozenset(), frozenset()),
     "collectives/_collectives": (frozenset(), frozenset()),
     "ops/_ffn": (frozenset(), frozenset()),
     "ops/_candidate_selector": (frozenset(), frozenset()),

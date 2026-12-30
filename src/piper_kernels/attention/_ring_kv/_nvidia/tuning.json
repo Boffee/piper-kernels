@@ -1,0 +1,134 @@
+{
+  "sm89": {
+    "provenance": {"source": "manual", "notes": "Zero-spill SM86/SM89 seed tiles verified offline; re-tune natively for 2-term calibration"},
+    "attn_d64": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 2}},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 2}},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 32, "num_warps": 4, "num_stages": 2}}
+      ]
+    },
+    "attn_d128": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}},
+        {"config": {"block_m": 32, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}},
+        {"config": {"block_m": 64, "block_n": 128, "block_k": 32, "num_warps": 8, "num_stages": 2}}
+      ]
+    },
+    "attn_d256": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 256, "block_k": 32, "num_warps": 4, "num_stages": 2}},
+        {"config": {"block_m": 32, "block_n": 256, "block_k": 16, "num_warps": 4, "num_stages": 2}}
+      ]
+    },
+    "reduce": {
+      "traits": ["head_dim"],
+      "entries": {"head_dim=64": {"block_size": 16, "num_warps": 4}, "head_dim=128": {"block_size": 16, "num_warps": 4}, "head_dim=256": {"block_size": 8, "num_warps": 4}}
+    }
+  },
+  "sm86": {
+    "inherits": "sm89",
+    "provenance": {"source": "manual", "notes": "Inherits SM89 zero-spill seed tiles until natively autotuned on SM86"}
+  },
+  "sm80": {
+    "inherits": "sm89",
+    "provenance": {"source": "manual", "notes": "Zero-spill SM80 seed tiles verified offline; re-tune natively for 2-term calibration"},
+    "attn_d64": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 2}},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 32, "num_warps": 4, "num_stages": 2}},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 64, "num_warps": 8, "num_stages": 2}}
+      ]
+    },
+    "attn_d128": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 128, "block_k": 64, "num_warps": 8, "num_stages": 2}},
+        {"config": {"block_m": 32, "block_n": 128, "block_k": 32, "num_warps": 8, "num_stages": 2}},
+        {"config": {"block_m": 64, "block_n": 128, "block_k": 16, "num_warps": 8, "num_stages": 2}}
+      ]
+    }
+  },
+  "sm120": {
+    "provenance": {
+      "source": "autotuned",
+      "reduce": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "68a0e2ed",
+        "src_hash": "12370c9834ed",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "attn_d64": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "68a0e2ed",
+        "src_hash": "12370c9834ed",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "attn_d128": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "68a0e2ed",
+        "src_hash": "12370c9834ed",
+        "zero_spill": true,
+        "cuda_graph": true
+      },
+      "attn_d256": {
+        "source": "autotuned",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "arch": "sm120",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "git": "68a0e2ed",
+        "src_hash": "12370c9834ed",
+        "zero_spill": true,
+        "cuda_graph": true
+      }
+    },
+    "attn_d128": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 128, "block_k": 32, "num_stages": 3}, "wave_cost": 1.0, "cta_cost": 1.27, "split_slope": 0.012},
+        {"config": {"block_m": 32, "block_n": 128, "block_k": 32, "num_stages": 3}, "wave_cost": 1.29, "cta_cost": 1.73, "split_slope": 0.019},
+        {"config": {"block_m": 64, "block_n": 128, "block_k": 16, "num_stages": 3}, "wave_cost": 3.43, "cta_cost": 4.59, "split_slope": 0.039}
+      ],
+      "k_ref": 6144,
+      "split_fixed": 0.034
+    },
+    "reduce": {
+      "traits": ["head_dim"],
+      "entries": {"head_dim=64": {"block_size": 16, "num_warps": 4}, "head_dim=128": {"block_size": 8, "num_warps": 4}, "head_dim=256": {"block_size": 4, "num_warps": 2}}
+    },
+    "attn_d64": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 64, "block_k": 64, "num_warps": 8}, "wave_cost": 1.0, "cta_cost": 1.91, "split_slope": 0.015},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 64}, "wave_cost": 1.09, "cta_cost": 2.17, "split_slope": 0.024},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 32, "num_stages": 3}, "wave_cost": 1.85, "cta_cost": 2.4, "split_slope": 0.023}
+      ],
+      "k_ref": 6144,
+      "split_fixed": 0.045
+    },
+    "attn_d256": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 256, "block_k": 32}, "wave_cost": 1.0, "cta_cost": 1.3, "split_slope": 0.012},
+        {"config": {"block_m": 32, "block_n": 256, "block_k": 16, "num_stages": 3}, "wave_cost": 1.58, "cta_cost": 1.98, "split_slope": 0.017}
+      ],
+      "k_ref": 6144,
+      "split_fixed": 0.017
+    }
+  },
+  "sm121": {
+    "inherits": "sm120",
+    "provenance": {"source": "manual", "notes": "Inherits SM120 Blackwell tuning until natively autotuned on SM121"}
+  }
+}

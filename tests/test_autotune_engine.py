@@ -2973,3 +2973,73 @@ def test_two_term_calibrator_preserves_pipeline_fill_cta_lower_bound() -> None:
     assert res.cta_ms == pytest.approx(0.021, rel=1e-6)
     assert res.split_fixed_ms == pytest.approx(0.0, abs=1e-9)
     assert res.split_slope_ms == pytest.approx(0.001, rel=1e-6)
+
+
+def test_split_fixed_base_ctas_decouples_launch_overhead_from_output_write() -> None:
+    """Verify low-CTA capping isolates constant launch cost and transfers 1-wave write to slope."""
+    tile = TileConfig(32, 64, 128)
+    probes: list[tuple[int, int, int | None]] = []
+    cal_fn = _v2.make_wave_calibrator(
+        num_mps=32,
+        make_probe=lambda _c, bc, sk, k: ((lambda: probes.append((bc, sk, k))), 1),
+        k_ref=4096,
+        split_fixed_base_ctas=1,
+    )
+
+    def _measure(fn: Callable[[], object]) -> float:
+        fn()
+        bc, sk, raw_k = probes[-1]
+        if raw_k is None:
+            w = bc // 32
+            return 0.002 + max(0.020, w * 0.015)
+        k_tiles = (raw_k + 127) // 128
+        k_per_cta = (k_tiles + sk - 1) // sk
+        sm_waves = (bc * sk + 31) // 32
+        body = max(0.020, sm_waves * 0.015) * (k_per_cta / 32.0)
+        # Constant 0.002 ms launch + base_ctas-scaled 0.010 ms output-write + 0.001 ms/split read.
+        red = 0.0 if sk == 1 else (0.002 + (bc / 32.0) * (0.010 + 0.001 * sk))
+        return 0.002 + body + red
+
+    res = cal_fn((32, 64), tile, _measure)
+    assert (1, 8, 4096) in probes
+    assert (1, 1, 512) in probes
+    # Single-CTA diff sees ~0.002 ms + (1/32)*(0.010 + 0.008) = 0.0025625 ms (not 0.012 ms!).
+    assert res.split_fixed_ms == pytest.approx(0.0025625, rel=1e-5)
+    # Constrained NNLS refits slope over s in {2, 4, 8} preserving 1-wave reduce cost.
+    expected_slope = sum(s * ((0.012 + 0.001 * s) - 0.0025625) for s in (2, 4, 8)) / sum(
+        s * s for s in (2, 4, 8)
+    )
+    assert res.split_slope_ms == pytest.approx(expected_slope, rel=1e-5)
+
+    # Small-MP targets fall back to the largest legal s <= eff_mps // split_fixed_base_ctas,
+    # and non-positive split_fixed_base_ctas fails fast.
+    small_probes: list[tuple[int, int, int | None]] = []
+    cal_small = _v2.make_wave_calibrator(
+        num_mps=16,
+        make_probe=lambda _c, bc, sk, k: ((lambda: small_probes.append((bc, sk, k))), 1),
+        k_ref=4096,
+        split_fixed_base_ctas=4,
+    )
+
+    def _measure_small(fn: Callable[[], object]) -> float:
+        fn()
+        bc, sk, raw_k = small_probes[-1]
+        if raw_k is None:
+            return 0.002 + max(0.020, (bc // 16) * 0.015)
+        k_per_cta = ((raw_k + 127) // 128 + sk - 1) // sk
+        body = max(0.020, ((bc * sk + 15) // 16) * 0.015) * (k_per_cta / 32.0)
+        red = 0.0 if sk == 1 else (0.002 + (bc / 16.0) * (0.010 + 0.001 * sk))
+        return 0.002 + body + red
+
+    res_small = cal_small((32, 64), tile, _measure_small)
+    assert (4, 4, 4096) in small_probes
+    assert (4, 1, 1024) in small_probes
+    assert res_small.split_fixed_ms == pytest.approx(0.002 + 0.25 * 0.014, rel=1e-5)
+
+    with pytest.raises(ValueError, match="split_fixed_base_ctas"):
+        _v2.make_wave_calibrator(
+            num_mps=16,
+            make_probe=lambda _c, _bc, _sk, _k: ((lambda: None), 1),
+            k_ref=4096,
+            split_fixed_base_ctas=0,
+        )

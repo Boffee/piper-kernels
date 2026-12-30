@@ -284,6 +284,7 @@ def _calibrate_k_depth_and_splitk(
     cta_ms: float,
     align_three: bool,
     fit_splitk: bool,
+    split_fixed_base_ctas: int | None = None,
 ) -> tuple[float, float | None, float | None, int | None]:
     """Refine ``cta_ms`` with ``w=1`` K-depth lower bound and fit N-point saturated Split-K."""
     bk = max(1, block_k)
@@ -311,6 +312,25 @@ def _calibrate_k_depth_and_splitk(
     b1 = _body(1)
     points = [(s, (time_fn(eff_mps, s, k_ref) - t_kref_1) + (b1 - _body(s))) for s in probe_s]
     split_fixed_ms, split_slope_ms = _fit_splitk_nnls(points)
+    if split_fixed_base_ctas is not None and split_fixed_ms > 0.0:
+        # For ops whose split_k=1 path skips reduce, 1-wave probing folds base_ctas-proportional
+        # output-write work into the s=0 intercept. Probing at low base_ctas with identical
+        # K-tiles/CTA (k_ref vs k_ref // s) in <= 1 SM wave isolates true constant launch overhead
+        # and transfers the 1-wave write residual into split_slope via constrained 1-D NNLS.
+        s_cap = max(
+            (s for s in probe_s if s * split_fixed_base_ctas <= eff_mps and k_ref % s == 0),
+            default=0,
+        )
+        if s_cap > 0:
+            low_fixed = max(
+                0.0,
+                time_fn(split_fixed_base_ctas, s_cap, k_ref)
+                - time_fn(split_fixed_base_ctas, 1, k_ref // s_cap),
+            )
+            if low_fixed < split_fixed_ms:
+                split_fixed_ms = low_fixed
+                sum_s2 = sum(s * s for s, _ in points)
+                split_slope_ms = max(0.0, sum(s * (r - split_fixed_ms) for s, r in points) / sum_s2)
     return cta_ms, split_fixed_ms, split_slope_ms, probe_s[-1]
 
 
@@ -320,6 +340,7 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
     make_probe: Callable[[TileT, int, int, int | None], tuple[Callable[[], object], int]],
     k_ref: int | None = None,
     supports_split_k: Callable[[TileT], bool] | None = None,
+    split_fixed_base_ctas: int | None = None,
 ) -> Callable[[object, TileT, Callable[[Callable[[], object]], float]], WaveTileCalibration]:
     """Build a post-tournament 2-term hardware calibrator for a ``WaveSchedule`` stage.
 
@@ -332,6 +353,10 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
     both Stage-1 y-intercept stripping and ``w=1`` K-depth difference, and fits
     ``(split_fixed_ms, split_slope_ms)`` via N-point NNLS over saturated legal splits.
     """
+    if split_fixed_base_ctas is not None and split_fixed_base_ctas <= 0:
+        raise ValueError(
+            f"split_fixed_base_ctas must be positive or None, got {split_fixed_base_ctas!r}"
+        )
     eff_mps = max(1, num_mps)
     wave_pairs: tuple[tuple[int, int], ...] = ((4, 8), (12, 24), (16, 32), (24, 48), (32, 64))
 
@@ -410,6 +435,7 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
                 cta_ms=cta_ms,
                 align_three=align_three,
                 fit_splitk=fit_splitk,
+                split_fixed_base_ctas=split_fixed_base_ctas,
             )
 
         return WaveTileCalibration(
