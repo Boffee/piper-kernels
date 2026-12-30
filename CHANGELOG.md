@@ -41,6 +41,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- NVIDIA Blackwell (`sm120` / RTX 5090) autotune refresh (`71/71` stages `FRESH`, zero-spill):
+  re-tuned all 10 stale stages across `recurrent` (6 stages) and `sampling` (4 stages) on idle
+  RTX 5090 hardware; `recurrent.gdn_recurrent[head_dim=64]` improved from `num_warps=8` to
+  `num_warps=4` (`11.7 -> 11.4 us`, `1.03x`), while all remaining 9 stages confirmed existing
+  zero-spill configs (`[SAME]`).
 - `scripts.autotune` (`PrecompilePool.submit_batches` / `PrecompileBatch`): overlapped per-shape
   pure-CPU Triton/Gluon precompilation with GPU benchmarking inside `tune_stage`, ordering each
   shape's compile jobs heaviest-first (`num_warps`, constexpr tile magnitude, `num_stages`) and

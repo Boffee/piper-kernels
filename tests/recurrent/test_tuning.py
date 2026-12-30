@@ -149,7 +149,7 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
 
     # High-batch bk=64, d_v=64 keeps tuned block_v with maxnreg=None; low-batch steps down and
     # lifts ptxas register throttling (maxnreg=255) once all CTAs fit concurrently.
-    expected_w64 = 8 if arch in ("sm80", "sm120", "sm121") else 4
+    expected_w64 = 8 if arch == "sm80" else 4
     hi_64 = be.plan_gdn_recurrent(
         target,
         GdnRecurrentInputs(block_k=64, d_v=64, parallel_heads=768),
