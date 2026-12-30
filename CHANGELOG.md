@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Fixed
 
+- `scripts.autotune.engine` (`bench_cudagraph_ms`): unified cold-L2 and warm CUDA/HIP Graph
+  benchmarking into a single `bench_cudagraph_ms(..., cold_l2=...)` helper (replacing
+  `bench_cudagraph_cold_ms` and `triton.testing.do_bench_cudagraph`). For `cold_l2=False`,
+  calibrates true in-graph GPU latency on the explicit capture stream (1- or 5-launch graph) to
+  unroll ~2 ms/replay (amortizing HIP/CUDA Graph dispatch overhead without `do_bench_cudagraph`'s
+  10x `rep_ms` continuous burn that triggered RDNA4 sustained-TDP clock throttling and falsely
+  pruned `trellis_kv.frozen_d128` `block_m=64`), applying a 40 ms boost-clock warmup floor only on
+  light `<0.3 ms` kernels.
 - `piper_kernels.ops.hc_prepare` (Blackwell primary-only PDL data race & repo-wide PDL guardrail):
   removed `launch_pdl=True` from all four Stage-1 primary-only entry kernels
   (`hc_down_m1_kernel`, `hc_down_tc_kernel`, `hc_down_int8_m1_nvidia_kernel`, and
@@ -25,6 +33,22 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- AMD RDNA4 (`gfx1201` / RX 9070 XT) autotune refresh (69/69 stages `FRESH`, zero-spill):
+  re-tuned all 38 stale/manual stages across `recurrent`, `hyper_connections`, `trellis_kv`,
+  `sparse_indexer`, `moe`, `moe_router`, and `trellis_linear` on idle RX 9070 XT hardware:
+  - `recurrent.gdn_recurrent[head_dim=128]` upgraded from `MANUAL` `(64, 8)` to autotuned
+    `BlockConfig(128, 16)` (1.24x at `B=1`, 1.11x at `B=64`).
+  - `hyper_connections` adopted widened BF16 TC tiles (`64x16`/`64x32` `tc_down`, `64x32`/`64x64`
+    `tc_up`) and INT8 TC tiles (up to `128x128`), raising `tc_max_rows` (`256 -> 640`) and
+    `int8_tc_max_rows` (`256 -> null`) (BF16: 1.04-1.31x across `M=32..512`; INT8: 1.05-1.33x
+    across `M=16..4096`).
+  - `trellis_kv` re-calibrated all D=128/D=256 frozen/tail WaveSchedules (1.20x on D=128 decode
+    `B=64 8K`, parity on MTP `B=1 Q=4 128K` with `block_m=64` preserved, and 1.82x on
+    `tail_d128 (16, 128)` with `num_warps=2`).
+  - `moe.trellis_gemm_max_avg_m` (`768 -> null`, 1.08-1.16x at `avg_m=1024..2048`), `moe_router`
+    thresholds (`tc_max_rows: 256 -> 448`, `simt_max_rows: 32 -> 48`,
+    `fused_simt_max_rows: 4 -> 6`, 1.09-1.18x across `M=6..448`), and
+    `trellis_linear.gemv_max_rows` (`6 -> 7`).
 - AMD RDNA4 (`gfx1200`/`gfx1201`) parity & ROCm CI follow-up: widened `hc_prepare` BF16/FP16
   `tc_down`/`tc_up` tuning schemas (`block_m` up to `64`, `tc_up` `block_n` up to `128` with
   `block_m * block_n <= 4096`, `num_warps` in `(2, 4, 8)`), shared `resolve_score_block_k` in
