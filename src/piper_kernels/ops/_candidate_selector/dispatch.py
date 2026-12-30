@@ -9,6 +9,7 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
     TritonCompileFn,
@@ -17,11 +18,12 @@ from piper_kernels._triton.compiler import (
     opt_ptr,
 )
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import WARP_SIZE
+from piper_kernels._triton.targets import WARP_SIZE, AcceleratorTarget
 
 from .kernels import candidate_selector_kernel
 from .validation import SelectorControls
 
+_MAX_WARPS = 16
 _INT_POINTER_TYPES: dict[torch.dtype, str] = {
     torch.int32: "*i32",
     torch.int64: "*i64",
@@ -51,13 +53,13 @@ def select_schedule(
 ) -> tuple[int, int, int]:
     """Choose ``(block_k, block_r, num_warps)`` for zero VGPR/SGPR spills across all targets."""
     block_k = max(16, triton.next_power_of_2(top_k))
-    # Greedy without probs has SGPR headroom for 8 elems/thread (single R=256 tile for K<=16);
-    # softmax/stochastic paths cap at 4 elems/thread so AMDGCN wave32 stays at 0 SGPR spills.
+    # Greedy without probs fits 8 elems/thread; softmax/stochastic paths cap at 4 elems/thread
+    # so NVIDIA and AMDGCN wave32 stay at 0 VGPR/SGPR spills across all K and R.
     greedy_fast = (not may_be_stochastic) and (not return_probs)
-    elems_per_thread = 8 if greedy_fast else 4
-    max_r = (256 if greedy_fast else 128) if block_k == 16 else (64 if block_k == 32 else 16)
+    warp_elems = WARP_SIZE * (8 if greedy_fast else 4)
+    max_r = max(16, (_MAX_WARPS * warp_elems) // block_k)
     block_r = min(max_r, max(16, triton.next_power_of_2(rank)))
-    num_warps = min(16, max(2, (block_k * block_r) // (WARP_SIZE * elems_per_thread)))
+    num_warps = min(_MAX_WARPS, max(2, (block_k * block_r) // warp_elems))
     return block_k, block_r, num_warps
 
 
@@ -107,6 +109,7 @@ def launch_candidate_selector(
     block_k, block_r, num_warps = select_schedule(
         top_k, rank, may_be_stochastic=controls.may_be_stochastic, return_probs=return_probs
     )
+    fence_opts = lds_only_fence_options(AcceleratorTarget.from_device(candidate_ids.device))
 
     with device_context(candidate_ids.device):
         candidate_selector_kernel[(batch,)](
@@ -141,6 +144,7 @@ def launch_candidate_selector(
             block_k=block_k,
             block_r=block_r,
             num_warps=num_warps,
+            **fence_opts,
         )
 
     return out_ids, out_probs
@@ -189,7 +193,8 @@ def compile_candidate_selector_kernel(
         },
         default_arg_type=lambda name: "i64" if name.startswith("stride_") else "i32",
     )
-    return compile_fn(src, target, {"num_warps": num_warps})
+    fence_opts = lds_only_fence_options(AcceleratorTarget.from_compiler_target(target))
+    return compile_fn(src, target, {"num_warps": num_warps, **fence_opts})
 
 
 __all__ = [

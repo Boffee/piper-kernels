@@ -124,23 +124,27 @@ def candidate_selector_kernel(
     k_mask = offs_k < top_k
     offs_r = tl.arange(0, block_r)
 
+    cids_raw = tl.load(cand_seq_ptr + offs_k, mask=k_mask & (seq_len > 0), other=-1)
+
     for t in range(seq_len):
         t_i64 = t.to(tl.int64)
-        cid_base = cand_seq_ptr + t_i64 * stride_cid_s
-        cids = tl.load(cid_base + offs_k, mask=k_mask, other=-1).to(tl.int64)
+        cids = cids_raw.to(tl.int64)
         c_valid = k_mask & (cids >= 0) & (cids < vocab_size)
         safe_cids = tl.where(c_valid, cids, 0)
-
-        unary = tl.load(
-            unary_seq_ptr + t_i64 * stride_u_s + offs_k, mask=k_mask, other=-float("inf")
-        ).to(tl.float32)
+        # Greedy paths load unary before the R-loop to overlap DRAM latency with codebook gathers;
+        # stochastic paths defer unary past the R-loop to stay under sm12x's 40-reg occupancy tier.
+        unary_raw = (
+            tl.load(unary_seq_ptr + t_i64 * stride_u_s + offs_k, mask=k_mask, other=0.0)
+            if not may_be_stochastic
+            else None
+        )
 
         pred_ok = (prev_tok >= 0) & (prev_tok < vocab_size)
         g_base = gate_seq_ptr + t_i64 * stride_g_s
         a_base = pred_cb_ptr + tl.where(pred_ok, prev_tok, 0) * stride_a_v
         b_row_base = succ_cb_ptr + safe_cids * stride_b_v
 
-        dot = tl.zeros([block_k], dtype=tl.float32)
+        dot2d = tl.zeros([block_k, block_r], dtype=tl.float32)
         for r0 in range(0, rank, block_r):
             r_idx = r0 + offs_r
             r_mask = r_idx < rank
@@ -151,26 +155,38 @@ def candidate_selector_kernel(
                 mask=c_valid[:, None] & r_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
-            dot += tl.sum(b_tile * (a_vec * g_vec)[None, :], axis=1)
+            dot2d += b_tile * (a_vec * g_vec)[None, :]
 
-        scores = tl.where(k_mask, unary + dot, -float("inf"))
+        if unary_raw is None:
+            unary_raw = tl.load(unary_seq_ptr + t_i64 * stride_u_s + offs_k, mask=k_mask, other=0.0)
+        # Prefetch next step's candidate IDs in native width to overlap DRAM latency with selection.
+        cids_raw = tl.load(
+            cand_seq_ptr + (t_i64 + 1) * stride_cid_s + offs_k,
+            mask=k_mask & (t + 1 < seq_len),
+            other=-1,
+        )
+        dot = tl.sum(dot2d, axis=1)
+        scores = tl.where(k_mask, unary_raw.to(tl.float32) + dot, -float("inf"))
 
-        if may_be_stochastic and is_stochastic:
+        if out_probs_ptr is not None:
             probs = _compute_candidate_probs(scores, k_mask, inv_scale)
-            if out_probs_ptr is not None:
-                tl.store(probs_seq_ptr + t_i64 * top_k_i64 + offs_k, probs, mask=k_mask)
+            tl.store(probs_seq_ptr + t_i64 * top_k_i64 + offs_k, probs, mask=k_mask)
+            best_c = (
+                _sample_candidate_slot(probs, k_mask, offs_k, seed, pos + t_i64, block_k=block_k)
+                if (may_be_stochastic and is_stochastic)
+                else tl.argmax(scores, axis=0, tie_break_left=True)
+            )
+        elif may_be_stochastic and is_stochastic:
+            probs = _compute_candidate_probs(scores, k_mask, inv_scale)
             best_c = _sample_candidate_slot(
                 probs, k_mask, offs_k, seed, pos + t_i64, block_k=block_k
             )
         else:
-            if out_probs_ptr is not None:
-                probs = _compute_candidate_probs(scores, k_mask, tl.cast(1.0, tl.float32))
-                tl.store(probs_seq_ptr + t_i64 * top_k_i64 + offs_k, probs, mask=k_mask)
             best_c = tl.argmax(scores, axis=0, tie_break_left=True)
 
         # Clamp in case all valid lanes are NaN and argmax selects a padded -inf lane (>= top_k).
         best_c_safe = tl.where(best_c < top_k, best_c, 0).to(tl.int64)
-        prev_tok = tl.load(cid_base + best_c_safe).to(tl.int64)
+        prev_tok = tl.load(cand_seq_ptr + t_i64 * stride_cid_s + best_c_safe).to(tl.int64)
         tl.store(out_seq_ptr + t_i64, prev_tok)
 
 
