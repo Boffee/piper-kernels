@@ -51,6 +51,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking (`piper_kernels.ops.mhc_prepare`):** replaced the global-max `exp` Sinkhorn-Knopp
+  path with per-row `softmax(res_logits, dim=-1) + sinkhorn_eps` initialization and added
+  `sinkhorn_mode: SinkhornMode = "softmax_row_col"` (exported from `piper_kernels.ops`):
+  `"softmax_row_col"` (default, `2 * sinkhorn_iters` half-steps ending on column normalization,
+  matching DeepSeek-V4 / GLM-5-Next / ERNIE-5.5 / Xing-4.0) and `"softmax_col_row"`
+  (`2 * sinkhorn_iters + 1` half-steps ending on row normalization, matching MAGI-2).
 - AMD RDNA4 (`gfx1201`) `sampling` autotune refresh, dense block-verify spill probe, & MoE
   fallback test coverage: added an unaligned-vocab (`PIPELINE_VOCAB_SIZE + 1`) dense
   `block_verification=True` (`draft_probs="dense"`) probe and unaligned `_SampleSpec` probe to

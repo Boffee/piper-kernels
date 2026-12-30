@@ -154,6 +154,7 @@ def mhc_sinkhorn_kernel(
     post_scale,
     sinkhorn_iters,
     has_bias: tl.constexpr,
+    end_on_row: tl.constexpr,
     block_s: tl.constexpr,
     block_g: tl.constexpr,
 ):
@@ -166,12 +167,13 @@ def mhc_sinkhorn_kernel(
     g_offs = tl.arange(0, block_g)
     g_mask = g_offs < num_streams
     g_i64 = g_offs.to(tl.int64)
+    sg_mask = s_mask[:, None] & g_mask[None, :]
     out_dim = num_streams * (num_streams + 2)
     phi_base = s_i64[:, None] * out_dim
 
     pre_val = tl.load(
         phi_ptr + phi_base + g_i64[None, :],
-        mask=s_mask[:, None] & g_mask[None, :],
+        mask=sg_mask,
         other=0.0,
     )
     if has_bias:
@@ -183,7 +185,7 @@ def mhc_sinkhorn_kernel(
     post_idx = num_streams + g_i64
     post_val = tl.load(
         phi_ptr + phi_base + post_idx[None, :],
-        mask=s_mask[:, None] & g_mask[None, :],
+        mask=sg_mask,
         other=0.0,
     )
     if has_bias:
@@ -193,8 +195,8 @@ def mhc_sinkhorn_kernel(
     h_post = post_scale * tl.sigmoid(post_val)
 
     out_g_off = s_i64[:, None] * num_streams + g_i64[None, :]
-    tl.store(h_pre_ptr + out_g_off, h_pre, mask=s_mask[:, None] & g_mask[None, :])
-    tl.store(h_post_ptr + out_g_off, h_post, mask=s_mask[:, None] & g_mask[None, :])
+    tl.store(h_pre_ptr + out_g_off, h_pre, mask=sg_mask)
+    tl.store(h_post_ptr + out_g_off, h_post, mask=sg_mask)
 
     ri = g_offs[None, :, None]
     cj = g_offs[None, None, :]
@@ -211,15 +213,25 @@ def mhc_sinkhorn_kernel(
     logits = tl.where(mat_mask, logits, -float("inf"))
 
     row_max = tl.max(logits, axis=2)
-    mat_max = tl.max(row_max, axis=1)
-    safe_max = tl.where(s_mask, mat_max, 0.0)[:, None, None]
-    m = tl.where(mat_mask, tl.exp(logits - safe_max), 0.0)
+    safe_row_max = tl.where(sg_mask, row_max, 0.0)[:, :, None]
+    exps = tl.where(mat_mask, tl.exp(logits - safe_row_max), 0.0)
+    # Every valid row has at least one exp(0) == 1.0, while padded rows sum to 0.0; clamping at
+    # 1.0 avoids keeping sg_mask live across exp/sum (which spills on sm86/sm89).
+    safe_rsum0 = tl.maximum(tl.sum(exps, axis=2), 1.0)[:, :, None]
+    m = tl.where(mat_mask, exps / safe_rsum0 + sinkhorn_eps, 0.0)
 
-    for _ in range(sinkhorn_iters):
+    csum = tl.sum(m, axis=1)[:, None, :] + sinkhorn_eps
+    m = tl.where(mat_mask, m / csum, 0.0)
+
+    for _ in range(sinkhorn_iters - 1):
         rsum = tl.sum(m, axis=2)[:, :, None] + sinkhorn_eps
         m = tl.where(mat_mask, m / rsum, 0.0)
         csum = tl.sum(m, axis=1)[:, None, :] + sinkhorn_eps
         m = tl.where(mat_mask, m / csum, 0.0)
+
+    if end_on_row:
+        rsum = tl.sum(m, axis=2)[:, :, None] + sinkhorn_eps
+        m = tl.where(mat_mask, m / rsum, 0.0)
 
     out_mat_off = (
         s_i64[:, None, None] * (num_streams * num_streams)

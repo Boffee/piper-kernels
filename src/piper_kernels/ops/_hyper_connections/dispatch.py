@@ -58,7 +58,7 @@ from .kernels import (
     stream_combine_kernel,
 )
 from .reference import hc_prologue_reference
-from .validation import HcPrologue
+from .validation import HcPrologue, SinkhornMode
 
 _PROLOGUE_SINGLE_PASS_MAX_DIM = 8192
 _PROLOGUE_TWO_PASS_BLOCK_D = 1024
@@ -795,6 +795,7 @@ def mhc_prepare_triton(
     sinkhorn_iters: int,
     sinkhorn_eps: float,
     post_scale: float,
+    sinkhorn_mode: SinkhornMode = "softmax_row_col",
     backend: HyperConnectionsBackend | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Launch fused pure-Triton ``mhc_prepare`` (``rms_proj`` -> ``sinkhorn`` -> ``gather``)."""
@@ -868,6 +869,7 @@ def mhc_prepare_triton(
             post_scale,
             sinkhorn_iters,
             has_bias=bias is not None,
+            end_on_row=sinkhorn_mode == "softmax_col_row",
             block_s=block_s,
             block_g=block_g,
             num_warps=4,

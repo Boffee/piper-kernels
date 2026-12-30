@@ -16,6 +16,7 @@ from ._dynamic_conv import grouped_dynamic_conv1d
 from ._ffn import ffn
 from ._hyper_connections import (
     ResidualScaleMode,
+    SinkhornMode,
     hc_gate_mix,
     hc_prepare,
     mhc_prepare,
@@ -43,6 +44,7 @@ __all__ = [
     "PreparedActivation",
     "PreparedActivationFormat",
     "ResidualScaleMode",
+    "SinkhornMode",
     "SpatialPaddingMode",
     "candidate_selector",
     "causal_conv1d",

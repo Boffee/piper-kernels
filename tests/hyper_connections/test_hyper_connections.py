@@ -27,6 +27,7 @@ from piper_kernels.ops import (
     GraphWorkspace,
     Norm,
     ResidualScaleMode,
+    SinkhornMode,
     hc_gate_mix,
     hc_prepare,
     mhc_prepare,
@@ -571,8 +572,9 @@ def test_mhc_strided_and_folded(device: str) -> None:
         ref_pre = torch.sigmoid(phi[..., :g])
         ref_hp_s = 2.0 * torch.sigmoid(phi[..., g : 2 * g])
         res_logits = phi[..., 2 * g :].reshape(2, 4, g, g)
-        ref_hr_s = torch.exp(res_logits - res_logits.amax(dim=(-2, -1), keepdim=True))
-        for _ in range(20):
+        ref_hr_s = torch.softmax(res_logits, dim=-1) + 1e-6
+        ref_hr_s = ref_hr_s / (ref_hr_s.sum(dim=-2, keepdim=True) + 1e-6)
+        for _ in range(19):
             ref_hr_s = ref_hr_s / (ref_hr_s.sum(dim=-1, keepdim=True) + 1e-6)
             ref_hr_s = ref_hr_s / (ref_hr_s.sum(dim=-2, keepdim=True) + 1e-6)
         ref_bi_s = (ref_pre.unsqueeze(-1) * x_s.float()).sum(dim=-2).to(x_s.dtype)
@@ -604,6 +606,121 @@ def test_mhc_strided_and_folded(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("sinkhorn_mode", "sinkhorn_eps", "sinkhorn_iters"),
+    [
+        pytest.param("softmax_row_col", 1e-6, 20, id="row-col-1e-6-k20"),
+        pytest.param("softmax_row_col", 1e-12, 20, id="row-col-1e-12-k20"),
+        pytest.param("softmax_col_row", 1e-12, 20, id="col-row-1e-12-k20"),
+        pytest.param("softmax_col_row", 1e-6, 20, id="col-row-1e-6-k20"),
+        pytest.param("softmax_row_col", 1e-12, 1, id="row-col-k1"),
+        pytest.param("softmax_col_row", 1e-12, 1, id="col-row-k1"),
+        pytest.param("softmax_row_col", 0.0, 20, id="row-col-eps0-k20"),
+        pytest.param("softmax_col_row", 0.0, 20, id="col-row-eps0-k20"),
+    ],
+)
+@pytest.mark.parametrize("num_streams", [3, 4, 5], ids=["g3", "g4", "g5"])
+def test_mhc_prepare_sinkhorn_modes_and_extreme_logits(
+    device: str,
+    sinkhorn_mode: SinkhornMode,
+    sinkhorn_eps: float,
+    sinkhorn_iters: int,
+    num_streams: int,
+) -> None:
+    """Verify both Sinkhorn modes against upstream formulas on peaked and non-pow2 inputs."""
+    torch.manual_seed(1705 + num_streams * 17 + sinkhorn_iters)
+    hidden_dim = 64
+    flat_dim, out_dim = num_streams * hidden_dim, num_streams * (num_streams + 2)
+    rows = 37  # non-power-of-2 batch exercises tail s_mask lanes alongside padded g_mask lanes
+
+    # Construct exact per-token logits via controlled FP32 projection + bias across four regimes:
+    # moderate spread (std=3), column-collapsed (col0+=30), row-shifted (row0+=30), large (std=15).
+    x = torch.randn(rows, num_streams, hidden_dim, device=device, dtype=_FP32)
+    w = torch.randn(out_dim, flat_dim, device=device, dtype=_FP32) * (3.0 / math.sqrt(flat_dim))
+    regimes: list[tuple[torch.Tensor, torch.Tensor]] = [
+        (w, torch.randn(out_dim, device=device, dtype=_FP32) * 0.5),  # std ~ 3
+        (w * 5.0, torch.randn(out_dim, device=device, dtype=_FP32) * 2.0),  # std ~ 15
+    ]
+    col0_bias = torch.zeros(num_streams, num_streams, device=device, dtype=_FP32)
+    col0_bias[:, 0] = 30.0
+    row0_bias = torch.zeros(num_streams, num_streams, device=device, dtype=_FP32)
+    row0_bias[0, :] = 30.0
+    for mat_bias in (col0_bias, row0_bias):
+        b = torch.zeros(out_dim, device=device, dtype=_FP32)
+        b[2 * num_streams :] = mat_bias.reshape(-1)
+        regimes.append((w * 0.3, b))
+
+    # Zero-eps Sinkhorn divides by raw column/row sums (which can vanish on std=15 / col0+=30),
+    # so for eps=0.0 exercise well-conditioned logits (std=3) + row-shifted (row0+=30) to verify
+    # masked-lane NaN hygiene on non-power-of-2 num_streams (G=3, 5).
+    active_regimes = (regimes[0], regimes[3]) if sinkhorn_eps == 0.0 else regimes
+    for w_case, b_case in active_regimes:
+        with torch.inference_mode():
+            (got_in, got_res, got_post), launches = record_triton_launches(
+                partial(
+                    mhc_prepare,
+                    x,
+                    w_case,
+                    b_case,
+                    sinkhorn_iters=sinkhorn_iters,
+                    sinkhorn_eps=sinkhorn_eps,
+                    sinkhorn_mode=sinkhorn_mode,
+                )
+            )
+            ref_in, ref_res, ref_post = mhc_prepare_reference(
+                x,
+                w_case,
+                b_case,
+                sinkhorn_iters=sinkhorn_iters,
+                sinkhorn_eps=sinkhorn_eps,
+                sinkhorn_mode=sinkhorn_mode,
+            )
+
+        assert launches == ["mhc_rms_proj_kernel", "mhc_sinkhorn_kernel", "stream_combine_kernel"]
+        assert torch.isfinite(got_res).all()
+        torch.testing.assert_close(got_in, ref_in, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(got_post, ref_post, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(got_res, ref_res, rtol=2e-4, atol=2e-4)
+
+        # Cross-check verbatim upstream Sinkhorn definitions (DeepSeek-V4/GLM-5 vs MAGI-2).
+        x_flat = x.reshape(rows, flat_dim)
+        phi = (x_flat * torch.rsqrt(x_flat.square().mean(dim=-1, keepdim=True) + 1e-6)) @ w_case.T
+        res_logits = (phi + b_case)[:, 2 * num_streams :].reshape(rows, num_streams, num_streams)
+        if sinkhorn_mode == "softmax_col_row":
+            expected = torch.softmax(res_logits, dim=-1) + sinkhorn_eps
+            for _ in range(sinkhorn_iters):
+                expected = expected / (expected.sum(dim=-2, keepdim=True) + sinkhorn_eps)
+                expected = expected / (expected.sum(dim=-1, keepdim=True) + sinkhorn_eps)
+        else:
+            expected = torch.softmax(res_logits, dim=-1) + sinkhorn_eps
+            expected = expected / (expected.sum(dim=-2, keepdim=True) + sinkhorn_eps)
+            for _ in range(sinkhorn_iters - 1):
+                expected = expected / (expected.sum(dim=-1, keepdim=True) + sinkhorn_eps)
+                expected = expected / (expected.sum(dim=-2, keepdim=True) + sinkhorn_eps)
+        torch.testing.assert_close(got_res, expected, rtol=2e-4, atol=2e-4)
+
+        # Exact terminal marginal invariant holds once all columns/rows lift above O(eps)
+        # (for k=1 softmax_row_col, an extreme std=15 column with sum ~ G*eps normalizes to
+        # G/(G+1) before iteration 2 lifts it to O(1)).
+        if sinkhorn_iters > 1 or sinkhorn_mode == "softmax_col_row":
+            last_dim = -1 if sinkhorn_mode == "softmax_col_row" else -2
+            ones = torch.ones((rows, num_streams), device=device, dtype=_FP32)
+            torch.testing.assert_close(got_res.sum(dim=last_dim), ones, rtol=1e-4, atol=1e-4)
+
+    # Confirm the two modes are genuinely distinct on moderate-spread inputs (std ~ 3).
+    if sinkhorn_iters == 20 and num_streams == 4 and sinkhorn_eps == 1e-12:
+        w_mod, b_mod = regimes[0]
+        with torch.inference_mode():
+            _, hr_rc, _ = mhc_prepare(
+                x, w_mod, b_mod, sinkhorn_eps=1e-12, sinkhorn_mode="softmax_row_col"
+            )
+            _, hr_cr, _ = mhc_prepare(
+                x, w_mod, b_mod, sinkhorn_eps=1e-12, sinkhorn_mode="softmax_col_row"
+            )
+        assert (hr_rc - hr_cr).abs().max().item() > 1e-3
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 def test_mhc_fp16_large_fp32_weights_and_autograd(device: str) -> None:
     """Verify FP16 inputs with >65,504 FP32 weights stay finite and mHC autograd works."""
     x = torch.ones((2, 4, 64), device=device, dtype=_FP16)
@@ -614,18 +731,20 @@ def test_mhc_fp16_large_fp32_weights_and_autograd(device: str) -> None:
     torch.testing.assert_close(bi, ref_bi, rtol=2e-3, atol=2e-3)
     _assert_close((hr, hp), (ref_hr, ref_hp), rtol=1e-4, atol=1e-4)
 
-    torch.manual_seed(1710)
-    xg = torch.randn(3, 4, 64, device=device, dtype=_FP32, requires_grad=True)
-    wg = (torch.randn(24, 256, device=device, dtype=_FP32) * 0.02).requires_grad_(True)
-    bias_g = torch.randn(24, device=device, dtype=_FP32, requires_grad=True)
-    bg = torch.randn(3, 64, device=device, dtype=_FP32, requires_grad=True)
-    bi_g, hr_g, hp_g = mhc_prepare(xg, wg, bias_g)
-    stream_step(xg, bg + bi_g, hr_g, hp_g).sum().backward()
-    _assert_grads_finite(xg, wg, bias_g, bg)
+    for mode in ("softmax_row_col", "softmax_col_row"):
+        torch.manual_seed(1710)
+        xg = torch.randn(3, 4, 64, device=device, dtype=_FP32, requires_grad=True)
+        wg = (torch.randn(24, 256, device=device, dtype=_FP32) * 0.02).requires_grad_(True)
+        bias_g = torch.randn(24, device=device, dtype=_FP32, requires_grad=True)
+        bg = torch.randn(3, 64, device=device, dtype=_FP32, requires_grad=True)
+        bi_g, hr_g, hp_g = mhc_prepare(xg, wg, bias_g, sinkhorn_mode=mode)
+        stream_step(xg, bg + bi_g, hr_g, hp_g).sum().backward()
+        _assert_grads_finite(xg, wg, bias_g, bg)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-def test_mhc_compile_and_cudagraph(device: str) -> None:
+@pytest.mark.parametrize("sinkhorn_mode", ["softmax_row_col", "softmax_col_row"])
+def test_mhc_compile_and_cudagraph(device: str, sinkhorn_mode: SinkhornMode) -> None:
     torch.manual_seed(1750)
     g, h = 4, 256
     w = torch.randn(g * (g + 2), g * h, device=device, dtype=_FP32) * 0.02
@@ -634,7 +753,7 @@ def test_mhc_compile_and_cudagraph(device: str) -> None:
     def _step_fn(
         x_in: torch.Tensor, br_in: torch.Tensor, w_in: torch.Tensor, bias_in: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        bi, hr, hp = mhc_prepare(x_in, w_in, bias_in)
+        bi, hr, hp = mhc_prepare(x_in, w_in, bias_in, sinkhorn_mode=sinkhorn_mode)
         oop = stream_step(x_in, br_in, hr, hp)
         stream_step(x_in, br_in, hr, hp, out=x_in)
         return bi, oop
@@ -645,7 +764,9 @@ def test_mhc_compile_and_cudagraph(device: str) -> None:
             xc_orig = xc.clone()
             brc = torch.randn(rows, h, device=device, dtype=_BF16)
             bi_c, oop_c = compiled(xc, brc, w, bias)
-            ref_bi, ref_hr, ref_hp = mhc_prepare_reference(xc_orig, w, bias)
+            ref_bi, ref_hr, ref_hp = mhc_prepare_reference(
+                xc_orig, w, bias, sinkhorn_mode=sinkhorn_mode
+            )
             ref_comb = stream_step_reference(xc_orig, brc, ref_hr, ref_hp)
             _assert_close((bi_c, oop_c, xc), (ref_bi, ref_comb, ref_comb), rtol=1e-2, atol=1e-2)
 
@@ -655,14 +776,18 @@ def test_mhc_compile_and_cudagraph(device: str) -> None:
         nx, nb = torch.randn_like(gx), torch.randn_like(gb)
 
         def _cap() -> torch.Tensor:
-            g_bi, g_hr, g_hp = mhc_prepare(gx, w, bias)
+            g_bi, g_hr, g_hp = mhc_prepare(gx, w, bias, sinkhorn_mode=sinkhorn_mode)
             stream_step(gx, gb, g_hr, g_hp, out=gx)
             return g_bi
 
         g_bi = _graph_replay(
-            _cap, [(gx, nx), (gb, nb)], warmup=partial(mhc_prepare, gx.clone(), w, bias)
+            _cap,
+            [(gx, nx), (gb, nb)],
+            warmup=partial(mhc_prepare, gx.clone(), w, bias, sinkhorn_mode=sinkhorn_mode),
         )
-        ref_bi_g, ref_hr_g, ref_hp_g = mhc_prepare_reference(nx, w, bias)
+        ref_bi_g, ref_hr_g, ref_hp_g = mhc_prepare_reference(
+            nx, w, bias, sinkhorn_mode=sinkhorn_mode
+        )
         _assert_close(
             (g_bi, gx),
             (ref_bi_g, stream_step_reference(nx, nb, ref_hr_g, ref_hp_g)),
@@ -765,6 +890,14 @@ def test_mhc_and_stream_validation_aliasing_and_cpu_rejection() -> None:
         ("norm_eps must be finite and positive", partial(mhc_prepare, cx, cw, norm_eps=0.0)),
         ("sinkhorn_iters must be >= 1", partial(mhc_prepare, cx, cw, sinkhorn_iters=0)),
         ("sinkhorn_eps must be non-negative", partial(mhc_prepare, cx, cw, sinkhorn_eps=-1e-6)),
+        (
+            "sinkhorn_mode must be one of",
+            partial(mhc_prepare, cx, cw, sinkhorn_mode="exp_row_col"),  # type: ignore[arg-type]
+        ),
+        (
+            "sinkhorn_mode must be one of",
+            partial(mhc_prepare, cx, cw, sinkhorn_mode=[]),  # type: ignore[arg-type]
+        ),
         ("post_scale must be a finite float", partial(mhc_prepare, cx, cw, post_scale=math.nan)),
         ("h_pre shape", partial(stream_combine, cx, torch.randn(3))),
         (r"does not support Norm\.layer", partial(stream_combine, cx, chpre, norm=Norm.layer(cnw))),

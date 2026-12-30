@@ -351,20 +351,34 @@ def test_mhc_rms_proj_kernel_compiles_zero_spills(
 
 
 @pytest.mark.parametrize(
-    ("target", "block_s", "block_g", "has_bias"),
-    _dual_primary_with_sm80_canaries(
-        [("g2-no-bias", (64, 2, False)), ("g4-bias", (64, 4, True)), ("g8-bias", (16, 8, True))],
-        sm80_indices=(1,),
-    ),
+    ("target", "block_s", "block_g", "has_bias", "end_on_row"),
+    [
+        *_dual_primary_with_sm80_canaries(
+            [
+                ("g2-no-bias-rc", (64, 2, False, False)),
+                ("g4-no-bias-rc", (64, 4, False, False)),
+                ("g4-bias-rc", (64, 4, True, False)),
+                ("g4-bias-cr", (64, 4, True, True)),
+                ("g8-bias-cr", (16, 8, True, True)),
+            ],
+            sm80_indices=(1, 2, 3),
+        ),
+        _p(_SM89, 64, 4, False, False, id="cuda-89-g4-no-bias-rc"),
+    ],
 )
 def test_mhc_sinkhorn_kernel_compiles_zero_spills(
-    target: GPUTarget, block_s: int, block_g: int, has_bias: bool
+    target: GPUTarget, block_s: int, block_g: int, has_bias: bool, end_on_row: bool
 ) -> None:
     sig = (
         f"*fp32: phi_ptr h_pre_ptr h_post_ptr h_res_ptr{' bias_ptr' if has_bias else ''}; "
         "i64: total_rows; i32: num_streams sinkhorn_iters; fp32: sinkhorn_eps post_scale"
     )
-    consts: dict[str, object] = {"has_bias": has_bias, "block_s": block_s, "block_g": block_g}
+    consts: dict[str, object] = {
+        "has_bias": has_bias,
+        "end_on_row": end_on_row,
+        "block_s": block_s,
+        "block_g": block_g,
+    }
     if not has_bias:
         consts["bias_ptr"] = None
     _compile(mhc_sinkhorn_kernel, target, consts, 4, sig=sig)
