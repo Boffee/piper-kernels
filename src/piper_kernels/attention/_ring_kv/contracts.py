@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from piper_kernels._triton.targets import AcceleratorTarget, resolve_max_warps_per_cu
+from piper_kernels._triton.targets import AcceleratorTarget
 
 SHARED_STAGES: frozenset[str] = frozenset({"attn_d64", "attn_d128", "attn_d256", "reduce"})
 HEAD_DIMS: tuple[int, ...] = (64, 128, 256)
@@ -27,15 +27,6 @@ ATTN_KV_BLOCK_VALUES: tuple[int, ...] = (16, 32, 64)
 ATTN_NUM_WARPS_VALUES: tuple[int, ...] = (4, 8)
 REDUCE_BLOCK_S_VALUES: tuple[int, ...] = (4, 8, 16)
 REDUCE_NUM_WARPS_VALUES: tuple[int, ...] = (2, 4, 8)
-
-# Analytical latency-hiding warp ceiling for uncalibrated Split-KV fallback (16 warps/CU =
-# 4x 4-warp CTAs/CU across SM80-SM121 and RDNA4, bounded by half of physical CU wave slots).
-_RING_KV_MAX_TARGET_WARPS_PER_CU = 16
-
-
-def ring_kv_target_warps_per_cu(target: AcceleratorTarget) -> int:
-    """Return analytical Split-KV target warps/CU (16 on SM80-SM121/RDNA4, bounded by CU slots)."""
-    return min(_RING_KV_MAX_TARGET_WARPS_PER_CU, resolve_max_warps_per_cu(target) // 2)
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,5 +89,4 @@ __all__ = [
     "RingKVBackend",
     "RingKVInputs",
     "RingKVPlan",
-    "ring_kv_target_warps_per_cu",
 ]

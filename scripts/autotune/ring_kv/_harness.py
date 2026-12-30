@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import replace
-from functools import cache
+from dataclasses import dataclass, replace
+from functools import cache, partial
 from types import ModuleType
 from typing import Any
 
@@ -44,40 +44,44 @@ from ..engine import (
     unaligned_spills,
 )
 
-# 6144 = 96*64 = 192*32 = 384*16 tokens keeps ref_k_tiles divisible by {1,2,3,4,6,8,12,16,24,32}
-# across all block_n in {16,32,64} (giving 4-point Split-K NNLS over {2,4,8,16}); batch=1 keeps
-# K/V identically L2-resident across every wave and Split-K probe so T(2w)=2*T(w).
+# 6144 = 96*64 = 192*32 = 384*16 keeps ref_k_tiles divisible by {1,2,3,4,6,8,12,16,24,32} across
+# block_n in {16,32,64} (4-point Split-K NNLS over {2,4,8,16}); batch=1 keeps K/V identically
+# L2-resident across every wave and Split-K probe so T(2w)=2*T(w).
 ATTN_CALIB_K = 6144
 _ATTN_KERNEL = ring_kv_kernels.ring_kv_attention_kernel
 _REDUCE_KERNEL = ring_kv_kernels.ring_kv_split_reduce_kernel
+
+
+@dataclass(frozen=True, slots=True)
+class _RingFixture:
+    q: torch.Tensor
+    kc: torch.Tensor
+    vc: torch.Tensor
+    cl: torch.Tensor
+    ke: torch.Tensor | None = None
+    ve: torch.Tensor | None = None
 
 
 def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
-def _make_pinned_plan(
-    *,
+def _pin_plan(
     target: AcceleratorTarget,
     cfg: TileConfig,
     reduce_cfg: BlockConfig,
+    *,
     seq_q: int,
     q_heads: int,
     kv_heads: int,
     split_k: int,
     pack_gqa: bool,
-    reduce_min_warps: int = 1,
+    min_warps: int = 1,
 ) -> RingKVPlan:
-    gqa = q_heads // kv_heads
     h_eff = kv_heads if pack_gqa else q_heads
-    m_real = (seq_q * gqa) if pack_gqa else seq_q
+    m_real = (seq_q * (q_heads // kv_heads)) if pack_gqa else seq_q
     m_blocks = _cdiv(m_real, cfg.block_m)
-    m_pad = m_blocks * cfg.block_m
-    reduce_block_s, reduce_num_warps = resolve_reduce_config(
-        reduce_cfg,
-        split_k=split_k,
-        min_warps=reduce_min_warps,
-    )
+    rbs, rnw = resolve_reduce_config(reduce_cfg, split_k=split_k, min_warps=min_warps)
     return RingKVPlan(
         pack_gqa=pack_gqa,
         block_m=cfg.block_m,
@@ -85,16 +89,16 @@ def _make_pinned_plan(
         num_warps=cfg.num_warps,
         num_stages=cfg.num_stages,
         m_blocks=m_blocks,
-        m_pad=m_pad,
+        m_pad=m_blocks * cfg.block_m,
         h_eff=h_eff,
         split_k=split_k,
-        reduce_block_s=reduce_block_s,
-        reduce_num_warps=reduce_num_warps,
+        reduce_block_s=rbs,
+        reduce_num_warps=rnw,
         lds_only_fences=target.is_amd_hip,
     )
 
 
-def _make_ring_tensors(  # noqa: PLR0913 - benchmark tensor fixture builder
+def _make_fixture(
     dev: torch.device,
     *,
     batch: int,
@@ -105,43 +109,30 @@ def _make_ring_tensors(  # noqa: PLR0913 - benchmark tensor fixture builder
     cache_cap: int,
     seq_extra: int = 0,
     dtype: torch.dtype = torch.bfloat16,
-    cache_len_dtype: torch.dtype = torch.int32,
     seed: int = 100,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor | None,
-]:
+) -> _RingFixture:
     gen = torch.Generator(device=dev).manual_seed(seed)
     q = torch.randn((batch, seq_q, q_heads, head_dim), generator=gen, device=dev, dtype=dtype)
     kc = torch.randn((batch, cache_cap, kv_heads, head_dim), generator=gen, device=dev, dtype=dtype)
     vc = torch.randn((batch, cache_cap, kv_heads, head_dim), generator=gen, device=dev, dtype=dtype)
-    cl = torch.full((batch,), cache_cap + 17, dtype=cache_len_dtype, device=dev)
-    if seq_extra > 0:
-        ke: torch.Tensor | None = torch.randn(
-            (batch, seq_extra, kv_heads, head_dim), generator=gen, device=dev, dtype=dtype
-        )
-        ve: torch.Tensor | None = torch.randn(
-            (batch, seq_extra, kv_heads, head_dim), generator=gen, device=dev, dtype=dtype
-        )
-    else:
-        ke = None
-        ve = None
-    return q, kc, vc, cl, ke, ve
+    cl = torch.full((batch,), cache_cap + 17, dtype=torch.int32, device=dev)
+    ke = (
+        torch.randn((batch, seq_extra, kv_heads, head_dim), generator=gen, device=dev, dtype=dtype)
+        if seq_extra > 0
+        else None
+    )
+    ve = (
+        torch.randn((batch, seq_extra, kv_heads, head_dim), generator=gen, device=dev, dtype=dtype)
+        if seq_extra > 0
+        else None
+    )
+    return _RingFixture(q, kc, vc, cl, ke, ve)
 
 
-def _launch_with_plan(  # noqa: PLR0913 - mirrors launch_ring_kv_attention operands
-    q: torch.Tensor,
-    kc: torch.Tensor,
-    vc: torch.Tensor,
-    cl: torch.Tensor,
-    *,
+def _run_fixture(
+    fix: _RingFixture,
     plan: RingKVPlan,
-    ke: torch.Tensor | None = None,
-    ve: torch.Tensor | None = None,
+    *,
     sinks: torch.Tensor | None = None,
     attn_gate: torch.Tensor | None = None,
     eff_left: int | None = None,
@@ -150,15 +141,15 @@ def _launch_with_plan(  # noqa: PLR0913 - mirrors launch_ring_kv_attention opera
     convrot_group_size: int = 0,
 ) -> torch.Tensor:
     out, _, _ = launch_ring_kv_attention(
-        q,
-        kc,
-        vc,
-        cl,
-        k_extra=ke,
-        v_extra=ve,
+        fix.q,
+        fix.kc,
+        fix.vc,
+        fix.cl,
+        k_extra=fix.ke,
+        v_extra=fix.ve,
         sinks=sinks,
         attn_gate=attn_gate,
-        scale=1.0 / math.sqrt(q.shape[-1]),
+        scale=1.0 / math.sqrt(fix.q.shape[-1]),
         eff_left=eff_left,
         eff_right=eff_right,
         return_lse=return_lse,
@@ -185,24 +176,18 @@ def prepare_attn_wave_stage(
     def _make_be(cfg: TileConfig) -> RingKVBackend:
         return make_backend(replace(prod, **{stage_field: WaveSchedule(tiles=(WaveTile(cfg),))}))
 
+    # Non-1, non-div16 dims prevent Triton constant-folding of m_block/split_k/stride live ranges.
+    _spill_specs = (
+        (17, 32, 4, 13, torch.bfloat16, 5, True, False),
+        (17, 16, 4, 13, torch.float16, 1, True, True),
+        (131, 12, 4, 0, torch.bfloat16, 5, False, False),
+    )
+
     @cache
-    def _spill_fixture(
-        seq_q: int,
-        q_heads: int,
-        kv_heads: int,
-        seq_extra: int,
-        dtype: torch.dtype,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | None,
-        torch.Tensor | None,
-    ]:
-        # Use non-1, non-div16 batch/seq_q/cache_cap/seq_extra so m_blocks > 1 and Triton never
-        # constant-folds away m_block/split_k/stride live ranges during spill auditing.
-        return _make_ring_tensors(
+    def _spill_fix(
+        seq_q: int, q_heads: int, kv_heads: int, seq_extra: int, dtype: torch.dtype
+    ) -> _RingFixture:
+        return _make_fixture(
             dev,
             batch=3,
             seq_q=seq_q,
@@ -216,76 +201,34 @@ def prepare_attn_wave_stage(
         )
 
     def spills(_shape: WaveTileShape, cfg: TileConfig) -> int:
-        f_pack_bf16 = _spill_fixture(17, 32, 4, 13, torch.bfloat16)
-        f_pack_fp16 = _spill_fixture(17, 16, 4, 13, torch.float16)
-        f_unpack = _spill_fixture(131, 12, 4, 0, torch.bfloat16)
-        p_partials = _make_pinned_plan(
-            target=target,
-            cfg=cfg,
-            reduce_cfg=reduce_cfg,
-            seq_q=17,
-            q_heads=32,
-            kv_heads=4,
-            split_k=5,
-            pack_gqa=True,
-        )
-        p_direct = _make_pinned_plan(
-            target=target,
-            cfg=cfg,
-            reduce_cfg=reduce_cfg,
-            seq_q=17,
-            q_heads=16,
-            kv_heads=4,
-            split_k=1,
-            pack_gqa=True,
-        )
-        p_unpack = _make_pinned_plan(
-            target=target,
-            cfg=cfg,
-            reduce_cfg=reduce_cfg,
-            seq_q=131,
-            q_heads=12,
-            kv_heads=4,
-            split_k=5,
-            pack_gqa=False,
-        )
         probes: list[Callable[[], object]] = [
-            lambda: _launch_with_plan(
-                *f_pack_bf16[:4],
-                plan=p_partials,
-                ke=f_pack_bf16[4],
-                ve=f_pack_bf16[5],
+            partial(
+                _run_fixture,
+                _spill_fix(sq, qh, kvh, ex, dt),
+                _pin_plan(
+                    target,
+                    cfg,
+                    reduce_cfg,
+                    seq_q=sq,
+                    q_heads=qh,
+                    kv_heads=kvh,
+                    split_k=sk,
+                    pack_gqa=pk,
+                ),
                 eff_left=127,
                 eff_right=0,
-            ),
-            lambda: _launch_with_plan(
-                *f_pack_fp16[:4],
-                plan=p_direct,
-                ke=f_pack_fp16[4],
-                ve=f_pack_fp16[5],
-                eff_left=127,
-                eff_right=0,
-                return_lse=True,
-            ),
-            lambda: _launch_with_plan(
-                *f_unpack[:4],
-                plan=p_unpack,
-                eff_left=127,
-                eff_right=0,
-            ),
-        ]
-        rt_spills = all_launched_spills(target, probes, kernels=(_ATTN_KERNEL,))
-        unaligned_checks = [
-            unaligned_spills(
-                target,
-                probe,
-                kernels=(_ATTN_KERNEL,),
-                keep_ptr_div16=False,
-                widen_i64=None,
+                return_lse=lse,
             )
-            for probe in probes
+            for sq, qh, kvh, ex, dt, sk, pk, lse in _spill_specs
         ]
-        i64_spills = unaligned_spills(
+        rt = all_launched_spills(target, probes, kernels=(_ATTN_KERNEL,))
+        unaligned = [
+            unaligned_spills(
+                target, p, kernels=(_ATTN_KERNEL,), keep_ptr_div16=False, widen_i64=None
+            )
+            for p in probes
+        ]
+        i64 = unaligned_spills(
             target,
             probes[0],
             kernels=(_ATTN_KERNEL,),
@@ -295,122 +238,63 @@ def prepare_attn_wave_stage(
             ),
             variants=(({"cache_len_ptr": "*i64"}, {}),),
         )
-        return max(rt_spills, *unaligned_checks, i64_spills)
+        return max(rt, *unaligned, i64)
 
     def runners(shape: WaveTileShape) -> list[Callable[[TileConfig], torch.Tensor]]:
         bm = shape[1] if len(shape) == 3 else shape[0]
-        seq_q_batched = max(1, bm // 8)
-        f_b64 = _make_ring_tensors(
-            dev,
-            batch=64,
-            seq_q=seq_q_batched,
-            q_heads=32,
-            kv_heads=4,
-            head_dim=head_dim,
-            cache_cap=512,
-            seed=201 + head_dim + bm,
+        sq_b = max(1, bm // 8)
+        # Each row: batch, seq_q, cap, extra, eff_left, pack_gqa, split_k_for_bk.
+        workloads: tuple[tuple[int, int, int, int, int | None, bool, Callable[[int], int]], ...] = (
+            (64, sq_b, 512, 0, None, True, lambda _bk: 1),
+            (64, sq_b, 1024, 8, 1023, True, lambda _bk: 1),
+            (1, sq_b, 2048, 0, None, True, lambda bk: min(MAX_SPLITS, max(1, 2048 // bk))),
+            (1, 512, 2048, 0, None, False, lambda _bk: 1),
         )
-        f_b64_extra = _make_ring_tensors(
-            dev,
-            batch=64,
-            seq_q=seq_q_batched,
-            q_heads=32,
-            kv_heads=4,
-            head_dim=head_dim,
-            cache_cap=1024,
-            seq_extra=8,
-            seed=202 + head_dim + bm,
-        )
-        f_b1_decode = _make_ring_tensors(
-            dev,
-            batch=1,
-            seq_q=seq_q_batched,
-            q_heads=32,
-            kv_heads=4,
-            head_dim=head_dim,
-            cache_cap=2048,
-            seed=203 + head_dim + bm,
-        )
-        f_prefill = _make_ring_tensors(
-            dev,
-            batch=1,
-            seq_q=512,
-            q_heads=32,
-            kv_heads=4,
-            head_dim=head_dim,
-            cache_cap=2048,
-            seed=204 + head_dim + bm,
-        )
-
-        def _run_batched(cfg: TileConfig) -> torch.Tensor:
-            plan = _make_pinned_plan(
-                target=target,
-                cfg=cfg,
-                reduce_cfg=reduce_cfg,
-                seq_q=seq_q_batched,
+        out: list[Callable[[TileConfig], torch.Tensor]] = []
+        for idx, (b, sq, cap, extra, wl, pack, sk_fn) in enumerate(workloads):
+            fix = _make_fixture(
+                dev,
+                batch=b,
+                seq_q=sq,
                 q_heads=32,
                 kv_heads=4,
-                split_k=1,
-                pack_gqa=True,
-            )
-            return _launch_with_plan(*f_b64[:4], plan=plan, eff_right=0)
-
-        def _run_batched_extra(cfg: TileConfig) -> torch.Tensor:
-            plan = _make_pinned_plan(
-                target=target,
-                cfg=cfg,
-                reduce_cfg=reduce_cfg,
-                seq_q=seq_q_batched,
-                q_heads=32,
-                kv_heads=4,
-                split_k=1,
-                pack_gqa=True,
-            )
-            return _launch_with_plan(
-                *f_b64_extra[:4],
-                plan=plan,
-                ke=f_b64_extra[4],
-                ve=f_b64_extra[5],
-                eff_left=1023,
-                eff_right=0,
+                head_dim=head_dim,
+                cache_cap=cap,
+                seq_extra=extra,
+                seed=201 + idx + head_dim + bm,
             )
 
-        def _run_b1_decode(cfg: TileConfig) -> torch.Tensor:
-            sk = min(MAX_SPLITS, max(1, 2048 // cfg.block_k))
-            plan = _make_pinned_plan(
-                target=target,
-                cfg=cfg,
-                reduce_cfg=reduce_cfg,
-                seq_q=seq_q_batched,
-                q_heads=32,
-                kv_heads=4,
-                split_k=sk,
-                pack_gqa=True,
-            )
-            return _launch_with_plan(*f_b1_decode[:4], plan=plan, eff_right=0)
+            def _run(
+                cfg: TileConfig,
+                _fix: _RingFixture = fix,
+                _sq: int = sq,
+                _wl: int | None = wl,
+                _pk: bool = pack,
+                _sk: Callable[[int], int] = sk_fn,
+            ) -> torch.Tensor:
+                plan = _pin_plan(
+                    target,
+                    cfg,
+                    reduce_cfg,
+                    seq_q=_sq,
+                    q_heads=32,
+                    kv_heads=4,
+                    split_k=_sk(cfg.block_k),
+                    pack_gqa=_pk,
+                )
+                return _run_fixture(_fix, plan, eff_left=_wl, eff_right=0)
 
-        def _run_prefill(cfg: TileConfig) -> torch.Tensor:
-            plan = _make_pinned_plan(
-                target=target,
-                cfg=cfg,
-                reduce_cfg=reduce_cfg,
-                seq_q=512,
-                q_heads=32,
-                kv_heads=4,
-                split_k=1,
-                pack_gqa=False,
-            )
-            return _launch_with_plan(*f_prefill[:4], plan=plan, eff_right=0)
-
-        return [_run_batched, _run_batched_extra, _run_b1_decode, _run_prefill]
+            out.append(_run)
+        return out
 
     @cache
     def _calib_kv(eff_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         gen = torch.Generator(device=dev).manual_seed(600 + head_dim + eff_k)
-        kc = torch.randn((1, eff_k, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16)
-        vc = torch.randn((1, eff_k, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16)
-        cl = torch.full((1,), eff_k, dtype=torch.int32, device=dev)
-        return kc, vc, cl
+        return (
+            torch.randn((1, eff_k, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16),
+            torch.randn((1, eff_k, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16),
+            torch.full((1,), eff_k, dtype=torch.int32, device=dev),
+        )
 
     def _cal_probe(
         cfg: TileConfig, base_ctas: int, split_k: int, k: int | None
@@ -420,37 +304,26 @@ def prepare_attn_wave_stage(
         kc, vc, cl = _calib_kv(eff_k)
         gen = torch.Generator(device=dev).manual_seed(700 + head_dim + cfg.block_m + base_ctas)
         q = torch.randn((1, seq_q, 1, head_dim), generator=gen, device=dev, dtype=torch.bfloat16)
+        fix = _RingFixture(q, kc, vc, cl)
         if k is None:
-            # Verify production planner round-trip at split_k=1 on the candidate WaveSchedule.
-            inp = RingKVInputs(
-                batch=1,
-                seq_q=seq_q,
-                q_heads=1,
-                kv_heads=1,
-                head_dim=head_dim,
-                cache_cap=eff_k,
-            )
+            inp = RingKVInputs(1, seq_q, 1, 1, head_dim, eff_k)
             plan = replace(
                 select_plan(target, inp, num_multiprocessors=num_mps, backend=_make_be(cfg)),
                 split_k=1,
                 reduce_block_s=1,
             )
         else:
-            plan = _make_pinned_plan(
-                target=target,
-                cfg=cfg,
-                reduce_cfg=reduce_cfg,
+            plan = _pin_plan(
+                target,
+                cfg,
+                reduce_cfg,
                 seq_q=seq_q,
                 q_heads=1,
                 kv_heads=1,
                 split_k=split_k,
                 pack_gqa=False,
             )
-        return (
-            lambda _q=q, _kc=kc, _vc=vc, _cl=cl, _p=plan: _launch_with_plan(
-                _q, _kc, _vc, _cl, plan=_p, eff_left=None, eff_right=None
-            )
-        ), 1
+        return (lambda _f=fix, _p=plan: _run_fixture(_f, _p, eff_left=None, eff_right=None)), 1
 
     return StageHarness(
         runners=runners,
@@ -472,103 +345,17 @@ def prepare_reduce_trait_stage(
 ) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
     """Build a V2 TraitTable harness tuning ``ring_kv.reduce`` per ``head_dim``."""
     prod = resolve_prod_tuning(tuning.resolve_arch_tuning, target)
-
-    def _default_attn_tile(head_dim: int) -> TileConfig:
-        sched: WaveSchedule[TileConfig] = getattr(prod, f"attn_d{head_dim}")
-        return sched.tiles[0].config
-
-    def _make_reduce_workload(
-        head_dim: int,
-        *,
-        batch: int,
-        seq_q: int,
-        q_heads: int,
-        kv_heads: int,
-        split_k: int,
-        seed: int,
-    ) -> Callable[[BlockConfig], torch.Tensor]:
-        gqa = q_heads // kv_heads
-        m_pad = max(16, _cdiv(seq_q * gqa, 16) * 16)
-        gen = torch.Generator(device=dev).manual_seed(seed)
-        sout = torch.randn(
-            (batch, kv_heads, split_k, m_pad, head_dim),
-            generator=gen,
-            device=dev,
-            dtype=torch.float32,
-        )
-        slse = torch.randn(
-            (batch, kv_heads, split_k, m_pad),
-            generator=gen,
-            device=dev,
-            dtype=torch.float32,
-        )
-        sinks = torch.randn((q_heads,), generator=gen, device=dev, dtype=torch.float32)
-        gate = torch.randn(
-            (batch, seq_q, q_heads, head_dim), generator=gen, device=dev, dtype=torch.bfloat16
-        )
-        out = torch.empty((batch, seq_q, q_heads, head_dim), device=dev, dtype=torch.bfloat16)
-        lse = torch.empty((batch, seq_q, q_heads), device=dev, dtype=torch.float32)
-        fence_kw = lds_only_fence_options(target.is_amd_hip)
-        g_sb = int(gate.stride(0)) if batch > 1 else 0
-        g_sq = int(gate.stride(1)) if seq_q > 1 else 0
-        g_sh = int(gate.stride(2)) if q_heads > 1 else 0
-        g_sd = int(gate.stride(3))
-
-        def _run(cfg: BlockConfig) -> torch.Tensor:
-            block_s, num_warps = resolve_reduce_config(cfg, split_k=split_k)
-            with device_context(dev):
-                _REDUCE_KERNEL[(batch * seq_q * q_heads,)](
-                    sout,
-                    slse,
-                    sinks,
-                    gate,
-                    out,
-                    lse,
-                    1,
-                    g_sb,
-                    g_sq,
-                    g_sh,
-                    g_sd,
-                    seq_q,
-                    q_heads,
-                    kv_heads,
-                    m_pad,
-                    split_k,
-                    gqa=gqa,
-                    pack_gqa=True,
-                    store_lse=True,
-                    has_sinks=True,
-                    has_gate=True,
-                    gate_is_scalar=False,
-                    block_s=block_s,
-                    head_dim=head_dim,
-                    num_warps=num_warps,
-                    accelerator_backend=target.backend,
-                    **fence_kw,
-                )
-            return out
-
-        return _run
+    fence_kw = lds_only_fence_options(target.is_amd_hip)
 
     @cache
-    def _spill_convrot_fixture(
-        head_dim: int,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ]:
+    def _spill_bundle(head_dim: int) -> tuple[_RingFixture, torch.Tensor, torch.Tensor]:
         q_heads = 32 if head_dim == 128 else 16
-        kv_heads = 4
-        q, kc, vc, cl, _, _ = _make_ring_tensors(
+        fix = _make_fixture(
             dev,
             batch=2,
             seq_q=4,
             q_heads=q_heads,
-            kv_heads=kv_heads,
+            kv_heads=4,
             head_dim=head_dim,
             cache_cap=256,
             seed=950 + head_dim,
@@ -578,124 +365,114 @@ def prepare_reduce_trait_stage(
         gate = torch.randn(
             (2, 4, q_heads, head_dim), generator=gen, device=dev, dtype=torch.bfloat16
         )
-        return q, kc, vc, cl, sinks, gate
+        return fix, sinks, gate
 
     def spills(trait_key: tuple[TraitValue, ...], cfg: BlockConfig) -> int:
         head_dim = int(trait_key[0])
-        q, kc, vc, cl, sinks, gate = _spill_convrot_fixture(head_dim)
-        q_heads = int(q.shape[2])
-        kv_heads = int(kc.shape[2])
-        attn_tile = _default_attn_tile(head_dim)
-        min_w = CONVROT_LAST_CTA_MIN_WARPS if target.is_amd_hip else 1
-        p_split = _make_pinned_plan(
-            target=target,
-            cfg=attn_tile,
-            reduce_cfg=cfg,
-            seq_q=4,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            split_k=16,
-            pack_gqa=True,
-            reduce_min_warps=min_w,
-        )
-        p_s1 = _make_pinned_plan(
-            target=target,
-            cfg=attn_tile,
-            reduce_cfg=cfg,
-            seq_q=4,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            split_k=1,
-            pack_gqa=True,
-            reduce_min_warps=min_w,
-        )
-        group_sizes = (64, 256) if head_dim == 128 else (64 if head_dim < 128 else 256,)
-        p_plain_split = _make_pinned_plan(
-            target=target,
-            cfg=attn_tile,
-            reduce_cfg=cfg,
-            seq_q=4,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            split_k=16,
-            pack_gqa=True,
-            reduce_min_warps=1,
-        )
-        p_plain_s1 = _make_pinned_plan(
-            target=target,
-            cfg=attn_tile,
-            reduce_cfg=cfg,
-            seq_q=4,
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            split_k=1,
-            pack_gqa=True,
-            reduce_min_warps=1,
-        )
+        fix, sinks, gate = _spill_bundle(head_dim)
+        attn_tile: TileConfig = getattr(prod, f"attn_d{head_dim}").tiles[0].config
+        q_heads, kv_heads = int(fix.q.shape[2]), int(fix.kc.shape[2])
+        group_sizes = (0, 64, 256) if head_dim == 128 else (0, 64 if head_dim < 128 else 256)
         probes: list[Callable[[], object]] = [
-            lambda: _launch_with_plan(
-                q,
-                kc,
-                vc,
-                cl,
-                plan=p_plain_split,
+            partial(
+                _run_fixture,
+                fix,
+                _pin_plan(
+                    target,
+                    attn_tile,
+                    cfg,
+                    seq_q=4,
+                    q_heads=q_heads,
+                    kv_heads=kv_heads,
+                    split_k=sk,
+                    pack_gqa=True,
+                    min_warps=(CONVROT_LAST_CTA_MIN_WARPS if (gs > 0 and target.is_amd_hip) else 1),
+                ),
                 sinks=sinks,
                 attn_gate=gate,
                 return_lse=True,
-            ),
-            lambda: _launch_with_plan(
-                q,
-                kc,
-                vc,
-                cl,
-                plan=p_plain_s1,
-                sinks=sinks,
-                attn_gate=gate,
-                return_lse=True,
-            ),
-        ]
-        for gs in group_sizes:
-            probes.extend(
-                [
-                    lambda _gs=gs: _launch_with_plan(
-                        q,
-                        kc,
-                        vc,
-                        cl,
-                        plan=p_split,
-                        sinks=sinks,
-                        attn_gate=gate,
-                        return_lse=True,
-                        convrot_group_size=_gs,
-                    ),
-                    lambda _gs=gs: _launch_with_plan(
-                        q,
-                        kc,
-                        vc,
-                        cl,
-                        plan=p_s1,
-                        sinks=sinks,
-                        attn_gate=gate,
-                        return_lse=True,
-                        convrot_group_size=_gs,
-                    ),
-                ]
+                convrot_group_size=gs,
             )
+            for gs in group_sizes
+            for sk in (16, 1)
+        ]
         return all_launched_spills(target, probes, kernels=(_REDUCE_KERNEL,))
 
     def runners(trait_key: tuple[TraitValue, ...]) -> list[Callable[[BlockConfig], torch.Tensor]]:
         head_dim = int(trait_key[0])
-        return [
-            _make_reduce_workload(
-                head_dim, batch=1, seq_q=1, q_heads=32, kv_heads=4, split_k=32, seed=401 + head_dim
-            ),
-            _make_reduce_workload(
-                head_dim, batch=1, seq_q=4, q_heads=32, kv_heads=4, split_k=16, seed=402 + head_dim
-            ),
-            _make_reduce_workload(
-                head_dim, batch=64, seq_q=4, q_heads=32, kv_heads=4, split_k=8, seed=403 + head_dim
-            ),
-        ]
+        q_heads, kv_heads, gqa = 32, 4, 8
+        out_runners: list[Callable[[BlockConfig], torch.Tensor]] = []
+        for idx, (batch, seq_q, split_k) in enumerate(((1, 1, 32), (1, 4, 16), (64, 4, 8))):
+            m_pad = max(16, _cdiv(seq_q * gqa, 16) * 16)
+            gen = torch.Generator(device=dev).manual_seed(401 + idx + head_dim)
+            sout = torch.randn(
+                (batch, kv_heads, split_k, m_pad, head_dim),
+                generator=gen,
+                device=dev,
+                dtype=torch.float32,
+            )
+            slse = torch.randn(
+                (batch, kv_heads, split_k, m_pad), generator=gen, device=dev, dtype=torch.float32
+            )
+            sinks = torch.randn((q_heads,), generator=gen, device=dev, dtype=torch.float32)
+            gate = torch.randn(
+                (batch, seq_q, q_heads, head_dim), generator=gen, device=dev, dtype=torch.bfloat16
+            )
+            out = torch.empty((batch, seq_q, q_heads, head_dim), device=dev, dtype=torch.bfloat16)
+            lse = torch.empty((batch, seq_q, q_heads), device=dev, dtype=torch.float32)
+            g_s = (
+                int(gate.stride(0)) if batch > 1 else 0,
+                int(gate.stride(1)) if seq_q > 1 else 0,
+                int(gate.stride(2)),
+                int(gate.stride(3)),
+            )
+
+            def _run(
+                cfg: BlockConfig,
+                _b: int = batch,
+                _sq: int = seq_q,
+                _sk: int = split_k,
+                _mp: int = m_pad,
+                _so: torch.Tensor = sout,
+                _sl: torch.Tensor = slse,
+                _sn: torch.Tensor = sinks,
+                _gt: torch.Tensor = gate,
+                _gs: tuple[int, int, int, int] = g_s,
+                _out: torch.Tensor = out,
+                _lse: torch.Tensor = lse,
+            ) -> torch.Tensor:
+                bs, nw = resolve_reduce_config(cfg, split_k=_sk)
+                with device_context(dev):
+                    _REDUCE_KERNEL[(_b * _sq * q_heads,)](
+                        _so,
+                        _sl,
+                        _sn,
+                        _gt,
+                        _out,
+                        _lse,
+                        1,
+                        *_gs,
+                        _sq,
+                        q_heads,
+                        kv_heads,
+                        _mp,
+                        _sk,
+                        gqa=gqa,
+                        pack_gqa=True,
+                        store_lse=True,
+                        has_sinks=True,
+                        has_gate=True,
+                        gate_is_scalar=False,
+                        block_s=bs,
+                        head_dim=head_dim,
+                        num_warps=nw,
+                        accelerator_backend=target.backend,
+                        **fence_kw,
+                    )
+                return _out
+
+            out_runners.append(_run)
+        return out_runners
 
     return StageHarness(runners=runners, spills=spills)
 
@@ -713,31 +490,29 @@ def register_shared_stages(
     StageDefinition[tuple[TraitValue, ...], BlockConfig],
 ]:
     """Register all 4 shared V2 stages (``attn_d64``, ``attn_d128``, ``attn_d256``, ``reduce``)."""
-    attn_stages: list[StageDefinition[WaveTileShape, TileConfig]] = []
-    for head_dim in HEAD_DIMS:
-        stage_field = f"attn_d{head_dim}"
-        attn_stages.append(
-            register_wave_schedule_stage(
-                stage_id=f"ring_kv.{stage_field}",
-                backends=backends,
-                description=(
-                    f"Tune {vendor_label} ring_kv {stage_field} WaveSchedule across batched "
-                    "decode, DFlash2 extra, B=1 Split-KV, and prefill with 2-term calibration."
-                ),
+    attn_stages = [
+        register_wave_schedule_stage(
+            stage_id=f"ring_kv.attn_d{hd}",
+            backends=backends,
+            description=(
+                f"Tune {vendor_label} ring_kv attn_d{hd} WaveSchedule across batched decode, "
+                "DFlash2 extra, B=1 Split-KV, and prefill with 2-term calibration."
+            ),
+            tuning=tuning,
+            stage_field=f"attn_d{hd}",
+            prepare=lambda dev, tgt, _hd=hd: prepare_attn_wave_stage(
+                dev,
+                tgt,
+                head_dim=_hd,
                 tuning=tuning,
-                stage_field=stage_field,
-                prepare=lambda dev, tgt, hd=head_dim, sf=stage_field: prepare_attn_wave_stage(
-                    dev,
-                    tgt,
-                    head_dim=hd,
-                    tuning=tuning,
-                    make_backend=make_backend,
-                    stage_field=sf,
-                ),
-                use_cuda_graph=True,
-                cold_l2=False,
-            )
+                make_backend=make_backend,
+                stage_field=f"attn_d{_hd}",
+            ),
+            use_cuda_graph=True,
+            cold_l2=False,
         )
+        for hd in HEAD_DIMS
+    ]
     reduce_stage = register_trait_stage(
         stage_id="ring_kv.reduce",
         backends=backends,

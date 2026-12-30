@@ -317,12 +317,11 @@ def _calibrate_k_depth_and_splitk(
         # output-write work into the s=0 intercept. Probing at low base_ctas with identical
         # K-tiles/CTA (k_ref vs k_ref // s) in <= 1 SM wave isolates true constant launch overhead
         # and transfers the 1-wave write residual into split_slope via constrained 1-D NNLS.
-        s_cap = probe_s[-1]
-        if (
-            split_fixed_base_ctas > 0
-            and s_cap * split_fixed_base_ctas <= eff_mps
-            and k_ref % s_cap == 0
-        ):
+        s_cap = max(
+            (s for s in probe_s if s * split_fixed_base_ctas <= eff_mps and k_ref % s == 0),
+            default=0,
+        )
+        if s_cap > 0:
             low_fixed = max(
                 0.0,
                 time_fn(split_fixed_base_ctas, s_cap, k_ref)
@@ -354,6 +353,10 @@ def make_wave_calibrator[TileT: (TileConfig, WarpTileConfig)](
     both Stage-1 y-intercept stripping and ``w=1`` K-depth difference, and fits
     ``(split_fixed_ms, split_slope_ms)`` via N-point NNLS over saturated legal splits.
     """
+    if split_fixed_base_ctas is not None and split_fixed_base_ctas <= 0:
+        raise ValueError(
+            f"split_fixed_base_ctas must be positive or None, got {split_fixed_base_ctas!r}"
+        )
     eff_mps = max(1, num_mps)
     wave_pairs: tuple[tuple[int, int], ...] = ((4, 8), (12, 24), (16, 32), (24, 48), (32, 64))
 

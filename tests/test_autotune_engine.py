@@ -3010,3 +3010,36 @@ def test_split_fixed_base_ctas_decouples_launch_overhead_from_output_write() -> 
         s * s for s in (2, 4, 8)
     )
     assert res.split_slope_ms == pytest.approx(expected_slope, rel=1e-5)
+
+    # Small-MP targets fall back to the largest legal s <= eff_mps // split_fixed_base_ctas,
+    # and non-positive split_fixed_base_ctas fails fast.
+    small_probes: list[tuple[int, int, int | None]] = []
+    cal_small = _v2.make_wave_calibrator(
+        num_mps=16,
+        make_probe=lambda _c, bc, sk, k: ((lambda: small_probes.append((bc, sk, k))), 1),
+        k_ref=4096,
+        split_fixed_base_ctas=4,
+    )
+
+    def _measure_small(fn: Callable[[], object]) -> float:
+        fn()
+        bc, sk, raw_k = small_probes[-1]
+        if raw_k is None:
+            return 0.002 + max(0.020, (bc // 16) * 0.015)
+        k_per_cta = ((raw_k + 127) // 128 + sk - 1) // sk
+        body = max(0.020, ((bc * sk + 15) // 16) * 0.015) * (k_per_cta / 32.0)
+        red = 0.0 if sk == 1 else (0.002 + (bc / 16.0) * (0.010 + 0.001 * sk))
+        return 0.002 + body + red
+
+    res_small = cal_small((32, 64), tile, _measure_small)
+    assert (4, 4, 4096) in small_probes
+    assert (4, 1, 1024) in small_probes
+    assert res_small.split_fixed_ms == pytest.approx(0.002 + 0.25 * 0.014, rel=1e-5)
+
+    with pytest.raises(ValueError, match="split_fixed_base_ctas"):
+        _v2.make_wave_calibrator(
+            num_mps=16,
+            make_probe=lambda _c, _bc, _sk, _k: ((lambda: None), 1),
+            k_ref=4096,
+            split_fixed_base_ctas=0,
+        )

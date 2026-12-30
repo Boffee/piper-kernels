@@ -7,6 +7,7 @@ from typing import ClassVar, Protocol
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
     resolve_compute_unit_count,
+    resolve_max_warps_per_cu,
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import (
@@ -23,13 +24,14 @@ from .contracts import (
     SPLIT_K_WORKSPACE_BYTES,
     RingKVInputs,
     RingKVPlan,
-    ring_kv_target_warps_per_cu,
 )
 
 _MIN_SPLIT_BLOCK_S = 4
 _SINGLE_SPLIT_REDUCE_WARPS = 2
-# Analytical fallback floor for uncalibrated WaveSchedules (k_ref is None) so short caches do
-# not split into tiny slices without a calibrated reduce-overhead model.
+# Analytical fallback ceilings for uncalibrated WaveSchedules (k_ref is None):
+# 16 warps/CU (= 4x 4-warp CTAs/CU, bounded by half of physical CU wave slots) and
+# 128 KV tokens/split so short caches stay single-kernel without a calibrated reduce model.
+_MAX_TARGET_WARPS_PER_CU = 16
 _UNCALIBRATED_MIN_TOKENS_PER_SPLIT = 128
 
 
@@ -62,8 +64,7 @@ def resolve_reduce_config(
     if split_k <= 1:
         return 1, max(min_warps, min(cfg.num_warps, _SINGLE_SPLIT_REDUCE_WARPS))
     block_s = min(cfg.block_size, _next_pow2(max(_MIN_SPLIT_BLOCK_S, split_k)))
-    warps = max(min_warps, min(cfg.num_warps, block_s))
-    return block_s, warps
+    return block_s, max(min_warps, min(cfg.num_warps, block_s))
 
 
 def _attn_schedule_for_head_dim(arch: _RingKVArchTable, head_dim: int) -> WaveSchedule[TileConfig]:
@@ -95,22 +96,19 @@ def build_ring_kv_plan(
     est_kv = min(max_kv, inputs.eff_left + inputs.seq_q) if inputs.eff_left is not None else max_kv
 
     schedule = _attn_schedule_for_head_dim(arch, inputs.head_dim)
-    eff_mps = resolve_multiprocessor_count(target, num_multiprocessors)
-    eff_cus = resolve_compute_unit_count(target, num_multiprocessors)
-    uncalibrated_work_cap = (
-        MAX_SPLITS
-        if schedule.k_ref is not None
-        else max(1, est_kv // _UNCALIBRATED_MIN_TOKENS_PER_SPLIT)
+    calibrated = schedule.k_ref is not None
+    eff_mps = (
+        resolve_multiprocessor_count(target, num_multiprocessors)
+        if calibrated
+        else resolve_compute_unit_count(target, num_multiprocessors)
     )
+    work_cap = MAX_SPLITS if calibrated else max(1, est_kv // _UNCALIBRATED_MIN_TOKENS_PER_SPLIT)
+    target_warps = min(_MAX_TARGET_WARPS_PER_CU, resolve_max_warps_per_cu(target) // 2)
 
     def _max_splits(cfg: TileConfig) -> int:
         m_pad = _cdiv(m_real, cfg.block_m) * cfg.block_m
         bytes_per_split = max(1, inputs.batch * h_eff * m_pad * (inputs.head_dim + 1) * 4)
-        return min(
-            MAX_SPLITS,
-            uncalibrated_work_cap,
-            max(1, SPLIT_K_WORKSPACE_BYTES // bytes_per_split),
-        )
+        return min(MAX_SPLITS, work_cap, max(1, SPLIT_K_WORKSPACE_BYTES // bytes_per_split))
 
     tile, split_k = select_splitk_tile(
         schedule,
@@ -118,15 +116,13 @@ def build_ring_kv_plan(
         cols=inputs.head_dim,
         k=max(1, est_kv),
         batch=inputs.batch * h_eff,
-        num_multiprocessors=eff_mps if schedule.k_ref is not None else eff_cus,
-        target_warps_per_mp=ring_kv_target_warps_per_cu(target),
+        num_multiprocessors=eff_mps,
+        target_warps_per_mp=target_warps,
         max_splits=_max_splits,
     )
     m_blocks = _cdiv(m_real, tile.block_m)
-    m_pad = m_blocks * tile.block_m
-    reduce_cfg = arch.reduce.select(head_dim=inputs.head_dim)
     reduce_block_s, reduce_num_warps = resolve_reduce_config(
-        reduce_cfg,
+        arch.reduce.select(head_dim=inputs.head_dim),
         split_k=split_k,
         min_warps=inputs.reduce_min_warps,
     )
@@ -137,7 +133,7 @@ def build_ring_kv_plan(
         num_warps=tile.num_warps,
         num_stages=tile.num_stages,
         m_blocks=m_blocks,
-        m_pad=m_pad,
+        m_pad=m_blocks * tile.block_m,
         h_eff=h_eff,
         split_k=split_k,
         reduce_block_s=reduce_block_s,
@@ -165,9 +161,8 @@ class RingKVPlannerBase[ArchT: _RingKVArchTable]:
         num_multiprocessors: int = 0,
     ) -> RingKVPlan:
         """Resolve complete ``RingKVPlan`` for ``target`` and ``inputs``."""
-        arch = self._resolve_arch(target)
         return build_ring_kv_plan(
-            arch,
+            self._resolve_arch(target),
             target,
             inputs,
             num_multiprocessors=num_multiprocessors,
