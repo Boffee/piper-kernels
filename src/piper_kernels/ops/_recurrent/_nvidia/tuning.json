@@ -58,8 +58,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "3ae2695f",
-        "src_hash": "418c2d55d16e",
+        "git": "129eea30",
+        "src_hash": "9363a50e3055",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -69,8 +69,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "3ae2695f",
-        "src_hash": "418c2d55d16e",
+        "git": "129eea30",
+        "src_hash": "9363a50e3055",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -80,8 +80,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "3ae2695f",
-        "src_hash": "418c2d55d16e",
+        "git": "129eea30",
+        "src_hash": "9363a50e3055",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -91,8 +91,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "3ae2695f",
-        "src_hash": "418c2d55d16e",
+        "git": "129eea30",
+        "src_hash": "9363a50e3055",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -102,8 +102,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "3ae2695f",
-        "src_hash": "418c2d55d16e",
+        "git": "129eea30",
+        "src_hash": "9363a50e3055",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -113,15 +113,15 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "3ae2695f",
-        "src_hash": "418c2d55d16e",
+        "git": "129eea30",
+        "src_hash": "9363a50e3055",
         "zero_spill": true,
         "cuda_graph": true
       }
     },
     "gdn_recurrent": {
       "traits": ["head_dim"],
-      "entries": {"head_dim=64": {"block_size": 64, "num_warps": 8}, "head_dim=128": {"block_size": 32, "num_warps": 4}, "head_dim=256": {"block_size": 16, "num_warps": 4}}
+      "entries": {"head_dim=64": {"block_size": 64, "num_warps": 4}, "head_dim=128": {"block_size": 32, "num_warps": 4}, "head_dim=256": {"block_size": 16, "num_warps": 4}}
     },
     "gdn_chunk_scan": {
       "traits": ["dtype", "head_dim"],
