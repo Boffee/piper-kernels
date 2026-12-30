@@ -7,6 +7,7 @@ across spawned pure-CPU workers (zero CUDA/ROCm contexts, zero GPU VRAM).
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import importlib
 import io
@@ -20,7 +21,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import Future, as_completed
 from contextlib import contextmanager, redirect_stdout, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, fields
@@ -382,12 +383,63 @@ def _build_compile_job(
     return job
 
 
+def _job_sort_key(job: CompileJob) -> tuple[int, int, int]:
+    """Order heavier kernels first (warps, constexpr tile magnitude, stages) to cut tail lag."""
+    raw_warps = job.options.get("num_warps", 4)
+    num_warps = raw_warps if isinstance(raw_warps, int) and not isinstance(raw_warps, bool) else 4
+    raw_stages = job.options.get("num_stages", 1)
+    num_stages = (
+        raw_stages if isinstance(raw_stages, int) and not isinstance(raw_stages, bool) else 1
+    )
+    const_sum = (
+        sum(
+            v
+            for v in job.constexprs.values()
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0
+        )
+        if isinstance(job.constexprs, Mapping)
+        else 0
+    )
+    return (-num_warps, -const_sum, -num_stages)
+
+
+@dataclass(slots=True)
+class PrecompileBatch:
+    """Handle to one submitted group of pure-CPU precompile jobs."""
+
+    _items: tuple[tuple[str, Future[bool]], ...]
+    _attempted: set[str]
+
+    def __bool__(self) -> bool:
+        return bool(self._items)
+
+    def wait(self) -> int:
+        """Wait for every job in this batch and return the count that succeeded."""
+        if not self._items:
+            return 0
+        ok = sum(1 for fut in as_completed(fut for _, fut in self._items) if fut.result())
+        self._attempted.update(h for h, _ in self._items)
+        self._items = ()
+        return ok
+
+    def cancel(self) -> None:
+        """Cancel unstarted jobs and drain any already-running jobs cleanly."""
+        if not self._items:
+            return
+        in_flight = [(h, fut) for h, fut in self._items if not fut.cancel()]
+        for h, fut in in_flight:
+            with suppress(Exception):
+                fut.result()
+                self._attempted.add(h)
+        self._items = ()
+
+
 class PrecompilePool:
     """Lazy multi-process CPU Triton/Gluon compiler pool shared across stage sweeps."""
 
     def __init__(self, max_workers: int | None = None) -> None:
         self.max_workers = default_compile_workers() if max_workers is None else max_workers
-        self._executor: ProcessPoolExecutor | None = None
+        self._executor: concurrent.futures.ProcessPoolExecutor | None = None
         self._attempted: set[str] = set()
 
     def __enter__(self) -> PrecompilePool:
@@ -399,7 +451,7 @@ class PrecompilePool:
     def close(self) -> None:
         """Shut down the worker process pool if it was lazily started."""
         if self._executor is not None:
-            self._executor.shutdown(wait=True)
+            self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
 
     def _capture(
@@ -501,24 +553,45 @@ class PrecompilePool:
             seen_hashes.update(job.cache_hash for job in jobs)
         return jobs
 
-    def compile(self, jobs: Sequence[CompileJob]) -> int:
-        """Compile previously captured ``jobs`` across spawned pure-CPU workers."""
-        if self.max_workers <= 1:
-            return 0
-        stage_hook, hook_ok = _pickleable_stage_hook()
-        if not hook_ok or not jobs or (self._executor is None and len(jobs) < 2):
-            return 0
+    def submit_batches(self, batches: Sequence[Sequence[CompileJob]]) -> list[PrecompileBatch]:
+        """Submit per-shape job batches (heaviest-first per batch) without blocking.
 
-        self._attempted.update(job.cache_hash for job in jobs)
+        Returns one :class:`PrecompileBatch` per input batch so callers can wait on shape ``i``
+        and immediately start GPU benchmarking while shapes ``i+1..`` keep compiling on CPU.
+        """
+        total_jobs = sum(len(b) for b in batches)
+        if self.max_workers <= 1 or total_jobs == 0 or (self._executor is None and total_jobs < 2):
+            return [PrecompileBatch((), self._attempted) for _ in batches]
+        stage_hook, hook_ok = _pickleable_stage_hook()
+        if not hook_ok:
+            return [PrecompileBatch((), self._attempted) for _ in batches]
+
         if self._executor is None:
-            self._executor = ProcessPoolExecutor(
+            self._executor = concurrent.futures.ProcessPoolExecutor(
                 max_workers=self.max_workers,
                 mp_context=multiprocessing.get_context("spawn"),
                 initializer=_worker_init,
                 initargs=(str(knobs.cache.dir), tuple(p for p in sys.path if p), stage_hook),
             )
-        futures = [self._executor.submit(_compile_one, job) for job in jobs]
-        return sum(1 for fut in as_completed(futures) if fut.result())
+        executor = self._executor
+        return [
+            PrecompileBatch(
+                tuple(
+                    (job.cache_hash, executor.submit(_compile_one, job))
+                    for job in sorted(batch, key=_job_sort_key)
+                ),
+                self._attempted,
+            )
+            for batch in batches
+        ]
+
+    def compile(self, jobs: Sequence[CompileJob]) -> int:
+        """Compile previously captured ``jobs`` across spawned pure-CPU workers."""
+        batch = self.submit_batches((jobs,))[0]
+        try:
+            return batch.wait()
+        finally:
+            batch.cancel()
 
     def precompile(
         self,
@@ -533,6 +606,7 @@ class PrecompilePool:
 __all__ = [
     "CapturedKernelAST",
     "CompileJob",
+    "PrecompileBatch",
     "PrecompilePool",
     "capture_kernel_asts",
     "cuda_spill_stores",

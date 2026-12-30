@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import importlib
 import json
 import os
@@ -9,6 +10,7 @@ import shutil
 import sys
 import weakref
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -859,11 +861,29 @@ def test_multi_runner_coarse_screening_and_ephemeral_cache(
 def test_tune_stage_materializes_runners_before_precompile_capture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify fixture prep runs outside capture, releases per shape, and batches compile."""
+    """Verify fixture prep runs outside capture, releases per shape, and overlaps per-shape wait."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    runner_capturing, probe_capturing, compiled_batches = [], [], []
+    runner_capturing, probe_capturing, events = [], [], []
     seen_hash_sets: list[set[str] | None] = []
     live, peak = 0, 0
+
+    class _FakeBatch:
+        def __init__(self, idx: int, size: int) -> None:
+            self.idx = idx
+            self.pending = size > 0
+
+        def __bool__(self) -> bool:
+            return self.pending
+
+        def wait(self) -> int:
+            events.append(f"wait:{self.idx}")
+            self.pending = False
+            return 1
+
+        def cancel(self) -> None:
+            if self.pending:
+                events.append(f"cancel:{self.idx}")
+                self.pending = False
 
     class _FakePool:
         def capture(
@@ -877,11 +897,12 @@ def test_tune_stage_materializes_runners_before_precompile_capture(
                     probe()
             finally:
                 _precompile._CAPTURING.reset(tok)
+            events.append(f"capture:{len(seen_hash_sets) - 1}")
             return ["job"]
 
-        def compile(self, jobs: Any) -> int:
-            compiled_batches.append(len(jobs))
-            return len(jobs)
+        def submit_batches(self, batches: Any) -> list[_FakeBatch]:
+            events.append(f"submit:{[len(b) for b in batches]}")
+            return [_FakeBatch(i, len(b)) for i, b in enumerate(batches)]
 
     class _FixtureToken:
         pass
@@ -900,7 +921,10 @@ def test_tune_stage_materializes_runners_before_precompile_capture(
 
         def _run(cfg: _ValCfg, _tok: _FixtureToken = token) -> torch.Tensor:
             _ = _tok
-            probe_capturing.append(_precompile.is_capturing())
+            capturing = _precompile.is_capturing()
+            probe_capturing.append(capturing)
+            if not capturing and cfg == _ValCfg(1) and f"tune:{shape}" not in events:
+                events.append(f"tune:{shape}")
             return torch.tensor([float(shape + cfg.val)])
 
         return _run
@@ -923,10 +947,159 @@ def test_tune_stage_materializes_runners_before_precompile_capture(
     )
     assert len(report.results) == 2
     assert all(not s for s in runner_capturing)
-    assert (peak, compiled_batches, len(seen_hash_sets)) == (1, [2], 2)
+    assert (peak, len(seen_hash_sets)) == (1, 2)
     assert seen_hash_sets[0] is not None
     assert seen_hash_sets[0] is seen_hash_sets[1]
     assert set(probe_capturing) == {False, True}
+    # Shape 0 waits and tunes before shape 1's compile batch is awaited.
+    assert events == [
+        "capture:0",
+        "capture:1",
+        "submit:[1, 1]",
+        "wait:0",
+        "tune:64",
+        "wait:1",
+        "tune:128",
+    ]
+
+
+def test_precompile_submit_batches_heaviest_first_and_cancel_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify heaviest-first ordering, 2x1-job spawn threshold, and reverse cancel cleanup."""
+    submitted: list[str] = []
+    shutdown_calls: list[tuple[bool, bool]] = []
+    spawned = [0]
+
+    class _FakeExecutor:
+        def __init__(self, **_kw: Any) -> None:
+            spawned[0] += 1
+
+        def submit(self, _fn: Any, job: _precompile.CompileJob) -> Future[bool]:
+            submitted.append(job.cache_hash)
+            fut: Future[bool] = Future()
+            if job.cache_hash in {"pair_a", "pair_b", "in_flight"} or job.cache_hash.startswith(
+                "s0_"
+            ):
+                fut.set_result(True)
+            elif job.cache_hash == "broken":
+                fut.set_exception(RuntimeError("worker crashed"))
+            return fut
+
+        def shutdown(self, *, wait: bool = True, cancel_futures: bool = False) -> None:
+            shutdown_calls.append((wait, cancel_futures))
+
+    def _job(name: str, *, warps: int = 4, bm: int = 32, stages: int = 1) -> _precompile.CompileJob:
+        return _precompile.CompileJob(
+            cache_hash=name,
+            module="m",
+            qualname="q",
+            is_gluon=False,
+            signature={},
+            constexprs={(0,): bm},
+            attrs={},
+            target=None,
+            options={"num_warps": warps, "num_stages": stages},
+        )
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", _FakeExecutor)
+    pool = _precompile.PrecompilePool(max_workers=4)
+    # 1. Single job on unstarted pool stays inline; 2x1-job batches DO spawn workers.
+    assert not pool.submit_batches([[_job("only_one")]])[0]
+    assert spawned[0] == 0
+    pair_batches = pool.submit_batches([[_job("pair_a")], [_job("pair_b")]])
+    assert spawned[0] == 1
+    assert [b.wait() for b in pair_batches] == [1, 1]
+    assert pool._attempted == {"pair_a", "pair_b"}
+    submitted.clear()
+    pool._attempted.clear()
+
+    # 2. Within each batch, heaviest (warps, constexpr sum, stages) runs first.
+    batches = pool.submit_batches(
+        [
+            [_job("s0_light", warps=2, bm=16), _job("s0_heavy", warps=8, bm=64)],
+            [
+                _job("s1_med", warps=4, bm=32, stages=1),
+                _job("s1_med_s2", warps=4, bm=32, stages=2),
+                _job("s1_wide", warps=4, bm=128, stages=1),
+                _job("broken", warps=8, bm=64, stages=1),
+                _job("in_flight", warps=8, bm=128, stages=1),
+            ],
+        ]
+    )
+    assert submitted == [
+        "s0_heavy",
+        "s0_light",
+        "in_flight",
+        "broken",
+        "s1_wide",
+        "s1_med_s2",
+        "s1_med",
+    ]
+
+    # Waiting batch 0 records batch 0; cancelling batch 1 skips queued & broken futures while
+    # recording the completed in-flight job; close() requests cancel_futures=True.
+    assert batches[0].wait() == 2
+    assert not batches[0]
+    assert pool._attempted == {"s0_heavy", "s0_light"}
+    batches[1].cancel()
+    assert not batches[1]
+    assert pool._attempted == {"s0_heavy", "s0_light", "in_flight"}
+    pool.close()
+    assert shutdown_calls == [(True, True)]
+
+    # Verify tune_stage cancels remaining batches in reverse order when tuning fails mid-stage.
+    cancel_order: list[int] = []
+
+    class _CancelBatch:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.pending = True
+
+        def __bool__(self) -> bool:
+            return self.pending
+
+        def wait(self) -> int:
+            self.pending = False
+            return 1
+
+        def cancel(self) -> None:
+            if self.pending:
+                cancel_order.append(self.idx)
+                self.pending = False
+
+    class _CancelPool:
+        def capture(self, *_a: Any, **_kw: Any) -> list[str]:
+            return ["j"]
+
+        def submit_batches(self, b: Any) -> list[_CancelBatch]:
+            return [_CancelBatch(i) for i in range(len(b))]
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    def _boom_runners(shape: int) -> Any:
+        def _run(_cfg: _ValCfg) -> torch.Tensor:
+            if shape == 64:
+                raise RuntimeError("boom on shape 0")
+            return torch.ones(1)
+
+        return _run
+
+    defn = _make_stage(
+        "test.cancel_order",
+        backends=("hip",),
+        shapes=(64, 128, 256),
+        candidates=lambda _t, _s: (_ValCfg(1),),
+    )
+    with pytest.raises(RuntimeError, match="boom on shape 0"):
+        engine.tune_stage(
+            defn,
+            engine.StageHarness(runners=_boom_runners),
+            _GFX1201,
+            engine.TournamentConfig(compile_workers=2),
+            compile_pool=_CancelPool(),  # type: ignore[arg-type]
+        )
+    assert cancel_order == [2, 1]
 
 
 def test_prod_rejection_records_reason_warns_in_report_and_blocks_write_on_parity(
