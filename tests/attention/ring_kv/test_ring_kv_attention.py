@@ -487,6 +487,17 @@ def test_schedule_selection_splits_and_direct_paths() -> None:
     with pytest.raises(ValueError, match="block_m"):
         _ring_kv_amd_tuning.validate_tuning(bad_d256, arch="gfx1201")
 
+    # Compact Split-KV partials budget workspace by exact m_real (not padded m_pad): at
+    # batch=8192, m_real=1, D=256, bytes_per_split is ~8.4 MB (< 64 MB cap) so split_k > 1,
+    # whereas padding to block_m=16 (~135 MB/split) would force split_k == 1.
+    compact_plan = _ring_kv_dispatch.select_plan(
+        AcceleratorTarget("hip", "gfx1201"),
+        RingKVInputs(batch=8192, seq_q=1, q_heads=1, kv_heads=1, head_dim=256, cache_cap=4096),
+        num_multiprocessors=65536,
+    )
+    assert compact_plan.split_k > 1
+    assert not hasattr(compact_plan, "m_pad")
+
 
 # ---------------------------------------------------------------------------
 # GPU parity, kernel-launch, opcheck, torch.compile, and Graph tests
@@ -576,6 +587,9 @@ def test_gpu_parity_dflash2_and_swa_wrapped_ring(
         ("mha_gqa1", 2, 12, 4, 4, 128, 128, [30, 260], 12, False, None, False),
         # Non-power-of-2 GQA (pack_gqa=False) with wrapped ring + extra KV
         ("nonpow2_gqa3", 2, 12, 12, 4, 128, 128, [30, 260], 12, True, 95, False),
+        # Split-KV compact partials with unaligned m_real (m_real % block_m != 0) on both pack modes
+        ("split_unaligned_pack", 2, 3, 4, 2, 128, 2048, [100, 2100], 7, True, None, True),
+        ("split_unaligned_unpack", 1, 17, 3, 1, 128, 2048, [2100], None, False, None, True),
     ],
 )
 def test_gpu_target_workloads_and_kernel_dispatch(  # noqa: PLR0913, PLR0917 - parametrized table
@@ -635,6 +649,61 @@ def test_gpu_target_workloads_and_kernel_dispatch(  # noqa: PLR0913, PLR0917 - p
         assert names == ["ring_kv_attention_kernel", "ring_kv_split_reduce_kernel"]
     else:
         assert names == ["ring_kv_attention_kernel"]
+    _assert_parity(got_out, ref_out, got_lse, ref_lse, dtype=torch.bfloat16)
+
+
+@pytest.mark.gpu
+@_GPU_REQUIRED
+@pytest.mark.parametrize(
+    ("q_heads", "kv_heads", "expect_pack"),
+    [
+        (4, 2, True),  # m_real = 3 * 2 = 6 (% block_m != 0), h_eff = 2
+        (3, 1, False),  # m_real = 3 (% block_m != 0), h_eff = 3
+    ],
+)
+def test_gpu_single_split_compact_partials_unaligned_m_real(
+    q_heads: int, kv_heads: int, expect_pack: bool
+) -> None:
+    """Verify block_s == 1 compact partial strides with bh_eff > 0 and m_real % block_m != 0."""
+    q, kc, vc, cl, _, _ = _make_inputs(
+        batch=2,
+        seq_q=3,
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        head_dim=128,
+        cache_cap=32,
+        cache_lens=[17, 45],
+        seq_extra=None,
+        dtype=torch.bfloat16,
+        device="cuda",
+        seed=2027 + q_heads,
+    )
+    plan = _ring_kv_dispatch.select_plan(
+        AcceleratorTarget.from_device(q.device),
+        RingKVInputs(
+            batch=2,
+            seq_q=3,
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            head_dim=128,
+            cache_cap=32,
+            eff_left=511,
+        ),
+        num_multiprocessors=device_multiprocessor_count(q.device),
+    )
+    assert plan.pack_gqa is expect_pack
+    assert plan.split_k == 1
+    assert plan.reduce_block_s == 1
+    sinks = torch.linspace(-0.5, 0.5, q_heads, device="cuda", dtype=torch.float32)
+    with torch.inference_mode():
+        ref_out, ref_lse = ring_kv_attention_reference(
+            q, kc, vc, cl, sinks=sinks, is_causal=True, window_left=511, return_lse=True
+        )
+        with capture_triton_launches() as launches:
+            got_out, got_lse = ring_kv_attention(
+                q, kc, vc, cl, sinks=sinks, is_causal=True, window_left=511, return_lse=True
+            )
+    assert list(launches) == ["ring_kv_attention_kernel", "ring_kv_split_reduce_kernel"]
     _assert_parity(got_out, ref_out, got_lse, ref_lse, dtype=torch.bfloat16)
 
 

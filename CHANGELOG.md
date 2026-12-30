@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `ring_kv_attention`: eliminated `m_pad` padding from Split-KV partial workspaces (`[B, H_eff,
+  split_k, m_real, D]` with masked epilogue stores), removing `RingKVPlan.m_pad`, the per-tile
+  `_max_splits` closure in `_ring_kv/_planning.py`, and the `m_pad` parameter from
+  `ring_kv_split_reduce_kernel` (up to `16x` smaller Split-KV workspace at `m_real=1, block_m=16`).
+  Updated the manual `sm80` `attn_d256` seed in `attention/_ring_kv/_nvidia/tuning.json`
+  (`bm=16` `block_k: 32 -> 16`, `bm=32` `num_warps: 4 -> 8`, clearing both the `44B`
+  masked-partials spill and pre-existing `116B`/`32B` `unpack-direct` spills) and refreshed all 4
+  `gfx1201` `ring_kv.*` stages (`73/73` `FRESH`, zero-spill).
 - Removed dead legacy CU-vs-WGP (`eff_mps` vs `eff_cus`) wave-planner toggles in
   `ops/_hyper_connections/_planning.py` and `ops/_moe_router/_planning.py`, deleted unused
   `WaveSchedule.has_two_term_costs` from `piper_kernels._tuning`, replaced stale `"Model C"`

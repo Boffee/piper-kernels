@@ -159,14 +159,15 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
     )
     gate_is_scalar = bool(attn_gate is not None and attn_gate.shape[-1] == 1)
 
+    m_real = (seq_q * gqa) if plan.pack_gqa else seq_q
     if emit_partials:
         stage_out = torch.empty(
-            (batch, plan.h_eff, plan.split_k, plan.m_pad, head_dim),
+            (batch, plan.h_eff, plan.split_k, m_real, head_dim),
             dtype=torch.float32,
             device=dev,
         )
         stage_lse = torch.empty(
-            (batch, plan.h_eff, plan.split_k, plan.m_pad),
+            (batch, plan.h_eff, plan.split_k, m_real),
             dtype=torch.float32,
             device=dev,
         )
@@ -200,7 +201,7 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
             q_heads,
             plan.h_eff,
             plan.m_blocks,
-            plan.m_pad,
+            m_real if emit_partials else 0,
             plan.split_k,
             scale,
             -1 if eff_left is None else int(eff_left),
@@ -242,7 +243,6 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
                 seq_q,
                 q_heads,
                 kv_heads,
-                plan.m_pad,
                 plan.split_k,
                 gqa=gqa if plan.pack_gqa else 1,
                 pack_gqa=plan.pack_gqa,
