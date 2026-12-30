@@ -46,6 +46,12 @@
         {"config": {"block_m": 32, "block_n": 128, "block_k": 32, "num_warps": 8, "num_stages": 2}},
         {"config": {"block_m": 64, "block_n": 128, "block_k": 16, "num_warps": 8, "num_stages": 2}}
       ]
+    },
+    "attn_d256": {
+      "tiles": [
+        {"config": {"block_m": 16, "block_n": 256, "block_k": 16, "num_warps": 4, "num_stages": 2}},
+        {"config": {"block_m": 32, "block_n": 256, "block_k": 16, "num_warps": 8, "num_stages": 2}}
+      ]
     }
   },
   "sm120": {

@@ -7,6 +7,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `ring_kv_attention` & `trellis_attention`: eliminated `m_pad` / `m_pad_tail` padding from
+  Split-KV partial workspaces (`[B, H_eff, split_k, m_real, D]` with masked epilogue stores):
+  - `ring_kv_attention`: removed `RingKVPlan.m_pad`, the per-tile `_max_splits` closure in
+    `_ring_kv/_planning.py`, and `m_pad` from `ring_kv_split_reduce_kernel` (up to `16x` smaller
+    Split-KV workspace at `m_real=1, block_m=16`), updated the manual `sm80` `attn_d256` seed in
+    `attention/_ring_kv/_nvidia/tuning.json` (`bm=16` `block_k: 32 -> 16`, `bm=32` `num_warps:
+    4 -> 8`), and refreshed all 4 `gfx1201` `ring_kv.*` stages.
+  - `trellis_attention`: removed `AttentionPlan.m_pad_tail` and `PreparedStages.m_pad_tail`,
+    switched `trellis_kv_live_tail_attn_kernel` to masked compact partial stores with an
+    epilogue-only `m_real_tail` parameter (also clearing a pre-existing `4B` `sm120` `d256` unpack
+    spill), dropped `m_pad_tail` from `trellis_kv_split_reduce_unrotate_kernel` (`1.016–1.024x`
+    faster on unaligned small-`M` RX 9070 XT tail+reduce with up to `16x` smaller workspace), and
+    refreshed `gfx1201` `trellis_kv.*` stages (`tail_d128` `bm=32` unlocked zero-spill
+    `block_k=32, num_warps=4`, `1.47x`; `fused_tail_max_cap: 64 -> 80`; `73/73` `FRESH`,
+    zero-spill).
 - Removed dead legacy CU-vs-WGP (`eff_mps` vs `eff_cus`) wave-planner toggles in
   `ops/_hyper_connections/_planning.py` and `ops/_moe_router/_planning.py`, deleted unused
   `WaveSchedule.has_two_term_costs` from `piper_kernels._tuning`, replaced stale `"Model C"`

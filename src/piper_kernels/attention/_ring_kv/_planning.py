@@ -105,10 +105,8 @@ def build_ring_kv_plan(
     work_cap = MAX_SPLITS if calibrated else max(1, est_kv // _UNCALIBRATED_MIN_TOKENS_PER_SPLIT)
     target_warps = min(_MAX_TARGET_WARPS_PER_CU, resolve_max_warps_per_cu(target) // 2)
 
-    def _max_splits(cfg: TileConfig) -> int:
-        m_pad = _cdiv(m_real, cfg.block_m) * cfg.block_m
-        bytes_per_split = max(1, inputs.batch * h_eff * m_pad * (inputs.head_dim + 1) * 4)
-        return min(MAX_SPLITS, work_cap, max(1, SPLIT_K_WORKSPACE_BYTES // bytes_per_split))
+    bytes_per_split = max(1, inputs.batch * h_eff * m_real * (inputs.head_dim + 1) * 4)
+    max_splits = min(MAX_SPLITS, work_cap, max(1, SPLIT_K_WORKSPACE_BYTES // bytes_per_split))
 
     tile, split_k = select_splitk_tile(
         schedule,
@@ -118,7 +116,7 @@ def build_ring_kv_plan(
         batch=inputs.batch * h_eff,
         num_multiprocessors=eff_mps,
         target_warps_per_mp=target_warps,
-        max_splits=_max_splits,
+        max_splits=max_splits,
     )
     m_blocks = _cdiv(m_real, tile.block_m)
     reduce_block_s, reduce_num_warps = resolve_reduce_config(
@@ -133,7 +131,6 @@ def build_ring_kv_plan(
         num_warps=tile.num_warps,
         num_stages=tile.num_stages,
         m_blocks=m_blocks,
-        m_pad=m_blocks * tile.block_m,
         h_eff=h_eff,
         split_k=split_k,
         reduce_block_s=reduce_block_s,

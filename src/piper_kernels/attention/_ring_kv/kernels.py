@@ -138,8 +138,8 @@ def ring_kv_attention_kernel(
     cache_len_ptr,  # [B] int32/int64
     ke_ptr,  # optional [B, seq_extra, Hkv, D] fp16/bf16
     ve_ptr,  # optional [B, seq_extra, Hkv, D] fp16/bf16
-    out_ptr,  # [B, seq_q, Hq, D] (direct) or [B, H_eff, split_k, m_pad, D] fp32 (partials)
-    lse_ptr,  # [B, seq_q, Hq] (direct, store_lse) or [B, H_eff, split_k, m_pad] fp32 (partials)
+    out_ptr,  # [B, seq_q, Hq, D] (direct) or [B, H_eff, split_k, m_real, D] fp32 (partials)
+    lse_ptr,  # [B, seq_q, Hq] (direct, store_lse) or [B, H_eff, split_k, m_real] fp32 (partials)
     q_sb,
     q_sq,
     q_sh,
@@ -162,7 +162,7 @@ def ring_kv_attention_kernel(
     num_q_heads,
     num_eff_heads,
     m_blocks,
-    m_pad,
+    m_real,
     split_k,
     sm_scale,
     win_left,
@@ -308,14 +308,18 @@ def ring_kv_attention_kernel(
     out_blk = acc * inv_l[:, None]
 
     # Recompute row coordinates after the MMA loop so m_offs/q_idx/hq/m_valid stay dead in-loop.
+    # Passing m_real separately from seq_q prevents LLVM from CSE-hoisting ep_valid across the
+    # MMA loop on CUDA (keeping d64 zero-spill).
     ep_m = m_block * block_m + tl.arange(0, block_m)
     if emit_partials:
-        out_base = (bh_eff64 * split_k + split_id.to(tl.int64)) * m_pad
+        ep_valid = ep_m < m_real
+        out_base = (bh_eff64 * split_k + split_id.to(tl.int64)) * m_real
         tl.store(
             out_ptr + (out_base + ep_m[:, None].to(tl.int64)) * head_dim + d[None, :],
             out_blk,
+            mask=ep_valid[:, None],
         )
-        tl.store(lse_ptr + out_base + ep_m.to(tl.int64), lse_log2)
+        tl.store(lse_ptr + out_base + ep_m.to(tl.int64), lse_log2, mask=ep_valid)
     else:
         ep_valid, ep_q, ep_hq = _decode_m_rows(ep_m, seq_q, h_eff, h_kv, gqa, pack_gqa)
         row_id = (b64 * seq_q + ep_q.to(tl.int64)) * num_q_heads + ep_hq.to(tl.int64)
@@ -330,8 +334,8 @@ def ring_kv_attention_kernel(
 
 @triton.jit
 def ring_kv_split_reduce_kernel(
-    split_out_ptr,  # [B, H_eff, split_k, m_pad, D] fp32
-    split_lse_ptr,  # [B, H_eff, split_k, m_pad] fp32 (base-2 log)
+    split_out_ptr,  # [B, H_eff, split_k, m_real, D] fp32
+    split_lse_ptr,  # [B, H_eff, split_k, m_real] fp32 (base-2 log)
     sinks_ptr,  # optional [Hq] fp16/bf16/fp32
     gate_ptr,  # optional [B, seq_q, Hq, 1|D] fp16/bf16/fp32
     out_ptr,  # [B, seq_q, Hq, D] fp16/bf16
@@ -344,7 +348,6 @@ def ring_kv_split_reduce_kernel(
     seq_q,
     num_q_heads,
     num_kv_heads,
-    m_pad,
     split_k,
     gqa: tl.constexpr,
     pack_gqa: tl.constexpr,
@@ -382,13 +385,15 @@ def ring_kv_split_reduce_kernel(
     if pack_gqa:
         bh_eff = b64 * num_kv_heads + (hq // gqa)
         m_row = sq * gqa + (hq % gqa)
+        m_real = seq_q * gqa
     else:
         bh_eff = b64 * num_q_heads + hq
         m_row = sq
+        m_real = seq_q
 
     d = tl.arange(0, head_dim)
     if block_s == 1:
-        base = bh_eff * m_pad + m_row
+        base = bh_eff * m_real + m_row
         lse_log2 = tl.load(split_lse_ptr + base)
         out_vec = tl.load(split_out_ptr + base * head_dim + d)
         nan_flag = (lse_log2 != lse_log2) | (lse_log2 == float("inf"))  # noqa: PLR0124
@@ -404,7 +409,7 @@ def ring_kv_split_reduce_kernel(
             s_idx = s0 + s_base_offs
             s_mask = s_idx < split_k
             lse_blk = tl.load(
-                split_lse_ptr + (bh_eff * split_k + s_idx.to(tl.int64)) * m_pad + m_row,
+                split_lse_ptr + (bh_eff * split_k + s_idx.to(tl.int64)) * m_real + m_row,
                 mask=s_mask,
                 other=-float("inf"),
             )
@@ -426,7 +431,7 @@ def ring_kv_split_reduce_kernel(
 
             o_blk = tl.load(
                 split_out_ptr
-                + ((bh_eff * split_k + s_idx[:, None].to(tl.int64)) * m_pad + m_row) * head_dim
+                + ((bh_eff * split_k + s_idx[:, None].to(tl.int64)) * m_real + m_row) * head_dim
                 + d[None, :],
                 mask=s_mask[:, None],
                 other=0.0,

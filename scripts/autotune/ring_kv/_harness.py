@@ -89,7 +89,6 @@ def _pin_plan(
         num_warps=cfg.num_warps,
         num_stages=cfg.num_stages,
         m_blocks=m_blocks,
-        m_pad=m_blocks * cfg.block_m,
         h_eff=h_eff,
         split_k=split_k,
         reduce_block_s=rbs,
@@ -403,16 +402,16 @@ def prepare_reduce_trait_stage(
         q_heads, kv_heads, gqa = 32, 4, 8
         out_runners: list[Callable[[BlockConfig], torch.Tensor]] = []
         for idx, (batch, seq_q, split_k) in enumerate(((1, 1, 32), (1, 4, 16), (64, 4, 8))):
-            m_pad = max(16, _cdiv(seq_q * gqa, 16) * 16)
+            m_real = seq_q * gqa
             gen = torch.Generator(device=dev).manual_seed(401 + idx + head_dim)
             sout = torch.randn(
-                (batch, kv_heads, split_k, m_pad, head_dim),
+                (batch, kv_heads, split_k, m_real, head_dim),
                 generator=gen,
                 device=dev,
                 dtype=torch.float32,
             )
             slse = torch.randn(
-                (batch, kv_heads, split_k, m_pad), generator=gen, device=dev, dtype=torch.float32
+                (batch, kv_heads, split_k, m_real), generator=gen, device=dev, dtype=torch.float32
             )
             sinks = torch.randn((q_heads,), generator=gen, device=dev, dtype=torch.float32)
             gate = torch.randn(
@@ -432,7 +431,6 @@ def prepare_reduce_trait_stage(
                 _b: int = batch,
                 _sq: int = seq_q,
                 _sk: int = split_k,
-                _mp: int = m_pad,
                 _so: torch.Tensor = sout,
                 _sl: torch.Tensor = slse,
                 _sn: torch.Tensor = sinks,
@@ -455,7 +453,6 @@ def prepare_reduce_trait_stage(
                         _sq,
                         q_heads,
                         kv_heads,
-                        _mp,
                         _sk,
                         gqa=gqa,
                         pack_gqa=True,

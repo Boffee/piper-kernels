@@ -211,28 +211,64 @@ _TRELLIS_LIVE_TAIL_AMD_TILES = [
 ]
 _LIVE_TAIL_CASES = [
     *(
-        pytest.param((p.values[0], p.values[1], st, st, pq, 8, 4), id=f"{tag}-{p.id}")
+        pytest.param((p.values[0], p.values[1], st, st, pq, 8, 4, True), id=f"{tag}-{p.id}")
         for (st, pq), tag in zip(
             _cs.LIVE_TAIL_SPARSE_MODES, ("dense", "sparse", "sparse_pq"), strict=True
         )
         for p in _TRELLIS_LIVE_TAIL_AMD_TILES
     ),
     pytest.param(
-        (256, _amd_t.ARCH_TUNINGS["gfx1201"].tail_d256.tiles[-1].config, True, False, True, 16, 1),
+        (
+            256,
+            _amd_t.ARCH_TUNINGS["gfx1201"].tail_d256.tiles[-1].config,
+            True,
+            False,
+            True,
+            16,
+            1,
+            True,
+        ),
         id="bt1-d256",
+    ),
+    # Unpacked (pack_gqa=False, seq_q >= 64) live-tail canaries for D=128 and D=256.
+    pytest.param(
+        (
+            128,
+            _amd_t.ARCH_TUNINGS["gfx1201"].tail_d128.tiles[-1].config,
+            True,
+            True,
+            True,
+            8,
+            4,
+            False,
+        ),
+        id="unpack-sparse_pq-d128",
+    ),
+    pytest.param(
+        (
+            256,
+            _amd_t.ARCH_TUNINGS["gfx1201"].tail_d256.tiles[0].config,
+            True,
+            True,
+            True,
+            8,
+            4,
+            False,
+        ),
+        id="unpack-sparse_pq-d256",
     ),
 ]
 
 
 @pytest.mark.parametrize("spec", _LIVE_TAIL_CASES)
 def test_trellis_kv_amd_live_tail_zero_spills(spec: tuple[Any, ...]) -> None:
-    head_dim, tail, sparse_tail, sparse_per_head, sparse_pq, gqa, block_tokens = spec
+    head_dim, tail, sparse_tail, sparse_per_head, sparse_pq, gqa, block_tokens, pack_gqa = spec
     src = ASTSource(
         _trellis_triton.trellis_kv_live_tail_attn_kernel,
         _cs.LIVE_TAIL_SIG,
         constexprs={
             "gqa": gqa,
-            "pack_gqa": True,
+            "pack_gqa": pack_gqa,
             "has_left": True,
             "has_right": True,
             "block_m": tail.block_m,
@@ -245,7 +281,7 @@ def test_trellis_kv_amd_live_tail_zero_spills(spec: tuple[Any, ...]) -> None:
         },
         attrs=_cs.LIVE_TAIL_ATTRS,
     )
-    _compile_clean(
+    _, isa = _compile_clean(
         src,
         "gfx1201",
         num_warps=tail.num_warps,
@@ -253,6 +289,7 @@ def test_trellis_kv_amd_live_tail_zero_spills(spec: tuple[Any, ...]) -> None:
         lds_fence_opt=True,
         check_lds_only_fences=True,
     )
+    assert "global_store_b128" in isa
 
 
 _PREP_QUERY_CASES = [

@@ -413,6 +413,7 @@ def test_trellis_kv_plan_invariants_across_all_arches_and_edge_shapes() -> None:
             if inp.has_tail and not plan.use_fused_small_tail:
                 assert plan.m_blocks_tail >= 1
                 assert plan.tail_split_k >= 1
+                assert not hasattr(plan, "m_pad_tail")
 
 
 def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:

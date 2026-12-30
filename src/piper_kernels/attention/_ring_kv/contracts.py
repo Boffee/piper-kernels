@@ -54,7 +54,6 @@ class RingKVPlan:
     num_warps: int
     num_stages: int
     m_blocks: int
-    m_pad: int
     h_eff: int
     split_k: int
     reduce_block_s: int

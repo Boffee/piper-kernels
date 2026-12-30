@@ -88,8 +88,8 @@ def trellis_kv_live_tail_attn_kernel(
     tk_ptr,  # [B, tail_cap, Hkv, D] fp16/bf16
     tv_ptr,  # [B, tail_cap, Hkv, D] fp16/bf16
     tail_len_ptr,  # [B] int32
-    tail_out_ptr,  # [B, H_eff, tail_split_k, M_pad_tail, D] fp32
-    tail_lse_ptr,  # [B, H_eff, tail_split_k, M_pad_tail] fp32 (base-2 log)
+    tail_out_ptr,  # [B, H_eff, tail_split_k, m_real_tail, D] fp32
+    tail_lse_ptr,  # [B, H_eff, tail_split_k, m_real_tail] fp32 (base-2 log)
     q_sb,
     q_sh,
     q_ss,
@@ -101,7 +101,7 @@ def trellis_kv_live_tail_attn_kernel(
     tv_st,
     seq_q,
     tail_cap,
-    m_pad_tail,
+    m_real_tail,
     tail_split_k,
     num_eff_heads,
     sm_scale,
@@ -270,11 +270,17 @@ def trellis_kv_live_tail_attn_kernel(
     inv_l, lse_blk = _finalize_lse(m_i, l_i)
     out_blk = acc * inv_l[:, None]
 
-    out_base = (bh_eff * tail_split_k + split_id) * m_pad_tail
+    # Recompute row coordinates after the MMA loop with an epilogue-only m_real_tail arg so
+    # LLVM cannot CSE-hoist ep_valid across the MMA loop on CUDA (0 spills on sm120 d256 unpack).
+    ep_m = (m_block * block_m).to(tl.int32) + tl.arange(0, block_m)
+    ep_valid = ep_m < m_real_tail
+    out_base = (bh_eff * tail_split_k + split_id) * m_real_tail
     tl.store(
-        tail_out_ptr + (out_base + m_offs[:, None].to(tl.int64)) * head_dim + d[None, :], out_blk
+        tail_out_ptr + (out_base + ep_m[:, None].to(tl.int64)) * head_dim + d[None, :],
+        out_blk,
+        mask=ep_valid[:, None],
     )
-    tl.store(tail_lse_ptr + out_base + m_offs.to(tl.int64), lse_blk)
+    tl.store(tail_lse_ptr + out_base + ep_m.to(tl.int64), lse_blk, mask=ep_valid)
 
 
 __all__ = ["trellis_kv_live_tail_attn_kernel"]
