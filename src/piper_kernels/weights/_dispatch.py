@@ -352,6 +352,7 @@ class QuantizedWeight(torch.Tensor):
     format_id: ClassVar[str] = ""
 
     _format_name: ClassVar[str]
+    _is_piper_quantized_weight: ClassVar[bool] = True
     _ATEN_OP_TABLE: ClassVar[dict[Any, Callable[..., Any]]] = {}
     _TORCH_FN_TABLE: ClassVar[dict[Any, Callable[..., Any]]] = {}
 

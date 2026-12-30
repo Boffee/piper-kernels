@@ -295,9 +295,9 @@ def _render_features_and_guardrails() -> list[str]:
         "",
         "Zero-allowlist CI checks (enforced in [`tests/architecture/`](tests/architecture/)): "
         "0 internal import cycles, 0 unreachable symbols, 0 pure pass-through callables, "
-        "concrete behavioral inheritance depth ≤ 1, 0 private `@runtime_checkable` protocols, "
-        "0 unblessed private-plumbing imports in `tests/` or `benchmarks/`, and "
-        "0 private-global monkeypatches in `tests/`.",
+        "0 function/class definitions in `__init__.py`, concrete behavioral inheritance "
+        "depth ≤ 1, 0 private `@runtime_checkable` protocols, 0 unblessed private-plumbing "
+        "imports in `tests/` or `benchmarks/`, and 0 private-global monkeypatches in `tests/`.",
         "",
         "Exact positive manifests in "
         "[`test_containment.py`](tests/architecture/test_containment.py) "

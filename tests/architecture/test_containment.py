@@ -640,6 +640,7 @@ def test_feature_fire_doors_and_vendor_isolation() -> None:
 _TRITON_FREE_SEAM_MODULES: frozenset[str] = frozenset(
     {
         "piper_kernels._input_activations",
+        "piper_kernels._stochastic_quantization",
         "piper_kernels.weights._dispatch",
         "piper_kernels.weights._storage",
         "piper_kernels.weights._convrot",
