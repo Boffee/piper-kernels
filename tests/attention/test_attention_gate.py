@@ -346,7 +346,7 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
                 attn_gate=attn_gate,
             )
             torch.cuda.synchronize()
-        assert any("convrot_int8_rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
+        assert any("convrot_int8_norm_rotate_quantize_rows_kernel" in name for name in launches)
         assert any("piper" in name for name in launches)
 
         sdpa_ref = projected_attention(
@@ -683,7 +683,7 @@ def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
                 attn_gate=attn_gate,
             )
             torch.cuda.synchronize()
-        assert any("convrot_int8_rms_norm_rotate_quantize_rows_kernel" in name for name in launches)
+        assert any("convrot_int8_norm_rotate_quantize_rows_kernel" in name for name in launches)
         assert any("piper_attention_" in name for name in launches)
 
         general_ref = projected_attention(

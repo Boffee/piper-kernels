@@ -18,13 +18,14 @@ from piper_kernels._tuning import DispatchThreshold
 from piper_kernels.ops import (
     GraphWorkspace,
     MoERouterScoring,
+    Norm,
     PreparedActivation,
     ffn,
     linear,
     moe_ffn,
     moe_router,
+    norm,
     prepare_input,
-    rms_norm,
 )
 from piper_kernels.ops._moe_router._amd import backend as amd_backend
 from piper_kernels.ops._moe_router._amd import tuning as amd_tuning
@@ -1228,7 +1229,7 @@ def test_gpu_m1_paired_shared_gate_torch_compile_dynamic() -> None:
     ],
 )
 def test_gpu_small_batch_pdl_chained_graph_replay(weight_dtype: torch.dtype, m: int) -> None:
-    """Verify PDL producer (rms_norm) -> Split-K moe_router CUDA Graph chaining has zero races."""
+    """Verify PDL producer (norm) -> Split-K moe_router CUDA Graph chaining has zero races."""
     x_buf, w = _make_inputs(m, 256, 2048, seed=1600 + m, w_dtype=weight_dtype)
     g = torch.Generator(device="cpu").manual_seed(1650 + m)
     norm_w = _scaled_tensor((2048,), 0.2, g, offset=1.0)
@@ -1242,9 +1243,11 @@ def test_gpu_small_batch_pdl_chained_graph_replay(weight_dtype: torch.dtype, m: 
     }
     _replay_router_graph(
         x_buf,
-        lambda: moe_router(rms_norm(x_buf, norm_w, eps=1e-6), w, **router_kw),
+        lambda: moe_router(norm(x_buf, Norm.rms(norm_w, eps=1e-6)), w, **router_kw),
         lambda x_s, out: _assert_router_matches(
-            out[0], out[1], *moe_router_reference(rms_norm(x_s, norm_w, eps=1e-6), w, **router_kw)
+            out[0],
+            out[1],
+            *moe_router_reference(norm(x_s, Norm.rms(norm_w, eps=1e-6)), w, **router_kw),
         ),
         steps=8,
         seed_base=1700 + m,
@@ -1418,7 +1421,7 @@ def test_gpu_prepare_for_composes_with_moe_ffn_and_linear() -> None:
 
 @_gpu_test
 def test_gpu_prepare_for_compile_and_pdl_graph_replay() -> None:
-    """Verify dynamic fullgraph compile and rms_norm -> moe_router(prepare_for=) graph replay."""
+    """Verify dynamic fullgraph compile and norm -> moe_router(prepare_for=) graph replay."""
     _, w = _make_inputs(1, 64, 2048, seed=2101)
     g = torch.Generator(device="cpu").manual_seed(2102)
     sw = _scaled_tensor((1, 2048), 2048**-0.5, g)
@@ -1445,7 +1448,7 @@ def test_gpu_prepare_for_compile_and_pdl_graph_replay() -> None:
         x_buf = _cuda_randn(m, 2048)
 
         def _verify(x_s: torch.Tensor, out: tuple[Any, ...]) -> None:
-            normed = rms_norm(x_s, norm_w, eps=1e-6)
+            normed = norm(x_s, Norm.rms(norm_w, eps=1e-6))
             _assert_router_matches(
                 out[0], out[1], *moe_router_reference(normed, w, top_k=4, shared_gate_weight=sw)
             )
@@ -1454,7 +1457,7 @@ def test_gpu_prepare_for_compile_and_pdl_graph_replay() -> None:
         _replay_router_graph(
             x_buf,
             lambda x_buf=x_buf: moe_router(
-                rms_norm(x_buf, norm_w, eps=1e-6),
+                norm(x_buf, Norm.rms(norm_w, eps=1e-6)),
                 w,
                 top_k=4,
                 shared_gate_weight=sw,

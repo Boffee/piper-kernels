@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 import triton
 
-from piper_kernels._rms_norm import (
+from piper_kernels._norm import (
     collapse_1d_elem_stride,
     collapse_2d_row_stride,
     collapse_outer_dims_with_residual,

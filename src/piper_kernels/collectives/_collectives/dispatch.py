@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 import triton.language as tl
 
-from piper_kernels._rms_norm import rms_norm_impl, unpack_input_norm_launch_args
+from piper_kernels._norm import norm_impl, unpack_input_norm_launch_args
 from piper_kernels._triton.runtime import cdiv, device_context, launch_serialized_kernel
 from piper_kernels._tuning import row_reduction_num_warps
 
@@ -320,7 +320,7 @@ def run_all_reduce_epilogue_fallback(
         if (epilogue.norm is None and epilogue.out_is_residual)
         else (out_tensor if (out_tensor is not None and out_tensor.is_contiguous()) else None)
     )
-    result = rms_norm_impl(
+    result = norm_impl(
         reduced,
         epilogue.norm,
         residual=epilogue.residual,

@@ -7,11 +7,11 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._rms_norm.validation import (
+from piper_kernels._norm.validation import (
     Norm,
     validate_norm_instance,
-    validate_rms_norm_residual,
-    validate_rms_norm_weight,
+    validate_norm_residual,
+    validate_norm_weight,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
@@ -242,7 +242,7 @@ def _validate_hc_prologue_residual(
     allow_broadcast_group: bool,
 ) -> None:
     if not allow_broadcast_group:
-        validate_rms_norm_residual(residual, x=x)
+        validate_norm_residual(residual, x=x)
         return
     require_strided(residual, name="residual", allow_neg_conj=False)
     if residual.device != x.device:
@@ -255,7 +255,7 @@ def _validate_hc_prologue_residual(
             f"x shape [..., hidden_dim], got residual {tuple(residual.shape)} and "
             f"x {tuple(x.shape)}"
         )
-    validate_rms_norm_residual(residual, x=residual)
+    validate_norm_residual(residual, x=residual)
 
 
 def _validate_hc_prologue(
@@ -297,7 +297,7 @@ def _validate_hc_prologue(
 
     norm_target = residual if (residual is not None and residual_scale is not None) else x
     norm_weight = None if norm is None else norm._weight
-    validate_rms_norm_weight(
+    validate_norm_weight(
         norm_weight,
         norm_target=norm_target,
         device=x.device,

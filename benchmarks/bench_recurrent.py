@@ -20,8 +20,8 @@ from piper_kernels.ops import (
     gated_delta_net,
     hc_gate_mix,
     hc_prepare,
+    norm,
     prepare_input,
-    rms_norm,
     softplus_decay_gates,
     stream_step,
 )
@@ -110,23 +110,15 @@ def _bench_rms_norm(device: torch.device, dtype: torch.dtype, *, cudagraph: bool
         gate = torch.randn_like(x) if gate_mode is not None else None
         gt = gate_mode or "silu"
 
+        spec = Norm.rms(w) if gate is None else Norm.rms(w).gated(gate, gate_type=gt)
+
         with torch.inference_mode():
             triton_us = _bench_us(
-                lambda x_=x, w_=w, g_=gate, gt_=gt: rms_norm(
-                    x_,
-                    w_,
-                    gate=g_,
-                    gate_type=gt_,
-                ),
+                lambda x_=x, s_=spec: norm(x_, s_),
                 cudagraph=cudagraph,
             )
             ref_us = _bench_us(
-                lambda x_=x, w_=w, g_=gate, gt_=gt: recurrent_ref.rms_norm_reference(
-                    x_,
-                    w_,
-                    gate=g_,
-                    gate_type=gt_,
-                ),
+                lambda x_=x, s_=spec: recurrent_ref.norm_reference(x_, s_),
                 warmup=5,
                 iters=25,
                 cudagraph=cudagraph,
@@ -149,13 +141,15 @@ def _bench_rms_norm(device: torch.device, dtype: torch.dtype, *, cudagraph: bool
             h_unfused = h_fused.clone()
             with torch.inference_mode():
                 fused_us = _bench_us(
-                    lambda x_=x, w_=w, h_=h_fused: rms_norm(x_, w_, weight_offset=1.0, residual=h_),
+                    lambda x_=x, w_=w, h_=h_fused: norm(
+                        x_, Norm.rms(w_, weight_offset=1.0), residual=h_
+                    ),
                     cudagraph=cudagraph,
                 )
                 unfused_us = _bench_us(
                     lambda x_=x, w_=w, h_=h_unfused: (
                         h_.add_(x_),
-                        rms_norm(h_, w_, weight_offset=1.0),
+                        norm(h_, Norm.rms(w_, weight_offset=1.0)),
                     ),
                     cudagraph=cudagraph,
                 )
@@ -188,14 +182,14 @@ def _bench_fused_prepare_input(
                 )
                 two_op_us = _bench_us(
                     lambda x_=x, w_=w_i8, nw_=nw, h_=h2: prepare_input(
-                        rms_norm(x_, nw_, weight_offset=1.0, residual=h_), w_
+                        norm(x_, Norm.rms(nw_, weight_offset=1.0), residual=h_), w_
                     ),
                     cudagraph=cudagraph,
                 )
                 three_op_us = _bench_us(
                     lambda x_=x, w_=w_i8, nw_=nw, h_=h3: (
                         h_.add_(x_),
-                        prepare_input(rms_norm(h_, nw_, weight_offset=1.0), w_),
+                        prepare_input(norm(h_, Norm.rms(nw_, weight_offset=1.0)), w_),
                     ),
                     cudagraph=cudagraph,
                 )
@@ -225,12 +219,13 @@ def _bench_grouped_hc(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
 
             with torch.inference_mode():
                 g4_us = _bench_us(
-                    lambda x_=x4, w_=w4: rms_norm(x_, w_, weight_offset=1.0),
+                    lambda x_=x4, w_=w4: norm(x_, Norm.rms(w_, weight_offset=1.0)),
                     cudagraph=cudagraph,
                 )
                 four_1d_us = _bench_us(
                     lambda x_=x4, ws_=w1_list: torch.stack(
-                        [rms_norm(x_[:, g], ws_[g], weight_offset=1.0) for g in range(4)], dim=-2
+                        [norm(x_[:, g], Norm.rms(ws_[g], weight_offset=1.0)) for g in range(4)],
+                        dim=-2,
                     ),
                     cudagraph=cudagraph,
                 )
@@ -285,7 +280,7 @@ def _bench_grouped_hc(device: torch.device, dtype: torch.dtype, *, cudagraph: bo
             with torch.inference_mode():
                 two_op_us = _bench_us(
                     lambda x_=x4, nw_=nw, w_=w_q: prepare_input(
-                        rms_norm(x_, nw_, weight_offset=1.0).flatten(-2), w_
+                        norm(x_, Norm.rms(nw_, weight_offset=1.0)).flatten(-2), w_
                     ),
                     cudagraph=cudagraph,
                 )

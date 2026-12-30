@@ -48,12 +48,18 @@ _DIV16_01 = {(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]}
 _GEMM_CE_FALSE = _fill("has_bias paired second_has_bias aligned_m explicit_bias_fma", False)
 _FUSED_NORM_DEFAULTS: dict[str, object] = {
     **_fill(
-        "has_residual has_rms_norm has_norm_weight is_grouped_weight grouped_in_row "
-        "has_norm_weight_offset has_norm_gate gate_is_sigmoid has_norm_out has_static_scale "
-        "pdl_launch_dependents has_input_norm has_input_norm_weight",
+        "has_residual has_norm is_layer_norm has_norm_weight has_norm_bias is_grouped_affine "
+        "grouped_in_row has_norm_gate gate_is_sigmoid has_mod_scale has_mod_shift "
+        "mod_is_indexed mod_has_repeat mod_has_period has_norm_out has_static_scale "
+        "pdl_launch_dependents has_input_norm input_norm_is_layer has_input_norm_weight "
+        "has_input_norm_bias",
         False,
     ),
-    **_fill("norm_before_gate single_pass reciprocal_scale all_row_contiguous use_warp32", True),
+    **_fill(
+        "norm_before_gate mod_python_indexing single_pass reciprocal_scale "
+        "all_row_contiguous use_warp32 affine_unit_stride",
+        True,
+    ),
     "accelerator_backend": "hip",
     "gate_broadcast_width": 1,
 }
@@ -226,22 +232,24 @@ def _compile_fused_norm(
     arch: str, dtype: str, warps: int, ce: dict[str, object], *, lds_only: bool
 ) -> triton.compiler.CompiledKernel:
     sig = {
-        **_fill("x_ptr w_ptr gate_ptr in_w_ptr", dtype),
+        **_fill("x_ptr w_ptr b_ptr gate_ptr ms_ptr mt_ptr in_w_ptr in_b_ptr", dtype),
+        "mod_idx_ptr": "*i32" if ce["mod_is_indexed"] else dtype,
         "res_ptr": dtype if ce["has_residual"] else "*i8",
         "norm_out_ptr": dtype if ce["has_norm_out"] else "*i8",
         "q_ptr": "*i8",
         **_fill("scale_ptr static_scale_ptr", "*fp32"),
         **_fill(
-            "rows row_width num_groups group_dim sx_row sr_row sw_group sw sg_row sn_row in_sw",
+            "rows row_width num_groups group_dim num_cond sx_row sr_row sw_group sw sb_group sb "
+            "sg_row ms_row_stride mt_row_stride mod_repeat mod_period sn_row in_sw in_sb",
             "i32",
         ),
-        **_fill("eps weight_offset in_eps in_weight_offset", "fp32"),
+        **_fill("eps weight_offset mod_scale_offset in_eps in_weight_offset", "fp32"),
     }
     src = ASTSource(
-        kernels_weights.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
+        kernels_weights.convrot_int8_norm_rotate_quantize_rows_kernel,
         sig,
         constexprs=ce,
-        attrs={(i,): [["tt.divisibility", 16]] for i in (*range(8), 20)},
+        attrs={(i,): [["tt.divisibility", 16]] for i in (*range(12), 32, 34)},
     )
     return compile_and_assert_zero_spills(
         src,
@@ -724,20 +732,30 @@ def test_amd_wave32_rotate_quantize_compiles_without_spills_or_rotation_lds(
 
 
 _FUSED_NORM_CASES: tuple[tuple[int, int, int, str, dict[str, object]], ...] = (
-    (1, 2048, 256, "*bf16", _flags("has_residual has_rms_norm has_norm_weight has_norm_out")),
+    (1, 2048, 256, "*bf16", _flags("has_residual has_norm has_norm_weight has_norm_out")),
     (
         1,
         4096,
         256,
         "*fp16",
-        _flags("has_residual has_rms_norm has_norm_weight has_norm_weight_offset"),
+        _flags("has_residual has_norm has_norm_weight"),
+    ),
+    (
+        1,
+        4096,
+        256,
+        "*bf16",
+        _flags(
+            "has_residual has_norm is_layer_norm has_norm_weight has_norm_bias "
+            "has_mod_scale has_mod_shift mod_is_indexed has_norm_out"
+        ),
     ),
     (
         32,
         128,
         256,
         "*bf16",
-        _flags("has_rms_norm has_norm_weight is_grouped_weight grouped_in_row has_norm_gate"),
+        _flags("has_norm has_norm_weight is_grouped_affine grouped_in_row has_norm_gate"),
     ),
     (
         1,
@@ -746,17 +764,17 @@ _FUSED_NORM_CASES: tuple[tuple[int, int, int, str, dict[str, object]], ...] = (
         "*bf16",
         _flags(
             "has_norm_gate gate_is_sigmoid has_static_scale",
-            has_rms_norm=False,
+            has_norm=False,
             gate_broadcast_width=128,
         ),
     ),
-    (1, 2048, 256, "*bf16", _flags("has_residual has_rms_norm has_norm_weight", single_pass=False)),
+    (1, 2048, 256, "*bf16", _flags("has_residual has_norm has_norm_weight", single_pass=False)),
     (
         1,
         2048,
         256,
         "*bf16",
-        _flags("has_rms_norm has_norm_weight", has_residual=False, single_pass=False),
+        _flags("has_norm has_norm_weight", has_residual=False, single_pass=False),
     ),
 )
 
@@ -764,9 +782,13 @@ _FUSED_NORM_CASES: tuple[tuple[int, int, int, str, dict[str, object]], ...] = (
 def _norm_case_id(arch: str, c: tuple[Any, ...]) -> str:
     fl = c[4]
     sfx = (
-        ""
-        if fl.get("single_pass", True)
-        else ("-2pass-res" if fl.get("has_residual") else "-2pass")
+        "-adaln"
+        if fl.get("mod_is_indexed")
+        else (
+            ""
+            if fl.get("single_pass", True)
+            else ("-2pass-res" if fl.get("has_residual") else "-2pass")
+        )
     )
     return f"{arch}-g{c[0]}-k{c[1]}-{str(c[3])[1:]}{sfx}"
 
@@ -776,14 +798,14 @@ def _norm_case_id(arch: str, c: tuple[Any, ...]) -> str:
     arch_covering_params(
         _FUSED_NORM_CASES,
         primary="gfx1201",
-        canaries=[("gfx1200", _FUSED_NORM_CASES[2])],
+        canaries=[("gfx1200", _FUSED_NORM_CASES[2]), ("gfx1200", _FUSED_NORM_CASES[3])],
         id_fn=_norm_case_id,
     ),
 )
 def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
     arch: str, bg: int, bk: int, gs: int, dtype: str, flags: dict[str, object]
 ) -> None:
-    """Audit wave32 ds_bpermute_b32 ConvRot in convrot_int8_rms_norm_rotate_quantize_rows_kernel."""
+    """Audit wave32 ds_bpermute_b32 ConvRot in convrot_int8_norm_rotate_quantize_rows_kernel."""
     ce: dict[str, object] = {
         **_FUSED_NORM_DEFAULTS,
         "group_size": gs,
@@ -791,8 +813,10 @@ def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
         "block_k": bk,
         **flags,
     }
-    has_in = bool(ce["has_residual"]) and not bool(ce["is_grouped_weight"])
+    has_in = bool(ce["has_residual"]) and not bool(ce["is_grouped_affine"])
     ce.update(_fill("has_input_norm has_input_norm_weight", has_in))
+    if bool(ce["is_layer_norm"]) and has_in:
+        ce.update(_fill("input_norm_is_layer has_input_norm_bias", True))
     lds_only = bool(ce["single_pass"]) or not bool(ce["has_residual"])
     compiled = _compile_fused_norm(arch, dtype, (bg * bk) // 256, ce, lds_only=lds_only)
     _assert_wave32_rot_lds(compiled)
@@ -802,7 +826,7 @@ def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
 
 
 @pytest.mark.parametrize(
-    ("has_rms_norm", "has_static_scale", "has_norm_out"),
+    ("has_norm", "has_static_scale", "has_norm_out"),
     [
         pytest.param(True, False, True, id="rms-norm-dyn-scale"),
         pytest.param(True, True, True, id="rms-norm-static-scale"),
@@ -811,7 +835,7 @@ def test_amd_wave32_fused_norm_prepare_compiles_without_spills_or_rotation_lds(
     ],
 )
 def test_amd_wave32_two_pass_strided_residual_preserves_global_fences(
-    has_rms_norm: bool, has_static_scale: bool, has_norm_out: bool
+    has_norm: bool, has_static_scale: bool, has_norm_out: bool
 ) -> None:
     """Two-pass residual reloads keep full WGP global fences; no-reduction static streams 1-pass."""
     use_w32, warps, grid_x = warp32_launch_config(
@@ -820,14 +844,14 @@ def test_amd_wave32_two_pass_strided_residual_preserves_global_fences(
     assert (use_w32, warps) == (True, 8)
     assert grid_x >= 2
 
-    reloads = has_rms_norm or not has_static_scale
+    reloads = has_norm or not has_static_scale
     ce: dict[str, object] = {
         **_FUSED_NORM_DEFAULTS,
         "group_size": 256,
         "block_g": 1,
         "block_k": 2048,
         "has_residual": True,
-        **_fill("has_rms_norm has_norm_weight has_norm_weight_offset", has_rms_norm),
+        **_fill("has_norm has_norm_weight", has_norm),
         "has_norm_out": has_norm_out,
         "has_static_scale": has_static_scale,
         "single_pass": False,

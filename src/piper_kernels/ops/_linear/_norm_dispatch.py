@@ -1,13 +1,14 @@
-"""Collective all-reduce, RMSNorm, residual add, and input-gate helpers for linear ops."""
+"""Collective all-reduce, normalization, residual add, and input-gate helpers for linear ops."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import torch
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.nn import functional as F  # noqa: N812
 
-from piper_kernels._rms_norm import Norm, NormGateType, rms_norm_impl
+from piper_kernels._norm import NormGateType, collapse_2d_row_stride, norm_impl
 from piper_kernels._validation import (
     INT64_MAX,
     autocast_disabled,
@@ -23,27 +24,16 @@ from .validation import NormSpec
 
 def can_view_2d(tensor: torch.Tensor, *, flatten_groups: bool = False) -> bool:
     """Return whether ``tensor`` is zero-copy 2-D-viewable with unit last stride."""
-    if tensor.ndim < (2 if flatten_groups else 1) or tensor.stride(-1) != 1:
-        return False
-    if tensor.is_contiguous():
-        return True
     if flatten_groups:
+        if tensor.ndim < 2:
+            return False
         g_dim, h_dim = tensor.shape[-2], tensor.shape[-1]
-        if (isinstance(g_dim, torch.SymInt) or g_dim != 1) and tensor.stride(-2) != h_dim:
+        if (isinstance(g_dim, torch.SymInt) or g_dim != 1) and not bool(
+            statically_known_true(tensor.stride(-2) == h_dim)
+        ):
             return False
-        outer_shape, outer_strides = tensor.shape[:-2], tensor.stride()[:-2]
-    else:
-        if tensor.ndim <= 2:
-            return True
-        outer_shape, outer_strides = tensor.shape[:-1], tensor.stride()[:-1]
-    prev_stride: int | torch.SymInt | None = None
-    for dim, stride in zip(outer_shape, outer_strides, strict=True):
-        if not isinstance(dim, torch.SymInt) and dim == 1:
-            continue
-        if prev_stride is not None and prev_stride != dim * stride:
-            return False
-        prev_stride = stride
-    return True
+        return collapse_2d_row_stride(tensor, trailing_dims=2) is not None
+    return collapse_2d_row_stride(tensor, trailing_dims=1) is not None
 
 
 def as_2d_view(
@@ -111,19 +101,11 @@ def parse_collective_spec(
     )
     _validate_collective_input(x, mb.device)
     if norm_spec is not None:
-        if norm_spec.input_norm_weight is not None and (
-            norm_spec.input_norm_weight.is_neg() or norm_spec.input_norm_weight.is_conj()
-        ):
-            raise ValueError(
-                "input_norm.weight must not use negated or conjugated views with mailbox"
-            )
-        if norm_spec.weight is not None and (
-            norm_spec.weight.is_neg() or norm_spec.weight.is_conj()
-        ):
-            raise ValueError("norm.weight must not use negated or conjugated views with mailbox")
-        if norm_spec.gate is not None and (norm_spec.gate.is_neg() or norm_spec.gate.is_conj()):
-            gate_name = "norm.gate" if norm_spec.has_rms_norm else "input_gate"
-            raise ValueError(f"{gate_name} must not use negated or conjugated views with mailbox")
+        for field_name, tensor in norm_spec.iter_read_tensors():
+            if tensor.is_neg() or tensor.is_conj():
+                raise ValueError(
+                    f"{field_name} must not use negated or conjugated views with mailbox"
+                )
         if norm_spec.residual is not None:
             check_tensor_mutability(norm_spec.residual, name="residual")
             if not can_view_2d(norm_spec.residual, flatten_groups=norm_spec.flatten_groups):
@@ -166,17 +148,18 @@ def apply_norm_or_residual_fallback(
     *,
     residual_only: bool = False,
 ) -> torch.Tensor:
-    """Apply unfused sandwich norm, residual add, RMSNorm, and optional input gate."""
-    if norm_spec.has_rms_norm or norm_spec.input_norm is not None:
+    """Apply unfused sandwich norm, residual add, RMSNorm/LayerNorm/AdaLN, and input gate."""
+    if norm_spec.has_norm or norm_spec.input_norm is not None:
         if (
             not residual_only
-            and norm_spec.has_rms_norm
+            and norm_spec.has_norm
             and norm_spec.grouped_in_row
             and not norm_spec.flatten_groups
         ):
             assert norm_spec.norm is not None
-            assert norm_spec.weight is not None
-            g, h = norm_spec.weight.shape
+            affine_ref = norm_spec.affine_ref
+            assert affine_ref is not None
+            g, h = affine_ref.shape
             gate_in = None if norm_spec.gate is None else norm_spec.gate.unflatten(-1, (g, h))
             res_in = (
                 None if norm_spec.residual is None else norm_spec.residual.unflatten(-1, (g, h))
@@ -189,19 +172,14 @@ def apply_norm_or_residual_fallback(
             norm_in = (
                 norm_spec.norm
                 if gate_in is None
-                else Norm._create(
-                    name="rms",
-                    weight=norm_spec.weight,
-                    bias=None,
-                    eps=norm_spec.eps,
-                    weight_offset=norm_spec.weight_offset,
-                    gate=gate_in,
-                    gate_type=norm_spec.gate_type,
-                    norm_before_gate=norm_spec.norm_before_gate,
+                else norm_spec.norm._clone_base().gated(
+                    gate_in,
+                    gate_type=norm_spec.norm._gate_type,
+                    norm_before_gate=norm_spec.norm._norm_before_gate,
                 )
             )
             with autocast_disabled(x.device):
-                out_unflat = rms_norm_impl(
+                out_unflat = norm_impl(
                     x.unflatten(-1, (g, h)), norm_in, residual=res_in, out=direct_out
                 )
             wrote_directly = direct_out is not None and out_unflat is direct_out
@@ -218,7 +196,7 @@ def apply_norm_or_residual_fallback(
                 )
             )
             with autocast_disabled(x.device):
-                out = rms_norm_impl(
+                out = norm_impl(
                     x,
                     norm_arg,
                     residual=norm_spec.residual,
@@ -235,7 +213,7 @@ def apply_norm_or_residual_fallback(
         if residual_only:
             return out
         current = out.flatten(-2) if norm_spec.flatten_groups else out
-        if not norm_spec.has_rms_norm and norm_spec.gate is not None:
+        if not norm_spec.has_norm and norm_spec.gate is not None:
             return _apply_input_gate(
                 current, norm_spec.gate, norm_spec.gate_type, norm_spec.gate_broadcast_width
             )
@@ -265,7 +243,7 @@ def apply_collective_norm_or_residual(
     *,
     residual_only: bool = False,
 ) -> torch.Tensor:
-    """Apply optional collective all-reduce, sandwich norm, residual add, RMSNorm, and gate."""
+    """Apply optional collective all-reduce, sandwich norm, residual add, norm, and gate."""
     if collective_spec is None:
         return (
             x
@@ -275,22 +253,23 @@ def apply_collective_norm_or_residual(
     mb = collective_spec.mailbox
     if norm_spec is None:
         return all_reduce(x, mb, timeout_ns=collective_spec.timeout_ns)
-    if residual_only:
-        return all_reduce(
-            x,
-            mb,
-            residual=norm_spec.residual,
-            input_norm=norm_spec.input_norm,
-            timeout_ns=collective_spec.timeout_ns,
+    in_is_layer = norm_spec.input_norm is not None and norm_spec.input_norm.name == "layer"
+    out_norm = norm_spec.norm
+    needs_unfused_epilogue = in_is_layer or (
+        not residual_only
+        and (
+            (norm_spec.affine_ref is not None and norm_spec.affine_ref.ndim == 2)
+            or (out_norm is not None and (out_norm.name == "layer" or out_norm.is_modulated))
         )
-    if norm_spec.weight is not None and norm_spec.weight.ndim == 2:
+    )
+    if needs_unfused_epilogue:
         reduced = all_reduce(x, mb, timeout_ns=collective_spec.timeout_ns)
         return (
-            (reduced.flatten(-2) if norm_spec.flatten_groups else reduced)
+            (reduced.flatten(-2) if (not residual_only and norm_spec.flatten_groups) else reduced)
             if mb._is_warmup_only()
-            else apply_norm_or_residual_fallback(reduced, norm_spec)
+            else apply_norm_or_residual_fallback(reduced, norm_spec, residual_only=residual_only)
         )
-    if not norm_spec.has_rms_norm and norm_spec.gate is not None:
+    if residual_only or (not norm_spec.has_norm and norm_spec.gate is not None):
         reduced = all_reduce(
             x,
             mb,
@@ -300,7 +279,7 @@ def apply_collective_norm_or_residual(
         )
         return (
             reduced
-            if mb._is_warmup_only()
+            if (residual_only or mb._is_warmup_only() or norm_spec.gate is None)
             else _apply_input_gate(
                 reduced, norm_spec.gate, norm_spec.gate_type, norm_spec.gate_broadcast_width
             )

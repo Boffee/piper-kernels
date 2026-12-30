@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._rms_norm.validation import Norm, validate_norm_instance, validate_rms_norm
+from piper_kernels._norm.validation import Norm, validate_norm, validate_norm_instance
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     check_tensor_mutability,
@@ -207,18 +207,15 @@ def validate_grouped_dynamic_conv1d(  # noqa: PLR0912 - flat custom_op schema va
                 raise ValueError(
                     f"norm.weight must be 1-D [{x.shape[-1]}], got shape {tuple(norm_weight.shape)}"
                 )
-        eps_val, resolved_offset = validate_rms_norm(
-            x,
-            norm_weight if has_norm else None,
-            None,
-            "silu",
-            norm_eps,
-            norm_weight_offset,
-            residual,
-            has_rms_norm=has_norm,
+        spec = (
+            Norm.rms(norm_weight, eps=norm_eps, weight_offset=norm_weight_offset)
+            if has_norm
+            else None
         )
-        if has_norm:
-            resolved_eps = eps_val
+        validate_norm(x, spec, residual=residual, operator="grouped_dynamic_conv1d")
+        if spec is not None:
+            resolved_eps = spec._eps_value
+            resolved_offset = spec._weight_offset_value
 
     if residual is not None and not torch.compiler.is_compiling():
         check_tensor_mutability(residual, name="residual")

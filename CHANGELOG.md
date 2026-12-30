@@ -7,6 +7,35 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking (`piper_kernels.ops` normalization redesign & LayerNorm/AdaLN fusion):**
+  - Generalized `Norm` into orthogonal core constructors and chainable post-normalization
+    modifiers:
+    - `Norm.rms(weight=None, *, eps=None, weight_offset=None)` (removed `gate`, `gate_type`,
+      `norm_before_gate` kwargs) and new `Norm.layer(weight=None, bias=None, *, eps=None,
+      weight_offset=None)` (supporting 1-D LayerNorm, weightless/bias-only LayerNorm, and 2-D
+      grouped LayerNorm / token GroupNorm).
+    - Chainable, mutually exclusive modifiers: `.gated(gate, *, gate_type="silu",
+      norm_before_gate=True)` and `.modulated(scale=None, shift=None, *, indices=None,
+      scale_offset=None, python_indexing=True)` supporting AdaLN / AdaLN-Zero (`scale_offset=1.0`,
+      including MiniMax-H3 indexed `[N_cond, H] + indices`), FiLM (`scale_offset=0.0`), and
+      AdaRMSNorm.
+    - Added `Norm.is_gated` and `Norm.is_modulated` properties.
+  - Replaced `piper_kernels.ops.rms_norm(...)` with `piper_kernels.ops.norm(input, spec, *,
+    residual=None, input_norm=None)` supporting RMSNorm, LayerNorm (1-pass `H <= 8192` and
+    numerically stable centered 3-pass `H > 8192`), Token GroupNorm, gated norms, AdaLN / FiLM /
+    AdaRMSNorm, and sandwich `input_norm` (both `Norm.rms` and `Norm.layer`).
+  - Fused `Norm.layer`, `.gated(...)`, `.modulated(...)` (constant, broadcast, per-row, and
+    indexed `[N_cond, H] + indices`), 2-D grouped LayerNorm, and `input_norm=Norm.layer(...)`
+    into single-pass ConvRot INT8 / Trellis activation preparation (`prepare_input` and
+    `linear_projections`, including mailbox-fused `all_reduce`), with wide `H > 8192` LayerNorm /
+    AdaLN routing cleanly through 3-pass `norm_kernel` + ConvRot quantization.
+  - Renamed private L0 package `piper_kernels._rms_norm/` → `piper_kernels._norm/` and ConvRot
+    norm kernels to `convrot_int8_norm_rotate_quantize_rows_kernel` /
+    `convrot_int8_all_reduce_norm_rotate_quantize_rows_kernel`, regenerated
+    `tests/public_api_snapshot.txt` and `ARCHITECTURE.md`, and refreshed unchanged-kernel
+    `src_hash` provenance entries in `ops/_hyper_connections/_{nvidia,amd}/tuning.json`,
+    `attention/_qkv_prepare/_{nvidia,amd}/tuning.json`, and
+    `ops/_recurrent/_{nvidia,amd}/tuning.json`.
 - `ring_kv_attention` & `trellis_attention`: eliminated `m_pad` / `m_pad_tail` padding from
   Split-KV partial workspaces (`[B, H_eff, split_k, m_real, D]` with masked epilogue stores):
   - `ring_kv_attention`: removed `RingKVPlan.m_pad`, the per-tile `_max_splits` closure in

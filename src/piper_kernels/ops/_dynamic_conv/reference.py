@@ -8,8 +8,8 @@ from typing import overload
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._rms_norm.reference import rms_norm_reference
-from piper_kernels._rms_norm.validation import Norm
+from piper_kernels._norm.reference import norm_reference
+from piper_kernels._norm.validation import Norm
 from piper_kernels.weights._convrot.reference import prepare_activation_reference
 
 from .validation import validate_dynamic_conv_prepare_for
@@ -99,12 +99,7 @@ def grouped_dynamic_conv1d_reference(
         # Keep post-RMSNorm activations in FP32 when fused directly into ConvRot INT8
         # preparation, matching the Triton row kernel and ``prepare_input(..., norm=...)``.
         norm_in = h.to(torch.float32) if convrot_group_size > 0 else h
-        return rms_norm_reference(
-            norm_in,
-            norm._weight,
-            eps=norm._eps_value,
-            weight_offset=norm._weight_offset_value,
-        )
+        return norm_reference(norm_in, norm)
 
     if x.numel() == 0:
         out = (

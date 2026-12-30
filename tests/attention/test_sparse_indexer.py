@@ -1972,7 +1972,7 @@ def test_sparse_indexer_weightless_norm_rms_and_norm_rejections() -> None:
     pooled_before = c_act.pooled_keys.clone()
     with pytest.raises(ValueError, match="does not support gated Norm"):
         update_sparse_indexer_keys_(
-            rk, c_act, start_pos=pos, cos=cos, sin=sin, norm=Norm.rms(gate=rk)
+            rk, c_act, start_pos=pos, cos=cos, sin=sin, norm=Norm.rms().gated(rk)
         )
     assert torch.equal(c_act.pooled_keys, pooled_before)
 

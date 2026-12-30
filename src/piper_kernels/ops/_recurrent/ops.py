@@ -6,7 +6,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._rms_norm.validation import Norm, NormGateType, validate_norm_instance
+from piper_kernels._norm.validation import Norm, NormGateType, validate_norm_instance
 from piper_kernels._validation import (
     PrevalidationSlot,
     in_fake_mode,
@@ -330,20 +330,24 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     resolved_scale = (d_k**-0.5) if validated.scale is None else validated.scale
     gate_type: NormGateType = "silu" if norm_gate_type == "silu" else "sigmoid"
     conv_act: Literal["silu"] | None = "silu" if conv_activation == "silu" else None
-    out_norm = (
-        Norm.rms(
+    out_norm: Norm | None = None
+    if validated.norm_eps is not None:
+        base_norm = Norm.rms(
             norm_weight,
             eps=validated.norm_eps,
             weight_offset=(
                 0.0 if validated.norm_weight_offset is None else validated.norm_weight_offset
             ),
-            gate=norm_gate,
-            gate_type=gate_type,
-            norm_before_gate=norm_before_gate,
         )
-        if validated.norm_eps is not None
-        else None
-    )
+        out_norm = (
+            base_norm
+            if norm_gate is None
+            else base_norm.gated(
+                norm_gate,
+                gate_type=gate_type,
+                norm_before_gate=norm_before_gate,
+            )
+        )
     return dispatch.launch_gated_delta_net(
         query,
         key,
@@ -536,11 +540,11 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
             the chunked WY triangular inverse remains stable.
         l2norm_eps: Non-negative epsilon for L2 normalization; defaults to ``1e-6``.
         norm: Optional output per-head :meth:`Norm.rms` specification fusing per-head
-            output RMSNorm (matching ``rms_norm`` semantics, including optional
-            ``weight`` of shape ``[d_v]`` or ``[h_v, d_v]``, ``weight_offset``,
-            ``gate`` of shape ``[batch, seq_len, h_v, d_v]`` with arbitrary strides,
-            ``gate_type``, and ``norm_before_gate``) before the final cast to
-            ``query.dtype``.
+            output RMSNorm (matching :func:`~piper_kernels.ops.norm` semantics, including
+            optional ``weight`` of shape ``[d_v]`` or ``[h_v, d_v]``, ``weight_offset``,
+            and chained :meth:`Norm.gated` of shape ``[batch, seq_len, h_v, d_v]`` with
+            arbitrary strides, ``gate_type``, and ``norm_before_gate``) before the final
+            cast to ``query.dtype``.
         state: Optional caller-owned recurrent state ``[num_slots, h_v, d_k, d_v]`` in
             ``float32`` (recommended), ``bfloat16``, or ``float16`` with contiguous ``d_v``
             and non-overlapping slots. Mutated in place when ``commit=True`` or pending

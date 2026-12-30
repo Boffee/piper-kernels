@@ -7,7 +7,7 @@ from typing import Literal, cast, overload
 import torch
 from torch.autograd import forward_ad
 
-from piper_kernels._rms_norm.validation import Norm
+from piper_kernels._norm.validation import Norm
 from piper_kernels._validation import PrevalidationSlot, in_fake_mode, reject_autograd
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
@@ -534,7 +534,7 @@ def hc_prepare(  # noqa: PLR0913
     Given multi-stream activations ``input`` of shape ``[..., G, H]`` (or previous branch
     outputs ``[..., H]`` together with in-place multi-stream ``residual`` ``[..., G, H]``
     and ``residual_scale`` ``[..., G]``), optionally updates ``residual`` in place and
-    applies per-stream RMSNorm (matching :func:`~piper_kernels.ops.rms_norm`), then
+    applies per-stream RMSNorm (matching :func:`~piper_kernels.ops.norm`), then
     computes
     ``gate = act((x_flat @ down_weight^T) * down_scale + down_bias) @ up_weight^T + up_bias``
     and collapses streams via ``(sigmoid(gate) * x_streams).mean(dim=-2)`` without

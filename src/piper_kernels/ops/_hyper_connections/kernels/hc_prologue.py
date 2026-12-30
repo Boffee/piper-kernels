@@ -9,7 +9,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.kernels import apply_rms_scale_and_gate
+from piper_kernels._norm.kernels import apply_norm_weight
 
 
 @triton.jit
@@ -148,20 +148,16 @@ def hc_prologue_kernel(
         )
         if apply_norm:
             inv_rms = tl.rsqrt(tl.sum(x_val * x_val, axis=0) / hidden_dim + eps)
-            out = apply_rms_scale_and_gate(
+            out = apply_norm_weight(
                 x_val * inv_rms,
                 w_ptr,
                 w_group_off,
-                w_ptr,
-                0,
                 offs_d,
                 sw,
                 d_mask,
                 weight_offset,
                 has_weight,
                 has_weight_offset,
-                False,
-                False,
             )
             tl.store(y_ptr + y_row_off + offs_d, out.to(y_ptr.dtype.element_ty), mask=d_mask)
     else:
@@ -192,20 +188,16 @@ def hc_prologue_kernel(
                 x_tile = tl.load(src_ptr + src_row_off + offs_d, mask=d_mask, other=0.0).to(
                     tl.float32
                 )
-                out = apply_rms_scale_and_gate(
+                out = apply_norm_weight(
                     x_tile * inv_rms,
                     w_ptr,
                     w_group_off,
-                    w_ptr,
-                    0,
                     offs_d,
                     sw,
                     d_mask,
                     weight_offset,
                     has_weight,
                     has_weight_offset,
-                    False,
-                    False,
                 )
                 tl.store(y_ptr + y_row_off + offs_d, out.to(y_ptr.dtype.element_ty), mask=d_mask)
 

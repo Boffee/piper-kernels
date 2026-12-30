@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from piper_kernels._rms_norm.validation import Norm
+from piper_kernels._norm.validation import Norm
 from piper_kernels._triton.targets import AcceleratorTarget, resolve_max_blocks_per_cu
 
 if TYPE_CHECKING:

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import torch
 
-from piper_kernels._rms_norm.validation import Norm
+from piper_kernels._norm.validation import Norm
 from piper_kernels._validation import (
     check_tensor_mutability,
     is_fake_tensor,

@@ -31,7 +31,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "b47dfa2b",
-        "src_hash": "58e0240a5452",
+        "src_hash": "b7e38b426e0a",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -42,7 +42,7 @@
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
         "git": "9a1fdf05",
-        "src_hash": "58e0240a5452",
+        "src_hash": "b7e38b426e0a",
         "zero_spill": true,
         "cuda_graph": true
       }

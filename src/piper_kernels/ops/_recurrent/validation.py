@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 import torch
 
-from piper_kernels._rms_norm.validation import validate_rms_norm
+from piper_kernels._norm.validation import Norm, validate_norm
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     require_strided,
@@ -740,25 +740,30 @@ def _validate_gdn_out_norm(
     norm_gate_type: str,
     norm_before_gate: bool,
 ) -> tuple[float | None, float | None]:
+    if norm_gate_type not in ("silu", "sigmoid"):
+        raise ValueError(f"gate_type must be one of ['sigmoid', 'silu'], got {norm_gate_type!r}")
+    if not isinstance(norm_before_gate, bool):
+        raise TypeError(f"norm_before_gate must be a bool, got {type(norm_before_gate).__name__}")
+    if norm_gate is None and not norm_before_gate:
+        raise ValueError("norm_before_gate=False requires gate to be provided")
     if not any(arg is not None for arg in (norm_weight, norm_eps, norm_weight_offset, norm_gate)):
-        validate_rms_norm(
-            out_ref, None, None, norm_gate_type, None, None, norm_before_gate=norm_before_gate
-        )
         return None, None
-    resolved_eps, resolved_offset = validate_rms_norm(
-        out_ref,
-        norm_weight,
-        norm_gate,
-        norm_gate_type,
-        norm_eps,
-        norm_weight_offset,
-        norm_before_gate=norm_before_gate,
+    base = Norm.rms(norm_weight, eps=norm_eps, weight_offset=norm_weight_offset)
+    spec = (
+        base
+        if norm_gate is None
+        else base.gated(
+            norm_gate,
+            gate_type="silu" if norm_gate_type == "silu" else "sigmoid",
+            norm_before_gate=norm_before_gate,
+        )
     )
+    validate_norm(out_ref, spec, operator="gated_delta_net")
     if norm_weight is not None:
         require_strided(norm_weight, name="norm_weight")
     if norm_gate is not None:
         require_strided(norm_gate, name="norm_gate")
-    return resolved_eps, resolved_offset
+    return spec._eps_value, spec._weight_offset_value
 
 
 def _check_gdn_overlaps(

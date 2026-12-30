@@ -96,7 +96,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
             {
                 "_input_activations",
                 "_residual",
-                "_rms_norm",
+                "_norm",
                 "_stochastic_quantization",
                 "_triton",
                 "_tuning",
@@ -148,7 +148,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
     "attention/_kernels/qk_quantization": ("format_namespace", frozenset({"int8"})),
     "attention/_kernels/qk_quantization/int8": ("format_namespace", frozenset({"sage"})),
     "_residual": ("l0_role_toolbox", frozenset()),
-    "_rms_norm": ("l0_role_toolbox", frozenset()),
+    "_norm": ("l0_role_toolbox", frozenset()),
     "_input_activations": ("l0_toolbox", frozenset()),
     "_stochastic_quantization": ("l0_toolbox", frozenset()),
     "_triton": ("l0_toolbox", frozenset({"_amd", "_nvidia"})),

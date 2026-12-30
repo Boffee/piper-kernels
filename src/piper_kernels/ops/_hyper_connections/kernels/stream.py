@@ -9,7 +9,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.kernels import apply_rms_scale_and_gate
+from piper_kernels._norm.kernels import apply_norm_weight
 
 
 @triton.jit
@@ -285,10 +285,8 @@ def _rms_norm_and_store(
     """Optionally apply single-pass FP32 RMSNorm to ``y_acc`` and store to ``out_ptr``."""
     if has_norm:
         inv_rms = tl.rsqrt(tl.sum(y_acc * y_acc, axis=0) / hidden_dim + eps)
-        y_out = apply_rms_scale_and_gate(
+        y_out = apply_norm_weight(
             y_acc * inv_rms,
-            w_ptr,
-            0,
             w_ptr,
             0,
             offs_h,
@@ -297,8 +295,6 @@ def _rms_norm_and_store(
             weight_offset,
             has_weight,
             has_weight_offset,
-            False,
-            False,
         )
     else:
         y_out = y_acc

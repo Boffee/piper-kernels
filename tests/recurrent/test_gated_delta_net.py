@@ -363,7 +363,7 @@ def _uninterrupted_spec_truth(
         b_full,
         a_log=layer_kw["a_log"],
         dt_bias=layer_kw["dt_bias"],
-        norm=Norm.rms(norm_weight, eps=1e-6, gate=z_full),
+        norm=Norm.rms(norm_weight, eps=1e-6).gated(z_full),
     )
 
 
@@ -412,11 +412,11 @@ def test_gated_delta_net_validation_meta_and_cpu_rejection() -> None:
             (ValueError, "dt_bias must have shape", {"a_log": a_log, "dt_bias": torch.randn(8)}),
             (ValueError, "weight must have shape", {"norm": Norm.rms(torch.ones(32))}),
             (ValueError, "weight must have shape", {"norm": Norm.rms(torch.ones(2, 64))}),
-            (ValueError, "gate shape", {"norm": Norm.rms(gate=torch.randn(2, 4, 4, 32))}),
-            (ValueError, "overlap", {"norm": Norm.rms(gate=ov_v), "state": ov_st}),
+            (ValueError, "gate shape", {"norm": Norm.rms().gated(torch.randn(2, 4, 4, 32))}),
+            (ValueError, "overlap", {"norm": Norm.rms().gated(ov_v), "state": ov_st}),
             (RuntimeError, "autograd", {"a_log": a_log.clone().requires_grad_(True)}),
             (RuntimeError, "autograd", {"norm": Norm.rms(nw_1d.clone().requires_grad_(True))}),
-            (RuntimeError, "autograd", {"norm": Norm.rms(gate=ng.clone().requires_grad_(True))}),
+            (RuntimeError, "autograd", {"norm": Norm.rms().gated(ng.clone().requires_grad_(True))}),
         ],
     )
     for exc, match, call in (
@@ -433,7 +433,7 @@ def test_gated_delta_net_validation_meta_and_cpu_rejection() -> None:
             lambda: gated_delta_net(q.clone().requires_grad_(True), k, v, g, beta, state=state),
         ),
         (ValueError, "a_log requires g", lambda: gated_delta_net(q, k, v, None, beta, a_log=a_log)),
-        (ValueError, "gate_type", lambda: Norm.rms(gate_type="gelu")),  # type: ignore[arg-type]
+        (ValueError, "gate_type", lambda: Norm.rms().gated(ng, gate_type="gelu")),  # type: ignore[arg-type]
         (ValueError, "weight_offset requires weight", lambda: Norm.rms(weight_offset=1.0)),
         (ValueError, "eps must be non-negative", lambda: Norm.rms(eps=-1e-6)),
     ):
@@ -447,8 +447,8 @@ def test_gated_delta_net_validation_meta_and_cpu_rejection() -> None:
 
     mq, mk, mv = _meta(2, 5, 2, 64), _meta(2, 5, 2, 64), _meta(2, 5, 6, 96)
     mb, ms = _meta(2, 5, 6, dtype=torch.float32), _meta(2, 6, 64, 96, dtype=torch.float32)
-    norm_m = Norm.rms(
-        _meta(6, 96), eps=1e-6, weight_offset=1.0, gate=_meta(2, 5, 6, 96), gate_type="sigmoid"
+    norm_m = Norm.rms(_meta(6, 96), eps=1e-6, weight_offset=1.0).gated(
+        _meta(2, 5, 6, 96), gate_type="sigmoid"
     )
     for out in (
         gated_delta_net(mq, mk, mv, None, mb, state=ms),
@@ -691,7 +691,7 @@ def test_gdn_update_pending_validation_meta_and_dynamic_compile() -> None:
             b_,
             a_log=m_alog if has_g else None,
             dt_bias=m_dt if has_g else None,
-            norm=Norm.rms(m_nw, eps=1e-6, gate=z_),
+            norm=Norm.rms(m_nw, eps=1e-6).gated(z_),
             state=st_,
             conv_weight=m_cw,
             conv_bias=m_cb,
@@ -758,7 +758,7 @@ def test_gated_delta_product_validation_meta_and_cpu_rejection() -> None:
         g3,
         b4,
         decay_lower_bound=-4.0,
-        norm=Norm.rms(_meta(h_v, d_v), gate=_meta(b, t, h_v, d_v), norm_before_gate=False),
+        norm=Norm.rms(_meta(h_v, d_v)).gated(_meta(b, t, h_v, d_v), norm_before_gate=False),
         pending_key=pk5,
         pending_value=pv5,
         pending_g=pg3,
@@ -857,7 +857,7 @@ def test_gdn_speculative_verify_reference_multi_round_and_edges() -> None:
         *_split_qkv_views(qkv_full[:, :prefill_len], *dims),
         a_full[:, :prefill_len],
         b_full[:, :prefill_len],
-        norm=Norm.rms(norm_w, eps=1e-6, gate=z_full[:, :prefill_len]),
+        norm=Norm.rms(norm_w, eps=1e-6).gated(z_full[:, :prefill_len]),
         state=state,
         conv_state=conv_ring,
         conv_state_pos=torch.zeros(batch, dtype=torch.int32),
@@ -878,7 +878,7 @@ def test_gdn_speculative_verify_reference_multi_round_and_edges() -> None:
             *_split_qkv_views(qkv_s, *dims),
             a_s,
             b_s,
-            norm=Norm.rms(norm_w, eps=1e-6, gate=z_s),
+            norm=Norm.rms(norm_w, eps=1e-6).gated(z_s),
             state=state,
             conv_state=conv_ring,
             conv_state_pos=torch.tensor(cursors, dtype=torch.int32),
@@ -1492,7 +1492,8 @@ def test_gated_delta_net_fused_gates_and_norm_matches_reference(
         nw = torch.randn((d_v,), generator=gen).to(device=device, dtype=dtype)
 
     gt = "silu" if gate_type == "silu" else "sigmoid"
-    norm_spec = Norm.rms(nw, eps=1e-5, weight_offset=offset, gate=ng, gate_type=gt)
+    base_spec = Norm.rms(nw, eps=1e-5, weight_offset=offset)
+    norm_spec = base_spec if ng is None else base_spec.gated(ng, gate_type=gt)
     st = (torch.randn((batch, h_v, d_k, d_v), generator=gen) * 0.2).to(device=device)
     tol = (5e-2, 8e-2) if (dtype is torch.bfloat16 and seq_len >= GDN_CHUNK_MIN_SEQ_LEN) else None
     with torch.inference_mode():
@@ -1545,10 +1546,12 @@ def test_gated_delta_net_norm_before_gate_false_parity(
         device=device, dtype=torch.bfloat16
     )
     gt = "silu" if gate_type == "silu" else "sigmoid"
-    norm_f = Norm.rms(
-        nw, eps=1e-5, weight_offset=1.0, gate=ng, gate_type=gt, norm_before_gate=False
+    norm_f = Norm.rms(nw, eps=1e-5, weight_offset=1.0).gated(
+        ng, gate_type=gt, norm_before_gate=False
     )
-    norm_t = Norm.rms(nw, eps=1e-5, weight_offset=1.0, gate=ng, gate_type=gt, norm_before_gate=True)
+    norm_t = Norm.rms(nw, eps=1e-5, weight_offset=1.0).gated(
+        ng, gate_type=gt, norm_before_gate=True
+    )
     st0 = (torch.randn((batch, h_v, d_k, d_v), generator=gen) * 0.2).to(device=device)
     tol = (5e-2, 8e-2) if seq_len >= 16 else (3e-2, 3e-2)
 
@@ -1596,7 +1599,7 @@ def test_gated_delta_net_split_v_norm_preserves_fp32_before_cast(
                     inp,
                     a_log=a_log,
                     dt_bias=dt_bias,
-                    norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0, gate=ng, gate_type="silu"),
+                    norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0).gated(ng, gate_type="silu"),
                     state=st0.clone(),
                     commit=True,
                     tol=(1e-2, 1e-2),
@@ -1613,7 +1616,7 @@ def test_gated_delta_net_split_v_norm_preserves_fp32_before_cast(
             a_log=a_log,
             dt_bias=dt_bias,
             scale=2e5,
-            norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0, gate=ng_ch, gate_type="sigmoid"),
+            norm=Norm.rms(nw, eps=1e-5, weight_offset=1.0).gated(ng_ch, gate_type="sigmoid"),
             tol=(2e-2, 2e-2),
         )
         assert torch.isfinite(out_c).all()
@@ -1754,7 +1757,7 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
 
     with torch.inference_mode():
         ref_bufs = {"state": st_pool.clone(), "conv_state": cs_pool.clone()}
-        n0 = Norm.rms(nw, gate=z_full[:, :20]) if z_full is not None else None
+        n0 = Norm.rms(nw).gated(z_full[:, :20]) if z_full is not None else None
         _assert_gdn_parity(
             (*_split_qkv_views(qkv_full[:, :20], *dims), a_full[:, :20], b_full[:, :20]),
             norm=n0,
@@ -1770,7 +1773,7 @@ def test_gdn_fused_conv_m1_and_prefill_to_decode_parity(
         step_pos = pos + 20
         for t in range(20, total_t):
             sl = slice(t, t + 1)
-            nt = Norm.rms(nw, gate=z_full[:, sl]) if z_full is not None else None
+            nt = Norm.rms(nw).gated(z_full[:, sl]) if z_full is not None else None
             out_t, ran = _assert_gdn_parity(
                 (*_split_qkv_views(qkv_full[:, sl], *dims), a_full[:, sl], b_full[:, sl]),
                 norm=nt,
@@ -1980,10 +1983,8 @@ def test_gdn_fused_conv_speculative_multi_step_parity(
     cb = torch.randn(c_dim, device=device, dtype=dtype) * 0.05
     cpos = torch.tensor([ring_size + 2, 0, 5], device=device, dtype=torch.int32)
     norm_s = (
-        Norm.rms(
-            torch.randn(d_v, device=device, dtype=dtype) * 0.25 + 1.0,
-            eps=1e-6,
-            gate=torch.randn(batch, seq_len, h_v, d_v, device=device, dtype=dtype) * 0.3,
+        Norm.rms(torch.randn(d_v, device=device, dtype=dtype) * 0.25 + 1.0, eps=1e-6).gated(
+            torch.randn(batch, seq_len, h_v, d_v, device=device, dtype=dtype) * 0.3
         )
         if with_norm
         else None
@@ -2203,10 +2204,8 @@ def test_gdn_speculative_verify_fused_parity(device: str, case: _SpecVerifyCase)
     )
     plen = torch.tensor([0, 2, min(4, pend_cap)], device=device, dtype=torch.int32)
     norm_s = (
-        Norm.rms(
-            torch.randn(d_v, device=device, dtype=dtype) * 0.2 + 1.0,
-            eps=1e-6,
-            gate=torch.randn(batch, seq_len, h_v, d_v, device=device, dtype=dtype) * 0.3,
+        Norm.rms(torch.randn(d_v, device=device, dtype=dtype) * 0.2 + 1.0, eps=1e-6).gated(
+            torch.randn(batch, seq_len, h_v, d_v, device=device, dtype=dtype) * 0.3
         )
         if case.with_norm
         else None
@@ -2263,7 +2262,7 @@ def test_gdn_speculative_verify_multi_round(device: str) -> None:
             *_split_qkv_views(qkv_full[:, :prefill_len], *dims),
             a_full[:, :prefill_len],
             b_full[:, :prefill_len],
-            norm=Norm.rms(norm_w, eps=1e-6, gate=z_full[:, :prefill_len]),
+            norm=Norm.rms(norm_w, eps=1e-6).gated(z_full[:, :prefill_len]),
             state=state,
             conv_state=conv_ring,
             conv_state_pos=torch.zeros(batch, device=device, dtype=torch.int32),
@@ -2283,7 +2282,7 @@ def test_gdn_speculative_verify_multi_round(device: str) -> None:
             )
             step_kw = {
                 **base_vkw,
-                "norm": Norm.rms(norm_w, eps=1e-6, gate=z_s),
+                "norm": Norm.rms(norm_w, eps=1e-6).gated(z_s),
                 "state": state,
                 "conv_state": conv_ring,
                 "conv_state_pos": cpos,
@@ -2675,7 +2674,7 @@ def test_gated_delta_product_edge_paths_parity(device: str) -> None:
             zw = torch.randn((batch, seq_w, h_v, 128), device=device, dtype=torch.bfloat16) * 0.5
             _assert_gdn_parity(
                 inp_w,
-                norm=Norm.rms(nw_w, eps=1e-5, gate=zw, gate_type="silu", norm_before_gate=False),
+                norm=Norm.rms(nw_w, eps=1e-5).gated(zw, gate_type="silu", norm_before_gate=False),
                 state=torch.randn((batch, h_v, d_k, 128), device=device) * 0.1,
                 commit=True,
                 tol=(6e-2, 8e-2),
@@ -2718,8 +2717,8 @@ def test_gated_delta_product_mistral5_fused_conv_prefill_decode_mtp_parity(
         a = torch.randn((batch, seq_len, h_v), device=device, dtype=torch.bfloat16) * 0.5
         b = torch.randn((batch, seq_len, h_v, n_h), device=device, dtype=torch.bfloat16) * 0.5
         z = torch.randn((batch, seq_len, h_v, d_v), device=device, dtype=torch.bfloat16) * 0.5
-        return (q, k, v, a, b), Norm.rms(
-            o_norm_w, eps=1e-5, gate=z, gate_type="silu", norm_before_gate=False
+        return (q, k, v, a, b), Norm.rms(o_norm_w, eps=1e-5).gated(
+            z, gate_type="silu", norm_before_gate=False
         )
 
     cpos = torch.zeros((batch,), device=device, dtype=torch.int32)
@@ -2756,7 +2755,7 @@ def test_gated_delta_product_mistral5_fused_conv_prefill_decode_mtp_parity(
         )
         assert ran_d in (
             ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"],
-            ["causal_conv1d_step_kernel", "gdn_recurrent_kernel", "rms_norm_kernel"],
+            ["causal_conv1d_step_kernel", "gdn_recurrent_kernel", "norm_kernel"],
         ), ran_d
         cpos = (cpos + 1) % ring_size
 
@@ -2792,7 +2791,7 @@ def test_gated_delta_product_mistral5_fused_conv_prefill_decode_mtp_parity(
             )
             assert ran_v in (
                 ["causal_conv1d_step_kernel", "gdn_recurrent_kernel"],
-                ["causal_conv1d_step_kernel", "gdn_recurrent_kernel", "rms_norm_kernel"],
+                ["causal_conv1d_step_kernel", "gdn_recurrent_kernel", "norm_kernel"],
             ), ran_v
             cpos = (cpos + torch.tensor([3, 2, 4], device=device, dtype=torch.int32)) % ring_size
 
@@ -2961,7 +2960,7 @@ def test_gated_delta_net_compile_fullgraph_dynamic_core_and_gdp(device: str) -> 
             b,
             a_log=a_log,
             dt_bias=dt_bias,
-            norm=Norm.rms(nw64, eps=1e-6, gate=ng, gate_type="silu"),
+            norm=Norm.rms(nw64, eps=1e-6).gated(ng, gate_type="silu"),
             state=st,
             commit=True,
         ),
@@ -2988,8 +2987,8 @@ def test_gated_delta_net_compile_fullgraph_dynamic_core_and_gdp(device: str) -> 
             v,
             g,
             b,
-            norm=Norm.rms(
-                nw128, weight_offset=1.0, gate=ng, gate_type="silu", norm_before_gate=False
+            norm=Norm.rms(nw128, weight_offset=1.0).gated(
+                ng, gate_type="silu", norm_before_gate=False
             ),
             state=st,
             commit=True,
@@ -3018,7 +3017,7 @@ def test_gated_delta_net_compile_fullgraph_dynamic_core_and_gdp(device: str) -> 
             a_log=a_log,
             dt_bias=dt_bias,
             decay_lower_bound=-4.0,
-            norm=Norm.rms(nw_g, eps=1e-5, gate=ng, gate_type="silu", norm_before_gate=False),
+            norm=Norm.rms(nw_g, eps=1e-5).gated(ng, gate_type="silu", norm_before_gate=False),
             state=st,
             commit=True,
         ),
@@ -3116,7 +3115,7 @@ def test_gated_delta_net_compile_fullgraph_dynamic_conv_and_update_pending(devic
             v_,
             a_,
             b_,
-            norm=Norm.rms(norm_w, eps=1e-6, gate=z_),
+            norm=Norm.rms(norm_w, eps=1e-6).gated(z_),
             state=st_,
             conv_state=cs_,
             conv_state_pos=cp_,
@@ -3242,7 +3241,7 @@ def test_gated_delta_net_fused_pending_and_norm_cudagraph(seq_len: int) -> None:
     kw: dict[str, Any] = {
         "a_log": a_log,
         "dt_bias": dt_bias,
-        "norm": Norm.rms(nw, gate=ng),
+        "norm": Norm.rms(nw).gated(ng),
         "state_indices": slots,
         "commit": True,
     }
@@ -3263,8 +3262,8 @@ def test_gated_delta_net_fused_pending_and_norm_cudagraph(seq_len: int) -> None:
         torch.testing.assert_close(st_cg, st_act, rtol=3e-2, atol=3e-2)
 
         if seq_len == 4:
-            norm_nbg = Norm.rms(
-                nw, weight_offset=1.0, gate=ng, gate_type="sigmoid", norm_before_gate=False
+            norm_nbg = Norm.rms(nw, weight_offset=1.0).gated(
+                ng, gate_type="sigmoid", norm_before_gate=False
             )
             nbg_kw = {"a_log": a_log, "dt_bias": dt_bias, "norm": norm_nbg, "commit": True}
             st_nbg, st_ref = st_init[:batch].clone(), st_init[:batch].clone()
@@ -3299,7 +3298,7 @@ def test_gated_delta_product_cudagraph(device: str) -> None:
         "a_log": torch.randn(h_v, device=device) * 0.2,
         "dt_bias": torch.randn(h_v, device=device) * 0.2,
         "decay_lower_bound": -4.0,
-        "norm": Norm.rms(nw, eps=1e-5, gate=ng, gate_type="silu", norm_before_gate=False),
+        "norm": Norm.rms(nw, eps=1e-5).gated(ng, gate_type="silu", norm_before_gate=False),
         "pending_len": torch.tensor([2, 3], device=device, dtype=torch.int32),
         "commit": False,
         "update_pending": True,
@@ -3384,7 +3383,7 @@ def test_gdn_fused_conv_speculative_cudagraph_multi_step_replay(
                 *_split_qkv_views(static_qkv, *dims),
                 static_a,
                 static_b,
-                norm=Norm.rms(norm_w, eps=1e-6, gate=static_z),
+                norm=Norm.rms(norm_w, eps=1e-6).gated(static_z),
                 state=st,
                 conv_state=cs,
                 conv_state_pos=static_pos,
@@ -3510,7 +3509,7 @@ def test_gdn_speculative_verify_graph_workspace_cudagraph(device: str) -> None:
                 *_split_qkv_views(static_qkv, *dims),
                 static_a,
                 static_b,
-                norm=Norm.rms(norm_w, eps=1e-6, gate=static_z),
+                norm=Norm.rms(norm_w, eps=1e-6).gated(static_z),
                 state=st,
                 conv_state=cs,
                 conv_state_pos=static_pos,

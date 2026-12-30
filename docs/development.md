@@ -26,7 +26,7 @@ gotchas, and workflows that tests alone do not encode.
   `contracts.py`, `reference.py`, and `dispatch.py` shared; split `_nvidia/` and `_amd/`
   tuning, backends, and divergent kernels (`kernels/isa.py` for raw ISA). Promote shared
   `@triton.jit` / `@gluon.jit` fusion helpers to Layer 0 (`_triton/`, `_residual/`,
-  `_rms_norm/`, `_input_activations/`, `_stochastic_quantization/`).
+  `_norm/`, `_input_activations/`, `_stochastic_quantization/`).
 - **Parameterize, don't clone:** parameterize orthogonal axes (activation, layout, mode,
   mutation) in one op; split a `custom_op` only when PyTorch's schema forces it (distinct
   `mutates_args` or incompatible packed weight signatures) and register it in

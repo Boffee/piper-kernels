@@ -1235,39 +1235,56 @@ def _norm_case(
 
 
 _WARP32_FUSED_NORM_CASES = (
-    _norm_case(1, 2048, "*bf16", "has_residual has_rms_norm has_norm_weight has_norm_out"),
+    _norm_case(1, 2048, "*bf16", "has_residual has_norm has_norm_weight has_norm_out"),
+    _norm_case(1, 4096, "*fp16", "has_residual has_norm has_norm_weight"),
     _norm_case(
-        1, 4096, "*fp16", "has_residual has_rms_norm has_norm_weight has_norm_weight_offset"
+        1,
+        4096,
+        "*bf16",
+        "has_residual has_norm is_layer_norm has_norm_weight has_norm_bias "
+        "has_mod_scale has_mod_shift mod_is_indexed has_norm_out",
+    ),
+    _norm_case(
+        1,
+        4096,
+        "*bf16",
+        "has_residual has_norm is_layer_norm has_norm_weight has_norm_bias "
+        "has_norm_gate has_norm_out",
+        norm_before_gate=False,
     ),
     _norm_case(
         32,
         128,
         "*bf16",
-        "has_rms_norm has_norm_weight is_grouped_weight grouped_in_row has_norm_gate",
+        "has_norm has_norm_weight is_grouped_affine grouped_in_row has_norm_gate",
     ),
     _norm_case(
         1,
         4096,
         "*bf16",
         "has_norm_gate gate_is_sigmoid has_static_scale",
-        has_rms_norm=False,
+        has_norm=False,
         gate_broadcast_width=128,
     ),
-    _norm_case(1, 2048, "*bf16", "has_residual has_rms_norm has_norm_weight", single_pass=False),
+    _norm_case(1, 2048, "*bf16", "has_residual has_norm has_norm_weight", single_pass=False),
 )
 _FUSED_NORM_DEFAULTS: dict[str, object] = {
     **_fill(
-        "has_residual has_rms_norm has_norm_weight is_grouped_weight grouped_in_row "
-        "has_norm_weight_offset has_norm_gate gate_is_sigmoid has_norm_out "
-        "has_static_scale reciprocal_scale",
+        "has_residual has_norm is_layer_norm has_norm_weight has_norm_bias is_grouped_affine "
+        "grouped_in_row has_norm_gate gate_is_sigmoid has_mod_scale has_mod_shift "
+        "mod_is_indexed mod_has_repeat mod_has_period has_norm_out has_static_scale "
+        "reciprocal_scale has_input_norm input_norm_is_layer has_input_norm_weight "
+        "has_input_norm_bias",
         False,
     ),
     "norm_before_gate": True,
+    "mod_python_indexing": True,
     "single_pass": True,
     "accelerator_backend": "cuda",
     "all_row_contiguous": True,
     "gate_broadcast_width": 1,
     "use_warp32": True,
+    "affine_unit_stride": True,
 }
 
 
@@ -1278,19 +1295,30 @@ _FUSED_NORM_DEFAULTS: dict[str, object] = {
         primary=120,
         canaries=[
             (80, _WARP32_FUSED_NORM_CASES[-1]),
-            (89, _WARP32_FUSED_NORM_CASES[2]),
-            (86, _WARP32_FUSED_NORM_CASES[2]),
+            (80, _WARP32_FUSED_NORM_CASES[2]),
+            (80, _WARP32_FUSED_NORM_CASES[3]),
+            (89, _WARP32_FUSED_NORM_CASES[4]),
+            (86, _WARP32_FUSED_NORM_CASES[4]),
             (121, _WARP32_FUSED_NORM_CASES[2]),
         ],
         id_fn=lambda a, c: (
-            f"sm{a}-g{c[0]}-k{c[1]}-{c[3][1:]}{'' if c[4].get('single_pass', True) else '-2pass'}"
+            f"sm{a}-g{c[0]}-k{c[1]}-{c[3][1:]}"
+            + (
+                "-adaln"
+                if c[4].get("mod_is_indexed")
+                else (
+                    "-pregate-ln"
+                    if not c[4].get("norm_before_gate", True)
+                    else ("" if c[4].get("single_pass", True) else "-2pass")
+                )
+            )
         ),
     ),
 )
 def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_smem(
     architecture: int, spec: tuple[int, int, int, str, dict[str, object]]
 ) -> None:
-    """Audit warp32 shfl.sync.bfly.b32 in convrot_int8_rms_norm_rotate_quantize_rows_kernel."""
+    """Audit warp32 shfl.sync.bfly.b32 in convrot_int8_norm_rotate_quantize_rows_kernel."""
     bg, bk, gs, dtype, flags = spec
     ce: dict[str, object] = {
         **_FUSED_NORM_DEFAULTS,
@@ -1300,25 +1328,29 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
         "pdl_launch_dependents": architecture >= 100,
         **flags,
     }
-    has_in = bool(ce["has_residual"]) and not bool(ce["is_grouped_weight"])
+    has_in = bool(ce["has_residual"]) and not bool(ce["is_grouped_affine"])
     ce.update({"has_input_norm": has_in, "has_input_norm_weight": has_in})
+    if bool(ce["is_layer_norm"]) and has_in:
+        ce.update({"input_norm_is_layer": True, "has_input_norm_bias": True})
     src = ASTSource(
-        kernels_weights.convrot_int8_rms_norm_rotate_quantize_rows_kernel,
+        kernels_weights.convrot_int8_norm_rotate_quantize_rows_kernel,
         {
             "x_ptr": dtype,
             "res_ptr": dtype if ce["has_residual"] else "*i8",
-            **_fill("w_ptr gate_ptr in_w_ptr", dtype),
+            **_fill("w_ptr b_ptr gate_ptr ms_ptr mt_ptr in_w_ptr in_b_ptr", dtype),
+            "mod_idx_ptr": "*i32" if ce["mod_is_indexed"] else dtype,
             "norm_out_ptr": dtype if ce["has_norm_out"] else "*i8",
             "q_ptr": "*i8",
             **_fill("scale_ptr static_scale_ptr", "*fp32"),
             **_fill(
-                "rows row_width num_groups group_dim sx_row sr_row sw_group sw sg_row sn_row in_sw",
+                "rows row_width num_groups group_dim num_cond sx_row sr_row sw_group sw sb_group "
+                "sb sg_row ms_row_stride mt_row_stride mod_repeat mod_period sn_row in_sw in_sb",
                 "i32",
             ),
-            **_fill("eps weight_offset in_eps in_weight_offset", "fp32"),
+            **_fill("eps weight_offset mod_scale_offset in_eps in_weight_offset", "fp32"),
         },
         constexprs=ce,
-        attrs={(i,): [["tt.divisibility", 16]] for i in (*range(8), 20)},
+        attrs={(i,): [["tt.divisibility", 16]] for i in (*range(12), 32, 34)},
     )
     compiled = compile_and_assert_zero_spills(
         src, cuda_target(architecture), {"num_warps": (bg * bk) // 256}

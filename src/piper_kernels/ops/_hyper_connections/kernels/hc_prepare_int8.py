@@ -9,7 +9,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._rms_norm.kernels import apply_rms_scale_and_gate
+from piper_kernels._norm.kernels import apply_norm_weight
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
     gdc_wait,
@@ -101,20 +101,16 @@ def hc_prep_int8_streams_kernel(
     )
     if has_norm:
         inv_rms = tl.rsqrt(tl.sum(x_val * x_val, axis=0) / hidden_dim + eps)
-        x_val = apply_rms_scale_and_gate(
+        x_val = apply_norm_weight(
             x_val * inv_rms,
             nw_ptr,
             w_group_off,
-            nw_ptr,
-            0,
             offs_h,
             tl.cast(snw_d, tl.int64),
             h_mask,
             weight_offset,
             has_norm_weight,
             has_norm_weight_offset,
-            False,
-            False,
         )
         if write_y_norm:
             y_out = x_val.to(y_norm_ptr.dtype.element_ty)

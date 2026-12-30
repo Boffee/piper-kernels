@@ -27,7 +27,7 @@ def _next_power_of_2(n: int) -> int:
 
 
 def can_fuse_grouped_in_row(num_groups: int, group_dim: int, group_size: int) -> bool:
-    """Return whether grouped-in-row RMSNorm + ConvRot + INT8 fits the single-pass 2-D tile."""
+    """Return whether grouped-in-row norm + ConvRot + INT8 fits the single-pass 2-D tile."""
     if num_groups <= 0 or group_dim <= 0 or group_size <= 0:
         return False
     block_g = _next_power_of_2(num_groups)

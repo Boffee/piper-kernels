@@ -16,8 +16,8 @@ from piper_kernels.ops import (
     PreparedActivation,
     grouped_dynamic_conv1d,
     linear,
+    norm,
     prepare_input,
-    rms_norm,
 )
 from piper_kernels.ops._dynamic_conv.reference import grouped_dynamic_conv1d_reference
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -143,7 +143,7 @@ def test_grouped_dynamic_conv1d_validation_errors_on_meta() -> None:
             base,
             delta,
             block_size=16,
-            norm=Norm.rms(gate=torch.empty_like(x)),
+            norm=Norm.rms().gated(torch.empty_like(x)),
         )
     with pytest.raises(ValueError, match="weight"):
         grouped_dynamic_conv1d(
@@ -559,8 +559,9 @@ def test_grouped_dynamic_conv1d_zero_copy_pre_post_slices_unweighted_and_guard_r
     out_fused = grouped_dynamic_conv1d(
         y_pre, base_both[1], post_delta, block_size=16, residual=res_slice, norm=Norm.rms()
     )
-    out_unfused = rms_norm(
+    out_unfused = norm(
         grouped_dynamic_conv1d(y_pre, base_both[1], post_delta, block_size=16),
+        Norm.rms(),
         residual=res_ref,
     )
     torch.testing.assert_close(res_slice, res_ref, atol=1.6e-2, rtol=1.6e-2)
