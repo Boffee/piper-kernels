@@ -41,6 +41,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `scripts.autotune` (`PrecompilePool.submit_batches` / `PrecompileBatch`): overlapped per-shape
+  pure-CPU Triton/Gluon precompilation with GPU benchmarking inside `tune_stage`, ordering each
+  shape's compile jobs heaviest-first (`num_warps`, constexpr tile magnitude, `num_stages`) and
+  cancelling pending tail batches in reverse order on failure. Cold-cache autotuning on RX 9070
+  XT sped up 1.43x on `hyper_connections.int8_tc_down` (`56.0s -> 39.1s`, blocked precompile
+  `23.1s -> 4.5s`) and 1.54x on `hyper_connections.int8_tc_up` (`84.3s -> 54.7s`, blocked
+  precompile `55.7s -> 24.1s`) — 1.49x combined (`141.8s -> 95.4s`) with identical zero-spill
+  winners.
 - AMD RDNA4 (`gfx1201` / RX 9070 XT) autotune refresh (69/69 stages `FRESH`, zero-spill):
   re-tuned all 38 stale/manual stages across `recurrent`, `hyper_connections`, `trellis_kv`,
   `sparse_indexer`, `moe`, `moe_router`, and `trellis_linear` on idle RX 9070 XT hardware:

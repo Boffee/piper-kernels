@@ -51,6 +51,7 @@ from ._io import (
 )
 from ._precompile import (
     CompileJob,
+    PrecompileBatch,
     PrecompilePool,
     capture_kernel_asts,
     cuda_spill_stores,
@@ -1107,16 +1108,18 @@ def tune_stage[ShapeT, CfgT](
 
     results: list[ShapeResult[ShapeT, CfgT]] = []
     with pool_ctx as active_pool:
+        shape_batches: Sequence[PrecompileBatch | None] = (None,) * len(shape_plans)
         if active_pool is not None:
             # Capture one shape at a time so fixture prep kernels run live outside capture
-            # and uncached per-shape GPU fixtures are released before the next shape.
+            # and uncached per-shape GPU fixtures are released before the next shape, then
+            # submit per-shape batches so GPU tuning overlaps with background CPU compiles.
             t_pre = time.perf_counter()
             seen_spills: set[Hashable] = set()
             seen_hashes: set[str] = set()
-            jobs: list[CompileJob] = []
+            shape_jobs: list[list[CompileJob]] = []
             for shape, _prod, _ref_cfg, cands in shape_plans:
                 runners = _normalize_runners(harness.runners(shape))
-                jobs.extend(
+                shape_jobs.append(
                     active_pool.capture(
                         _iter_candidate_probes(defn, harness, shape, runners, cands, seen_spills),
                         skip_errors=(OutOfResources,),
@@ -1124,15 +1127,26 @@ def tune_stage[ShapeT, CfgT](
                     )
                 )
                 del runners
-            active_pool.compile(jobs)
+            shape_batches = active_pool.submit_batches(shape_jobs)
             precompile_s += time.perf_counter() - t_pre
 
-        for shape, prod, ref_cfg, cands in shape_plans:
-            res, prep_dt, coarse_dt, fine_dt = _tune_one_shape(ctx, shape, prod, ref_cfg, cands)
-            results.append(res)
-            prep_s += prep_dt
-            coarse_s += coarse_dt
-            fine_s += fine_dt
+        try:
+            for (shape, prod, ref_cfg, cands), batch in zip(
+                shape_plans, shape_batches, strict=True
+            ):
+                if batch:
+                    t_wait = time.perf_counter()
+                    batch.wait()
+                    precompile_s += time.perf_counter() - t_wait
+                res, prep_dt, coarse_dt, fine_dt = _tune_one_shape(ctx, shape, prod, ref_cfg, cands)
+                results.append(res)
+                prep_s += prep_dt
+                coarse_s += coarse_dt
+                fine_s += fine_dt
+        finally:
+            for batch in reversed(shape_batches):
+                if batch is not None:
+                    batch.cancel()
 
     return StageReport(report_name, tuple(results), prep_s, coarse_s, fine_s, precompile_s)
 
