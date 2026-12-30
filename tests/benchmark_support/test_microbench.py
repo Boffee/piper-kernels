@@ -7,6 +7,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+import bench_batched_decode
 import bench_m1_decode
 import bench_recurrent
 import bench_sampling
@@ -279,7 +280,7 @@ def test_bench_cuda_ring_us_handles_small_and_large_pools(
 
 @pytest.mark.parametrize(
     "module",
-    [bench_m1_decode, bench_recurrent, bench_sampling, bench_sparse_indexer],
+    [bench_batched_decode, bench_m1_decode, bench_recurrent, bench_sampling, bench_sparse_indexer],
 )
 def test_standalone_scripts_cli_help_and_clean_cpu_exit(
     monkeypatch: pytest.MonkeyPatch,
