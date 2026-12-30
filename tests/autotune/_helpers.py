@@ -1,4 +1,4 @@
-"""Shared helpers for Model C autotune plugin tests."""
+"""Shared helpers for autotune plugin tests."""
 
 from __future__ import annotations
 

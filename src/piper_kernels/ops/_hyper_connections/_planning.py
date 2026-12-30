@@ -106,11 +106,6 @@ def _useful_block_m_predicate(
     return None if cap is None else (lambda t: t.block_m <= cap)
 
 
-def _wave_mps(schedule: WaveSchedule[TileConfig], eff_mps: int, eff_cus: int) -> int:
-    """Use physical MP/WGP count for 2-term calibrated schedules; legacy CU count otherwise."""
-    return eff_mps if schedule.has_two_term_costs else eff_cus
-
-
 def build_m1_plan(
     arch: HyperConnectionsArchTable,
     target: AcceleratorTarget,
@@ -171,14 +166,13 @@ def build_tc_plan(
     flat_dim = inputs.num_streams * inputs.hidden_dim
     eff_rows = 16 if inputs.total_rows is None else max(1, inputs.total_rows)
     eff_mps = resolve_multiprocessor_count(target, num_sms)
-    eff_cus = resolve_compute_unit_count(target, num_sms)
 
     down_tile, split_k = select_splitk_tile(
         arch.tc_down,
         rows=eff_rows,
         cols=inputs.n_down,
         k=flat_dim,
-        num_multiprocessors=eff_mps if arch.tc_down.k_ref is not None else eff_cus,
+        num_multiprocessors=eff_mps,
         target_warps_per_mp=_target_warps_per_cu(target),
         max_splits=_TC_MAX_SPLIT_K,
         pow2=True,
@@ -191,7 +185,7 @@ def build_tc_plan(
         arch.tc_up,
         rows=eff_rows,
         cols=block_g * inputs.hidden_dim,
-        num_multiprocessors=_wave_mps(arch.tc_up, eff_mps, eff_cus),
+        num_multiprocessors=eff_mps,
         predicate=_useful_block_m_predicate(arch.tc_up, rows=eff_rows),
     )
     up_block_h = max(1, up_tile.block_n // block_g)
@@ -242,7 +236,6 @@ def build_int8_tc_plan(
     flat_dim = inputs.num_streams * inputs.hidden_dim
     eff_rows = 16 if inputs.total_rows is None else max(1, inputs.total_rows)
     eff_mps = resolve_multiprocessor_count(target, num_sms)
-    eff_cus = resolve_compute_unit_count(target, num_sms)
 
     pred = _int8_tc_down_predicate(arch.int8_tc_down, rows=eff_rows, hidden_dim=inputs.hidden_dim)
     down_tile, raw_split_k = select_splitk_tile(
@@ -250,7 +243,7 @@ def build_int8_tc_plan(
         rows=eff_rows,
         cols=inputs.n_down,
         k=flat_dim,
-        num_multiprocessors=eff_mps if arch.int8_tc_down.k_ref is not None else eff_cus,
+        num_multiprocessors=eff_mps,
         target_warps_per_mp=_target_warps_per_cu(target),
         max_splits=_TC_MAX_SPLIT_K,
         pow2=False,
@@ -270,7 +263,7 @@ def build_int8_tc_plan(
         arch.int8_tc_up,
         rows=eff_rows,
         cols=block_g * inputs.hidden_dim,
-        num_multiprocessors=_wave_mps(arch.int8_tc_up, eff_mps, eff_cus),
+        num_multiprocessors=eff_mps,
         predicate=_useful_block_m_predicate(arch.int8_tc_up, rows=eff_rows),
     )
     up_block_h = max(1, up_tile.block_n // block_g)

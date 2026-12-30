@@ -1,1 +1,1 @@
-"""Model C autotuning plugin subpackage for ``sparse_indexer``."""
+"""Autotuning plugin subpackage for ``sparse_indexer``."""

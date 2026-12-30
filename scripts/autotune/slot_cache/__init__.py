@@ -1,1 +1,1 @@
-"""Model C offline autotuning stages for ``SlotCache``."""
+"""Offline autotuning stages for ``SlotCache``."""

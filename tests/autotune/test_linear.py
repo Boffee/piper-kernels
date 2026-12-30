@@ -1,4 +1,4 @@
-"""CPU unit tests for ConvRot INT8 and Trellis linear Model C autotune plugins."""
+"""CPU unit tests for ConvRot INT8 and Trellis linear autotune plugins."""
 
 from __future__ import annotations
 

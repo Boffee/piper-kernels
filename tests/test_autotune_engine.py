@@ -1,4 +1,4 @@
-"""CPU unit tests for Model C offline autotuner engine, JSON loader, and plugin search spaces."""
+"""CPU unit tests for the offline autotuner engine, JSON loader, and plugin search spaces."""
 
 from __future__ import annotations
 
