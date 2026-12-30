@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import functools
 import types
 import typing
@@ -10,6 +11,8 @@ from pathlib import Path
 from ._helpers import (
     SRC_ROOT,
     has_non_pycache_files,
+    iter_python_files,
+    parse_source_ast,
     read_text,
     vendor_init_docstring_only_violations,
 )
@@ -397,3 +400,34 @@ def test_archetype_layout_detectors_catch_regressions(tmp_path: Path) -> None:
     assert any("FOUR_ROLE_FEATURES" in m for m in rogue_issues)
     assert any("docstring-only" in m for m in rogue_issues)
     assert vendor_init_docstring_only_violations("from . import backend\n")
+
+
+def _init_definition_violations(source: str, filename: str = "<string>") -> list[str]:
+    """Return violations for function or class definitions inside ``__init__.py``."""
+    tree = parse_source_ast(source, filename)
+    return sorted(
+        f"{filename}:L{node.lineno}: __init__.py must not define "
+        f"{type(node).__name__} {node.name!r}; move implementation into a submodule and re-export"
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    )
+
+
+def test_init_files_contain_no_definitions() -> None:
+    """Keep all src/piper_kernels/ __init__.py files free of function and class definitions."""
+    synthetic = _init_definition_violations(
+        "def f(): pass\nasync def g(): pass\nclass C: pass\nif True:\n    def h(): pass\n"
+    )
+    assert len(synthetic) == 4
+
+    violations = [
+        issue
+        for path in iter_python_files(SRC_ROOT)
+        if path.name == "__init__.py"
+        for issue in _init_definition_violations(
+            read_text(path), path.relative_to(SRC_ROOT).as_posix()
+        )
+    ]
+    assert not violations, "Package __init__.py files must re-export only:\n" + "\n".join(
+        violations
+    )
