@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-30
+
 ### Added
 
 - `piper_kernels.ops.Activation`: made `Activation` instances directly callable
@@ -51,6 +53,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention.ring_kv_attention` (V2 4-role `WaveSchedule` / `TraitTable` tuning &
+  batched decode microbenchmarks): migrated `ring_kv_attention` planning and tuning to V2
+  per-architecture `WaveSchedule` (`attn_d64`, `attn_d128`, `attn_d256`) and `TraitTable`
+  (`reduce`) schemas with native `sm120` 2-term calibration and zero-spill `gfx1200`/`gfx1201`
+  RDNA4 seeds, added `benchmarks/bench_batched_decode.py` covering `ring_kv`, `dynamic_conv`,
+  `candidate_selector`, `trellis_attention`, and `gated_delta_net` (`B=1..96`), and refreshed
+  `sm120` `hyper_connections` and `moe_router` tuning (`simt_max_rows: 32 -> 24`).
 - **Breaking (`piper_kernels.ops.mhc_prepare`):** replaced the global-max `exp` Sinkhorn-Knopp
   path with per-row `softmax(res_logits, dim=-1) + sinkhorn_eps` initialization and added
   `sinkhorn_mode: SinkhornMode = "softmax_row_col"` (exported from `piper_kernels.ops`):
@@ -3949,7 +3958,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/Boffee/piper-kernels/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/Boffee/piper-kernels/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/Boffee/piper-kernels/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/Boffee/piper-kernels/compare/v0.10.0...v0.10.1
