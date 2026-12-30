@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES
+from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES, require_strided
 from piper_kernels.weights._convrot.validation import validate_group_size
 from piper_kernels.weights._storage import is_slot_contiguous
 
@@ -82,13 +82,9 @@ def validate_storage(
         raise ValueError(
             f"ConvRot INT8 qdata and scale must share a device, got {qdata.device}/{scale.device}"
         )
-    if qdata.layout is not torch.strided or scale.layout is not torch.strided:
-        raise ValueError("ConvRot INT8 weight storage must use strided layout")
+    require_strided(qdata, name="ConvRot INT8 weight storage")
+    require_strided(scale, name="ConvRot INT8 weight storage")
     if qdata.ndim == 3:
-        if not torch.compiler.is_compiling() and (
-            qdata.is_neg() or qdata.is_conj() or scale.is_neg() or scale.is_conj()
-        ):
-            raise ValueError("ConvRot INT8 3-D storage must not use negated or conjugated views")
         if not is_slot_contiguous(qdata) or not is_slot_contiguous(scale):
             raise ValueError(
                 "ConvRot INT8 3-D qdata and scale must be contiguous per slot; "

@@ -5,11 +5,17 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol, TypeGuard
 
 import torch
 
-from piper_kernels._validation import is_fake_tensor
+from piper_kernels._validation import (
+    check_tensor_mutability,
+    is_fake_tensor,
+    reject_autograd,
+    require_strided,
+    tensors_may_overlap,
+)
 
 
 class WeightStorageLike(Protocol):
@@ -30,6 +36,8 @@ class WeightStorageLike(Protocol):
     def shape(self) -> torch.Size: ...
 
     def _validate_storage_for_export(self) -> None: ...
+
+    def _storage_tensors(self) -> tuple[torch.Tensor, ...]: ...
 
     def _export_storage_tensors(self) -> dict[str, torch.Tensor]: ...
 
@@ -125,6 +133,11 @@ class WeightCapabilities:
     addmm_update: bool = False
     add_update: bool = False
     column_sharding: bool = False
+
+
+def is_plain_tensor(value: object) -> TypeGuard[torch.Tensor]:
+    """Return whether ``value`` is a plain (non-wrapper-subclass) ``torch.Tensor``."""
+    return isinstance(value, torch.Tensor) and not hasattr(value, "__tensor_flatten__")
 
 
 def require_untransposed(weight: WeightStorageLike, operation: str) -> None:
@@ -230,10 +243,9 @@ def validate_cpu_slot_mapping(
     validated: dict[str, torch.Tensor] = {}
     for name in present_names:
         value = checked[name]
-        if not isinstance(value, torch.Tensor) or hasattr(value, "__tensor_flatten__"):
+        if not is_plain_tensor(value):
             raise TypeError(f"{prefix} slot {name!r} must be a plain torch.Tensor")
-        if value.layout is not torch.strided:
-            raise ValueError(f"{prefix} slot {name!r} must use strided layout")
+        require_strided(value, name=f"{prefix} slot {name!r}")
         if is_fake_tensor(value) or value.device.type != "cpu":
             raise ValueError(
                 f"{prefix} slot {name!r} must be a materialized CPU tensor, got {value.device}"
@@ -404,50 +416,58 @@ def validate_empty_cpu_slots(
         validate_cpu_slot_mapping(weight, {} if cs is None else cs, operation=operation)
 
 
-def validate_empty_active_args(
-    weight: WeightStorageLike,
-    target_type: object,
-    device: object,
-) -> torch.device:
-    """Validate ``empty_active`` source state, target class, and destination device."""
-    require_untransposed(weight, "empty_active")
-    weight._validate_storage_for_export()
-    if not isinstance(target_type, type) or not issubclass(target_type, torch.Tensor):
-        raise TypeError(
-            f"{type(weight).__name__} empty_active target_type must be a torch.Tensor subclass, "
-            f"got {target_type!r}"
-        )
-    if not isinstance(device, (torch.device, str)):
-        raise TypeError(
-            f"{type(weight).__name__} empty_active device must be torch.device or str, "
-            f"got {type(device).__name__}"
-        )
-    try:
-        return torch.device(device)
-    except (RuntimeError, ValueError) as error:
-        raise ValueError(
-            f"{type(weight).__name__} empty_active invalid device: {device!r}"
-        ) from error
-
-
-def validate_transcode_target_type(
+def validate_transcode_target(
     source: WeightStorageLike,
-    target: object,
+    target: torch.Tensor,
     *,
-    supported_types: tuple[type[torch.Tensor], ...],
+    target_buffers: Sequence[tuple[str, torch.Tensor]] | None = None,
+    written_buffers: Sequence[torch.Tensor] | None = None,
 ) -> None:
-    """Validate untransposed source storage and check whether ``target`` has a supported type."""
-    require_untransposed(source, "transcode_into")
-    source._validate_storage_for_export()
-    if not isinstance(target, torch.Tensor):
-        raise TypeError(
-            f"{type(source).__name__} transcode_into target must be a torch.Tensor, "
-            f"got {type(target).__name__}"
+    """Validate shape, dtype, device, mutability, autograd, and aliasing for transcode ``out``."""
+    cls_name = type(source).__name__
+    resolved_buffers: Sequence[tuple[str, torch.Tensor]] = (
+        (("out", target),) if target_buffers is None else target_buffers
+    )
+    for label, buf in resolved_buffers:
+        require_strided(buf, name=f"{cls_name} transcode {label}")
+    if target_buffers is None and not target.is_contiguous():
+        raise ValueError(f"{cls_name} transcode out must be contiguous")
+    if tuple(target.shape) != tuple(source.shape):
+        raise ValueError(
+            f"{cls_name} transcode out shape mismatch: "
+            f"expected {tuple(source.shape)}, got {tuple(target.shape)}"
         )
-    if type(target) not in supported_types:
-        raise NotImplementedError(
-            f"{type(source).__name__} does not support transcoding into {type(target).__name__}"
+    if target.dtype is not source.dtype:
+        raise ValueError(
+            f"{cls_name} transcode out dtype mismatch: expected {source.dtype}, got {target.dtype}"
         )
+    if target.device != source.device:
+        raise ValueError(
+            f"{cls_name} transcode requires source and out on the same device, "
+            f"got {source.device} and {target.device}"
+        )
+    buffers = tuple(buf for _, buf in resolved_buffers)
+    for label, buf in resolved_buffers:
+        check_tensor_mutability(buf, name=f"{cls_name} transcode {label}")
+    source_tensors = source._storage_tensors()
+    reject_autograd(
+        source if isinstance(source, torch.Tensor) else None,
+        *source_tensors,
+        *buffers,
+        operator=f"{cls_name}.transcode",
+    )
+    for idx, dst in enumerate(buffers):
+        for other in buffers[idx + 1 :]:
+            if tensors_may_overlap(dst, other, conservative_under_compile=True):
+                raise ValueError(
+                    f"{cls_name} transcode out storage tensors must not alias each other"
+                )
+    checked_writes = buffers if written_buffers is None else written_buffers
+    for dst in checked_writes:
+        if any(
+            tensors_may_overlap(dst, src, conservative_under_compile=True) for src in source_tensors
+        ):
+            raise ValueError(f"{cls_name} transcode out must not alias source storage")
 
 
 def parse_storage_tensors(
@@ -469,7 +489,7 @@ def parse_storage_tensors(
     required: list[torch.Tensor] = []
     for name in required_names:
         value = checked[name]
-        if not isinstance(value, torch.Tensor) or hasattr(value, "__tensor_flatten__"):
+        if not is_plain_tensor(value):
             raise TypeError(f"{cls_name} from_storage tensor {name!r} must be a plain torch.Tensor")
         required.append(value)
 
@@ -478,9 +498,7 @@ def parse_storage_tensors(
         if name not in checked:
             continue
         value = checked[name]
-        if value is not None and (
-            not isinstance(value, torch.Tensor) or hasattr(value, "__tensor_flatten__")
-        ):
+        if value is not None and not is_plain_tensor(value):
             raise TypeError(
                 f"{cls_name} from_storage optional tensor {name!r} must be a plain "
                 "torch.Tensor or None"
@@ -616,6 +634,7 @@ __all__ = [
     "WeightCapabilities",
     "WeightStorageLike",
     "fixed_slot_slice_plans",
+    "is_plain_tensor",
     "is_slot_contiguous",
     "merge_kind",
     "merge_slot_spec",
@@ -626,12 +645,11 @@ __all__ = [
     "strided_2d_slot_span",
     "validate_col_slice_bounds",
     "validate_cpu_slot_mapping",
-    "validate_empty_active_args",
     "validate_empty_cpu_slots",
     "validate_mapping_keys",
     "validate_merge_shapes",
     "validate_plan_inputs",
     "validate_row_slice_bounds",
     "validate_shared_merge_attrs",
-    "validate_transcode_target_type",
+    "validate_transcode_target",
 ]

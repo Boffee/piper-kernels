@@ -5,9 +5,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import torch
-from torch._subclasses.functional_tensor import FunctionalTensor
 
-from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES, in_fake_mode
+from piper_kernels._validation import (
+    SUPPORTED_LOGICAL_DTYPES,
+    in_fake_mode,
+    require_strided,
+    unwrap_functional,
+)
 
 SUPPORTED_GROUP_SIZES = (16, 64, 256)
 
@@ -73,7 +77,8 @@ def validate_activation_scale(
     """
     if scale is None:
         return
-    if scale.ndim != 0 or scale.dtype is not torch.float32 or scale.layout is not torch.strided:
+    require_strided(scale, name=f"{prefix} activation scale")
+    if scale.ndim != 0 or scale.dtype is not torch.float32:
         raise ValueError(f"{prefix} activation scale must be a strided FP32 scalar")
     if scale.device != device:
         raise ValueError(f"{prefix} activation scale must share the weight device")
@@ -81,16 +86,8 @@ def validate_activation_scale(
         raise ValueError(f"{prefix} activation scale must not require gradients")
 
 
-def _unwrap_functional(tensor: torch.Tensor) -> torch.Tensor:
-    while isinstance(tensor, FunctionalTensor):
-        tensor = tensor.elem
-    while torch._is_functional_tensor(tensor):
-        tensor = torch._from_functional_tensor(tensor)
-    return tensor
-
-
 def _same_act_scale(left: torch.Tensor, right: torch.Tensor) -> bool:
-    left, right = _unwrap_functional(left), _unwrap_functional(right)
+    left, right = unwrap_functional(left), unwrap_functional(right)
     if left is right:
         return True
     if left.device.type == "meta" or in_fake_mode((left, right)):

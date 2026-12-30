@@ -7,7 +7,12 @@ from typing import Any, Protocol, Self
 
 import torch
 
-from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES, is_fake_or_compiling, is_fake_tensor
+from piper_kernels._validation import (
+    SUPPORTED_LOGICAL_DTYPES,
+    is_fake_or_compiling,
+    is_fake_tensor,
+    require_strided,
+)
 from piper_kernels.weights._convrot.validation import (
     validate_activation_scale,
     validate_group_size,
@@ -267,12 +272,8 @@ def _validate_trellis_tensors_core(  # noqa: PLR0913 - unified 2-D/3-D storage v
         stacked=stacked,
         prefix=prefix,
     )
-    if any(tensor.layout is not torch.strided for tensor in tensors):
-        raise ValueError(f"{prefix} weight storage must use strided layout")
-    if not torch.compiler.is_compiling() and any(
-        tensor.is_neg() or tensor.is_conj() for tensor in tensors
-    ):
-        raise ValueError(f"{prefix} weight storage must not use negated or conjugated views")
+    for tensor in tensors:
+        require_strided(tensor, name=f"{prefix} weight storage")
 
     device = bitstreams.device if expected_device is None else expected_device
     if any(tensor.device != device for tensor in tensors):

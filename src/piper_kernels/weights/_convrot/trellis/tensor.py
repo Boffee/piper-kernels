@@ -9,13 +9,16 @@ import torch
 
 from piper_kernels._triton import runtime
 from piper_kernels._validation import (
-    SUPPORTED_LOGICAL_DTYPES,
     autocast_disabled,
-    in_fake_mode,
     is_fake_or_compiling,
     reject_autograd,
+    unwrap_functional,
 )
-from piper_kernels.weights._convrot._quantization import dequantize_weight
+from piper_kernels.weights._convrot._quantization import (
+    dequantize_weight,
+    dequantize_weight_into,
+)
+from piper_kernels.weights._convrot.dispatch import dequantize_convrot_int8_out
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.validation import (
     validate_activation_scale,
@@ -30,9 +33,9 @@ from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._storage import (
     StoragePlan,
     WeightCapabilities,
+    is_plain_tensor,
     require_untransposed,
-    validate_empty_active_args,
-    validate_transcode_target_type,
+    validate_transcode_target,
 )
 from piper_kernels.weights._views import register_view_ops
 from piper_kernels.weights.trellis._decode.dispatch import (
@@ -70,6 +73,9 @@ from .validation import (
     validate_storage,
 )
 
+_TRELLIS_GPU_DEQUANT_SCRATCH_BYTES = 16 * 1024 * 1024
+_TRELLIS_CPU_DEQUANT_CHUNK_ELEMENTS = 2 * 1024 * 1024
+
 
 class ConvRotTrellisTensor(QuantizedWeight):
     """Trellis v4 coded ConvRot weight for 2-D linear/embedding and 3-D stacked MoE execution.
@@ -99,7 +105,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
     issue host readbacks or synchronizations; validate untrusted variable-row
     ``row_offsets`` / ``slot_offsets`` once on CPU with :meth:`validate_cpu_slots`
     (O(1) with ``{}`` for uniform weights). 2-D weights preserve optional
-    ``act_per_tensor_scale`` across transport, sharding, and :meth:`transcode_into`
+    ``act_per_tensor_scale`` across transport, sharding, and :meth:`transcode`
     (while direct ``F.linear`` / ``prepare_input`` always runs dynamic W8A8), also
     support row-only ``F.embedding`` on CPU (including ``mmap``) and GPU, and
     :meth:`from_hp` requires NVIDIA ``sm80``/``sm86``/``sm89``/``sm120``/``sm121``
@@ -125,6 +131,10 @@ class ConvRotTrellisTensor(QuantizedWeight):
     cpu_validated_slots: ClassVar[tuple[str, ...]] = ("row_offsets", "slot_offsets")
     variable_storage_slots: ClassVar[tuple[tuple[str, str], ...]] = (
         ("bitstreams", "slot_offsets"),
+    )
+    _transcode_targets: ClassVar[tuple[type[torch.Tensor], ...]] = (
+        torch.Tensor,
+        ConvRotInt8Tensor,
     )
 
     bitstreams: torch.Tensor
@@ -488,39 +498,95 @@ class ConvRotTrellisTensor(QuantizedWeight):
             require_contiguous=True,
         )
 
-    def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor:
-        """Recover the logical weight in the unrotated basis and requested dtype."""
-        if output_dtype is None:
-            output_dtype = self.dtype
-        if output_dtype not in SUPPORTED_LOGICAL_DTYPES:
-            raise ValueError(
-                "ConvRot Trellis dequantization output dtype must be float16, bfloat16, or "
-                f"float32, got {output_dtype}"
-            )
-        if self.ndim == 3:
-            num_slots, rows, in_features = self._validate_3d_storage()
-            empty_shape = num_slots == 0 or rows == 0 or in_features == 0
-        else:
-            num_slots = 0
-            rows, in_features = self._validate_2d_storage()
-            empty_shape = rows == 0 or in_features == 0
-        if self.device.type == "meta" or empty_shape or in_fake_mode((self.bitstreams,)):
-            return self.bitstreams.new_empty(self.shape, dtype=output_dtype)
-
-        if self.ndim == 3:
-            if runtime.supports_device(self.device):
-                values = torch.empty(
-                    (num_slots, rows, in_features), device=self.device, dtype=torch.int8
-                )
-                decode_slots_int8_out(
+    def _dequantize_into_gpu(self, target: torch.Tensor) -> None:
+        if self.ndim == 2:
+            rows, in_features = int(self.shape[0]), int(self.shape[1])
+            chunk_rows = min(rows, max(1, _TRELLIS_GPU_DEQUANT_SCRATCH_BYTES // in_features))
+            q_buf = torch.empty((chunk_rows, in_features), device=self.device, dtype=torch.int8)
+            for r0 in range(0, rows, chunk_rows):
+                n = min(chunk_rows, rows - r0)
+                decode_variable_rows_int8_out(
                     self.bitstreams,
-                    self.block_scales,
-                    values,
-                    block_size=self.block_size,
-                    row_offsets=self.row_offsets,
-                    slot_offsets=self.slot_offsets,
+                    self.block_scales[r0 : r0 + n],
+                    self.row_offsets,
+                    self.block_size,
+                    q_buf[:n],
+                    row_start=r0,
                 )
-            elif self.row_offsets is None:
+                dequantize_convrot_int8_out(
+                    q_buf[:n], self.scale[r0 : r0 + n], self.group_size, target[r0 : r0 + n]
+                )
+            return
+
+        num_slots, rows, in_features = int(self.shape[0]), int(self.shape[1]), int(self.shape[2])
+        slot_elems = rows * in_features
+        if slot_elems <= _TRELLIS_GPU_DEQUANT_SCRATCH_BYTES:
+            chunk_slots = min(num_slots, max(1, _TRELLIS_GPU_DEQUANT_SCRATCH_BYTES // slot_elems))
+            chunk_rows = rows
+        else:
+            chunk_slots = 1
+            chunk_rows = min(rows, max(1, _TRELLIS_GPU_DEQUANT_SCRATCH_BYTES // in_features))
+        q_buf = torch.empty(
+            (chunk_slots, chunk_rows, in_features), device=self.device, dtype=torch.int8
+        )
+        for s0 in range(0, num_slots, chunk_slots):
+            ns = min(chunk_slots, num_slots - s0)
+            bs_arg = self.bitstreams[s0 : s0 + ns] if self.row_offsets is None else self.bitstreams
+            ro_arg = None if self.row_offsets is None else self.row_offsets[s0 : s0 + ns]
+            so_arg = None if self.slot_offsets is None else self.slot_offsets[s0 : s0 + ns]
+            for r0 in range(0, rows, chunk_rows):
+                n = min(chunk_rows, rows - r0)
+                q_slice = q_buf[:ns, :n, :]
+                decode_slots_int8_out(
+                    bs_arg,
+                    self.block_scales[s0 : s0 + ns, r0 : r0 + n],
+                    q_slice,
+                    block_size=self.block_size,
+                    row_offsets=ro_arg,
+                    slot_offsets=so_arg,
+                    row_start=r0,
+                )
+                dequantize_convrot_int8_out(
+                    q_slice,
+                    self.scale[s0 : s0 + ns, r0 : r0 + n],
+                    self.group_size,
+                    target[s0 : s0 + ns, r0 : r0 + n],
+                )
+
+    def _decode_reference_slice(
+        self,
+        r0: int | None = None,
+        r1: int | None = None,
+        *,
+        slot: int | None = None,
+    ) -> torch.Tensor:
+        if r0 is None:
+            bscales = self.block_scales if slot is None else self.block_scales[slot]
+            if self.row_offsets is None:
+                bs = self.bitstreams if slot is None else self.bitstreams[slot]
+                return decode_variable_rows_reference(bs, bscales, None, self.block_size)
+            row_indices = None
+        else:
+            assert r1 is not None
+            bscales = self.block_scales[r0:r1] if slot is None else self.block_scales[slot, r0:r1]
+            if self.row_offsets is None:
+                bs = self.bitstreams[r0:r1] if slot is None else self.bitstreams[slot, r0:r1]
+                return decode_variable_rows_reference(bs, bscales, None, self.block_size)
+            row_indices = torch.arange(r0, r1, dtype=torch.int64, device=self.device)
+        row_offsets = self.row_offsets if slot is None else self.row_offsets[slot]
+        base_offset = None if slot is None else cast(torch.Tensor, self.slot_offsets)[slot]
+        return decode_variable_rows_reference(
+            self.bitstreams,
+            bscales,
+            row_offsets,
+            self.block_size,
+            base_offset=base_offset,
+            row_indices=row_indices,
+        )
+
+    def _dequantize_into_reference(self, target: torch.Tensor) -> None:
+        if is_fake_or_compiling((self.bitstreams, target)):
+            if self.ndim == 3 and self.row_offsets is None:
                 bpb = self._uniform_bpb
                 assert bpb is not None
                 values = decode_reference(
@@ -528,29 +594,38 @@ class ConvRotTrellisTensor(QuantizedWeight):
                     self.block_scales,
                     TrellisLayout.from_storage(self.block_size, bpb),
                 ).flatten(-2)
-            else:
-                assert self.slot_offsets is not None
+            elif self.ndim == 3:
                 values = torch.stack(
-                    [
-                        decode_variable_rows_reference(
-                            self.bitstreams[int(self.slot_offsets[s].item()) :],
-                            self.block_scales[s],
-                            self.row_offsets[s],
-                            self.block_size,
-                        )
-                        for s in range(num_slots)
-                    ],
+                    [self._decode_reference_slice(slot=s) for s in range(int(self.shape[0]))],
                     dim=0,
                 )
-        else:
-            values = self._decode_rows_to_int8(
-                n_rows=rows,
-                in_features=in_features,
-                block_scales=self.block_scales,
-            )
-        with autocast_disabled(values.device):
-            result = dequantize_weight(values, self.scale, self.group_size, output_dtype)
-        return result.t() if self.transposed else result
+            else:
+                values = self._decode_reference_slice()
+            dequantize_weight_into(values, self.scale, self.group_size, target)
+            return
+
+        rows, in_features = int(self.shape[-2]), int(self.shape[-1])
+        chunk_rows = min(rows, max(1, _TRELLIS_CPU_DEQUANT_CHUNK_ELEMENTS // in_features))
+        slots: Sequence[int | None] = (None,) if self.ndim == 2 else range(int(self.shape[0]))
+        for slot in slots:
+            scale_s = self.scale if slot is None else self.scale[slot]
+            target_s = target if slot is None else target[slot]
+            for r0 in range(0, rows, chunk_rows):
+                r1 = min(rows, r0 + chunk_rows)
+                q_chunk = (
+                    self._decode_reference_slice(slot=slot)
+                    if (r0 == 0 and r1 == rows)
+                    else self._decode_reference_slice(r0, r1, slot=slot)
+                )
+                dequantize_weight_into(q_chunk, scale_s[r0:r1], self.group_size, target_s[r0:r1])
+
+    def _transcode_into_dense(self, target: torch.Tensor) -> None:
+        if not is_fake_or_compiling((self.bitstreams, target)) and runtime.supports_device(
+            self.device
+        ):
+            self._dequantize_into_gpu(target)
+            return
+        self._dequantize_into_reference(target)
 
     def _validate_storage_for_export(self) -> None:
         require_untransposed(self, "storage export")
@@ -637,90 +712,104 @@ class ConvRotTrellisTensor(QuantizedWeight):
         assert isinstance(target, ConvRotTrellisTensor)
         return plan_align_trellis_storage_layout(self, target)
 
-    def empty_active[TargetTensor: torch.Tensor](
+    def _empty_active_target(
         self,
-        target_type: type[TargetTensor],
+        target_type: type[torch.Tensor],
         *,
-        device: torch.device | str,
-    ) -> TargetTensor:
-        """Allocate an uninitialized ``ConvRotInt8Tensor`` matching this Trellis weight."""
-        self._require_matrix("empty_active")
-        target_device = validate_empty_active_args(self, target_type, device)
-        if target_type is not ConvRotInt8Tensor:
-            raise NotImplementedError(
-                f"{type(self).__name__} does not support transcoding to {target_type.__name__}"
-            )
-        rows, in_features = int(self.shape[0]), int(self.shape[1])
-        qdata = torch.empty((rows, in_features), dtype=torch.int8, device=target_device)
-        scale = torch.empty((rows, 1), dtype=torch.float32, device=target_device)
+        device: torch.device,
+    ) -> torch.Tensor:
+        assert target_type is ConvRotInt8Tensor
+        self._require_matrix("INT8 transcode")
+        rows, in_features = self.shape[0], self.shape[1]
+        qdata = torch.empty((rows, in_features), dtype=torch.int8, device=device)
+        scale = torch.empty((rows, 1), dtype=torch.float32, device=device)
         act_scale = (
             None
             if self.act_per_tensor_scale is None
-            else torch.empty((), dtype=torch.float32, device=target_device)
+            else torch.empty((), dtype=torch.float32, device=device)
         )
-        return cast(
-            TargetTensor,
-            ConvRotInt8Tensor(
-                qdata,
-                scale,
-                self.group_size,
-                self.dtype,
-                act_per_tensor_scale=act_scale,
-            ),
+        return ConvRotInt8Tensor(
+            qdata,
+            scale,
+            self.group_size,
+            self.dtype,
+            act_per_tensor_scale=act_scale,
         )
 
-    def transcode_into(self, target: torch.Tensor) -> None:
-        """Decode this Trellis weight in place into a preallocated ``ConvRotInt8Tensor``."""
-        self._require_matrix("transcode_into")
-        validate_transcode_target_type(self, target, supported_types=(ConvRotInt8Tensor,))
+    def _validate_transcode_target_out(self, target: torch.Tensor) -> None:
+        self._require_matrix("transcode")
         assert isinstance(target, ConvRotInt8Tensor)
-        require_untransposed(target, "transcode_into")
+        require_untransposed(target, "transcode")
         target._validate_storage_for_export()
-        if target.ndim != 2 or tuple(target.shape) != tuple(self.shape):
-            raise ValueError(
-                f"ConvRotTrellisTensor transcode_into target shape mismatch: "
-                f"expected {tuple(self.shape)}, got {tuple(target.shape)}"
-            )
-        if target.dtype is not self.dtype:
-            raise ValueError(
-                f"ConvRotTrellisTensor transcode_into target dtype mismatch: "
-                f"expected {self.dtype}, got {target.dtype}"
-            )
         if target.group_size != self.group_size:
             raise ValueError(
-                f"ConvRotTrellisTensor transcode_into target group_size mismatch: "
+                f"ConvRotTrellisTensor transcode out group_size mismatch: "
                 f"expected {self.group_size}, got {target.group_size}"
-            )
-        if target.device != self.device:
-            raise ValueError(
-                f"ConvRotTrellisTensor transcode_into requires source and target on the same "
-                f"device, got {self.device} and {target.device}"
             )
         if (self.act_per_tensor_scale is None) != (target.act_per_tensor_scale is None):
             raise ValueError(
-                "ConvRotTrellisTensor transcode_into requires matching act_per_tensor_scale "
-                "presence between source and target"
+                "ConvRotTrellisTensor transcode requires matching act_per_tensor_scale "
+                "presence between source and out"
             )
+        target_buffers: list[tuple[str, torch.Tensor]] = [
+            ("out.qdata", target.qdata),
+            ("out.scale", target.scale),
+        ]
+        written_buffers: list[torch.Tensor] = [target.qdata]
+        if unwrap_functional(target.scale) is not unwrap_functional(self.scale):
+            written_buffers.append(target.scale)
+        if target.act_per_tensor_scale is not None:
+            assert self.act_per_tensor_scale is not None
+            target_buffers.append(("out.act_per_tensor_scale", target.act_per_tensor_scale))
+            if unwrap_functional(target.act_per_tensor_scale) is not unwrap_functional(
+                self.act_per_tensor_scale
+            ):
+                written_buffers.append(target.act_per_tensor_scale)
+        validate_transcode_target(
+            self,
+            target,
+            target_buffers=target_buffers,
+            written_buffers=written_buffers,
+        )
+
+    def _transcode_into(self, target: torch.Tensor) -> None:
+        if is_plain_tensor(target):
+            self._transcode_into_dense(target)
+            return
+        self._require_matrix("transcode")
+        assert isinstance(target, ConvRotInt8Tensor)
+        if self._is_unmaterialized(target.qdata):
+            return
         if not runtime.supports_device(self.device):
             raise ValueError(
-                "ConvRot Trellis transcode_into requires a supported Triton accelerator; "
+                "ConvRot Trellis transcode requires a supported Triton accelerator; "
                 f"decoding is unavailable on {self.device}"
             )
-        rows = int(self.shape[0])
-        blocks_per_row = int(self.block_scales.shape[1])
-        if rows > 0 and blocks_per_row > 0:
-            decode_variable_rows_int8_out(
-                self.bitstreams,
-                self.block_scales,
-                self.row_offsets,
-                self.block_size,
-                target.qdata,
-            )
-        if target.scale is not self.scale:
+        if self.shape[0] > 0 and self.block_scales.shape[1] > 0:
+            if torch.compiler.is_compiling():
+                target.qdata.copy_(
+                    decode_variable_rows_reference(
+                        self.bitstreams,
+                        self.block_scales,
+                        self.row_offsets,
+                        self.block_size,
+                    )
+                )
+            else:
+                decode_variable_rows_int8_out(
+                    self.bitstreams,
+                    self.block_scales,
+                    self.row_offsets,
+                    self.block_size,
+                    target.qdata,
+                )
+        if unwrap_functional(target.scale) is not unwrap_functional(self.scale):
             target.scale.copy_(self.scale)
         if self.act_per_tensor_scale is not None:
             assert target.act_per_tensor_scale is not None
-            if target.act_per_tensor_scale is not self.act_per_tensor_scale:
+            if unwrap_functional(target.act_per_tensor_scale) is not unwrap_functional(
+                self.act_per_tensor_scale
+            ):
                 target.act_per_tensor_scale.copy_(self.act_per_tensor_scale)
 
     def _shard(self, dim: int, start: int, length: int) -> Self:

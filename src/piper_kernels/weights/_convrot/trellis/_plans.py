@@ -385,11 +385,6 @@ def plan_trellis_slot_slices(
 def _needs_align_promotion(
     weight: TrellisWeightLike, target: TrellisWeightLike, *, operation: str
 ) -> bool:
-    if (weight.act_per_tensor_scale is None) != (target.act_per_tensor_scale is None):
-        raise ValueError(
-            f"ConvRotTrellisTensor {operation} requires matching act_per_tensor_scale "
-            "presence between weight and target"
-        )
     self_uniform_w = weight._uniform_bpb
     target_uniform_w = target._uniform_bpb
     if target_uniform_w is not None:

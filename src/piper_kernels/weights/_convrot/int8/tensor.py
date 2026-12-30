@@ -6,7 +6,10 @@ from typing import Any, ClassVar, Self, cast
 import torch
 
 from piper_kernels._validation import reject_autograd
-from piper_kernels.weights._convrot._quantization import dequantize_weight
+from piper_kernels.weights._convrot._quantization import (
+    dequantize_weight,
+    dequantize_weight_into,
+)
 from piper_kernels.weights._convrot.int8._quantization import quantize_weight
 from piper_kernels.weights._convrot.int8.validation import validate_storage
 from piper_kernels.weights._convrot.validation import (
@@ -72,6 +75,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
     optional_tensor_data_names: ClassVar[tuple[str, ...]] = ("act_per_tensor_scale",)
     act_per_tensor_scale: torch.Tensor | None = None
     optional_tensor_attribute_names: ClassVar[tuple[str, ...]] = ("transposed",)
+    _transcode_targets: ClassVar[tuple[type[torch.Tensor], ...]] = (torch.Tensor,)
     transposed: bool = False
 
     def __new__(
@@ -207,13 +211,8 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         qdata, scale = quantize_weight(source, group_size)
         return cls(qdata, scale, group_size, source.dtype, act_per_tensor_scale)
 
-    def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor:
-        """Recover the logical weight in the unrotated basis and requested dtype."""
-        validate_storage(self.qdata, self.scale, self.group_size, self.dtype)
-        if output_dtype is None:
-            output_dtype = self.dtype
-        result = dequantize_weight(self.qdata, self.scale, self.group_size, output_dtype)
-        return result.t() if self.transposed else result
+    def _transcode_into(self, target: torch.Tensor) -> None:
+        dequantize_weight_into(self.qdata, self.scale, self.group_size, target)
 
     def _validate_storage_for_export(self) -> None:
         require_untransposed(self, "storage export")
@@ -309,27 +308,6 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
             self, {} if cpu_slots is None else cpu_slots, operation="slot_slice_plans"
         )
         return fixed_slot_slice_plans(exported, metadata, indices)
-
-    def _check_align_storage_layout(self, target: QuantizedWeight, *, operation: str) -> None:
-        assert isinstance(target, ConvRotInt8Tensor)
-        if self.ndim != target.ndim and {self.ndim, target.ndim} != {2, 3}:
-            raise ValueError(
-                f"ConvRotInt8Tensor {operation} cannot align {self.ndim}-D weight "
-                f"to {target.ndim}-D target"
-            )
-        if (self.act_per_tensor_scale is None) != (target.act_per_tensor_scale is None):
-            raise ValueError(
-                f"ConvRotInt8Tensor {operation} requires matching act_per_tensor_scale "
-                "presence between weight and target"
-            )
-
-    def _align_storage_layout(self, target: QuantizedWeight) -> Self:
-        self._check_align_storage_layout(target, operation="align_storage_layout")
-        return self
-
-    def _align_storage_layout_plan(self, target: QuantizedWeight) -> StoragePlan | None:
-        self._check_align_storage_layout(target, operation="align_storage_layout_plan")
-        return None
 
     def _unsqueeze_slot(self) -> Self:
         if self.act_per_tensor_scale is not None:

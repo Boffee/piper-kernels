@@ -5,7 +5,7 @@ Trellis coding stores a ConvRot INT8 weight in 1 to 6 bits per weight (`2` to `6
 executed directly in memory via `ConvRotTrellisTensor` (`F.linear` / `F.embedding`) and
 `piper_kernels.ops.moe_ffn` (`"convrot_trellis"` 3-D uniform or 1-D variable-row + `slot_offsets`
 expert slabs) or transcoded into `ConvRotInt8Tensor`
-via `ConvRotTrellisTensor.empty_active` / `transcode_into`. This README owns the frozen wire
+via `ConvRotTrellisTensor.empty_active` / `transcode`. This README owns the frozen wire
 format and encoder; see `piper_kernels.weights.ConvRotTrellisTensor` docstrings for the Python
 API.
 
@@ -113,7 +113,7 @@ circularly modulo `B` (word-wise `fw1 = (fw0 + 1) % wpb`).
    `v_dot4_i32_i8(mb_x4, h, 128)` on RDNA4 and `dp4a.s32.s32(mb_x4, h, 128)` on NVIDIA).
 
 **One canonical decoded weight everywhere:** `ConvRotTrellisTensor.dequantize()`,
-`transcode_into(ConvRotInt8Tensor)`, `linear_w8a8`, MoE, CPU, AMD, and
+`transcode(ConvRotInt8Tensor)` / `transcode(torch.Tensor)`, `linear_w8a8`, MoE, CPU, AMD, and
 NVIDIA all decode this exact same canonical `int8` value `q_i` (there is no separate
 unrounded FP32 weight path).
 

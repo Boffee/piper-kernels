@@ -17,12 +17,16 @@ import pytest
 import torch
 from _accelerators import trellis_encoder_available
 from _trellis_fixtures import make_trellis_2d, make_trellis_3d, uniform_to_variable
+from _triton_inspection import capture_triton_launches
 from torch import nn
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.autograd import forward_ad
 from torch.nn import functional as F  # noqa: N812
 
 import piper_kernels
 import piper_kernels.weights as weights_pkg
+from piper_kernels._validation import tensors_may_overlap
 from piper_kernels.weights import (
     SUPPORTED_WEIGHT_FORMATS,
     ConcatSlotSpan,
@@ -892,7 +896,16 @@ def test_trellis_act_scale_and_empty_active_meta() -> None:
         if has_act:
             assert a.act_per_tensor_scale is not None
             assert (a.act_per_tensor_scale.shape, a.act_per_tensor_scale.dtype) == ((), _FP32)
-        _err(None, partial(src.empty_active, torch.Tensor, device="meta"), NotImplementedError)
+        dense_meta = src.empty_active(torch.Tensor, device="meta")
+        assert type(dense_meta) is torch.Tensor
+        assert (dense_meta.shape, dense_meta.dtype, dense_meta.device.type) == (
+            src.shape,
+            src.dtype,
+            "meta",
+        )
+        assert src.transcode(out=dense_meta) is dense_meta
+        assert src.transcode(torch.Tensor).shape == src.shape
+        assert src.transcode(_I8).shape == src.shape
         _err(None, partial(src.empty_active, _TR, device="meta"), NotImplementedError)
 
     assert vw.t().act_per_tensor_scale is vw.act_per_tensor_scale
@@ -902,13 +915,22 @@ def test_trellis_act_scale_and_empty_active_meta() -> None:
     _err(None, partial(uw.empty_active, int, device="meta"), TypeError)  # type: ignore[arg-type]
     _err(None, partial(uw.empty_active, _I8, device=123), TypeError)  # type: ignore[arg-type]
     _err("invalid device", partial(uw.empty_active, _I8, device="not_a_real_device"))
-    _err(None, partial(uw.transcode_into, "bad"), TypeError)  # type: ignore[arg-type]
+    _err(None, uw.transcode, TypeError)  # type: ignore[call-overload]
     _err(
-        None, partial(uw.transcode_into, torch.empty(uw.shape, dtype=uw.dtype)), NotImplementedError
+        "not both",
+        partial(uw.transcode, torch.Tensor, out=uw.empty_active(torch.Tensor, device="meta")),
     )
+    _err(None, partial(uw.transcode, out="bad"), TypeError)  # type: ignore[call-overload]
     _err(None, partial(i8.empty_active, _I8, device="meta"), NotImplementedError)
-    _err(None, partial(i8.empty_active, torch.Tensor, device="meta"), NotImplementedError)
-    _err(None, partial(i8.transcode_into, torch.empty_like(i8.dequantize())), NotImplementedError)
+    _err(None, partial(i8.transcode, _I8), NotImplementedError)
+    _err(
+        None, partial(_StubWeight().empty_active, torch.Tensor, device="meta"), NotImplementedError
+    )
+    _err(
+        None,
+        partial(_StubWeight().transcode, out=torch.empty((8, 64), dtype=_BF16, device="meta")),
+        NotImplementedError,
+    )
 
 
 def _check_slice_ranges(
@@ -1059,7 +1081,7 @@ def test_row_and_col_slice_plan_rejections() -> None:
 @_gpu
 @pytest.mark.parametrize("widths", [(12,), (4, 8, 12, 8)])
 @pytest.mark.parametrize("with_act_scale", [False, True])
-def test_trellis_transcode_into_cuda_parity_act_scale_and_stream_lifetime(
+def test_trellis_transcode_cuda_parity_act_scale_and_stream_lifetime(
     widths: tuple[int, ...], with_act_scale: bool
 ) -> None:
     def _build(seed: int, val: float) -> ConvRotTrellisTensor:
@@ -1091,7 +1113,7 @@ def test_trellis_transcode_into_cuda_parity_act_scale_and_stream_lifetime(
     with torch.cuda.stream(stream):
         scratch = _build(301, 0.25)
         ref_w = weakref.ref(scratch.bitstreams)
-        scratch.transcode_into(tgt)
+        assert scratch.transcode(out=tgt) is tgt
         del scratch
     gc.collect()
     assert ref_w() is None
@@ -1099,10 +1121,9 @@ def test_trellis_transcode_into_cuda_parity_act_scale_and_stream_lifetime(
 
     for src, exp_act in ((src1, 0.25), (src2, 0.75)):
         if src is src2:
-            src.transcode_into(tgt)
-        ref = src.empty_active(_I8, device="cuda")
+            assert src.transcode(out=tgt) is tgt
+        ref = src.transcode(_I8)
         assert isinstance(ref, _I8)
-        src.transcode_into(ref)
         assert (tgt.qdata.data_ptr(), tgt.scale.data_ptr()) == ptrs[:2]
         assert torch.equal(tgt.qdata, ref.qdata)
         assert torch.equal(tgt.scale, ref.scale)
@@ -1123,13 +1144,12 @@ def test_trellis_transcode_into_cuda_parity_act_scale_and_stream_lifetime(
             dt,
             act_per_tensor_scale=torch.tensor(1.5, dtype=_FP32, device="cuda") if has_act else None,
         )
-        _err(pat, partial(src1.transcode_into, bad))
+        _err(pat, partial(src1.transcode, out=bad))
         assert torch.equal(bad.qdata, torch.full_like(bad.qdata, 9))
 
     cslots = {"row_offsets": src1.row_offsets.cpu()} if src1.row_offsets is not None else None
     esrc = _apply_plan(src1, src1.row_slice_plan(0, 0, cpu_slots=cslots), exact_keys=True)
-    etgt = esrc.empty_active(_I8, device="cuda")
-    esrc.transcode_into(etgt)
+    etgt = esrc.transcode(_I8)
     assert isinstance(etgt, _I8)
     assert etgt.shape == (0, src1.shape[1])
     if with_act_scale:
@@ -1242,11 +1262,7 @@ def test_stacked_3d_slab_and_split_arena_from_storage_and_in_place_mutation() ->
 
 def test_stacked_3d_rejects_2d_only_operations_and_invalid_options() -> None:
     i8_3, t3 = _i8_3d(), _t3d()
-    x, idx, e3 = (
-        torch.randn((2, 64), dtype=_BF16),
-        torch.tensor([0, 1]),
-        torch.empty((3, 16, 64), dtype=_BF16),
-    )
+    x, idx = torch.randn((2, 64), dtype=_BF16), torch.tensor([0, 1])
     for w in (i8_3, t3):
         _err(None, lambda w=w: w.t(), NotImplementedError)
         _err(None, lambda w=w: w.mT, NotImplementedError)
@@ -1255,7 +1271,7 @@ def test_stacked_3d_rejects_2d_only_operations_and_invalid_options() -> None:
         _err("2-D", partial(w.row_slice_plan, 0, 2), NotImplementedError)
         _err("2-D", partial(w.col_slice_plan, 0, 32), NotImplementedError)
         _err(None, partial(w.empty_active, _I8, device="meta"), NotImplementedError)
-        _err(None, partial(w.transcode_into, e3), NotImplementedError)
+        _err(None, partial(w.transcode, _I8), NotImplementedError)
         _err("2-D", partial(piper_kernels.ops.ffn, x, w, w))
 
     act, t2, hp3 = torch.tensor(0.25, dtype=_FP32), _t_uni(), torch.randn((2, 16, 64), dtype=_BF16)
@@ -1587,8 +1603,8 @@ def test_trellis_uniform_gpu_2d_and_3d_slab_moe_compile() -> None:
         idx = torch.tensor([[0, 17, 63]], device="cuda", dtype=torch.int64)
         assert torch.equal(F.embedding(idx, u2), F.embedding(idx, v2))
         tu, tv = u2.empty_active(_I8, device="cuda"), v2.empty_active(_I8, device="cuda")
-        u2.transcode_into(tu)
-        v2.transcode_into(tv)
+        u2.transcode(out=tu)
+        v2.transcode(out=tv)
         assert torch.equal(tu.qdata, tv.qdata)
         assert torch.equal(tu.scale, tv.scale)
         assert torch.equal(
@@ -2216,3 +2232,648 @@ def test_trellis_uniform_large_meta_table_and_int32_guard() -> None:
         partial(_QW.stack_plan, [merged, _mu(total_rows, w=64)], dim=0),
     ):
         _err("exceed int32 range", fn)
+
+
+# ---------------------------------------------------------------------------
+# Dense transcode(torch.Tensor) & transcode(out=...) on ConvRot INT8 / Trellis
+# ---------------------------------------------------------------------------
+
+
+def _strided_i8_3d(slots: int = 3, rows: int = 12, cols: int = 64, *, device: str = "cpu") -> _I8:
+    base = _i8_3d(slots=slots, rows=rows, cols=cols, gs=16, dtype=_BF16, device=device)
+    q_slab = torch.zeros((slots, rows * cols + 32), dtype=torch.int8, device=device)
+    s_slab = torch.zeros((slots, rows + 8), dtype=_FP32, device=device)
+    q_slab[:, : rows * cols].copy_(base.qdata.reshape(slots, -1))
+    s_slab[:, :rows].copy_(base.scale.reshape(slots, -1))
+    q_view = torch.as_strided(q_slab, (slots, rows, cols), (q_slab.stride(0), cols, 1))
+    s_view = torch.as_strided(s_slab, (slots, rows, 1), (s_slab.stride(0), 1, 1))
+    return _I8.from_storage({"qdata": q_view, "scale": s_view}, {"group_size": 16, "dtype": _BF16})
+
+
+def _strided_u3d(slots: int = 3, rows: int = 8, *, device: str = "cpu") -> _TR:
+    base = _u3d(slots=slots, rows=rows, bpr=2, bs=64, gs=64, bpb=28, dtype=_BF16, device=device)
+    row_bytes = int(base.bitstreams.shape[2])
+    bpr = int(base.block_scales.shape[2])
+    bs_slab = torch.zeros((slots, rows * row_bytes + 64), dtype=torch.uint8, device=device)
+    sc_slab = torch.zeros((slots, rows * bpr + 16), dtype=torch.uint8, device=device)
+    s_slab = torch.zeros((slots, rows + 8), dtype=_FP32, device=device)
+    bs_slab[:, : rows * row_bytes].copy_(base.bitstreams.reshape(slots, -1))
+    sc_slab[:, : rows * bpr].copy_(base.block_scales.reshape(slots, -1))
+    s_slab[:, :rows].copy_(base.scale.reshape(slots, -1))
+    bs_view = torch.as_strided(bs_slab, (slots, rows, row_bytes), (bs_slab.stride(0), row_bytes, 1))
+    sc_view = torch.as_strided(sc_slab, (slots, rows, bpr), (sc_slab.stride(0), bpr, 1))
+    s_view = torch.as_strided(s_slab, (slots, rows, 1), (s_slab.stride(0), 1, 1))
+    return _TR.from_storage(
+        {"bitstreams": bs_view, "block_scales": sc_view, "scale": s_view},
+        {"block_size": 64, "group_size": 64, "dtype": _BF16},
+    )
+
+
+def test_dense_transcode_cpu_meta_fake_and_compile() -> None:
+    u2, v2 = _u2d(rows=12, bpr=2, bs=64, gs=64, bpb=28, dtype=_FP16)
+    u3 = _u3d(slots=3, rows=8, bpr=2, bs=64, gs=64, bpb=28, dtype=_BF16)
+    v3 = _t3d(slots=3, rows=8, blocks=4, bs=16, gs=16, dtype=_FP32)
+    i8_48 = _I8.from_hp(torch.randn(10, 48, dtype=_FP32) * 0.25, group_size=16)
+    i8_256 = _I8.from_hp(torch.randn(8, 256, dtype=_FP16) * 0.25, group_size=256)
+    weights: tuple[QuantizedWeight, ...] = (
+        _i8_2d(),
+        i8_48,
+        i8_256,
+        _i8_3d(),
+        _strided_i8_3d(),
+        _i8_conv3d(),
+        u2,
+        v2,
+        u3,
+        _strided_u3d(),
+        v3,
+        _empty_i8((0, 64)),
+        _empty_i8((0, 8, 64)),
+        _empty_u((0,), 2, 28),
+        _empty_u((0, 8), 2, 28),
+    )
+    for w in weights:
+        ref = w.dequantize()
+        for dev in ("meta", "cpu"):
+            act = w.empty_active(torch.Tensor, device=dev)
+            assert type(act) is torch.Tensor
+            assert act.is_contiguous()
+            assert (act.shape, act.dtype, act.device.type) == (w.shape, w.dtype, dev)
+
+        mw = w.to("meta")
+        m_out = mw.empty_active(torch.Tensor, device="meta")
+        assert mw.transcode(out=m_out) is m_out
+        assert mw.transcode(torch.Tensor).device.type == "meta"
+
+        alloc = w.transcode(torch.Tensor)
+        assert type(alloc) is torch.Tensor
+        assert alloc.is_contiguous()
+        torch.testing.assert_close(alloc, ref, rtol=0, atol=0)
+
+        out = w.empty_active(torch.Tensor, device="cpu")
+        ptr = out.data_ptr()
+        assert w.transcode(out=out) is out
+        assert out.data_ptr() == ptr
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+        with FakeTensorMode():
+            fw = w.to("cpu")
+            fout = fw.empty_active(torch.Tensor, device="cpu")
+            assert fw.transcode(out=fout) is fout
+            assert fw.transcode(torch.Tensor).shape == w.shape
+
+    c_i8 = _I8.from_hp(torch.randn(16, 64, dtype=_FP32) * 0.25, group_size=16)
+
+    def _compile_fn(weight: ConvRotInt8Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        buf = torch.empty(weight.shape, dtype=weight.dtype, device=weight.device)
+        weight.transcode(out=buf)
+        return buf, weight.dequantize()
+
+    c_out, c_deq = torch.compile(_compile_fn, fullgraph=True, dynamic=True)(c_i8)
+    torch.testing.assert_close(c_out, c_i8.dequantize(), rtol=0, atol=0)
+    torch.testing.assert_close(c_deq, c_i8.dequantize(), rtol=0, atol=0)
+
+    # Row-sliced 2-D variable-row Trellis (row_offsets[0] > 0) on CPU.
+    v_full = make_trellis_2d(12, 64, block_size=16, group_size=16, widths=(4, 8, 12, 8), seed=711)
+    v_slice = _apply_plan(
+        v_full,
+        v_full.row_slice_plan(3, 9, cpu_slots=_cs(v_full.row_offsets)),
+        exact_keys=True,
+    )
+    assert v_slice.row_offsets is not None
+    assert int(v_slice.row_offsets[0].item()) > 0
+    torch.testing.assert_close(
+        v_slice.transcode(torch.Tensor), v_full.dequantize()[3:9], rtol=0, atol=0
+    )
+
+
+def test_dense_transcode_validation_and_aliasing() -> None:
+    i8 = _i8_2d()
+    sentinel = torch.full(i8.shape, 7.5, dtype=i8.dtype)
+    _err("contiguous", partial(i8.transcode, out=sentinel.t().contiguous().t()))
+    bad_shape = torch.full((i8.shape[0] + 1, i8.shape[1]), 7.5, dtype=i8.dtype)
+    _err("shape mismatch", partial(i8.transcode, out=bad_shape))
+    assert torch.equal(bad_shape, torch.full_like(bad_shape, 7.5))
+    bad_dtype = torch.full(i8.shape, 7.5, dtype=_FP32)
+    _err("dtype mismatch", partial(i8.transcode, out=bad_dtype))
+    assert torch.equal(bad_dtype, torch.full_like(bad_dtype, 7.5))
+    meta_out = torch.empty(i8.shape, dtype=i8.dtype, device="meta")
+    _err("same device", partial(i8.transcode, out=meta_out))
+    _err("negated", partial(i8.transcode, out=torch._neg_view(sentinel)))
+    _err(
+        "inference-only",
+        partial(i8.transcode, out=sentinel.clone().requires_grad_(True)),
+        RuntimeError,
+    )
+    grad_i8 = _I8.from_storage(
+        {"qdata": i8.qdata, "scale": i8.scale.clone().requires_grad_(True)},
+        {"group_size": i8.group_size, "dtype": i8.dtype},
+    )
+    _err("inference-only", partial(grad_i8.dequantize), RuntimeError)
+    _err("inference-only", partial(grad_i8.transcode, torch.Tensor), RuntimeError)
+    _err("inference-only", partial(grad_i8.transcode, out=sentinel.clone()), RuntimeError)
+    with forward_ad.dual_level():
+        dual_scale = forward_ad.make_dual(i8.scale.clone(), torch.ones_like(i8.scale))
+        dual_i8 = _I8.from_storage(
+            {"qdata": i8.qdata, "scale": dual_scale},
+            {"group_size": i8.group_size, "dtype": i8.dtype},
+        )
+        _err("inference-only", partial(dual_i8.dequantize), RuntimeError)
+        _err("inference-only", partial(dual_i8.transcode, torch.Tensor), RuntimeError)
+    _err("transposed", partial(i8.t().transcode, torch.Tensor), NotImplementedError)
+    _err(
+        "transposed", partial(i8.t().transcode, out=sentinel.t().contiguous()), NotImplementedError
+    )
+    with torch.inference_mode():
+        inf_out = torch.full(i8.shape, 7.5, dtype=i8.dtype)
+    _err("inference", partial(i8.transcode, out=inf_out), RuntimeError)
+    assert torch.equal(inf_out, torch.full_like(inf_out, 7.5))
+    raw_buf = torch.empty((i8.shape[0] * i8.shape[1] * 2,), dtype=torch.uint8)
+    q_shared = raw_buf[: i8.shape[0] * i8.shape[1]].view(torch.int8).view(i8.shape)
+    out_shared = raw_buf.view(i8.dtype).view(i8.shape)
+    alias_w = _I8.from_storage(
+        {"qdata": q_shared, "scale": i8.scale},
+        {"group_size": i8.group_size, "dtype": i8.dtype},
+    )
+    _err("alias", partial(alias_w.transcode, out=out_shared))
+    _err(
+        "alias",
+        lambda: torch.compile(lambda wt, buf: wt.transcode(out=buf), fullgraph=True, dynamic=True)(
+            alias_w, out_shared
+        ),
+        (ValueError, RuntimeError),
+    )
+
+    # Dynamo tracing of tensors_may_overlap itself must not fail on unwrap_functional.
+    def _overlap_disjoint_fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return a + b if not tensors_may_overlap(a, b, conservative_under_compile=True) else a - b
+
+    def _overlap_alias_fn(a: torch.Tensor) -> torch.Tensor:
+        b = a.view(a.shape)
+        return a - b if tensors_may_overlap(a, b, conservative_under_compile=True) else a + b
+
+    x_a = torch.ones((4, 8), dtype=_FP32)
+    x_b = torch.full((4, 8), 2.0, dtype=_FP32)
+    torch.testing.assert_close(
+        torch.compile(_overlap_disjoint_fn, fullgraph=True, dynamic=True)(x_a, x_b),
+        x_a + x_b,
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        torch.compile(_overlap_alias_fn, fullgraph=True, dynamic=True)(x_a),
+        x_a - x_a,
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_trellis_int8_transcode_aliasing_and_autograd_guards() -> None:
+    rows, cols = 8, 64
+    tr = make_trellis_2d(
+        rows,
+        cols,
+        block_size=16,
+        group_size=16,
+        widths=(4, 8),
+        act_per_tensor_scale=torch.tensor(0.5, dtype=_FP32),
+        seed=720,
+    )
+    # Source scale requiring grad fails closed.
+    grad_tr = _TR.from_storage(
+        {
+            "bitstreams": tr.bitstreams,
+            "block_scales": tr.block_scales,
+            "scale": tr.scale.clone().requires_grad_(True),
+            "row_offsets": tr.row_offsets,
+            "act_per_tensor_scale": tr.act_per_tensor_scale,
+        },
+        {"block_size": tr.block_size, "group_size": tr.group_size, "dtype": tr.dtype},
+    )
+    _err("inference-only", partial(grad_tr.dequantize), RuntimeError)
+    _err(
+        "inference-only",
+        partial(grad_tr.transcode, out=tr.empty_active(_I8, device="cpu")),
+        RuntimeError,
+    )
+    _err("inference-only", partial(grad_tr.transcode, _I8), RuntimeError)
+    _err("inference-only", partial(grad_tr.transcode, torch.Tensor), RuntimeError)
+
+    # Negated 2-D/5-D INT8 storage & activation scales fail closed at the storage boundary.
+    _err(
+        "negated",
+        partial(
+            _I8,
+            torch._neg_view(torch.zeros((rows, cols), dtype=torch.int8)),
+            torch.ones((rows, 1), dtype=_FP32),
+            16,
+            tr.dtype,
+        ),
+    )
+    _err(
+        "negated",
+        partial(
+            _I8,
+            torch.zeros((rows, cols), dtype=torch.int8),
+            torch._neg_view(torch.ones((rows, 1), dtype=_FP32)),
+            16,
+            tr.dtype,
+        ),
+    )
+    _err(
+        "negated",
+        partial(
+            _I8,
+            torch.zeros((rows, cols), dtype=torch.int8),
+            torch.ones((rows, 1), dtype=_FP32),
+            16,
+            tr.dtype,
+            act_per_tensor_scale=torch._neg_view(torch.tensor(1.0)),
+        ),
+    )
+    _err(
+        "negated",
+        partial(
+            _I8,
+            torch._neg_view(torch.zeros((4, 3, 3, 3, 64), dtype=torch.int8)),
+            torch.ones((4, 1), dtype=_FP32),
+            16,
+            _FP16,
+        ),
+    )
+    # Even post-construction storage mutation fails closed on dequantize / transcode.
+    mut_i8 = _I8(
+        torch.zeros((rows, cols), dtype=torch.int8),
+        torch.ones((rows, 1), dtype=_FP32),
+        16,
+        tr.dtype,
+        act_per_tensor_scale=torch.tensor(1.0),
+    )
+    mut_i8.qdata = torch._neg_view(mut_i8.qdata)
+    _err("negated", partial(mut_i8.dequantize))
+    _err("negated", partial(tr.transcode, out=mut_i8))
+
+    # Target qdata/scale self-overlap, source bitstreams overlap, and partial scale overlap.
+    buf = torch.full((rows * cols,), 7, dtype=torch.int8)
+    s_in_q = buf[: rows * 4].view(_FP32).view(rows, 1)
+    bad_self = _I8(
+        buf.view(rows, cols), s_in_q, 16, tr.dtype, act_per_tensor_scale=torch.tensor(1.0)
+    )
+    _err("alias", partial(tr.transcode, out=bad_self))
+    assert torch.equal(buf, torch.full_like(buf, 7))
+
+    bs_buf = torch.zeros((max(int(tr.bitstreams.numel()), rows * 4),), dtype=torch.uint8)
+    bs_buf[: tr.bitstreams.numel()].copy_(tr.bitstreams)
+    tr_bs = _TR.from_storage(
+        {
+            "bitstreams": bs_buf[: tr.bitstreams.numel()],
+            "block_scales": tr.block_scales,
+            "scale": tr.scale,
+            "row_offsets": tr.row_offsets,
+        },
+        {"block_size": tr.block_size, "group_size": tr.group_size, "dtype": tr.dtype},
+    )
+    q_sent = torch.full((rows, cols), 9, dtype=torch.int8)
+    bad_bs_alias = _I8(q_sent, bs_buf[: rows * 4].view(_FP32).view(rows, 1), 16, tr.dtype)
+    _err("alias", partial(tr_bs.transcode, out=bad_bs_alias))
+    assert torch.equal(q_sent, torch.full_like(q_sent, 9))
+
+    scale_slab = torch.linspace(0.1, 1.0, rows + 2, dtype=_FP32)
+    tr_partial = _TR.from_storage(
+        {
+            "bitstreams": tr.bitstreams,
+            "block_scales": tr.block_scales,
+            "scale": scale_slab[:rows].view(rows, 1),
+            "row_offsets": tr.row_offsets,
+        },
+        {"block_size": tr.block_size, "group_size": tr.group_size, "dtype": tr.dtype},
+    )
+    bad_partial = _I8(q_sent, scale_slab[1 : rows + 1].view(rows, 1), 16, tr.dtype)
+    _err("alias", partial(tr_partial.transcode, out=bad_partial))
+    assert torch.equal(q_sent, torch.full_like(q_sent, 9))
+
+
+@pytest.mark.gpu
+@_gpu
+def test_dense_transcode_gpu_parity_kernels_and_cuda_graph() -> None:
+    u2, v2 = _u2d(rows=16, bpr=2, bs=64, gs=64, bpb=28, dtype=_BF16, device="cuda", seed=611)
+    u3 = _u3d(slots=3, rows=8, bpr=2, bs=64, gs=64, bpb=28, dtype=_FP16, device="cuda", seed=612)
+    v3 = _t3d(slots=3, rows=8, blocks=4, bs=16, gs=16, dtype=_FP32, device="cuda")
+    i8_48 = _I8.from_hp(torch.randn(12, 48, device="cuda", dtype=_FP16) * 0.25, group_size=16)
+    i8_256 = _I8.from_hp(torch.randn(8, 256, device="cuda", dtype=_FP32) * 0.25, group_size=256)
+    v_full_gpu = make_trellis_2d(
+        16, 64, block_size=16, group_size=16, widths=(4, 8, 12, 8), device="cuda", seed=712
+    )
+    v_sliced_gpu = _apply_plan(
+        v_full_gpu,
+        v_full_gpu.row_slice_plan(3, 11, cpu_slots=_cs(v_full_gpu.row_offsets.cpu())),
+        exact_keys=True,
+    )
+    assert v_sliced_gpu.row_offsets is not None
+    assert int(v_sliced_gpu.row_offsets[0].item()) > 0
+    cases: tuple[QuantizedWeight, ...] = (
+        _i8_2d(device="cuda"),
+        i8_48,
+        i8_256,
+        _i8_3d(device="cuda"),
+        _strided_i8_3d(device="cuda"),
+        _i8_conv3d(device="cuda"),
+        u2,
+        v2,
+        v_sliced_gpu,
+        u3,
+        _strided_u3d(device="cuda"),
+        v3,
+    )
+    for w in cases:
+        cpu_ref = w.to("cpu").dequantize()
+        out = w.empty_active(torch.Tensor, device="cuda")
+        ptr = out.data_ptr()
+        with capture_triton_launches() as launched:
+            assert w.transcode(out=out) is out
+        assert out.data_ptr() == ptr
+        assert any("convrot_dequantize_groups_kernel" in name for name in launched), launched
+        torch.testing.assert_close(out.cpu(), cpu_ref, rtol=0, atol=0)
+        torch.testing.assert_close(w.transcode(torch.Tensor).cpu(), cpu_ref, rtol=0, atol=0)
+        torch.testing.assert_close(w.dequantize().cpu(), cpu_ref, rtol=0, atol=0)
+        alt_dtype = _FP32 if w.dtype is not _FP32 else _BF16
+        torch.testing.assert_close(
+            w.dequantize(alt_dtype).cpu(), w.to("cpu").dequantize(alt_dtype), rtol=0, atol=0
+        )
+
+    # Guard-region check: writing into a contiguous slice leaves surrounding rows untouched.
+    guard_buf = torch.full((48, 128), -13.5, dtype=u2.dtype, device="cuda")
+    u2.transcode(out=guard_buf[16:32])
+    assert torch.equal(guard_buf[:16], torch.full((16, 128), -13.5, dtype=u2.dtype, device="cuda"))
+    assert torch.equal(guard_buf[32:], torch.full((16, 128), -13.5, dtype=u2.dtype, device="cuda"))
+    torch.testing.assert_close(guard_buf[16:32].cpu(), u2.to("cpu").dequantize(), rtol=0, atol=0)
+
+    i8_3d_b = _I8.from_hp(
+        torch.randn((3, 16, 64), generator=torch.Generator().manual_seed(703), dtype=_BF16).cuda()
+        * 0.25,
+        group_size=16,
+    )
+    i8_c3d_b = _I8.from_quantized(
+        torch.randint(-50, 50, (16, 3, 3, 3, 64), device="cuda", dtype=torch.int8),
+        torch.full((16, 1), 0.08, device="cuda", dtype=_FP32),
+        group_size=16,
+        logical_dtype=_FP16,
+        act_per_tensor_scale=torch.tensor(0.25, device="cuda", dtype=_FP32),
+    )
+    u3_b = _u3d(slots=3, rows=8, bpr=2, bs=64, gs=64, bpb=28, dtype=_FP16, device="cuda", seed=701)
+    for w_a, w_b in (
+        (
+            _i8_2d(device="cuda"),
+            _I8.from_hp(torch.randn(32, 64, device="cuda", dtype=_BF16), group_size=16),
+        ),
+        (_i8_3d(device="cuda"), i8_3d_b),
+        (_i8_conv3d(device="cuda"), i8_c3d_b),
+        (
+            u2,
+            make_trellis_2d(
+                16,
+                128,
+                block_size=64,
+                group_size=64,
+                bytes_per_block=28,
+                uniform_2d=True,
+                device="cuda",
+                seed=699,
+            ),
+        ),
+        (
+            v2,
+            make_trellis_2d(
+                16, 128, block_size=64, group_size=64, widths=(24, 32), device="cuda", seed=700
+            ),
+        ),
+        (u3, u3_b),
+        (
+            v3,
+            make_trellis_3d(
+                3,
+                8,
+                64,
+                block_size=16,
+                group_size=16,
+                widths_per_slot=((8, 8, 8, 8), (12, 4, 8, 8), (12, 8, 8, 8)),
+                dtype=_FP32,
+                device="cuda",
+                seed=702,
+            ),
+        ),
+    ):
+        staged = w_a.clone()
+        out = staged.empty_active(torch.Tensor, device="cuda")
+        staged.transcode(out=out)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            staged.transcode(out=out)
+        staged.copy_(w_b)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out.cpu(), w_b.to("cpu").dequantize(), rtol=0, atol=0)
+
+
+def _measure_transcode_scratch(weight: QuantizedWeight) -> tuple[int, torch.Tensor]:
+    out = weight.empty_active(torch.Tensor, device="cuda")
+    weight.transcode(out=out)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    weight.transcode(out=out)
+    torch.cuda.synchronize()
+    return torch.cuda.max_memory_allocated() - before, out
+
+
+@pytest.mark.gpu
+@_gpu
+def test_dense_transcode_gpu_bounded_vram() -> None:
+    large_i8 = _I8.from_storage(
+        {
+            "qdata": torch.randint(-100, 100, (32, 1024, 4096), dtype=torch.int8, device="cuda"),
+            "scale": torch.full((32, 1024, 1), 0.01, dtype=_FP32, device="cuda"),
+        },
+        {"group_size": 256, "dtype": _BF16},
+    )
+    i8_scratch, large_out = _measure_transcode_scratch(large_i8)
+    assert i8_scratch == 0, f"expected 0 scratch for INT8, got {i8_scratch}"
+    del large_i8, large_out
+    torch.cuda.empty_cache()
+
+    for tr_shape in ((16384, 4096), (32, 1024, 4096), (2, 8192, 2560)):
+        cols, prefix = tr_shape[-1], tr_shape[:-1]
+        bpr = cols // 256
+        tr_w = _TR.from_storage(
+            {
+                "bitstreams": torch.randint(
+                    0, 256, (*prefix, bpr * 96), dtype=torch.uint8, device="cuda"
+                ),
+                "block_scales": torch.full((*prefix, bpr), 16, dtype=torch.uint8, device="cuda"),
+                "scale": torch.full((*prefix, 1), 0.01, dtype=_FP32, device="cuda"),
+            },
+            {"block_size": 256, "group_size": 256, "dtype": _BF16},
+        )
+        tr_scratch, tr_out = _measure_transcode_scratch(tr_w)
+        assert tr_scratch <= 20 * 1024 * 1024, (
+            f"expected <= 20 MiB scratch for Trellis {tr_shape}, got {tr_scratch}"
+        )
+        if tr_shape == (2, 8192, 2560):
+            # Verify 3-D multi-row chunking parity across the 16 MiB row-chunk boundary (row 6553).
+            slot1_ref = _TR.from_storage(
+                {
+                    "bitstreams": tr_w.bitstreams[1],
+                    "block_scales": tr_w.block_scales[1],
+                    "scale": tr_w.scale[1],
+                },
+                {"block_size": 256, "group_size": 256, "dtype": _BF16},
+            ).transcode(_I8)
+            slot1_dense = slot1_ref.dequantize()
+            torch.testing.assert_close(tr_out[1, :4], slot1_dense[:4], rtol=0, atol=0)
+            torch.testing.assert_close(tr_out[1, 6550:6558], slot1_dense[6550:6558], rtol=0, atol=0)
+            torch.testing.assert_close(tr_out[1, -4:], slot1_dense[-4:], rtol=0, atol=0)
+            del slot1_ref, slot1_dense
+        del tr_w, tr_out
+        torch.cuda.empty_cache()
+
+    # Multi-chunk variable-row 2-D and 3-D Trellis (>16 MiB/slot) parity and bounded scratch.
+    vr_rows, vr_cols = 8192, 4096
+    vr_bpr = vr_cols // 256
+    vr_widths = torch.where(torch.arange(vr_rows, dtype=torch.int32) % 2 == 0, 64, 96).to(
+        torch.int32
+    )
+    vr_roff = torch.zeros((vr_rows + 1,), dtype=torch.int32)
+    vr_roff[1:] = vr_widths.cumsum(0)
+    vr_total_bytes = int(vr_roff[-1].item()) * vr_bpr
+    vr_w = _TR.from_storage(
+        {
+            "bitstreams": torch.randint(
+                0, 256, (vr_total_bytes,), dtype=torch.uint8, device="cuda"
+            ),
+            "block_scales": torch.full((vr_rows, vr_bpr), 16, dtype=torch.uint8, device="cuda"),
+            "scale": torch.full((vr_rows, 1), 0.01, dtype=_FP32, device="cuda"),
+            "row_offsets": vr_roff.cuda(),
+        },
+        {"block_size": 256, "group_size": 256, "dtype": _BF16},
+    )
+    vr_scratch, vr_out = _measure_transcode_scratch(vr_w)
+    assert vr_scratch <= 20 * 1024 * 1024, f"expected <= 20 MiB scratch, got {vr_scratch}"
+    vr_i8 = vr_w.transcode(_I8)
+    torch.testing.assert_close(vr_out[:8].cpu(), vr_i8.dequantize()[:8].cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        vr_out[4092:4100].cpu(), vr_i8.dequantize()[4092:4100].cpu(), rtol=0, atol=0
+    )
+    del vr_w, vr_out, vr_i8
+    torch.cuda.empty_cache()
+
+    # Multi-row chunked variable-row 3-D (>16 MiB/slot) parity across row-chunk boundary.
+    v3_rows, v3_cols = 6600, 2560
+    v3_bpr = v3_cols // 256
+    v3_widths = torch.where(torch.arange(v3_rows, dtype=torch.int32) % 2 == 0, 64, 96).to(
+        torch.int32
+    )
+    v3_roff_row = torch.zeros((v3_rows + 1,), dtype=torch.int32)
+    v3_roff_row[1:] = v3_widths.cumsum(0)
+    slot_bytes = int(v3_roff_row[-1].item()) * v3_bpr
+    v3_bs = torch.randint(0, 256, (2 * slot_bytes,), dtype=torch.uint8, device="cuda")
+    v3_w = _TR.from_storage(
+        {
+            "bitstreams": v3_bs,
+            "block_scales": torch.full((2, v3_rows, v3_bpr), 16, dtype=torch.uint8, device="cuda"),
+            "scale": torch.full((2, v3_rows, 1), 0.01, dtype=_FP32, device="cuda"),
+            "row_offsets": torch.stack([v3_roff_row, v3_roff_row], dim=0).cuda(),
+            "slot_offsets": torch.tensor([0, slot_bytes], dtype=torch.int64, device="cuda"),
+        },
+        {"block_size": 256, "group_size": 256, "dtype": _BF16},
+    )
+    v3_scratch, v3_out = _measure_transcode_scratch(v3_w)
+    assert v3_scratch <= 20 * 1024 * 1024, f"expected <= 20 MiB scratch, got {v3_scratch}"
+    v3_s1_ref = _TR.from_storage(
+        {
+            "bitstreams": v3_bs[slot_bytes:],
+            "block_scales": v3_w.block_scales[1],
+            "scale": v3_w.scale[1],
+            "row_offsets": v3_roff_row.cuda(),
+        },
+        {"block_size": 256, "group_size": 256, "dtype": _BF16},
+    ).transcode(_I8)
+    v3_s1_dense = v3_s1_ref.dequantize()
+    torch.testing.assert_close(v3_out[1, 6550:6558], v3_s1_dense[6550:6558], rtol=0, atol=0)
+    torch.testing.assert_close(v3_out[1, -4:], v3_s1_dense[-4:], rtol=0, atol=0)
+    del v3_w, v3_out, v3_s1_ref, v3_s1_dense
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.gpu
+@_gpu
+def test_transcode_gpu_compile_fullgraph_dynamic() -> None:
+    def _dense_fn(weight: QuantizedWeight, buf: torch.Tensor) -> None:
+        weight.transcode(out=buf)
+
+    i8_ctr = CompileCounterWithBackend("inductor")
+    compiled_i8 = torch.compile(_dense_fn, backend=i8_ctr, fullgraph=True, dynamic=True)
+    i8_a = _I8.from_hp(torch.randn(16, 64, device="cuda", dtype=_BF16) * 0.25, group_size=16)
+    i8_b = _I8.from_hp(torch.randn(24, 64, device="cuda", dtype=_BF16) * 0.25, group_size=16)
+    for w in (i8_a, i8_b):
+        buf = w.empty_active(torch.Tensor, device="cuda")
+        compiled_i8(w, buf)
+        torch.testing.assert_close(buf.cpu(), w.to("cpu").dequantize(), rtol=0, atol=0)
+    assert i8_ctr.frame_count == 1
+
+    compiled_dense = torch.compile(_dense_fn, fullgraph=True, dynamic=True)
+    for w in (_i8_3d(device="cuda"), _i8_conv3d(device="cuda")):
+        buf = w.empty_active(torch.Tensor, device="cuda")
+        compiled_dense(w, buf)
+        torch.testing.assert_close(buf.cpu(), w.to("cpu").dequantize(), rtol=0, atol=0)
+
+    # Dynamic row count must reuse a single compiled frame for uniform & variable-row Trellis.
+    u2_a, v2_a = _u2d(rows=16, bpr=2, bs=64, gs=64, bpb=28, dtype=_BF16, device="cuda", seed=730)
+    u2_b, v2_b = _u2d(rows=24, bpr=2, bs=64, gs=64, bpb=28, dtype=_BF16, device="cuda", seed=732)
+    for pair in ((u2_a, u2_b), (v2_a, v2_b)):
+        ctr = CompileCounterWithBackend("inductor")
+        fn = torch.compile(_dense_fn, backend=ctr, fullgraph=True, dynamic=True)
+        for w in pair:
+            buf = w.empty_active(torch.Tensor, device="cuda")
+            fn(w, buf)
+            torch.testing.assert_close(buf.cpu(), w.to("cpu").dequantize(), rtol=0, atol=0)
+        assert ctr.frame_count == 1
+
+    u3 = _u3d(slots=3, rows=8, bpr=2, bs=64, gs=64, bpb=28, dtype=_BF16, device="cuda", seed=731)
+    v3 = _t3d(slots=3, rows=8, blocks=4, bs=16, gs=16, dtype=_BF16, device="cuda")
+    for w in (u3, v3):
+        buf = w.empty_active(torch.Tensor, device="cuda")
+        compiled_dense(w, buf)
+        torch.testing.assert_close(buf.cpu(), w.to("cpu").dequantize(), rtol=0, atol=0)
+
+    def _int8_fn(weight: ConvRotTrellisTensor, dst: ConvRotInt8Tensor) -> None:
+        weight.transcode(out=dst)
+
+    for pair in ((u2_a, u2_b), (v2_a, v2_b)):
+        ctr = CompileCounterWithBackend("inductor")
+        fn = torch.compile(_int8_fn, backend=ctr, fullgraph=True, dynamic=True)
+        for tw in pair:
+            dst = tw.empty_active(_I8, device="cuda")
+            fn(tw, dst)
+            ref = tw.transcode(_I8)
+            assert torch.equal(dst.qdata, ref.qdata)
+            assert torch.equal(dst.scale, ref.scale)
+        assert ctr.frame_count == 1
+
+    # Shared scale & act_per_tensor_scale must survive AOTAutograd functionalization.
+    u_act, _ = _u2d(
+        rows=16, bpr=2, bs=64, gs=64, bpb=28, act=True, dtype=_BF16, device="cuda", seed=735
+    )
+    shared_dst = _I8(
+        torch.empty(u_act.shape, dtype=torch.int8, device="cuda"),
+        u_act.scale,
+        u_act.group_size,
+        u_act.dtype,
+        act_per_tensor_scale=u_act.act_per_tensor_scale,
+    )
+    compiled_shared = torch.compile(_int8_fn, fullgraph=True, dynamic=True)
+    compiled_shared(u_act, shared_dst)
+    ref_act = u_act.transcode(_I8)
+    assert torch.equal(shared_dst.qdata, ref_act.qdata)
+    assert shared_dst.scale is u_act.scale
+    assert shared_dst.act_per_tensor_scale is u_act.act_per_tensor_scale
