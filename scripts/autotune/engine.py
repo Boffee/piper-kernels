@@ -559,51 +559,116 @@ def _readonly_l2_flush_buffer(dev: torch.device) -> tuple[torch.Tensor, torch.Te
     return buf, out
 
 
-def bench_cudagraph_cold_ms(
+_WARM_GRAPH_TARGET_REPLAY_MS = 2.0
+_WARM_GRAPH_CAL_LAUNCHES = 5
+_WARM_GRAPH_MAX_INNER = 500
+_WARM_GRAPH_MIN_WARMUP_MS = 40
+_WARM_GRAPH_LIGHT_KERNEL_MS = 0.3
+
+
+def _capture_warm_cudagraph(
+    stream: torch.cuda.Stream,
+    fn: Callable[[], object],
+) -> tuple[torch.cuda.CUDAGraph, int, float]:
+    """Capture ``fn`` on ``stream`` unrolled to ~2 ms/replay via a small calibration graph."""
+    with torch.cuda.stream(stream):
+        fn()
+        s0 = torch.cuda.Event(enable_timing=True)
+        e0 = torch.cuda.Event(enable_timing=True)
+        s0.record()
+        fn()
+        e0.record()
+        torch.cuda.synchronize()
+        eager_ms = max(0.001, s0.elapsed_time(e0))
+        n_cal = 1 if eager_ms >= _WARM_GRAPH_TARGET_REPLAY_MS else _WARM_GRAPH_CAL_LAUNCHES
+        g_cal = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_cal, stream=stream):
+            for _ in range(n_cal):
+                fn()
+        torch.cuda.synchronize()
+        s0.record()
+        g_cal.replay()
+        e0.record()
+        torch.cuda.synchronize()
+        est_inner_ms = max(0.001, s0.elapsed_time(e0) / n_cal)
+        n_inner = max(
+            1, min(_WARM_GRAPH_MAX_INNER, int(_WARM_GRAPH_TARGET_REPLAY_MS / est_inner_ms))
+        )
+        if n_inner == n_cal:
+            return g_cal, n_inner, est_inner_ms
+        del g_cal
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            for _ in range(n_inner):
+                fn()
+        return graph, n_inner, est_inner_ms
+
+
+def bench_cudagraph_ms(
     fn: Callable[[], object],
     *,
     warmup_ms: int,
     rep_ms: int,
+    cold_l2: bool = True,
 ) -> float:
-    """Time a single captured CUDA Graph replay preceded by a read-only L2 cache flush.
+    """Time captured CUDA/HIP Graph replays with optional read-only L2 eviction.
 
-    Unlike ``triton.testing.do_bench_cudagraph`` (which unrolls replays L2-hot) and
-    ``do_bench`` (which clears L2 via a 256 MiB memset whose writebacks stall short kernels),
-    this preserves zero-CPU-gap multi-kernel/PDL chains while reading cold weights from DRAM.
+    When ``cold_l2=True``, captures a single launch and precedes each replay with a read-only
+    >2.6x-LLC reduction (avoiding ``do_bench``'s 256 MiB memset writebacks). When
+    ``cold_l2=False``, calibrates true in-graph GPU latency inside a 1- or 5-launch graph and
+    unrolls enough inner launches to reach ~2 ms per replay (amortizing per-replay HIP/CUDA
+    graph dispatch overhead to <1% without ``triton.testing.do_bench_cudagraph``'s 10x ``rep_ms``
+    continuous burn that triggers sustained-TDP clock throttling on high-power kernels).
     """
     dev = torch.device("cuda", torch.cuda.current_device())
-    buf, out_scalar = _readonly_l2_flush_buffer(dev)
     with GraphWorkspace(dev):
         stream = torch.cuda.Stream(device=dev)
         stream.wait_stream(torch.cuda.current_stream(dev))
-        with torch.cuda.stream(stream):
-            fn()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+        if cold_l2:
+            flush_pair: tuple[torch.Tensor, torch.Tensor] | None = _readonly_l2_flush_buffer(dev)
+            with torch.cuda.stream(stream):
                 fn()
-        torch.cuda.synchronize()
-        est_start = torch.cuda.Event(enable_timing=True)
-        est_end = torch.cuda.Event(enable_timing=True)
-        est_start.record()
-        for _ in range(5):
-            torch.sum(buf, dim=0, out=out_scalar)
-            graph.replay()
-        est_end.record()
-        torch.cuda.synchronize()
-        est_ms = max(0.01, est_start.elapsed_time(est_end) / 5.0)
-        n_warmup = max(2, min(20, int(warmup_ms / est_ms)))
-        n_repeat = max(10, min(200, int(rep_ms / est_ms)))
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    fn()
+            torch.cuda.synchronize()
+            est_start = torch.cuda.Event(enable_timing=True)
+            est_end = torch.cuda.Event(enable_timing=True)
+            est_start.record()
+            for _ in range(5):
+                torch.sum(flush_pair[0], dim=0, out=flush_pair[1])
+                graph.replay()
+            est_end.record()
+            torch.cuda.synchronize()
+            est_ms = max(0.01, est_start.elapsed_time(est_end) / 5.0)
+            n_inner = 1
+            n_warmup = max(2, min(20, int(warmup_ms / est_ms)))
+            n_repeat = max(10, min(200, int(rep_ms / est_ms)))
+        else:
+            flush_pair = None
+            graph, n_inner, est_inner_ms = _capture_warm_cudagraph(stream, fn)
+            torch.cuda.synchronize()
+            est_ms = max(0.01, est_inner_ms * n_inner)
+            eff_warmup_ms = (
+                max(warmup_ms, _WARM_GRAPH_MIN_WARMUP_MS)
+                if est_inner_ms < _WARM_GRAPH_LIGHT_KERNEL_MS
+                else warmup_ms
+            )
+            n_warmup = max(2, min(30, int(eff_warmup_ms / est_ms)))
+            # Cap warm replays at 50 (~100 ms at ~2 ms/replay) to stay below sustained-TDP cliffs.
+            n_repeat = max(10, min(50, int(rep_ms / est_ms)))
         for _ in range(n_warmup):
             graph.replay()
         starts = [torch.cuda.Event(enable_timing=True) for _ in range(n_repeat)]
         ends = [torch.cuda.Event(enable_timing=True) for _ in range(n_repeat)]
         for i in range(n_repeat):
-            torch.sum(buf, dim=0, out=out_scalar)
+            if flush_pair is not None:
+                torch.sum(flush_pair[0], dim=0, out=flush_pair[1])
             starts[i].record()
             graph.replay()
             ends[i].record()
         torch.cuda.synchronize()
-        times = sorted(s.elapsed_time(e) for s, e in zip(starts, ends, strict=True))
+        times = sorted(s.elapsed_time(e) / n_inner for s, e in zip(starts, ends, strict=True))
         return float(times[len(times) // 2])
 
 
@@ -617,22 +682,12 @@ def _bench_ms(
 ) -> float:
     if use_cuda_graph and torch.cuda.is_available():
         try:
-            if cold_l2:
-                return bench_cudagraph_cold_ms(fn, warmup_ms=warmup_ms, rep_ms=rep_ms)
-            # Ensure fixture-prep kernels queued on the caller's stream complete before
-            # triton.testing.do_bench_cudagraph launches fn() on a fresh unawaited side stream.
-            torch.cuda.synchronize()
-            with GraphWorkspace(torch.device("cuda")):
-                measured = triton.testing.do_bench_cudagraph(fn, rep=rep_ms, return_mode="median")
+            return bench_cudagraph_ms(fn, warmup_ms=warmup_ms, rep_ms=rep_ms, cold_l2=cold_l2)
         except RuntimeError as exc:
             sys.stderr.write(
                 f"[autotune] CUDA graph capture failed ({exc}); falling back to eager do_bench\n"
             )
-            measured = triton.testing.do_bench(
-                fn, warmup=warmup_ms, rep=rep_ms, return_mode="median"
-            )
-    else:
-        measured = triton.testing.do_bench(fn, warmup=warmup_ms, rep=rep_ms, return_mode="median")
+    measured = triton.testing.do_bench(fn, warmup=warmup_ms, rep=rep_ms, return_mode="median")
     if isinstance(measured, list):
         return float(measured[0])
     if measured is None:
@@ -1152,7 +1207,7 @@ __all__ = [
     "WaveTileCalibration",
     "all_launched_spills",
     "apply_stage_patch",
-    "bench_cudagraph_cold_ms",
+    "bench_cudagraph_ms",
     "build_shaped_workload_harness",
     "build_workload_stage_harness",
     "compiled_spills",

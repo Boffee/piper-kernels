@@ -558,6 +558,7 @@ def test_trellis_sm120_regimes_compile_without_spills(
             ("m2-4096x4096-bn2", 2, 4096, 4096, 256, "gemv"),
             ("m4-2688-bs128", 4, 4096, 2688, 128, "gemv"),
             ("m6-4096x4096-bs256", 6, 4096, 4096, 256, "gemv"),
+            ("m7-4096x4096-bs256", 7, 4096, 4096, 256, "gemv"),
             ("m6-14336x4096-bs256", 6, 14336, 4096, 256, "gemv"),
             ("m6-4096x14336-bn2", 6, 4096, 14336, 256, "gemv"),
             ("m6-64x65536-bs128-splitk", 6, 64, 65536, 128, "gemv"),
@@ -588,7 +589,7 @@ def test_trellis_rdna4_regimes_compile_without_spills(
 
 
 _RDNA4_GLUON_BASE_CASES = (
-    ("gfx1201-m7-bs256-bf16-nobias", "gfx1201", 7, 256, _BF16, None),
+    ("gfx1201-m8-bs256-bf16-nobias", "gfx1201", 8, 256, _BF16, None),
     ("gfx1201-m8-bs128-bf16", "gfx1201", 8, 128, _BF16, _BF16),
     ("gfx1201-m9-bs64-bf16-nobias", "gfx1201", 9, 64, _BF16, None),
     ("gfx1201-m16-bs128-fp16", "gfx1201", 16, 128, _FP16, _FP16),
@@ -613,7 +614,7 @@ _RDNA4_GLUON_BASE_CASES = (
 )
 
 _RDNA4_GLUON_SPLITK_HIGHCTA_CASES = (
-    ("gfx1201-m7-k4096-splitk-bs256-bf16", "gfx1201", 7, 1024, 4096, 256, _BF16, _BF16, True),
+    ("gfx1201-m8-k4096-splitk-bs256-bf16", "gfx1201", 8, 1024, 4096, 256, _BF16, _BF16, True),
     ("gfx1201-m8-shallow-k-bs256-bf16", "gfx1201", 8, 2048, 512, 256, _BF16, _BF16, False),
     ("gfx1201-m9-shallow-k-bs256-bf16", "gfx1201", 9, 2048, 512, 256, _BF16, _BF16, False),
     ("gfx1201-m9-k4096-splitk-bs128-bf16", "gfx1201", 9, 1024, 4096, 128, _BF16, _BF16, True),
@@ -719,7 +720,7 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
         _target_param(120, 16, 32, "gemm", cid="gemm-bs32"),
         _target_param(120, 769, 64, "gemm", cid="gemm-over-max-bs64"),
         _target_param(120, 769, 128, "gemm", cid="gemm-over-max-bs128"),
-        _target_param("gfx1201", 7, 256, "gemv", cid="gemv-m7"),
+        _target_param("gfx1201", 8, 256, "gemv", cid="gemv-m8"),
         _target_param(120, 2, 32, "gemv", cid="gemv-bs32"),
         _target_param(120, 9, 256, "gemv", cid="gemv-m9"),
     ],

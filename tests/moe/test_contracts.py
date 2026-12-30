@@ -21,7 +21,7 @@ from piper_kernels._input_activations import (
     validate_activation_op_args,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._tuning import WaveSchedule
+from piper_kernels._tuning import DispatchThreshold, WaveSchedule
 from piper_kernels._validation import tensors_may_overlap
 from piper_kernels.ops import Activation, PreparedActivation, moe_ffn, prepare_input
 from piper_kernels.ops._moe import contracts as moe_contracts
@@ -1619,12 +1619,27 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
     wide_plan = _amd_gluon(512, num_slots=4, hidden=2048, inter=1024, gate_up=2048)
     assert wide_plan is not None
     assert wide_plan.bucket_block_m == 256
-    if (
-        amd_gemm_lim := amd_tuning.ARCH_TUNINGS["gfx1201"].trellis_gemm_max_avg_m.limit
-    ) is not None:
-        g_over = _amd_gluon(amd_gemm_lim + 1)
-        assert g_over is not None
-        assert (g_over.up_plan, g_over.down_plan) == (None, None)
+    capped_amd_be = amd_backend.make_backend(
+        replace(amd_tuning.ARCH_TUNINGS["gfx1201"], trellis_gemm_max_avg_m=DispatchThreshold(64))
+    )
+    g_over = capped_amd_be.plan_trellis_gluon_prefill(
+        sched.TrellisGluonPrefillInputs(
+            target=gfx1201,
+            chunk_rows=65,
+            top_k=1,
+            num_slots=1,
+            active_slots_hint=0,
+            fallback_block_m=64,
+            hidden_size=512,
+            intermediate_size=512,
+            gate_up_out=1024,
+            up_block_size=256,
+            down_block_size=256,
+            down_eligible=True,
+        )
+    )
+    assert g_over is not None
+    assert (g_over.up_plan, g_over.down_plan) == (None, None)
     fb_plan = _amd_gluon(16, fallback_block_m=16, down_eligible=False)
     assert fb_plan is not None
     assert fb_plan.up_plan is not None

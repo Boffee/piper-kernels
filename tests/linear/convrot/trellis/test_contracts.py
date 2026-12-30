@@ -811,7 +811,7 @@ def test_rdna4_multi_gemv_stays_fused_and_prefers_lds() -> None:
         )
         assert fully_disabled_be.plan_multi(multi_inp) is None
 
-    # On gfx1201 (gemv_max_rows=6), 8B-aligned bs=256 multi-proj M=8 stays on LDS multi-GEMV,
+    # On gfx1201 (gemv_max_rows=7), 8B-aligned bs=256 multi-proj M=8 stays on LDS multi-GEMV,
     # while single-proj M=8 uses single GEMM and non-LDS / 4B-aligned bs=256 multi-proj M=8
     # (plus all M > 8 up to gemm_max_rows) fuse via WMMA multi-GEMM.
     gfx1201 = AcceleratorTarget("hip", "gfx1201")

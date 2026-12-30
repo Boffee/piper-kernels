@@ -1622,7 +1622,7 @@ def test_cold_weight_ring_views_rotation_and_llc_target_sizing(
 def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify _bench_ms routes cold_l2 vs unrolled CUDA Graph, falls back, and HIP graph routing."""
+    """Verify _bench_ms routes cold_l2 vs warm CUDA/HIP Graph, falls back, and HIP graph routing."""
     events: list[str] = []
 
     def _rec(tag: str, val: float) -> float:
@@ -1631,23 +1631,20 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
 
     patch = monkeypatch.setattr
     patch(torch.cuda, "is_available", lambda: True)
-    patch(torch.cuda, "synchronize", lambda: events.append("sync"))
+    patch(torch.cuda, "synchronize", lambda: None)
     patch(
         engine,
-        "bench_cudagraph_cold_ms",
-        lambda _f, *, warmup_ms, rep_ms: _rec(f"cold:{warmup_ms}:{rep_ms}", 1.25),
-    )
-    patch(
-        engine.triton.testing,
-        "do_bench_cudagraph",
-        lambda _f, *, rep, return_mode: _rec(f"hot:{rep}:{return_mode}", 0.75),
+        "bench_cudagraph_ms",
+        lambda _f, *, warmup_ms, rep_ms, cold_l2=True: _rec(
+            f"{'cold' if cold_l2 else 'warm'}:{warmup_ms}:{rep_ms}",
+            1.25 if cold_l2 else 0.75,
+        ),
     )
     patch(
         engine.triton.testing,
         "do_bench",
         lambda _f, *, warmup, rep, return_mode: _rec(f"eager:{warmup}:{rep}:{return_mode}", 2.0),
     )
-    patch(engine, "GraphWorkspace", lambda _dev: nullcontext())
 
     def _noop() -> None:
         pass
@@ -1657,11 +1654,11 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
         engine._bench_ms(_noop, warmup_ms=2, rep_ms=5, use_cuda_graph=True, cold_l2=False) == 0.75
     )
     assert engine._bench_ms(_noop, warmup_ms=2, rep_ms=5, use_cuda_graph=False) == 2.0
-    assert events == ["cold:2:5", "sync", "hot:5:median", "eager:2:5:median"]
+    assert events == ["cold:2:5", "warm:2:5", "eager:2:5:median"]
 
     patch(
         engine,
-        "bench_cudagraph_cold_ms",
+        "bench_cudagraph_ms",
         lambda _f, **_kw: (_ for _ in ()).throw(RuntimeError("graph capture failed")),
     )
     assert engine._bench_ms(_noop, warmup_ms=3, rep_ms=7, use_cuda_graph=True) == 2.0
@@ -1717,11 +1714,13 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
         assert (st.use_cuda_graph, st.cold_l2) == (True, True), hip_id
 
     hip_events: list[str] = []
-    patch(torch.cuda, "synchronize", lambda: None)
     patch(
         engine,
-        "bench_cudagraph_cold_ms",
-        lambda _f, *, warmup_ms, rep_ms: (hip_events.append(f"hip:{warmup_ms}:{rep_ms}"), 1.0)[1],
+        "bench_cudagraph_ms",
+        lambda _f, *, warmup_ms, rep_ms, cold_l2=True: (
+            hip_events.append(f"hip:{warmup_ms}:{rep_ms}:{cold_l2}"),
+            1.0,
+        )[1],
     )
     hip_defn = _make_stage("test.hip_graph", backends=("hip",), shapes=("s",), use_cuda_graph=True)
     engine.tune_stage(
@@ -1731,7 +1730,120 @@ def test_bench_ms_routes_cold_l2_and_unrolled_cuda_graph_modes(
         engine.TournamentConfig(compile_workers=1),
     )
     assert hip_events
-    assert all(e.startswith("hip:") for e in hip_events)
+    assert all(e.startswith("hip:") and e.endswith(":True") for e in hip_events)
+
+
+def test_bench_cudagraph_ms_cold_l2_and_bounded_warm_unroll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify bench_cudagraph_ms cold-L2 eviction and bounded warm unrolling (no 10x burn)."""
+    state: dict[str, Any] = {
+        "clock_ms": 0.0,
+        "launch_ms": 0.8,
+        "capturing": False,
+        "flush_inits": 0,
+        "flushes": 0,
+    }
+    captured: list[Any] = []
+    orig_sum = torch.sum
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            self.ts = 0.0
+
+        def record(self) -> None:
+            self.ts = state["clock_ms"]
+
+        def elapsed_time(self, end: _FakeEvent) -> float:
+            return end.ts - self.ts
+
+    class _FakeGraph:
+        def __init__(self) -> None:
+            self.captured_inner = 0
+            self.replays = 0
+            captured.append(self)
+
+        def replay(self) -> None:
+            self.replays += 1
+            state["clock_ms"] += self.captured_inner * state["launch_ms"]
+
+    class _FakeGraphCtx:
+        def __init__(self, _graph: _FakeGraph, *, stream: object = None) -> None:
+            assert stream is fake_stream
+
+        def __enter__(self) -> None:
+            state["capturing"] = True
+
+        def __exit__(self, *_exc: object) -> None:
+            state["capturing"] = False
+
+    def _fake_flush_buf(_dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        state["flush_inits"] += 1
+        return torch.zeros(4, dtype=torch.int32), torch.empty((), dtype=torch.int64)
+
+    def _fake_sum(t: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        state["flushes"] += 1
+        state["clock_ms"] += 0.2
+        return orig_sum(t, *args, **kwargs)  # type: ignore[call-overload]
+
+    fake_stream = SimpleNamespace(wait_stream=lambda _other: None)
+    for obj, attr, val in (
+        (torch.cuda, "current_device", lambda: 0),
+        (torch.cuda, "current_stream", lambda _dev=None: fake_stream),
+        (torch.cuda, "Stream", lambda device=None: fake_stream),
+        (torch.cuda, "stream", lambda _s: nullcontext()),
+        (torch.cuda, "Event", _FakeEvent),
+        (torch.cuda, "CUDAGraph", _FakeGraph),
+        (torch.cuda, "graph", _FakeGraphCtx),
+        (torch.cuda, "synchronize", lambda: None),
+        (engine, "GraphWorkspace", lambda _dev: nullcontext()),
+        (engine, "_readonly_l2_flush_buffer", _fake_flush_buf),
+        (torch, "sum", _fake_sum),
+    ):
+        monkeypatch.setattr(obj, attr, val)
+
+    def _fn() -> None:
+        if state["capturing"]:
+            captured[-1].captured_inner += 1
+        else:
+            # Simulate eager Python+HIP launch overhead (~0.1 ms) when not inside a graph.
+            state["clock_ms"] += state["launch_ms"] + state["eager_overhead_ms"]
+
+    # Checks cold_l2, launch_ms, eager_ovh, warmup_ms, n_graphs, n_inner, replays, flush stats.
+    cases = (
+        # single-launch cold-L2 + read-only flush: 1 graph, 5 est + 20 warmup (capped) + 100 timed
+        (True, 0.8, 0.0, 25, 1, 1, 5 + 20 + 100, 1, 5 + 100),
+        # heavy warm (>=2.0 ms): n_cal=1 reused (1 graph), 1 cal replay + 2 warmup + 40 timed
+        (False, 2.5, 0.0, 5, 1, 1, 1 + 2 + 40, 0, 0),
+        # huge eager overhead (0.5 ms GPU, 2.0 ms eager): n_cal=1 sees 0.5 ms GPU -> recaptures n=4
+        (False, 0.5, 2.0, 25, 2, 4, 12 + 50, 0, 0),
+        # light warm (<0.3 ms) with short warmup=5: 2 graphs, floor raises warmup to 40 ms (20+50)
+        (False, 0.04, 0.12, 5, 2, 50, 20 + 50, 0, 0),
+        # exact calibration match (0.4 ms >= 0.3 ms -> n_inner=5, warmup=25): 1 graph (1 cal+12+50)
+        (False, 0.4, 0.0, 25, 1, 5, 1 + 12 + 50, 0, 0),
+        # tiny warm (0.001 ms): 2 graphs, n_inner capped at 500, n_warmup=30, n_repeat=50
+        (False, 0.001, 0.1, 25, 2, 500, 30 + 50, 0, 0),
+    )
+    for (
+        cold_l2,
+        launch_ms,
+        eager_ovh,
+        warmup_ms,
+        exp_graphs,
+        exp_inner,
+        exp_replays,
+        exp_inits,
+        exp_flushes,
+    ) in cases:
+        captured.clear()
+        state.update(
+            clock_ms=0.0, launch_ms=launch_ms, eager_overhead_ms=eager_ovh, flush_inits=0, flushes=0
+        )
+        got = engine.bench_cudagraph_ms(_fn, warmup_ms=warmup_ms, rep_ms=100, cold_l2=cold_l2)
+        assert got == pytest.approx(launch_ms)
+        assert len(captured) == exp_graphs
+        assert (captured[-1].captured_inner, captured[-1].replays) == (exp_inner, exp_replays)
+        assert (state["flush_inits"], state["flushes"]) == (exp_inits, exp_flushes)
 
 
 def test_v2_builders_frontier_truncation_variants_and_nonzero_min_limit() -> None:

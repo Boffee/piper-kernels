@@ -76,7 +76,7 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
         target, GdnRecurrentInputs(block_k=256, d_v=128, parallel_heads=32)
     )
     assert rec_64 == GdnRecurrentPlan(block_v=64, num_warps=4, lds_only_fences=True)
-    assert rec_128 == GdnRecurrentPlan(block_v=64, num_warps=8, lds_only_fences=True)
+    assert rec_128 == GdnRecurrentPlan(block_v=128, num_warps=16, lds_only_fences=True)
     assert rec_256 == GdnRecurrentPlan(block_v=32, num_warps=8, lds_only_fences=True)
 
     # d_v == 32 keeps full warp width (block_v=32 -> inline norm); low-head-count d_v >= 64
