@@ -324,7 +324,6 @@ def sampling_topk_fallback_kernel(
     logits_ptr,
     fb_bounds_ptr,
     resolved_ptr,
-    cand_keys_ptr,
     out_vals_ptr,
     out_ids_ptr,
     vocab_size,
@@ -333,7 +332,6 @@ def sampling_topk_fallback_kernel(
     logit_scale,
     logit_softcap,
     fast_k: tl.constexpr,
-    compact_cap: tl.constexpr,
     block_v: tl.constexpr,
     radix_bins: tl.constexpr,
 ):
@@ -344,7 +342,6 @@ def sampling_topk_fallback_kernel(
         return
 
     logits_row_ptr = logits_ptr + row_i64 * stride_logits_row
-    keys_row_ptr = cand_keys_ptr + row_i64 * compact_cap
     total_tiles = tl.cdiv(vocab_size, block_v)
     k_i64 = tl.cast(k, tl.int64)
     min_all_u = tl.cast(_U32_NEG_INF, tl.int64)
@@ -385,9 +382,11 @@ def sampling_topk_fallback_kernel(
 
     tau_k_u32 = tau_k_u.to(tl.uint32)
     eq_seen = tl.cast(0, tl.int64)
-    write_pos = tl.cast(0, tl.int64)
+    write_pos = tl.cast(0, tl.int32)
+    offs_k = tl.arange(0, fast_k)
+    acc_keys = tl.zeros([fast_k], dtype=tl.uint64)
     for tile_idx in range(total_tiles):
-        if write_pos < k_i64:
+        if write_pos < k:
             z, offs, valid = _load_topk_logits_tile(
                 logits_row_ptr,
                 tile_idx,
@@ -400,15 +399,15 @@ def sampling_topk_fallback_kernel(
             take, eq_seen = _topk_tie_quota_mask(valid, u32, tau_k_u32, tie_quota_k, eq_seen)
             take_cnt = tl.sum(take.to(tl.int32), axis=0)
             if take_cnt > 0:
-                local_pos = tl.cumsum(take.to(tl.int32), axis=0).to(tl.int64) - 1
-                dst = write_pos + local_pos
-                keys = pack_f32_topk_key(z, offs, take)
-                tl.store(
-                    keys_row_ptr + dst, keys.to(tl.int64, bitcast=True), mask=take & (dst < k_i64)
-                )
-                write_pos += take_cnt.to(tl.int64)
+                n_take = tl.minimum(take_cnt, k - write_pos)
+                rem_keys = pack_f32_topk_key(z, offs, take)
+                # Extract the <= k unique non-zero keys in registers so multi-warp CTAs never
+                # round-trip through global scratch without cross-wave memory fences.
+                for _ in range(n_take):
+                    mx = tl.max(rem_keys, axis=0)
+                    acc_keys = tl.where(offs_k == write_pos, mx, acc_keys)
+                    rem_keys = tl.where(rem_keys == mx, tl.cast(0, tl.uint64), rem_keys)
+                    write_pos += 1
 
-    offs_k = tl.arange(0, fast_k)
-    keys = tl.load(keys_row_ptr + offs_k, mask=offs_k < k, other=0).to(tl.uint64, bitcast=True)
-    vals, ids = unpack_f32_topk_key(tl.sort(keys, descending=True))
+    vals, ids = unpack_f32_topk_key(tl.sort(acc_keys, descending=True))
     _store_topk_row(out_vals_ptr, out_ids_ptr, row_i64, k, vals, ids, fast_k=fast_k)

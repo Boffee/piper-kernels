@@ -919,6 +919,32 @@ def test_gpu_vocab_topk_fallback_extremes_and_shapes() -> None:
     assert (v_e.shape, i_e.shape) == ((2, 0, 16), (2, 0, 16))
 
 
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize("vocab_size", [2048, 8192])
+def test_gpu_vocab_topk_fallback_no_intra_cta_race(vocab_size: int) -> None:
+    """Guard against intra-CTA scratch races when fallback collects k=64 across warps/tiles."""
+    torch.manual_seed(909 + vocab_size)
+    logits = torch.randn(64, vocab_size, device="cuda", dtype=torch.float32)
+    logits[:32, 0] = 1e7  # exceeds 1e5 lattice guard -> guaranteed fallback
+    logits[32:, [0, vocab_size - 1]] = float("inf")  # +inf across tiles -> fallback
+    ref_v, ref_i = vocab_topk_reference(logits, 64)
+
+    with capture_triton_launches() as launches:
+        got_v, got_i = vocab_topk(logits, 64)
+    assert "sampling_topk_fallback_kernel" in launches
+    assert torch.equal(got_i, ref_i)
+    assert torch.equal(got_v, ref_v)
+
+    # Repeatedly dirty caching-allocator scratch before launching fallback to expose races.
+    for trial in range(16):
+        junk = torch.randint(0, 1 << 30, (64, 256), device="cuda", dtype=torch.int64)
+        del junk
+        got_v, got_i = vocab_topk(logits, 64)
+        assert torch.equal(got_i, ref_i), f"fallback topk ids race V={vocab_size} trial={trial}"
+        assert torch.equal(got_v, ref_v), f"fallback topk vals race V={vocab_size} trial={trial}"
+
+
 # ---------------------------------------------------------------------------
 # speculative_verify (token-by-token & block verification) GPU tests
 # ---------------------------------------------------------------------------

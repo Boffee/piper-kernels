@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Fixed
 
+- `piper_kernels.ops.vocab_topk` (fallback intra-CTA global-scratch race): eliminated the
+  unsynchronized multi-warp global-memory round-trip through `cand_keys` in
+  `sampling_topk_fallback_kernel` (which scattered keys with `st.global` and immediately reloaded
+  them via `ld.global` without a CTA barrier or cross-wave memory fence, causing intermittent
+  stale/unsorted fallback outputs on `2 <= k <= 64`, `28/32` reproductions on RTX 5090 -> `0/32`);
+  fallback now extracts the `<= 64` winning keys directly in registers with zero spills across
+  NVIDIA (`sm80`/`sm89`/`sm120`) and AMD RDNA4 (`gfx1201`), dropping `cand_keys_ptr` and
+  `compact_cap` from the fallback kernel.
 - `scripts.autotune.engine` (`bench_cudagraph_ms`): unified cold-L2 and warm CUDA/HIP Graph
   benchmarking into a single `bench_cudagraph_ms(..., cold_l2=...)` helper (replacing
   `bench_cudagraph_cold_ms` and `triton.testing.do_bench_cudagraph`). For `cold_l2=False`,
