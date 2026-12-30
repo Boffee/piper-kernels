@@ -141,8 +141,6 @@ def build_router_plan(
                 wave32_prep_grid=wave32_prep_grid,
             )
 
-    eff_mps = resolve_multiprocessor_count(target, num_multiprocessors)
-    eff_cus = resolve_compute_unit_count(target, num_multiprocessors)
     target_warps_per_cu = router_target_warps_per_cu(target)
     if use_tc:
         tile, split_k = select_splitk_tile(
@@ -150,7 +148,7 @@ def build_router_plan(
             rows=inputs.rows,
             cols=inputs.num_experts,
             k=inputs.hidden_size,
-            num_multiprocessors=eff_mps if arch.tc.k_ref is not None else eff_cus,
+            num_multiprocessors=resolve_multiprocessor_count(target, num_multiprocessors),
             target_warps_per_mp=target_warps_per_cu,
             max_splits=TC_MAX_SPLIT_K,
             pow2=True,
@@ -172,6 +170,7 @@ def build_router_plan(
         )
         fuse_topk = False
     else:
+        eff_cus = resolve_compute_unit_count(target, num_multiprocessors)
         is_fp32_weight = inputs.has_fp32_routed_weight or inputs.has_fp32_shared_gate
         simt_bm = _simt_block_m(inputs.rows, force_single_row=use_fused_simt)
         max_bk = _simt_max_block_k(

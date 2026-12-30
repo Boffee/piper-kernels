@@ -1,1 +1,1 @@
-"""Model C offline autotuning stages for ``moe_router``."""
+"""Offline autotuning stages for ``moe_router``."""

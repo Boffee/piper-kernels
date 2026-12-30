@@ -675,35 +675,25 @@ def test_validate_tuning_rejects_invalid_configs_and_unsupported_targets() -> No
         amd_backend.BACKEND.plan_tc(AcceleratorTarget("hip", "gfx1100"), inp)
 
 
-def test_amd_wave_planners_use_physical_wgps_for_two_term_and_cus_for_legacy() -> None:
-    """Verify AMD TC planners divide waves by 32 WGPs for 2-term schedules and 64 CUs for legacy."""
+def test_amd_wave_planners_use_physical_wgps() -> None:
+    """Verify AMD TC wave planners divide CTA waves by physical WGPs (32 on gfx1201)."""
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     tile_32 = TileConfig(16, 32, 64, 4, 1)
     tile_64 = TileConfig(16, 64, 64, 4, 1)
-    legacy = WaveSchedule(
-        tiles=(WaveTile(tile_32, wave_cost=1.0), WaveTile(tile_64, wave_cost=1.5))
-    )
-    two_term = WaveSchedule(
+    sched = WaveSchedule(
         tiles=(
             WaveTile(tile_32, wave_cost=1.0, cta_cost=0.001),
             WaveTile(tile_64, wave_cost=1.5, cta_cost=0.001),
         )
     )
-    assert not legacy.has_two_term_costs
-    assert two_term.has_two_term_costs
-    assert not WaveSchedule(tiles=()).has_two_term_costs
-
-    # rows=16, cols=4*512=2048 -> tile_32 spawns 64 CTAs (1 CU wave / 2 WGP waves),
-    # tile_64 spawns 32 CTAs (1 wave under both). Legacy picks tile_32 (up_block_h=8);
-    # 2-term picks tile_64 (up_block_h=16).
+    # rows=16, cols=4*512=2048 -> tile_32 spawns 64 CTAs (2 WGP waves -> cost 2.0),
+    # tile_64 spawns 32 CTAs (1 WGP wave -> cost 1.5), picking tile_64 (up_block_h=16).
+    # Dividing by 64 CUs instead of 32 WGPs would have picked tile_32 (up_block_h=8).
     inp = HcPrepareInputs(num_streams=4, hidden_dim=512, rank=256, n_down=260, total_rows=16)
     base = amd_tuning.ARCH_TUNINGS["gfx1201"]
-    legacy_be = amd_backend.make_backend(replace(base, tc_up=legacy, int8_tc_up=legacy))
-    two_term_be = amd_backend.make_backend(replace(base, tc_up=two_term, int8_tc_up=two_term))
-    assert legacy_be.plan_tc(gfx1201, inp, num_sms=32).up_block_h == 8
-    assert two_term_be.plan_tc(gfx1201, inp, num_sms=32).up_block_h == 16
-    assert legacy_be.plan_int8_tc(gfx1201, inp, num_sms=32).up_block_h == 8
-    assert two_term_be.plan_int8_tc(gfx1201, inp, num_sms=32).up_block_h == 16
+    be = amd_backend.make_backend(replace(base, tc_up=sched, int8_tc_up=sched))
+    assert be.plan_tc(gfx1201, inp, num_sms=32).up_block_h == 16
+    assert be.plan_int8_tc(gfx1201, inp, num_sms=32).up_block_h == 16
 
 
 def test_hc_m1_splitk_caps_warps_per_cu_to_hardware_limit() -> None:

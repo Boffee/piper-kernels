@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- Removed dead legacy CU-vs-WGP (`eff_mps` vs `eff_cus`) wave-planner toggles in
+  `ops/_hyper_connections/_planning.py` and `ops/_moe_router/_planning.py`, deleted unused
+  `WaveSchedule.has_two_term_costs` from `piper_kernels._tuning`, replaced stale `"Model C"`
+  terminology across `scripts/autotune/`, `tests/`, and `benchmarks/README.md`, and refreshed
+  unchanged-kernel `src_hash` provenance entries for `hyper_connections` (`sm120`/`gfx1201`)
+  and `moe_router` (`sm120`/`gfx1201`) tables.
 - AMD RDNA4 (`gfx1201` / RX 9070 XT) `ring_kv` V2 calibration + `hyper_connections` & `moe_router`
   autotune refresh (`73/73` stages `FRESH`, zero-spill):
   - `ring_kv_attention`: capped `src/piper_kernels/attention/_ring_kv/_amd/tuning.py` `attn_d256`
