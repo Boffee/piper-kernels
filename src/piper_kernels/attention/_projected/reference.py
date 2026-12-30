@@ -9,6 +9,8 @@ import torch
 from torch.nn import functional
 
 from piper_kernels._input_activations import PreparedActivation
+from piper_kernels._norm.reference import apply_core_norm
+from piper_kernels._norm.validation import Norm
 from piper_kernels._residual import apply_optional_residual
 from piper_kernels.attention._piper import (
     SparsePiperConfig,
@@ -34,20 +36,14 @@ from .validation import (
 def _apply_qk_norm_rope(
     tensor: torch.Tensor,
     *,
-    head_dim: int,
-    use_norm: bool,
-    norm_weight: torch.Tensor | None,
-    norm_eps: float,
+    norm: Norm | None,
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
 ) -> torch.Tensor:
     out = tensor
-    if use_norm:
+    if norm is not None:
         norm_dtype = torch.float32 if out.dtype in ACTIVATION_DTYPES else out.dtype
-        weight_cast = None if norm_weight is None else norm_weight.to(dtype=norm_dtype)
-        out = functional.rms_norm(out.to(dtype=norm_dtype), (head_dim,), weight_cast, norm_eps).to(
-            dtype=tensor.dtype
-        )
+        out = apply_core_norm(out.to(dtype=norm_dtype), norm).to(dtype=tensor.dtype)
     if cos is not None:
         assert sin is not None
         rotary_dim = cos.shape[1]
@@ -60,7 +56,7 @@ def _apply_qk_norm_rope(
         applied = (rotary * cos_b + rotated * sin_b).to(dtype=tensor.dtype)
         out = (
             applied
-            if bool(rotary_dim == head_dim)
+            if bool(rotary_dim == tensor.shape[-1])
             else torch.cat((applied, out[..., rotary_dim:]), dim=-1)
         )
     return out
@@ -235,19 +231,13 @@ def _run_general_single_slice(
     batch, seq_q, seq_kv = plan.batch, plan.seq_q, plan.seq_kv
     q = _apply_qk_norm_rope(
         q_proj.view(batch, seq_q, q_heads, plan.head_dim),
-        head_dim=plan.head_dim,
-        use_norm=t.q_use_norm,
-        norm_weight=t.q_norm_weight,
-        norm_eps=t.norm_eps,
+        norm=t.q_norm,
         cos=t.cos,
         sin=t.sin,
     )
     k = _apply_qk_norm_rope(
         k_proj.view(batch, seq_kv, kv_heads, plan.head_dim),
-        head_dim=plan.head_dim,
-        use_norm=t.k_use_norm,
-        norm_weight=t.k_norm_weight,
-        norm_eps=t.norm_eps,
+        norm=t.k_norm,
         cos=t.k_cos,
         sin=t.k_sin,
     )

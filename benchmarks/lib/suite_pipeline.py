@@ -23,6 +23,7 @@ from piper_kernels.attention import (
     projected_attention,
     sparse_piper_attention,
 )
+from piper_kernels.ops import Norm
 
 from .cases import PipelineCase
 from .inputs import normal_tensor, sample_indices
@@ -155,8 +156,8 @@ class Pipeline(torch.nn.Module):
             self.value.weight,
             self.output.weight,
             head_dim=self.head_dim,
-            q_norm_weight=self.query_norm,
-            k_norm_weight=self.key_norm,
+            q_norm=Norm.rms(self.query_norm, eps=1e-5),
+            k_norm=Norm.rms(self.key_norm, eps=1e-5),
             cos=cos,
             sin=sin,
             sparse=self.sparse,

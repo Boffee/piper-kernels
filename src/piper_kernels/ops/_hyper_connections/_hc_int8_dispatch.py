@@ -486,11 +486,6 @@ def _launch_int8_tc(  # noqa: PLR0913
     )
     # Pass branch_in / partials (already mutated) for unused writeable pointers so Dynamo's
     # direct Triton wrapper never falsely marks read-only inputs as mutated.
-    has_norm_weight_offset = norm_weight is not None and (
-        torch.compiler.is_compiling()
-        or isinstance(norm_weight_offset, torch.SymFloat)
-        or norm_weight_offset != 0.0
-    )
     reduce_split_k = triton.next_power_of_2(plan.split_k)
     sw_inj_row = inject_weight.stride(0) if has_unquantized_inj and inject_weight is not None else 0
 
@@ -531,7 +526,6 @@ def _launch_int8_tc(  # noqa: PLR0913
             has_norm=has_norm,
             has_norm_weight=norm_weight is not None,
             is_grouped_norm_weight=norm_weight is not None and norm_weight.ndim == 2,
-            has_norm_weight_offset=has_norm_weight_offset,
             write_y_norm=has_norm,
             has_static_scale=down_weight.act_per_tensor_scale is not None,
             has_unquantized_inj=has_unquantized_inj,

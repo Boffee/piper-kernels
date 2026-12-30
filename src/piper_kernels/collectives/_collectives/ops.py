@@ -391,7 +391,7 @@ class CollectiveMailbox:
         """Compile and load collective modules invoked with this mailbox without launching.
 
         While active on the current thread, collective operators using this mailbox
-        (:func:`all_reduce` including fused residual/RMSNorm epilogues,
+        (:func:`all_reduce` including fused residual/norm epilogues,
         :func:`reduce_scatter`, :func:`all_gather`, :func:`barrier`, and mailbox-backed
         :func:`~piper_kernels.prepare_input` /
         :func:`~piper_kernels.linear_projections`) validate inputs, select the exact
@@ -482,15 +482,17 @@ def all_reduce(
     is supported; partial aliasing between ``tensor`` and ``out`` is rejected before
     launch.
 
-    When ``residual`` and/or ``norm`` (:meth:`Norm.rms`) is provided, updates
-    ``residual`` in place to ``(residual + reduced).to(residual.dtype)`` (or
-    ``(residual + input_norm(reduced)).to(residual.dtype)`` when an ungated
-    :meth:`Norm.rms` ``input_norm`` is provided alongside ``residual``) and/or
-    applies FP32-accumulated generalized RMSNorm before writing the output. For decode
-    shapes that fit in one mailbox slot with ``rows <= mailbox.specs.max_blocks`` and
-    ``hidden_dim <= 8192``, ``all_reduce (+ input_norm + residual_add) (+ rms_norm)``
-    runs in a single 1-CTA-per-row Triton kernel; larger shapes fall back transparently
-    to chunked ``all_reduce`` followed by the epilogue.
+    When ``residual`` and/or ``norm`` (:meth:`Norm.rms` or :meth:`Norm.layer`,
+    optionally chained with :meth:`Norm.gated` or :meth:`Norm.modulated`) is provided,
+    updates ``residual`` in place to ``(residual + reduced).to(residual.dtype)`` (or
+    ``(residual + input_norm(reduced)).to(residual.dtype)`` when an ungated,
+    unmodulated :meth:`Norm.rms` or :meth:`Norm.layer` ``input_norm`` is provided
+    alongside ``residual``) and/or applies FP32-accumulated generalized normalization
+    before writing the output. For decode shapes that fit in one mailbox slot with
+    ``rows <= mailbox.specs.max_blocks`` and ``hidden_dim <= 8192``, ``all_reduce
+    (+ input_norm + residual_add) (+ norm)`` runs in a single 1-CTA-per-row Triton
+    kernel; larger or non-fusible shapes fall back transparently to chunked
+    ``all_reduce`` followed by the epilogue.
 
     On a peer timeout, any timed-out block skips writing its slice to ``out`` (and
     on the single-CTA-per-row fused path skips mutating ``residual``) and latches the
@@ -553,21 +555,21 @@ def all_reduce(
         slot_bytes=mb.specs.slot_bytes,
         max_blocks=mb.specs.max_blocks,
     ):
-        result = out_tensor if out_tensor is not None else torch.empty_like(inp)
-        launch_all_reduce_fused_rows(
+        fused = launch_all_reduce_fused_rows(
             inp,
-            result,
+            out_tensor,
             ctx,
             epilogue,
             rows=rows,
             hidden_dim=hidden_dim,
         )
-        if not warmup_only:
-            if epilogue.residual is not None:
-                torch.autograd.graph.increment_version(epilogue.residual)
-            if out_tensor is not None and not epilogue.out_is_residual:
-                torch.autograd.graph.increment_version(result)
-        return result
+        if fused is not None:
+            if not warmup_only:
+                if epilogue.residual is not None:
+                    torch.autograd.graph.increment_version(epilogue.residual)
+                if out_tensor is not None and not epilogue.out_is_residual:
+                    torch.autograd.graph.increment_version(fused)
+            return fused
 
     return run_all_reduce_epilogue_fallback(inp, out_tensor, ctx, epilogue)
 

@@ -259,7 +259,6 @@ def _apply_rms_weight_and_post_gate(
         mask,
         weight_offset,
         has_weight=has_norm_weight,
-        has_weight_offset=True,
         w_is_unit_stride=affine_unit_stride,
     )
     if has_post_gate:

@@ -98,7 +98,6 @@ def hc_prologue_kernel(
     res_scale_hc_sigmoid: tl.constexpr,
     has_weight: tl.constexpr,
     is_grouped_weight: tl.constexpr,
-    has_weight_offset: tl.constexpr,
     single_pass: tl.constexpr,
     block_d: tl.constexpr,
     apply_norm: tl.constexpr = True,
@@ -157,7 +156,6 @@ def hc_prologue_kernel(
                 d_mask,
                 weight_offset,
                 has_weight,
-                has_weight_offset,
             )
             tl.store(y_ptr + y_row_off + offs_d, out.to(y_ptr.dtype.element_ty), mask=d_mask)
     else:
@@ -197,7 +195,6 @@ def hc_prologue_kernel(
                     d_mask,
                     weight_offset,
                     has_weight,
-                    has_weight_offset,
                 )
                 tl.store(y_ptr + y_row_off + offs_d, out.to(y_ptr.dtype.element_ty), mask=d_mask)
 

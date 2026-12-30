@@ -110,8 +110,6 @@ def _can_launch_hc_prologue(x: torch.Tensor, prologue: HcPrologue) -> bool:
 def _launch_hc_prologue_triton(
     x: torch.Tensor,
     prologue: HcPrologue,
-    *,
-    is_compiling: bool,
 ) -> torch.Tensor:
     residual = prologue.residual
     residual_scale = prologue.residual_scale
@@ -159,9 +157,6 @@ def _launch_hc_prologue_triton(
     eps = 1e-6 if norm is None else norm._eps_value
     weight_offset = 0.0 if norm is None else norm._weight_offset_value
     has_weight = weight is not None
-    has_weight_offset = has_weight and (
-        is_compiling or isinstance(weight_offset, torch.SymFloat) or weight_offset != 0.0
-    )
     with device_context(x.device):
         hc_prologue_kernel[(total_rows,)](
             x,
@@ -191,7 +186,6 @@ def _launch_hc_prologue_triton(
             res_scale_hc_sigmoid=prologue.residual_scale_mode == "hc_sigmoid",
             has_weight=has_weight,
             is_grouped_weight=weight is not None and weight.ndim == 2,
-            has_weight_offset=has_weight_offset,
             single_pass=single_pass,
             block_d=block_d,
             apply_norm=apply_norm,
@@ -229,7 +223,7 @@ def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch
             x = torch.resolve_neg(torch.resolve_conj(x))
             prologue = prologue.resolve_neg_conj()
         if _can_launch_hc_prologue(x, prologue):
-            return _launch_hc_prologue_triton(x, prologue, is_compiling=is_compiling)
+            return _launch_hc_prologue_triton(x, prologue)
 
     return hc_prologue_reference(
         x,

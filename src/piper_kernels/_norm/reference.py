@@ -10,18 +10,19 @@ from piper_kernels._validation import autocast_disabled
 from .validation import Norm, NormGateType
 
 
-def _apply_core_norm_f32(x_f32: torch.Tensor, spec: Norm) -> torch.Tensor:
-    """Apply FP32 RMSNorm or LayerNorm (with optional static weight/bias) from ``spec``."""
+def apply_core_norm(x: torch.Tensor, spec: Norm) -> torch.Tensor:
+    """Apply RMSNorm or LayerNorm (with optional static weight/bias) in ``x``'s float dtype."""
+    calc_dtype = x.dtype
     if spec.name == "layer":
-        centered = x_f32 - x_f32.mean(dim=-1, keepdim=True)
+        centered = x - x.mean(dim=-1, keepdim=True)
         inv_std = torch.rsqrt(centered.pow(2).mean(dim=-1, keepdim=True) + spec._eps_value)
         out = centered * inv_std
     else:
-        inv_std = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + spec._eps_value)
-        out = x_f32 * inv_std
+        inv_std = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + spec._eps_value)
+        out = x * inv_std
     weight = spec._weight
     if weight is not None:
-        scale = weight.to(device=x_f32.device, dtype=torch.float32)
+        scale = weight.to(device=x.device, dtype=calc_dtype)
         offset = spec._weight_offset_value
         # Avoid branching on SymFloat under torch.compile(dynamic=True).
         if torch.compiler.is_compiling() or isinstance(offset, torch.SymFloat) or offset != 0.0:
@@ -29,7 +30,7 @@ def _apply_core_norm_f32(x_f32: torch.Tensor, spec: Norm) -> torch.Tensor:
         out = out * scale
     bias = spec._bias
     if bias is not None:
-        out = out + bias.to(device=x_f32.device, dtype=torch.float32)
+        out = out + bias.to(device=x.device, dtype=calc_dtype)
     return out
 
 
@@ -81,7 +82,7 @@ def norm_reference(
 
         x_f32 = x.to(torch.float32)
         if input_norm is not None:
-            x_f32 = _apply_core_norm_f32(x_f32, input_norm)
+            x_f32 = apply_core_norm(x_f32, input_norm)
         if residual is not None:
             updated = (residual.to(torch.float32) + x_f32).to(residual.dtype)
             residual.copy_(updated)
@@ -99,7 +100,7 @@ def norm_reference(
             if not spec._norm_before_gate:
                 x_f32 = x_f32 * gate_act
 
-        out = _apply_core_norm_f32(x_f32, spec)
+        out = apply_core_norm(x_f32, spec)
 
         if gate_act is not None and spec._norm_before_gate:
             out = out * gate_act
@@ -137,5 +138,6 @@ def norm_reference(
 
 __all__ = [
     "NormGateType",
+    "apply_core_norm",
     "norm_reference",
 ]

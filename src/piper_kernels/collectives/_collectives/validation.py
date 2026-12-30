@@ -13,7 +13,12 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._norm.validation import Norm, validate_input_norm, validate_norm_instance
+from piper_kernels._norm.validation import (
+    Norm,
+    validate_input_norm,
+    validate_norm,
+    validate_norm_instance,
+)
 from piper_kernels._triton.targets import (
     SUPPORTED_AMD_ARCHITECTURES,
     SUPPORTED_NVIDIA_ARCHITECTURES,
@@ -61,7 +66,7 @@ WINDOWS_DEFAULT_TIMEOUT_NS = 250_000_000
 
 @dataclass(frozen=True, slots=True)
 class AllReduceEpilogue:
-    """Validated optional residual-add and RMSNorm epilogue operands for ``all_reduce``."""
+    """Validated optional sandwich-norm, residual-add, and norm epilogue for ``all_reduce``."""
 
     residual: torch.Tensor | None
     norm: Norm | None
@@ -436,66 +441,61 @@ def as_2d_view(tensor: torch.Tensor, rows: int, width: int) -> torch.Tensor:
     return tensor.view(rows, width)
 
 
-def _validate_aux_tensor(
-    tensor: object,
-    *,
-    name: str,
-    device: torch.device,
-    allowed_dtypes: tuple[torch.dtype, ...],
-    expected_shape: tuple[int, ...],
-) -> torch.Tensor:
-    if not isinstance(tensor, torch.Tensor):
-        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
-    if tensor.layout is not torch.strided:
-        raise ValueError(f"{name} must use strided layout")
-    if tensor.is_neg() or tensor.is_conj():
-        raise ValueError(f"{name} must not use negated or conjugated views")
-    if torch.is_grad_enabled() and tensor.requires_grad:
-        raise RuntimeError(
-            "piper_kernels.collectives does not support autograd; wrap calls in inference_mode()"
-        )
-    if tensor.device != device:
-        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
-    if tensor.dtype not in allowed_dtypes:
-        raise ValueError(f"{name} dtype must be one of {allowed_dtypes}, got {tensor.dtype}")
-    if tuple(tensor.shape) != expected_shape:
-        raise ValueError(f"{name} must have shape {expected_shape}, got {tuple(tensor.shape)}")
-    return tensor
-
-
-def _validate_residual_arg(
-    residual: object,
-    *,
-    inp: torch.Tensor,
-    w_span: tuple[int, int, int] | None,
-    g_span: tuple[int, int, int] | None,
-    in_w_span: tuple[int, int, int] | None = None,
-) -> tuple[torch.Tensor, tuple[int, int, int] | None]:
-    res = _validate_aux_tensor(
-        residual,
-        name="residual",
-        device=inp.device,
-        allowed_dtypes=(inp.dtype,),
-        expected_shape=tuple(inp.shape),
+def _reject_collective_autograd_and_views(
+    aux_tensors: tuple[tuple[str, torch.Tensor], ...],
+    residual: torch.Tensor | None,
+) -> None:
+    autograd_msg = (
+        "piper_kernels.collectives does not support autograd; wrap calls in inference_mode()"
     )
-    check_tensor_mutability(res, name="residual")
-    if res.numel() > 0 and any(
-        size > 1 and stride <= 0 for size, stride in zip(res.shape, res.stride(), strict=True)
-    ):
-        raise ValueError("residual must not use broadcast or negative strides")
-    if not can_view_2d_unit_last(res):
-        raise ValueError("residual must be contiguous or 2-D row-strided with unit last stride")
-    res_span = strided_byte_span(res)
-    inp_span = storage_byte_span(inp)
-    if spans_overlap(inp_span, res_span) and inp_span != res_span:
-        raise ValueError(
-            "residual must either be disjoint from tensor or match its exact storage span"
-        )
-    if spans_overlap(res_span, in_w_span):
-        raise ValueError("residual must be disjoint from input_norm.weight")
-    if spans_overlap(res_span, w_span) or spans_overlap(res_span, g_span):
-        raise ValueError("residual must be disjoint from norm.weight and norm.gate")
-    return res, res_span
+    for name, tensor in aux_tensors:
+        if tensor.is_neg() or tensor.is_conj():
+            raise ValueError(f"{name} must not use negated or conjugated views")
+        if torch.is_grad_enabled() and tensor.requires_grad:
+            raise RuntimeError(autograd_msg)
+    if residual is not None:
+        if not isinstance(residual, torch.Tensor):
+            raise TypeError(f"residual must be a torch.Tensor, got {type(residual).__name__}")
+        if torch.is_grad_enabled() and residual.requires_grad:
+            raise RuntimeError(autograd_msg)
+
+
+def _check_epilogue_spans(
+    inp: torch.Tensor,
+    out_tensor: torch.Tensor | None,
+    residual: torch.Tensor | None,
+    aux_spans: tuple[tuple[str, tuple[int, int, int] | None], ...],
+    *,
+    has_norm: bool,
+) -> bool:
+    res_span: tuple[int, int, int] | None = None
+    if residual is not None:
+        check_tensor_mutability(residual, name="residual")
+        if not can_view_2d_unit_last(residual):
+            raise ValueError("residual must be contiguous or 2-D row-strided with unit last stride")
+        res_span = strided_byte_span(residual)
+        inp_span = storage_byte_span(inp)
+        if spans_overlap(inp_span, res_span) and inp_span != res_span:
+            raise ValueError(
+                "residual must either be disjoint from tensor or match its exact storage span"
+            )
+        for name, span in aux_spans:
+            if spans_overlap(res_span, span):
+                raise ValueError(f"residual must be disjoint from {name}")
+    if out_tensor is None:
+        return False
+    out_span = storage_byte_span(out_tensor)
+    for name, span in aux_spans:
+        if spans_overlap(out_span, span):
+            raise ValueError(f"out must be disjoint from {name}")
+    if res_span is not None and spans_overlap(out_span, res_span):
+        if has_norm or out_span != res_span:
+            raise ValueError(
+                "out must be disjoint from residual when norm is enabled "
+                "and must not partially overlap residual"
+            )
+        return True
+    return False
 
 
 def validate_all_reduce_epilogue(
@@ -506,84 +506,50 @@ def validate_all_reduce_epilogue(
     input_norm: Norm | None = None,
     norm: Norm | None,
 ) -> AllReduceEpilogue | None:
-    """Validate optional fused sandwich-norm/residual/RMSNorm args for ``all_reduce``."""
-    resolved_input_norm = validate_input_norm(input_norm, residual, operator="all_reduce")
+    """Validate optional fused sandwich-norm/residual/generalized-norm args for ``all_reduce``."""
+    resolved_input_norm = validate_input_norm(
+        input_norm, residual, operator="all_reduce", allowed_names=("rms", "layer")
+    )
     resolved_norm = (
         None
         if norm is None
-        else validate_norm_instance(norm, operator="all_reduce", allowed_names=("rms",))
+        else validate_norm_instance(
+            norm,
+            operator="all_reduce",
+            allowed_names=("rms", "layer"),
+            allow_gate=True,
+            allow_modulation=True,
+        )
     )
     if resolved_norm is None and residual is None:
         return None
     if inp.ndim < 1:
         raise ValueError("all_reduce with residual or norm requires tensor with ndim >= 1")
 
-    in_norm_weight = None if resolved_input_norm is None else resolved_input_norm._weight
-    norm_weight = None if resolved_norm is None else resolved_norm._weight
-    norm_gate = None if resolved_norm is None else resolved_norm._gate
-    allowed_aux_dtypes = (inp.dtype, torch.float32)
-    in_w_span = (
-        strided_byte_span(
-            _validate_aux_tensor(
-                in_norm_weight,
-                name="input_norm.weight",
-                device=inp.device,
-                allowed_dtypes=allowed_aux_dtypes,
-                expected_shape=(inp.shape[-1],),
-            )
-        )
-        if in_norm_weight is not None
-        else None
+    aux_tensors = (
+        *(
+            resolved_input_norm._iter_tensors(prefix="input_norm.")
+            if resolved_input_norm is not None
+            else ()
+        ),
+        *(
+            resolved_norm._iter_tensors(prefix="norm.", include_indices=True)
+            if resolved_norm is not None
+            else ()
+        ),
     )
-    w_span = (
-        strided_byte_span(
-            _validate_aux_tensor(
-                norm_weight,
-                name="norm.weight",
-                device=inp.device,
-                allowed_dtypes=allowed_aux_dtypes,
-                expected_shape=(inp.shape[-1],),
-            )
-        )
-        if norm_weight is not None
-        else None
+    _reject_collective_autograd_and_views(aux_tensors, residual)
+    validate_norm(
+        inp,
+        resolved_norm,
+        residual=residual,
+        input_norm=resolved_input_norm,
+        operator="all_reduce",
     )
-    g_span = (
-        strided_byte_span(
-            _validate_aux_tensor(
-                norm_gate,
-                name="norm.gate",
-                device=inp.device,
-                allowed_dtypes=allowed_aux_dtypes,
-                expected_shape=tuple(inp.shape),
-            )
-        )
-        if norm_gate is not None
-        else None
+    aux_spans = tuple((name, strided_byte_span(tensor)) for name, tensor in aux_tensors)
+    out_is_residual = _check_epilogue_spans(
+        inp, out_tensor, residual, aux_spans, has_norm=resolved_norm is not None
     )
-    res_span = (
-        _validate_residual_arg(
-            residual, inp=inp, w_span=w_span, g_span=g_span, in_w_span=in_w_span
-        )[1]
-        if residual is not None
-        else None
-    )
-
-    out_is_residual = False
-    if out_tensor is not None:
-        out_span = storage_byte_span(out_tensor)
-        if spans_overlap(out_span, in_w_span):
-            raise ValueError("out must be disjoint from input_norm.weight")
-        if spans_overlap(out_span, w_span) or spans_overlap(out_span, g_span):
-            raise ValueError("out must be disjoint from norm.weight and norm.gate")
-        if res_span is not None and spans_overlap(out_span, res_span):
-            if resolved_norm is not None or out_span != res_span:
-                raise ValueError(
-                    "out must be disjoint from residual when norm is enabled "
-                    "and must not partially overlap residual"
-                )
-            out_is_residual = True
-
     return AllReduceEpilogue(
         residual=residual,
         norm=resolved_norm,

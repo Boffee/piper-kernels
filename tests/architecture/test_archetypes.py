@@ -71,7 +71,7 @@ _FOUR_ROLE_VENDOR_FILES: frozenset[str] = frozenset(
 # Tuning-free 3-role features / format routers: rel -> (allowed_subdirs, extra_private_files).
 THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "attention/_lse_merge": (frozenset(), frozenset()),
-    "collectives/_collectives": (frozenset(), frozenset()),
+    "collectives/_collectives": (frozenset({"kernels"}), frozenset()),
     "ops/_ffn": (frozenset(), frozenset()),
     "ops/_candidate_selector": (frozenset(), frozenset()),
     "ops/_conv3d": (frozenset({"convrot"}), frozenset()),
@@ -331,6 +331,22 @@ def _check_non_feature_archetype_dir(
     return issues
 
 
+def _check_three_role_dir(directory: Path, rel: str) -> list[str]:
+    exp_subdirs, extra_priv = THREE_ROLE_FEATURES[rel]
+    subdirs, files = _dir_entries(directory)
+    allowed = _THREE_ROLE_REQUIRED_FILES | _THREE_ROLE_OPTIONAL_FILES | extra_priv
+    issues: list[str] = []
+    if subdirs != exp_subdirs:
+        issues.append(f"3-role: subdirs {sorted(subdirs)} != {sorted(exp_subdirs)}")
+    if missing := sorted(_THREE_ROLE_REQUIRED_FILES - files):
+        issues.append(f"3-role: missing {missing}")
+    if bad := sorted(files - allowed):
+        issues.append(f"3-role: unexpected files {bad}")
+    if (directory / "kernels.py").exists() and (directory / "kernels").exists():
+        issues.append("3-role: define either kernels.py or kernels/, not both")
+    return issues
+
+
 def test_closed_world_src_package_archetypes() -> None:
     """Enforce closed-world archetype coverage for 100% of directories and files in src/."""
     four_role_paths = {rel: SRC_ROOT / rel for rel in FOUR_ROLE_FEATURES}
@@ -355,16 +371,14 @@ def test_closed_world_src_package_archetypes() -> None:
         if owner_4 is not None:
             issues = _check_four_role_dir(directory, *owner_4)
         elif rel in THREE_ROLE_FEATURES:
-            exp_subdirs, extra_priv = THREE_ROLE_FEATURES[rel]
-            subdirs, files = _dir_entries(directory)
-            allowed = _THREE_ROLE_REQUIRED_FILES | _THREE_ROLE_OPTIONAL_FILES | extra_priv
-            issues = []
-            if subdirs != exp_subdirs:
-                issues.append(f"3-role: subdirs {sorted(subdirs)} != {sorted(exp_subdirs)}")
-            if missing := sorted(_THREE_ROLE_REQUIRED_FILES - files):
-                issues.append(f"3-role: missing {missing}")
-            if bad := sorted(files - allowed):
-                issues.append(f"3-role: unexpected files {bad}")
+            issues = _check_three_role_dir(directory, rel)
+        elif (
+            directory.name == "kernels"
+            and (parent_rel := directory.parent.relative_to(SRC_ROOT).as_posix())
+            in THREE_ROLE_FEATURES
+            and "kernels" in THREE_ROLE_FEATURES[parent_rel][0]
+        ):
+            issues = _check_four_role_leaf_dir(*_dir_entries(directory))
         elif rel in PACKAGE_ARCHETYPES:
             seen_archetypes.add(rel)
             issues = _check_non_feature_archetype_dir(directory, rel, *PACKAGE_ARCHETYPES[rel])
@@ -404,6 +418,13 @@ def test_archetype_layout_detectors_catch_regressions(tmp_path: Path) -> None:
     assert any("FOUR_ROLE_FEATURES" in m for m in rogue_issues)
     assert any("docstring-only" in m for m in rogue_issues)
     assert vendor_init_docstring_only_violations("from . import backend\n")
+    bad_three = tmp_path / "bad_three"
+    (bad_three / "kernels").mkdir(parents=True)
+    for fname in ("__init__.py", "ops.py", "validation.py", "dispatch.py", "kernels.py"):
+        (bad_three / fname).write_text("", encoding="utf-8")
+    (bad_three / "kernels" / "__init__.py").write_text("", encoding="utf-8")
+    three_issues = _check_three_role_dir(bad_three, "collectives/_collectives")
+    assert any("not both" in m for m in three_issues)
 
 
 def _init_definition_violations(source: str, filename: str = "<string>") -> list[str]:

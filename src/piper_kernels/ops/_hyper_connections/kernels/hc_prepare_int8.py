@@ -54,7 +54,6 @@ def hc_prep_int8_streams_kernel(
     has_norm: tl.constexpr,
     has_norm_weight: tl.constexpr,
     is_grouped_norm_weight: tl.constexpr,
-    has_norm_weight_offset: tl.constexpr,
     write_y_norm: tl.constexpr,
     has_static_scale: tl.constexpr,
     has_unquantized_inj: tl.constexpr,
@@ -110,7 +109,6 @@ def hc_prep_int8_streams_kernel(
             h_mask,
             weight_offset,
             has_norm_weight,
-            has_norm_weight_offset,
         )
         if write_y_norm:
             y_out = x_val.to(y_norm_ptr.dtype.element_ty)

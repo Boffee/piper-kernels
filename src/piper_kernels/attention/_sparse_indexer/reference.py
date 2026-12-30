@@ -11,6 +11,7 @@ from typing import Literal, overload
 
 import torch
 
+from piper_kernels._norm.reference import apply_core_norm
 from piper_kernels._norm.validation import Norm, validate_norm_instance
 from piper_kernels._validation import autocast_disabled
 
@@ -273,21 +274,7 @@ def update_sparse_indexer_keys_reference_(  # noqa: PLR0912, PLR0915
                 pooled = complete_k.to(torch.float32).mean(dim=1)
 
                 if resolved_norm is not None:
-                    if resolved_norm.name == "layer":
-                        mean = pooled.mean(dim=-1, keepdim=True)
-                        centered = pooled - mean
-                        var = centered.pow(2).mean(dim=-1, keepdim=True)
-                        pooled = centered * torch.rsqrt(var + resolved_norm._eps_value)
-                    else:
-                        var = pooled.pow(2).mean(dim=-1, keepdim=True)
-                        pooled = pooled * torch.rsqrt(var + resolved_norm._eps_value)
-                    if resolved_norm._weight is not None:
-                        pooled = pooled * (
-                            resolved_norm._weight_offset_value
-                            + resolved_norm._weight.to(torch.float32)
-                        )
-                    if resolved_norm._bias is not None:
-                        pooled = pooled + resolved_norm._bias.to(torch.float32)
+                    pooled = apply_core_norm(pooled, resolved_norm)
 
                 if has_rope:
                     assert cos is not None

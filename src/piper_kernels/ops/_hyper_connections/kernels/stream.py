@@ -280,7 +280,6 @@ def _rms_norm_and_store(
     weight_offset,
     has_norm: tl.constexpr,
     has_weight: tl.constexpr,
-    has_weight_offset: tl.constexpr,
 ):
     """Optionally apply single-pass FP32 RMSNorm to ``y_acc`` and store to ``out_ptr``."""
     if has_norm:
@@ -294,7 +293,6 @@ def _rms_norm_and_store(
             h_mask,
             weight_offset,
             has_weight,
-            has_weight_offset,
         )
     else:
         y_out = y_acc
@@ -363,7 +361,6 @@ def stream_combine_norm_kernel(
     weight_offset,
     static_streams: tl.constexpr,
     has_weight: tl.constexpr,
-    has_weight_offset: tl.constexpr,
     block_h: tl.constexpr,
 ):
     """Single-pass fused ``RMSNorm(sum_g(h_pre[g] * x[g]))`` in FP32."""
@@ -397,7 +394,6 @@ def stream_combine_norm_kernel(
         weight_offset,
         has_norm=True,
         has_weight=has_weight,
-        has_weight_offset=has_weight_offset,
     )
 
 
@@ -575,10 +571,8 @@ def stream_step_norm_kernel(
     has_aux_read: tl.constexpr,
     has_norm: tl.constexpr,
     has_norm_weight: tl.constexpr,
-    has_norm_offset: tl.constexpr,
     has_aux_norm: tl.constexpr,
     has_aux_norm_weight: tl.constexpr,
-    has_aux_norm_offset: tl.constexpr,
     block_h: tl.constexpr,
 ):
     """Single-pass fused identity/diagonal stream update + 1-or-2 reads + independent RMSNorm(s)."""
@@ -630,7 +624,6 @@ def stream_step_norm_kernel(
         weight_offset,
         has_norm=has_norm,
         has_weight=has_norm_weight,
-        has_weight_offset=has_norm_offset,
     )
     if has_aux_read:
         _rms_norm_and_store(
@@ -646,7 +639,6 @@ def stream_step_norm_kernel(
             aux_weight_offset,
             has_norm=has_aux_norm,
             has_weight=has_aux_norm_weight,
-            has_weight_offset=has_aux_norm_offset,
         )
 
 

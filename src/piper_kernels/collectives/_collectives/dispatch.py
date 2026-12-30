@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 import triton.language as tl
 
-from piper_kernels._norm import norm_impl, unpack_input_norm_launch_args
+from piper_kernels._norm import norm_impl, plan_mod_launch, unpack_input_norm_launch_args
 from piper_kernels._triton.runtime import cdiv, device_context, launch_serialized_kernel
 from piper_kernels._tuning import row_reduction_num_warps
 
@@ -195,20 +195,26 @@ def _prepare_fused_gate_2d(
 
 def launch_all_reduce_fused_rows(
     inp: torch.Tensor,
-    result: torch.Tensor,
+    out_tensor: torch.Tensor | None,
     ctx: MailboxLaunchContext,
     epilogue: AllReduceEpilogue,
     *,
     rows: int,
     hidden_dim: int,
-) -> None:
-    """Launch ``collective_all_reduce_fused_rows_kernel`` (1 CTA/row) on ``inp.device``."""
+) -> torch.Tensor | None:
+    """Try 1-CTA/row ``collective_all_reduce_fused_rows_kernel``; return ``None`` to fall back."""
+    norm = epilogue.norm
+    if norm is not None and norm._affine_ref is not None and norm._affine_ref.ndim == 2:
+        return None
     inp_2d = as_2d_view(inp, rows, hidden_dim)
+    mod_plan = plan_mod_launch(norm, tuple(inp.shape[:-1]), inp_2d)
+    if mod_plan is None:
+        return None
+    result = out_tensor if out_tensor is not None else torch.empty_like(inp)
     result_2d = as_2d_view(result, rows, hidden_dim)
     residual_2d = (
         None if epilogue.residual is None else as_2d_view(epilogue.residual, rows, hidden_dim)
     )
-    norm = epilogue.norm
     norm_gate_2d = _prepare_fused_gate_2d(
         None if norm is None else norm._gate, rows, hidden_dim, warmup_only=ctx.warmup_only
     )
@@ -231,22 +237,32 @@ def launch_all_reduce_fused_rows(
     has_residual = residual_2d is not None
     in_args = unpack_input_norm_launch_args(epilogue.input_norm, inp_2d)
 
-    has_rms_norm = norm is not None
+    has_norm = norm is not None
+    is_layer_norm = has_norm and norm is not None and norm.name == "layer"
     norm_weight = None if norm is None else norm._weight
+    norm_bias = None if norm is None else norm._bias
     norm_eps = 1e-6 if norm is None else norm._eps_value
     norm_weight_offset = 0.0 if norm is None else norm._weight_offset_value
     norm_gate_type = "silu" if norm is None else norm._gate_type
     norm_before_gate = True if norm is None else norm._norm_before_gate
-    has_norm_weight = has_rms_norm and norm_weight is not None
-    has_norm_weight_offset = has_norm_weight and norm_weight_offset != 0.0
-    has_norm_gate = has_rms_norm and norm_gate_2d is not None
+    has_norm_weight = has_norm and norm_weight is not None
+    has_norm_bias = has_norm and norm_bias is not None
+    has_norm_gate = has_norm and norm_gate_2d is not None
 
     res_arg = residual_2d if residual_2d is not None else result_2d
     w_arg = norm_weight if norm_weight is not None else inp_2d
+    b_arg = norm_bias if norm_bias is not None else inp_2d
     g_arg = norm_gate_2d if norm_gate_2d is not None else inp_2d
     sr_row = residual_2d.stride(0) if residual_2d is not None else hidden_dim
     sw = norm_weight.stride(0) if norm_weight is not None else 0
+    sb = norm_bias.stride(0) if norm_bias is not None else 0
     sg_row = norm_gate_2d.stride(0) if norm_gate_2d is not None else hidden_dim
+    affine_unit_stride = (
+        (not in_args.has_weight or in_args.is_unit_stride)
+        and (not in_args.has_bias or in_args.bias_is_unit_stride)
+        and (norm_weight is None or sw == 1)
+        and (norm_bias is None or sb == 1)
+    )
 
     _launch_collective_kernel(
         collective_all_reduce_fused_rows_kernel,
@@ -256,25 +272,38 @@ def launch_all_reduce_fused_rows(
             inp_2d,
             res_arg,
             w_arg,
+            b_arg,
             g_arg,
+            mod_plan.scale,
+            mod_plan.shift,
+            mod_plan.indices,
             result_2d,
             ctx.data_ptrs,
             ctx.flag_ptrs,
             ctx.state,
             ctx.rank,
             rows,
+            int(mod_plan.num_cond),
             row_units,
             slot_units,
             row_slot_units,
             ctx.flag_row_stride,
             sr_row,
             sw,
+            sb,
             sg_row,
+            int(mod_plan.scale_row_stride),
+            int(mod_plan.shift_row_stride),
+            int(mod_plan.repeat),
+            int(mod_plan.period),
             norm_eps,
             norm_weight_offset,
+            mod_plan.scale_offset,
             ctx.timeout_ns,
             in_args.weight,
             in_args.stride,
+            in_args.bias,
+            in_args.bias_stride,
             in_args.eps,
             in_args.weight_offset,
         ),
@@ -286,21 +315,30 @@ def launch_all_reduce_fused_rows(
             "is_p2p_push": ctx.is_p2p_push,
             "is_vec16": is_vec16,
             "has_residual": has_residual,
-            "has_rms_norm": has_rms_norm,
+            "has_norm": has_norm,
+            "is_layer_norm": is_layer_norm,
             "has_norm_weight": has_norm_weight,
-            "has_norm_weight_offset": has_norm_weight_offset,
-            "w_is_unit_stride": sw == 1,
+            "has_norm_bias": has_norm_bias,
             "has_norm_gate": has_norm_gate,
             "gate_is_sigmoid": norm_gate_type == "sigmoid",
-            "norm_before_gate": norm_before_gate,
+            "has_mod_scale": has_norm and mod_plan.has_scale,
+            "has_mod_shift": has_norm and mod_plan.has_shift,
+            "mod_is_indexed": mod_plan.is_indexed,
+            "mod_python_indexing": mod_plan.python_indexing,
+            "mod_has_repeat": mod_plan.has_repeat,
+            "mod_has_period": mod_plan.has_period,
             "store_out": store_out,
+            "norm_before_gate": norm_before_gate,
             "has_input_norm": in_args.has_input_norm,
+            "input_norm_is_layer": in_args.is_layer_norm,
             "has_input_norm_weight": in_args.has_weight,
-            "in_w_is_unit_stride": in_args.is_unit_stride,
+            "has_input_norm_bias": in_args.has_bias,
+            "affine_unit_stride": affine_unit_stride,
         },
         num_warps=num_warps,
         warmup_only=ctx.warmup_only,
     )
+    return result
 
 
 def run_all_reduce_epilogue_fallback(
@@ -309,7 +347,7 @@ def run_all_reduce_epilogue_fallback(
     ctx: MailboxLaunchContext,
     epilogue: AllReduceEpilogue,
 ) -> torch.Tensor:
-    """Run chunked ``all_reduce`` followed by residual/RMSNorm epilogue for non-fused shapes."""
+    """Run chunked ``all_reduce`` followed by residual/norm epilogue for non-fused shapes."""
     # Reduce into a fresh buffer so residual/input aliasing is never clobbered before adding.
     reduced = torch.empty_like(inp)
     launch_all_reduce(inp, reduced, ctx)
