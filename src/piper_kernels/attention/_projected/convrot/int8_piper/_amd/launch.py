@@ -51,6 +51,7 @@ def launch_query(
     if batch == 0 or operands.chunk_rows == 0:
         return
     mask_block_lengths = operands.block_lengths is not None
+    rotary_dim = 0 if operands.cos is None else operands.cos.shape[1]
 
     with device_context(operands.input_qdata.device):
         for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
@@ -78,7 +79,7 @@ def launch_query(
                 input_features=operands.input_qdata.shape[2],
                 heads=heads,
                 head_dim=head_dim,
-                rotary_dim=operands.cos.shape[1],
+                rotary_dim=rotary_dim,
                 norm_epsilon=operands.norm_epsilon,
                 softmax_scale=operands.softmax_scale,
                 mean_pool_summary=operands.routing_mode == _MEAN_ROUTING,
@@ -105,7 +106,7 @@ def launch_key(
     if batch == 0 or sequence_length == 0:
         return
     mask_block_lengths = operands.block_lengths is not None
-    rotary_dim = operands.cos.shape[1]
+    rotary_dim = 0 if operands.cos is None else operands.cos.shape[1]
     mean_pool_summary = operands.routing_mode == _MEAN_ROUTING
     tail_options = launch.options if launch.tail_options is None else launch.tail_options
 

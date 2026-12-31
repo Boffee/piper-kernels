@@ -89,15 +89,22 @@ def resolve_gluon_compile_options(
     mask_block_lengths: bool = False,
     mean_pool_summary: bool = False,
     emit_summaries: bool = True,
+    has_norm: bool = True,
     waves_per_eu: str | None = None,
     lds_only_fence_attrs: tuple[tuple[str, str], ...] = (),
 ) -> dict[str, object]:
     """Build RDNA4 Gluon compiler options (occupancy hints, LDS fences, FP fusion)."""
+    # Without RMSNorm's barrier/reduction between dequantization and register-only
+    # rotary_dim=64 RoPE, LLVM keeps more values live across the two K64 halves and
+    # spills under the 6-8 waves/EU VGPR cap on key projections.
     use_occupancy_hint = operation != "key" or (
-        head_dim == 64
-        or (
-            rotary_dim < 128
-            and (not mask_rows or mask_block_lengths or mean_pool_summary or not emit_summaries)
+        (has_norm or rotary_dim != 64)
+        and (
+            head_dim == 64
+            or (
+                rotary_dim < 128
+                and (not mask_rows or mask_block_lengths or mean_pool_summary or not emit_summaries)
+            )
         )
     )
     attrs = lds_only_fence_attrs

@@ -533,14 +533,23 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
     ]
     scales = [torch.rand((heads * head_dim, 1), device="cuda") * 0.01 + 0.001 for _ in range(3)]
     windowed = variant == "window_mean_block_lengths"
-    affine = not windowed
+    has_norm = not (windowed and rotary_dim in (0, 64))
     bias = (
         torch.randn((heads * head_dim,), device="cuda", dtype=torch.bfloat16) if windowed else None
     )
-    norm = torch.rand(head_dim, dtype=torch.bfloat16, device="cuda") + 0.5 if affine else None
+    norm = (
+        torch.rand(head_dim, dtype=torch.bfloat16, device="cuda") + 0.5
+        if (not windowed and has_norm)
+        else None
+    )
+    norm_epsilon = 1e-5 if has_norm else None
     routing_mode = _MEAN_ROUTING if windowed else _MINMAX_ROUTING
-    angles = torch.rand((sequence, rotary_dim), device="cuda") * (2 * torch.pi)
-    cos, sin = angles.cos(), angles.sin()
+    angles = (
+        torch.rand((sequence, rotary_dim), device="cuda") * (2 * torch.pi)
+        if rotary_dim > 0
+        else None
+    )
+    cos, sin = (angles.cos(), angles.sin()) if angles is not None else (None, None)
     block_lengths = (
         torch.tensor([64, 0, 17, 13], device="cuda", dtype=torch.int32) if windowed else None
     )
@@ -627,7 +636,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
         norm_weight=norm,
         cos=cos,
         sin=sin,
-        norm_epsilon=1e-5,
+        norm_epsilon=norm_epsilon,
         softmax_scale=head_dim**-0.5,
         routing_mode=routing_mode,
         block_lengths=block_lengths,
@@ -666,7 +675,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
         norm_weight=norm,
         cos=cos,
         sin=sin,
-        norm_epsilon=1e-5,
+        norm_epsilon=norm_epsilon,
         routing_mode=routing_mode,
         block_lengths=block_lengths,
         out=k_actual,

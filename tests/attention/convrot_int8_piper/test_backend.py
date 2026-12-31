@@ -583,6 +583,47 @@ def test_vendor_tuning_rejects_illegal_configs_and_selects_sm89_async_copy():
         amd_tuning.validate_tuning(replace(base_amd, value=bad_stage_table), arch="gfx1201")
 
 
+@pytest.mark.parametrize("operation", ["query", "key"])
+def test_qk_validation_rejects_inconsistent_optional_norm_and_rope(operation):
+    base = _operands(sequence=64, head_dim=128, device="cpu")
+    input_q, input_s, weight_q, weight_s, norm_w, cos, sin = base
+    cases = [
+        (
+            (input_q, input_s, weight_q, weight_s, norm_w, cos, sin),
+            None,
+            128,
+            "RMSNorm weight requires norm_epsilon",
+        ),
+        (
+            (input_q, input_s, weight_q, weight_s, None, cos, None),
+            1e-5,
+            128,
+            "cos and sin must both be provided or both None",
+        ),
+        (
+            (input_q, input_s, weight_q, weight_s, None, None, sin),
+            1e-5,
+            128,
+            "cos and sin must both be provided or both None",
+        ),
+        (
+            (input_q, input_s, weight_q, weight_s, None, None, None),
+            None,
+            None,
+            "without norm_weight requires an explicit head_dim",
+        ),
+    ]
+    fn = (
+        dispatch.launch_query_projection_range
+        if operation == "query"
+        else dispatch.launch_key_projection
+    )
+    tail = (128**-0.5, _MINMAX) if operation == "query" else (_MINMAX,)
+    for qk_args, eps, hd, msg in cases:
+        with pytest.raises(ValueError, match=msg):
+            fn(*qk_args, eps, *tail, head_dim=hd)
+
+
 @pytest.mark.parametrize(
     ("seq", "d", "routing", "emit_summaries"),
     [
@@ -787,6 +828,65 @@ def test_dense_mode_validation_and_empty_summary_allocations(monkeypatch):
 
         out = _fake_out(q_ops, is_dense=True, window_left=8, window_right=4)
         assert (out.shape, out.dtype) == ((2, 23, 256), torch.bfloat16)
+
+        # Optional norm and optional RoPE propagate cleanly through fake key/output kernels.
+        k_none = ops._project_key_op_fake(
+            *operands[:4], None, None, None, None, 0, head_dim=64, emit_summaries=False
+        )
+        assert k_none[0].shape == (2, 4, 64, 64)
+        for bad_args, bad_kw, msg in (
+            (
+                (*operands[:5], None, None, None, 0),
+                {"head_dim": 64, "emit_summaries": False},
+                "RMSNorm weight requires norm_epsilon",
+            ),
+            (
+                (*operands[:4], None, operands[5], None, None, 0),
+                {"head_dim": 64, "emit_summaries": False},
+                "cos and sin must both be provided or both None",
+            ),
+            (
+                (*operands[:4], None, None, None, None, 99),
+                {"head_dim": 64, "emit_summaries": True},
+                "routing mode",
+            ),
+            (
+                (
+                    *operands[:4],
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    torch.empty(1, device="cuda:0", dtype=torch.int32),
+                ),
+                {"head_dim": 64, "emit_summaries": False},
+                "dense K projection does not accept block_lengths",
+            ),
+        ):
+            with pytest.raises(ValueError, match=msg):
+                ops._project_key_op_fake(*bad_args, **bad_kw)
+        q_none = (*q_ops[:4], None, None, None)
+        out_none = ops._projected_query_attention_output_op_fake(
+            *q_none,
+            None,
+            64**-0.5,
+            *k_none[:4],
+            None,
+            None,
+            *v_out,
+            contracts.DENSE_RATIO_PROFILE,
+            0,
+            17,
+            0,
+            w_o,
+            w_os,
+            None,
+            64,
+            output_dtype=torch.bfloat16,
+            is_dense=True,
+        )
+        assert (out_none.shape, out_none.dtype) == ((2, 23, 256), torch.bfloat16)
 
         sparse_kw = {
             "summaries": (q_sum, q_aux),

@@ -86,11 +86,11 @@ def reference_project_query(  # noqa: PLR0913
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
     norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
     *,
     head_dim: int,
-    norm_epsilon: float,
+    norm_epsilon: float | None,
     softmax_scale: float,
     routing_mode: int,
     block_lengths: torch.Tensor | None = None,
@@ -105,8 +105,8 @@ def reference_project_query(  # noqa: PLR0913
     heads = weight_qdata.shape[0] // head_dim
     window_input = input_qdata[:, chunk_start : chunk_start + rows]
     window_scale = input_scale[:, chunk_start : chunk_start + rows]
-    window_cos = cos[chunk_start : chunk_start + rows]
-    window_sin = sin[chunk_start : chunk_start + rows]
+    window_cos = None if cos is None else cos[chunk_start : chunk_start + rows]
+    window_sin = None if sin is None else sin[chunk_start : chunk_start + rows]
 
     projected = reference_convrot_linear(
         window_input,
@@ -162,11 +162,11 @@ def reference_project_key(  # noqa: PLR0913
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
     norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
     *,
     head_dim: int,
-    norm_epsilon: float,
+    norm_epsilon: float | None,
     routing_mode: int,
     block_lengths: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,

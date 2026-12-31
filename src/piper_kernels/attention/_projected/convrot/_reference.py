@@ -35,31 +35,34 @@ def reference_convrot_linear(
 def reference_qk_rmsnorm_rope(
     projected: torch.Tensor,
     norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
     *,
     heads: int,
     head_dim: int,
-    norm_epsilon: float,
+    norm_epsilon: float | None,
 ) -> torch.Tensor:
-    """Apply per-head RMSNorm and split-half RoPE in ``projected.dtype``, returning FP32 BHSD."""
+    """Apply optional per-head RMSNorm and split-half RoPE, returning FP32 BHSD."""
     batch, sequence_length, _ = projected.shape
     compute_dtype = projected.dtype
-    reshaped = projected.reshape(batch, sequence_length, heads, head_dim)
-    normalized = reshaped * torch.rsqrt(reshaped.square().mean(dim=-1, keepdim=True) + norm_epsilon)
-    if norm_weight is not None:
-        normalized = normalized * norm_weight.to(compute_dtype)
-    rotary_dim = cos.shape[1]
-    if rotary_dim > 0:
-        rotary = normalized[..., :rotary_dim]
-        first, second = rotary.chunk(2, dim=-1)
-        rotated = torch.cat((-second, first), dim=-1)
-        rotary = (
-            rotary * cos.to(compute_dtype)[None, :, None, :]
-            + rotated * sin.to(compute_dtype)[None, :, None, :]
-        )
-        normalized = torch.cat((rotary, normalized[..., rotary_dim:]), dim=-1)
-    return normalized.transpose(1, 2).float().contiguous()
+    values = projected.reshape(batch, sequence_length, heads, head_dim)
+    if norm_epsilon is not None:
+        values = values * torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + norm_epsilon)
+        if norm_weight is not None:
+            values = values * norm_weight.to(compute_dtype)
+    if cos is not None:
+        assert sin is not None
+        rotary_dim = cos.shape[1]
+        if rotary_dim > 0:
+            rotary = values[..., :rotary_dim]
+            first, second = rotary.chunk(2, dim=-1)
+            rotated = torch.cat((-second, first), dim=-1)
+            rotary = (
+                rotary * cos.to(compute_dtype)[None, :, None, :]
+                + rotated * sin.to(compute_dtype)[None, :, None, :]
+            )
+            values = torch.cat((rotary, values[..., rotary_dim:]), dim=-1)
+    return values.transpose(1, 2).float().contiguous()
 
 
 __all__ = [

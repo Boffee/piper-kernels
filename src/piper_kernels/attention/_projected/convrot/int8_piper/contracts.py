@@ -52,9 +52,9 @@ class SparseQueryOperands:
     weight_qdata: torch.Tensor
     weight_scale: torch.Tensor
     norm_weight: torch.Tensor | None
-    cos: torch.Tensor
-    sin: torch.Tensor
-    norm_epsilon: float
+    cos: torch.Tensor | None
+    sin: torch.Tensor | None
+    norm_epsilon: float | None
     softmax_scale: float
     routing_mode: int
     block_lengths: torch.Tensor | None
@@ -74,9 +74,9 @@ class SparseKeyOperands:
     weight_qdata: torch.Tensor
     weight_scale: torch.Tensor
     norm_weight: torch.Tensor | None
-    cos: torch.Tensor
-    sin: torch.Tensor
-    norm_epsilon: float
+    cos: torch.Tensor | None
+    sin: torch.Tensor | None
+    norm_epsilon: float | None
     routing_mode: int
     block_lengths: torch.Tensor | None
     out: KeyOutput
@@ -110,9 +110,9 @@ class SparseOutputOperands:
     query_weight_qdata: torch.Tensor
     query_weight_scale: torch.Tensor
     query_norm_weight: torch.Tensor | None
-    cos: torch.Tensor
-    sin: torch.Tensor
-    query_norm_epsilon: float
+    cos: torch.Tensor | None
+    sin: torch.Tensor | None
+    query_norm_epsilon: float | None
     softmax_scale: float
     key: torch.Tensor
     key_scale: torch.Tensor

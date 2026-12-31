@@ -5,6 +5,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- `piper_kernels.attention`: made per-head Q/K RMSNorm (`q_norm` / `k_norm`) and split-half
+  RoPE (`cos`/`sin`, `kv_cos`/`kv_sin`) independently optional on the fused ConvRot INT8
+  `projected_attention` fast path (NVIDIA SM8x/SM12x Gluon, AMD RDNA4 Gluon, and shared
+  Triton kernels), keeping no-norm, single-side norm, no-RoPE, and one-sided cross-attention
+  RoPE calls on the fused direct-to-INT8 path instead of falling back to the general path;
+  widened the internal `convrot_int8_piper` `custom_op` `cos`, `sin`, and `norm_epsilon`
+  arguments to nullable types in `tests/public_api_snapshot.txt`.
+
 ## [0.13.0] - 2026-12-30
 
 ### Changed

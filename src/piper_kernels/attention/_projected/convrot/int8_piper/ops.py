@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
+from piper_kernels.attention._piper.contracts import validate_routing_mode
 
 from .._validation import resolve_head_dim
 from . import dispatch
@@ -16,6 +17,8 @@ from .contracts import DENSE_RATIO_PROFILE, SparseOutputOperands
 from .validation import (
     allocate_key_storage,
     allocate_value_storage,
+    validate_key_inputs,
+    validate_optional_block_lengths,
     validate_sparse_output_operands,
     validate_sparse_output_residual_add,
 )
@@ -31,9 +34,9 @@ def project_key_op(  # noqa: PLR0913, PLR0917
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
     norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    norm_epsilon: float,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    norm_epsilon: float | None,
     routing_mode: int,
     block_lengths: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
@@ -60,25 +63,43 @@ def project_key_op(  # noqa: PLR0913, PLR0917
 
 
 @project_key_op.register_fake
-def _project_key_op_fake(
+def _project_key_op_fake(  # noqa: PLR0913, PLR0917
     input_qdata: torch.Tensor,
-    _input_scale: torch.Tensor,
+    input_scale: torch.Tensor,
     weight_qdata: torch.Tensor,
-    _weight_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
     norm_weight: torch.Tensor | None,
-    _cos: torch.Tensor,
-    _sin: torch.Tensor,
-    _norm_epsilon: float,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    norm_epsilon: float | None,
     routing_mode: int,
-    _block_lengths: torch.Tensor | None = None,
-    _bias: torch.Tensor | None = None,
+    block_lengths: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
     *,
     head_dim: int | None = None,
     emit_summaries: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    batch, sequence_length, _input_features = input_qdata.shape
+    if emit_summaries:
+        validate_routing_mode(routing_mode)
+    elif block_lengths is not None:
+        raise ValueError("dense K projection does not accept block_lengths")
+    batch, sequence_length, heads = validate_key_inputs(
+        input_qdata,
+        input_scale,
+        weight_qdata,
+        weight_scale,
+        norm_weight,
+        cos,
+        sin,
+        norm_epsilon=norm_epsilon,
+        head_dim=head_dim,
+        bias=bias,
+        emit_summaries=emit_summaries,
+    )
     resolved_head_dim = resolve_head_dim(norm_weight, head_dim)
-    heads = weight_qdata.shape[0] // resolved_head_dim
+    validate_optional_block_lengths(
+        block_lengths, sequence_length, input_qdata.device, "K projection"
+    )
     return allocate_key_storage(
         input_qdata,
         batch,
@@ -162,9 +183,9 @@ def projected_query_attention_output_op(  # noqa: PLR0913, PLR0917
     query_weight_qdata: torch.Tensor,
     query_weight_scale: torch.Tensor,
     query_norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    query_norm_epsilon: float,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    query_norm_epsilon: float | None,
     softmax_scale: float,
     key: torch.Tensor,
     key_scale: torch.Tensor,
@@ -219,9 +240,9 @@ def _projected_query_attention_output_op_fake(  # noqa: PLR0913, PLR0917
     query_weight_qdata: torch.Tensor,
     query_weight_scale: torch.Tensor,
     query_norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    query_norm_epsilon: float,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    query_norm_epsilon: float | None,
     softmax_scale: float,
     key: torch.Tensor,
     key_scale: torch.Tensor,
@@ -287,9 +308,9 @@ def projected_query_attention_residual_add_op(  # noqa: PLR0913, PLR0917
     query_weight_qdata: torch.Tensor,
     query_weight_scale: torch.Tensor,
     query_norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    query_norm_epsilon: float,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    query_norm_epsilon: float | None,
     softmax_scale: float,
     key: torch.Tensor,
     key_scale: torch.Tensor,
@@ -354,9 +375,9 @@ def _projected_query_attention_residual_add_op_fake(  # noqa: PLR0913, PLR0917
     query_weight_qdata: torch.Tensor,
     query_weight_scale: torch.Tensor,
     query_norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    query_norm_epsilon: float,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    query_norm_epsilon: float | None,
     softmax_scale: float,
     key: torch.Tensor,
     key_scale: torch.Tensor,

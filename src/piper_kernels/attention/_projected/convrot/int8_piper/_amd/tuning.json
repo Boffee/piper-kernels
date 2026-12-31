@@ -9,7 +9,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "814ef8c4",
-        "src_hash": "69461d03b9d4",
+        "src_hash": "50230fa5161f",
         "zero_spill": true
       },
       "key": {
@@ -19,7 +19,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "814ef8c4",
-        "src_hash": "69461d03b9d4",
+        "src_hash": "50230fa5161f",
         "zero_spill": true
       },
       "value": {
@@ -29,7 +29,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "814ef8c4",
-        "src_hash": "69461d03b9d4",
+        "src_hash": "50230fa5161f",
         "zero_spill": true
       }
     },

@@ -542,6 +542,100 @@ def test_fused_value_tile_means_padding_error_floor_and_constant_scale() -> None
 
 @pytest.mark.gpu
 @_REQUIRE_PROJ
+@pytest.mark.parametrize("d", [pytest.param(64, marks=_D64_MARK), 128])
+@pytest.mark.parametrize("width", [256, 272])
+@pytest.mark.parametrize(
+    ("with_norm", "with_rope", "emit_summaries"),
+    [
+        (False, True, True),
+        (True, False, True),
+        (False, False, True),
+        (False, False, False),
+    ],
+)
+def test_fused_qk_projections_support_optional_norm_and_rope(
+    d: int, width: int, with_norm: bool, with_rope: bool, emit_summaries: bool
+) -> None:
+    seq = 65
+    ops = _rand_qk(seq=seq, width=width, d=d, seed=211 + d + width)
+    bias = torch.randn(2 * d, device="cuda", dtype=torch.bfloat16)
+    norm_w = ops.norm_weight if with_norm else None
+    norm_eps = 1e-5 if with_norm else None
+    cos = ops.cos if with_rope else None
+    sin = ops.sin if with_rope else None
+    routing = _MEAN if emit_summaries and not with_norm else _MINMAX
+
+    aq, aq_sc, aq_sum = projection_dispatch.launch_query_projection_range(
+        *ops.as_tuple()[:4],
+        norm_w,
+        cos,
+        sin,
+        norm_eps,
+        d**-0.5,
+        routing,
+        head_dim=d,
+        bias=bias,
+        emit_summaries=emit_summaries,
+    )
+    eq, eq_sc, eq_sum = reference_project_query(
+        *ops.as_tuple()[:4],
+        norm_w,
+        cos,
+        sin,
+        head_dim=d,
+        norm_epsilon=norm_eps,
+        softmax_scale=d**-0.5,
+        routing_mode=routing,
+        bias=bias,
+        emit_summaries=emit_summaries,
+    )
+    assert int((aq.to(torch.int16) - eq).abs().max()) <= 1
+    torch.testing.assert_close(aq_sc, eq_sc, atol=1e-5, rtol=2e-3)
+    if emit_summaries:
+        torch.testing.assert_close(aq_sum, eq_sum, atol=0.125, rtol=0.01)
+    else:
+        assert aq_sum.numel() == 0
+
+    ak, ak_sc, ac, acs, amax, amin = projection_ops.project_key_op(
+        *ops.as_tuple()[:4],
+        norm_w,
+        cos,
+        sin,
+        norm_eps,
+        routing,
+        head_dim=d,
+        bias=bias,
+        emit_summaries=emit_summaries,
+    )
+    ek, ek_sc, ec, ecs, emax, emin = reference_project_key(
+        *ops.as_tuple()[:4],
+        norm_w,
+        cos,
+        sin,
+        head_dim=d,
+        norm_epsilon=norm_eps,
+        routing_mode=routing,
+        bias=bias,
+        emit_summaries=emit_summaries,
+    )
+    exp_scale = ek_sc[..., None]
+    assert int((ak.to(torch.int16) - ek).abs().masked_fill(~(exp_scale > 1e-6), 0).max()) <= 1
+    torch.testing.assert_close(ak_sc, ek_sc, atol=1e-5, rtol=2e-4)
+    torch.testing.assert_close(
+        reconstruct_key_center(ac, acs), reconstruct_key_center(ec, ecs), atol=1e-4, rtol=2e-4
+    )
+    if emit_summaries:
+        torch.testing.assert_close(amax, emax, atol=0.125, rtol=0.01)
+        if routing == _MINMAX:
+            torch.testing.assert_close(amin, emin, atol=0.125, rtol=0.01)
+        else:
+            assert amin.numel() == 0
+    else:
+        assert (amax.numel(), amin.numel()) == (0, 0)
+
+
+@pytest.mark.gpu
+@_REQUIRE_PROJ
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_kv_projection_custom_ops_pass_opcheck(with_bias: bool) -> None:
     k_ops, v_ops = _rand_qk(seed=197), _rand_v(seed=193)
@@ -551,6 +645,12 @@ def test_kv_projection_custom_ops_pass_opcheck(with_bias: bool) -> None:
             projection_ops.project_key_op, (*k_ops.as_tuple(), 1e-5, routing), kwargs={"bias": bias}
         )
         assert set(res.values()) == {"SUCCESS"}
+    res_no_transform = torch.library.opcheck(
+        projection_ops.project_key_op,
+        (*k_ops.as_tuple()[:4], None, None, None, None, _MINMAX),
+        kwargs={"bias": bias, "head_dim": 128},
+    )
+    assert set(res_no_transform.values()) == {"SUCCESS"}
     for v_args in (
         v_ops.as_tuple(),
         (*v_ops.as_tuple(), torch.tensor([64], device="cuda", dtype=torch.int32)),

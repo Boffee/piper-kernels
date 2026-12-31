@@ -1453,33 +1453,34 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
         atol=8e-2,
     )
 
-    # 3) ConvRot INT8 fast-path (differing eps / mixed weighted+weightless) vs general fallbacks.
+    # 3) ConvRot INT8 fast-path (differing eps, mixed weighted/weightless, single-side/no norm,
+    #    no RoPE) vs general fallbacks (LayerNorm, non-zero weight_offset, zero eps).
     fix_i8 = _make_fixture(256, 4, 4, 64, seed=307, with_bias=False, with_norm=False)
     nw = torch.randn(64, device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0
     nb = torch.randn(64, device="cuda", dtype=torch.bfloat16) * 0.1
-    with torch.no_grad(), _CapturePiperOps() as cap_fast:
-        out_fast = fix_i8.call(
-            x,
-            q_norm=Norm.rms(nw, eps=1e-5),
-            k_norm=Norm.rms(eps=1e-6),
-            cos=cos,
-            sin=sin,
+    for qn_fast, kn_fast, use_rope in (
+        (Norm.rms(nw, eps=1e-5), Norm.rms(eps=1e-6), True),
+        (Norm.rms(nw, eps=1e-5), None, True),
+        (None, Norm.rms(eps=1e-5), False),
+        (None, None, False),
+    ):
+        rope_kw = {"cos": cos, "sin": sin} if use_rope else {}
+        with torch.no_grad(), _CapturePiperOps() as cap_fast:
+            out_fast = fix_i8.call(x, q_norm=qn_fast, k_norm=kn_fast, **rope_kw)
+        assert any(
+            "convrot_int8_piper_projected_query_attention_output" in op for op in cap_fast.ops
         )
-    assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap_fast.ops)
-    _assert_close_cos(
-        out_fast,
-        fix_i8.sdpa_ref(
-            x, q_norm=Norm.rms(nw, eps=1e-5), k_norm=Norm.rms(eps=1e-6), cos=cos, sin=sin
-        ),
-        cos_min=0.99,
-        rtol=8e-2,
-        atol=8e-2,
-    )
+        _assert_close_cos(
+            out_fast,
+            fix_i8.sdpa_ref(x, q_norm=qn_fast, k_norm=kn_fast, **rope_kw),
+            cos_min=0.99,
+            rtol=8e-2,
+            atol=8e-2,
+        )
     for qn_fb, kn_fb in (
         (Norm.layer(nw, nb, eps=1e-5), Norm.layer(nw, nb, eps=1e-5)),
         (Norm.rms(nw, eps=1e-5, weight_offset=0.5), Norm.rms(nw, eps=1e-5)),
         (Norm.rms(nw, eps=0.0), Norm.rms(nw, eps=1e-5)),
-        (Norm.rms(nw, eps=1e-5), None),
     ):
         with torch.no_grad(), _CapturePiperOps() as cap_fb:
             out_fb = fix_i8.call(x, q_norm=qn_fb, k_norm=kn_fb, cos=cos, sin=sin)
@@ -1491,6 +1492,95 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
             rtol=8e-2,
             atol=8e-2,
         )
+
+
+@_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_gpu_convrot_int8_optional_norm_and_rope_fast_path_and_compile(head_dim: int) -> None:
+    """Verify optional norm and RoPE stay on fused ConvRot INT8 across dense/cross/sparse."""
+    torch.manual_seed(331 + head_dim)
+    dim = 4 * head_dim
+    fix = _make_fixture(dim, 4, 2, head_dim, seed=337 + head_dim, with_norm=False)
+    x = torch.randn(1, 128, dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    kv = torch.randn(1, 96, dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    nw = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0
+    cos_q, sin_q = make_rope(128, head_dim, device="cuda")
+    cos_k, sin_k = make_rope(96, head_dim, device="cuda")
+    res = torch.randn_like(x) * 0.2
+
+    # 1) Dense self-attention + fused in-place residual add, causal, sinks, attn_gate,
+    #    head_slices=2, and asymmetric self-attention RoPE (cos=None, kv_cos!=None).
+    out_res = res.clone()
+    with torch.no_grad(), _CapturePiperOps() as cap_res:
+        got_res = fix.call(x, residual=res, out=out_res)
+    assert got_res is out_res
+    assert any(
+        "convrot_int8_piper_projected_query_attention_residual_add_" in op for op in cap_res.ops
+    )
+    _assert_close_cos(got_res, fix.sdpa_ref(x, residual=res), cos_min=0.99, rtol=8e-2, atol=8e-2)
+    sinks = torch.randn(4, device="cuda", dtype=torch.float32) * 0.2
+    attn_gate = torch.randn(1, 128, 4, 1, device="cuda", dtype=torch.bfloat16)
+    for self_kw in (
+        {"is_causal": True, "sinks": sinks, "attn_gate": attn_gate, "head_slices": 2},
+        {"kv_cos": cos_q, "kv_sin": sin_q},
+    ):
+        with torch.no_grad(), _CapturePiperOps() as cap_self:
+            got_self = fix.call(x, **self_kw)
+        assert any("convrot_int8_piper_projected_query_attention" in op for op in cap_self.ops)
+        _assert_close_cos(got_self, fix.sdpa_ref(x, **self_kw), cos_min=0.99, rtol=8e-2, atol=8e-2)
+
+    # 2) Cross-attention with asymmetric RoPE (Q-only, K-only, neither) and single-side norm.
+    for kw in (
+        {"kv_input": kv, "cos": cos_q, "sin": sin_q, "q_norm": Norm.rms(nw, eps=1e-5)},
+        {"kv_input": kv, "kv_cos": cos_k, "kv_sin": sin_k, "k_norm": Norm.rms(nw, eps=1e-5)},
+        {"kv_input": kv},
+    ):
+        with torch.no_grad(), _CapturePiperOps() as cap_x:
+            got_x = fix.call(x, **kw)
+        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap_x.ops)
+        _assert_close_cos(got_x, fix.sdpa_ref(x, **kw), cos_min=0.99, rtol=8e-2, atol=8e-2)
+
+    # 3) Sparse attention (minmax & mean) with no norm and no RoPE stays on fused fast path.
+    x_sp = torch.randn(1, 192, dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    bl = torch.tensor([64, 48, 52], device="cuda", dtype=torch.int32)
+    cg = torch.randn(1, 192, 4, head_dim, device="cuda", dtype=torch.bfloat16) * 0.2
+    for routing, qn, kn in (
+        ("minmax", None, None),
+        ("mean", Norm.rms(nw, eps=1e-5), None),
+    ):
+        sp = SparsePiperConfig([0.5, 0.75, 0.5, 1.0], routing=routing)
+        sp_kw: dict[str, Any] = {
+            "q_norm": qn,
+            "k_norm": kn,
+            "sparse": sp,
+            "sparse_key_blocks": 3,
+            "block_lengths": bl,
+            "coarse_gate": cg,
+            "coarse_scale": head_dim**-0.5,
+        }
+        with torch.no_grad(), _CapturePiperOps() as cap_sp:
+            got_sp = fix.call(x_sp, **sp_kw)
+        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap_sp.ops)
+        with torch.no_grad():
+            ref_sp = fix.call(x_sp, dense=True, **sp_kw)
+        _assert_block_parity(got_sp, ref_sp, bl)
+
+    # 4) Dynamic fullgraph torch.compile (inductor) without norm or RoPE across dense & sparse.
+    if head_dim == 128:
+        sp_dyn = SparsePiperConfig([0.5] * 4, routing="minmax")
+        for sp_kw in ({}, {"sparse": sp_dyn, "sparse_key_blocks": 2}):
+
+            def _run_no_transform(inp: torch.Tensor, _sp: dict[str, Any] = sp_kw) -> torch.Tensor:
+                return fix.call(inp, chunk_rows=128, **_sp)
+
+            calls = [
+                ((torch.randn(b, s, dim, device="cuda", dtype=torch.bfloat16) * 0.4,),) * 2
+                for b, s in ((2, 128), (3, 256))
+            ]
+            _assert_dynamic_compile(
+                _run_no_transform, _run_no_transform, "inductor", calls, reset=True
+            )
 
 
 @_gpu

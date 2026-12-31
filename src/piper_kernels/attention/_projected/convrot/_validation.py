@@ -12,10 +12,10 @@ _SUPPORTED_NORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 def resolve_head_dim(norm_weight: torch.Tensor | None, head_dim: int | None) -> int:
-    """Infer the head width from an affine norm, or require it for a weightless norm."""
+    """Infer the head width from an affine norm, or require it when ``norm_weight`` is absent."""
     if head_dim is None:
         if norm_weight is None:
-            raise ValueError("Weightless RMSNorm requires an explicit head_dim")
+            raise ValueError("Q/K projection without norm_weight requires an explicit head_dim")
         head_dim = norm_weight.shape[0] if norm_weight.ndim == 1 else 0
     if (
         isinstance(head_dim, bool)
@@ -30,26 +30,40 @@ def resolve_head_dim(norm_weight: torch.Tensor | None, head_dim: int | None) -> 
 
 def validate_qk_transform_inputs(
     norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
     *,
     sequence_length: int,
     head_dim: int | None = None,
     device: torch.device,
-    norm_epsilon: float,
+    norm_epsilon: float | None,
     name: str,
 ) -> int:
-    """Validate RMSNorm and RoPE transform operands and return ``head_dim``."""
+    """Validate optional RMSNorm and optional RoPE transform operands and return ``head_dim``."""
     resolved_head_dim = resolve_head_dim(norm_weight, head_dim)
-    if norm_weight is not None and norm_weight.dtype not in _SUPPORTED_NORM_DTYPES:
-        raise ValueError(f"{name} RMSNorm weight must be an FP16/BF16/FP32 D64/D128 vector")
-    if cos.ndim != 2 or sin.shape != cos.shape or cos.shape[0] != sequence_length:
-        raise ValueError(f"{name} split-half RoPE cos/sin must match the sequence")
-    rotary_dim = cos.shape[1]
-    if rotary_dim < 2 or rotary_dim > resolved_head_dim or rotary_dim % 2:
-        raise ValueError(f"{name} split-half RoPE rotary dimension must be even and fit D64/D128")
-    if cos.dtype is not torch.float32 or sin.dtype is not cos.dtype:
-        raise ValueError(f"{name} split-half RoPE cos/sin must use FP32")
+    if norm_epsilon is None:
+        if norm_weight is not None:
+            raise ValueError(f"{name} RMSNorm weight requires norm_epsilon")
+    else:
+        validate_positive_finite_float(
+            norm_epsilon,
+            f"{name} RMSNorm epsilon must be finite and positive",
+        )
+        if norm_weight is not None and norm_weight.dtype not in _SUPPORTED_NORM_DTYPES:
+            raise ValueError(f"{name} RMSNorm weight must be an FP16/BF16/FP32 D64/D128 vector")
+    if (cos is None) != (sin is None):
+        raise ValueError(f"{name} split-half RoPE cos and sin must both be provided or both None")
+    if cos is not None:
+        assert sin is not None
+        if cos.ndim != 2 or sin.shape != cos.shape or cos.shape[0] != sequence_length:
+            raise ValueError(f"{name} split-half RoPE cos/sin must match the sequence")
+        rotary_dim = cos.shape[1]
+        if rotary_dim < 2 or rotary_dim > resolved_head_dim or rotary_dim % 2:
+            raise ValueError(
+                f"{name} split-half RoPE rotary dimension must be even and fit D64/D128"
+            )
+        if cos.dtype is not torch.float32 or sin.dtype is not cos.dtype:
+            raise ValueError(f"{name} split-half RoPE cos/sin must use FP32")
     operands = tuple(operand for operand in (norm_weight, cos, sin) if operand is not None)
     if any(operand.device != device for operand in operands):
         raise ValueError(f"{name} operands must share a device")
@@ -59,10 +73,6 @@ def validate_qk_transform_inputs(
         raise ValueError(f"{name} operands must be contiguous strided tensors")
     if sequence_length < 1:
         raise ValueError(f"{name} sequence must contain at least one row")
-    validate_positive_finite_float(
-        norm_epsilon,
-        f"{name} RMSNorm epsilon must be finite and positive",
-    )
     return resolved_head_dim
 
 
@@ -110,10 +120,10 @@ def validate_qk_projection_inputs(  # noqa: PLR0913
     weight_qdata: torch.Tensor,
     weight_scale: torch.Tensor,
     norm_weight: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
     *,
-    norm_epsilon: float,
+    norm_epsilon: float | None,
     name: str,
     head_dim: int | None = None,
     bias: torch.Tensor | None = None,

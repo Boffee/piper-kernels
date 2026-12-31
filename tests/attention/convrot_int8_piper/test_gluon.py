@@ -44,15 +44,19 @@ def _operands(
         (batch, sequence, input_features),
         (heads * head_dim, input_features),
     )
-    angles = torch.rand((sequence, rotary_dim), device=device).mul_(2 * torch.pi)
+    if rotary_dim > 0:
+        angles = torch.rand((sequence, rotary_dim), device=device).mul_(2 * torch.pi)
+        cos, sin = angles.cos(), angles.sin()
+    else:
+        cos, sin = None, None
     return (
         torch.randint(-127, 128, input_shape, device=device, dtype=torch.int8),
         torch.rand((batch, sequence), device=device).mul_(0.01).add_(0.001),
         torch.randint(-127, 128, weight_shape, device=device, dtype=torch.int8),
         torch.rand((heads * head_dim, 1), device=device).mul_(0.01).add_(0.001),
         torch.rand(head_dim, device=device).add_(0.5).bfloat16(),
-        angles.cos(),
-        angles.sin(),
+        cos,
+        sin,
     )
 
 
@@ -158,6 +162,7 @@ def _launch(  # noqa: PLR0913
     plan=None,
     row_blocks=(0, None),
     emit_summaries=True,
+    norm_epsilon=1e-5,
 ):
     start_row_block, num_row_blocks = row_blocks
     input_qdata, input_scale, weight_qdata, weight_scale, *_ = operands
@@ -170,7 +175,7 @@ def _launch(  # noqa: PLR0913
             norm_weight=operands[4],
             cos=operands[5],
             sin=operands[6],
-            norm_epsilon=1e-5,
+            norm_epsilon=norm_epsilon,
             softmax_scale=out[0].shape[3] ** -0.5,
             routing_mode=routing_mode,
             block_lengths=block_lengths,
@@ -190,7 +195,7 @@ def _launch(  # noqa: PLR0913
             norm_weight=operands[4],
             cos=operands[5],
             sin=operands[6],
-            norm_epsilon=1e-5,
+            norm_epsilon=norm_epsilon,
             routing_mode=routing_mode,
             block_lengths=block_lengths,
             out=out,
@@ -218,6 +223,7 @@ def _launch(  # noqa: PLR0913
 @pytest.mark.parametrize(
     ("head_dim", "input_features", "rotary_dim", "supported"),
     [
+        (128, 256, 0, True),
         (128, 256, 96, True),
         (128, 320, 32, True),
         (128, 256, 128, True),
@@ -398,11 +404,38 @@ def _assert_matches(actual, expected, operation):
             "rotary_dim": 32,
             "window": (0, 77),
         },
+        {
+            "batch": 2,
+            "sequence": 193,
+            "rotary_dim": 0,
+            "norm": False,
+            "bias": True,
+            "window": (64, 129),
+        },
+        {
+            "batch": 1,
+            "sequence": 256,
+            "rotary_dim": 0,
+            "norm": True,
+            "affine": False,
+            "routing": "mean",
+            "block_lengths": True,
+            "window": (0, 256),
+        },
+        {
+            "batch": 2,
+            "sequence": 193,
+            "rotary_dim": 96,
+            "norm": False,
+            "bias": True,
+            "window": (64, 129),
+        },
     ],
 )
 def test_gluon_projections_match_the_triton_launchers(operation, case):
     torch.manual_seed(1109)
     batch, sequence = case["batch"], case["sequence"]
+    apply_norm = case.get("norm", True)
     operands = _operands(
         "cuda",
         batch=batch,
@@ -410,7 +443,7 @@ def test_gluon_projections_match_the_triton_launchers(operation, case):
         input_features=case.get("input_features", 256),
         rotary_dim=case.get("rotary_dim", 96),
     )
-    if not case.get("affine", True):
+    if not apply_norm or not case.get("affine", True):
         operands = (*operands[:4], None, *operands[5:])
     mean_routing = case.get("routing") == "mean"
     options = {
@@ -422,6 +455,7 @@ def test_gluon_projections_match_the_triton_launchers(operation, case):
         ),
         "bias": torch.randn(3 * 128, device="cuda").bfloat16() if case.get("bias") else None,
         "window": case["window"],
+        "norm_epsilon": 1e-5 if apply_norm else None,
     }
     allocation = {
         "storage": _padded_sequence_length(case["window"][1] if operation == "query" else sequence),

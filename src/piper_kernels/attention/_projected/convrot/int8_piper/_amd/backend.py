@@ -59,6 +59,7 @@ def _build_gluon_launch(
     mask_block_lengths: bool = False,
     mean_pool_summary: bool = False,
     emit_summaries: bool = True,
+    has_norm: bool = True,
 ) -> AmdProjectionLaunch:
     if plan.kernel != "gluon":
         raise ValueError(f"Unsupported AMD Gluon projection kernel: {plan.kernel!r}")
@@ -71,6 +72,7 @@ def _build_gluon_launch(
         mask_block_lengths=mask_block_lengths,
         mean_pool_summary=mean_pool_summary,
         emit_summaries=emit_summaries,
+        has_norm=has_norm,
         waves_per_eu=plan.waves_per_eu,
         lds_only_fence_attrs=fence_attrs,
     )
@@ -83,6 +85,7 @@ def _build_gluon_launch(
             mask_block_lengths=mask_block_lengths,
             mean_pool_summary=mean_pool_summary,
             emit_summaries=emit_summaries,
+            has_norm=has_norm,
             waves_per_eu=plan.waves_per_eu,
             lds_only_fence_attrs=fence_attrs,
         )
@@ -221,7 +224,7 @@ class AmdSparseProjectionBackend:
                 operands.weight_qdata,
                 operation="query",
                 head_dim=query.shape[3],
-                rotary_dim=operands.cos.shape[1],
+                rotary_dim=0 if operands.cos is None else operands.cos.shape[1],
                 storage_sequence_length=query.shape[2],
                 target=resolved_target,
             )
@@ -245,13 +248,14 @@ class AmdSparseProjectionBackend:
         resolved_target = (
             AcceleratorTarget.from_device(operands.input_qdata.device) if target is None else target
         )
+        rotary_dim = 0 if operands.cos is None else operands.cos.shape[1]
         resolved = (
             self._resolve_plan(
                 operands.input_qdata,
                 operands.weight_qdata,
                 operation="key",
                 head_dim=key.shape[3],
-                rotary_dim=operands.cos.shape[1],
+                rotary_dim=rotary_dim,
                 storage_sequence_length=key.shape[2],
                 target=resolved_target,
             )
@@ -266,10 +270,11 @@ class AmdSparseProjectionBackend:
                     "key",
                     target=resolved_target,
                     head_dim=key.shape[3],
-                    rotary_dim=operands.cos.shape[1],
+                    rotary_dim=rotary_dim,
                     mask_block_lengths=operands.block_lengths is not None,
                     mean_pool_summary=operands.routing_mode == MEAN_ROUTING,
                     emit_summaries=operands.emit_summaries,
+                    has_norm=operands.norm_epsilon is not None,
                 ),
             )
             return

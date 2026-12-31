@@ -87,14 +87,19 @@ _PRODUCTION_COMPILE_CASES = [
 ]
 
 _AMD_QK_COMPILE_VARIANTS = [
-    ("full_tiles_mean_routing", True, False, True, False, False, False, True),
-    ("ragged_tail", True, False, False, True, False, False, True),
-    ("block_lengths", True, False, True, True, True, False, True),
-    ("bias_without_norm", False, True, False, True, False, False, True),
-    ("full_rotary", True, True, False, False, False, True, True),
-    ("dense_full_tiles", True, False, False, False, False, False, False),
-    ("dense_ragged_tail", True, True, False, True, False, False, False),
-    ("dense_full_rotary", True, True, False, True, False, True, False),
+    ("full_tiles_mean_routing", True, False, True, False, False, False, True, True),
+    ("ragged_tail", True, False, False, True, False, False, True, True),
+    ("block_lengths", True, False, True, True, True, False, True, True),
+    ("bias_without_norm", False, True, False, True, False, False, True, True),
+    ("full_rotary", True, True, False, False, False, True, True, True),
+    ("dense_full_tiles", True, False, False, False, False, False, False, True),
+    ("dense_ragged_tail", True, True, False, True, False, False, False, True),
+    ("dense_full_rotary", True, True, False, True, False, True, False, True),
+    ("no_norm_no_rope", False, True, False, True, False, False, True, False),
+    ("dense_no_norm_no_rope", False, False, False, False, False, False, False, False),
+    ("norm_no_rope", True, False, False, True, False, False, True, True),
+    ("no_norm_r64_bias", False, True, False, True, False, False, True, False),
+    ("dense_no_norm_r64_tail", False, False, False, True, False, False, False, False),
 ]
 _AMD_V_COMPILE_VARIANTS = [
     ("ragged_tail", False, True, False),
@@ -108,8 +113,12 @@ _QK_COMPILE_VARIANTS = (
     "mean_routing",
     "block_lengths",
     "bias_without_norm",
+    "no_norm_no_rope",
+    "no_norm_with_rope",
+    "norm_no_rope",
     "dense_full_tiles",
     "dense_masked_tail",
+    "dense_no_norm_no_rope",
 )
 # _value_kernel has no mean_pool_summary or norm_weight_ptr, so routing-summary variants
 # would compile identical ASTSources to full_tiles / masked_tail.
@@ -158,6 +167,7 @@ def _compile_triton_projection(
     affine: bool = True,
     with_bias: bool = False,
     emit_summaries: bool = True,
+    has_norm: bool = True,
 ):
     function = getattr(kernels, f"int8_piper_project_{inputs.operation}_kernel")
     constants = {
@@ -166,7 +176,7 @@ def _compile_triton_projection(
         "heads_per_program": plan.heads_per_program,
         "head_dim": inputs.head_dim,
         "rotary_dim": inputs.rotary_dim,
-        "norm_epsilon": 1e-6,
+        "norm_epsilon": 1e-6 if has_norm else None,
         "softmax_scale": inputs.head_dim**-0.5,
         "mean_pool_summary": False,
         "mask_block_lengths": False,
@@ -185,7 +195,11 @@ def _compile_triton_projection(
         name = parameter.name
         if parameter.is_constexpr:
             resolved_constants[name] = constants[name]
-        elif (name == "bias_ptr" and not with_bias) or (name == "norm_weight_ptr" and not affine):
+        elif (
+            (name == "bias_ptr" and not with_bias)
+            or (name == "norm_weight_ptr" and (not affine or not has_norm))
+            or (name in ("cos_ptr", "sin_ptr") and inputs.rotary_dim == 0)
+        ):
             resolved_constants[name] = None
             signature[name] = "constexpr"
         elif name.endswith("_ptr"):
@@ -293,6 +307,55 @@ def test_amd_aligned_value_projection_compiles_without_vgpr_spills(head_dim):
     assert_amdgcn_clean(compiled)
 
 
+@pytest.mark.parametrize("target", [cuda_target(120), cuda_target(89), hip_target("gfx1201")])
+@pytest.mark.parametrize("operation", ["query", "key"])
+@pytest.mark.parametrize(
+    ("head_dim", "has_norm", "rotary_dim", "emit_summaries"),
+    [
+        (128, False, 0, True),
+        (64, False, 64, False),
+        (128, True, 0, False),
+    ],
+)
+def test_triton_optional_norm_and_rope_compile_offline(
+    target, operation, head_dim, has_norm, rotary_dim, emit_summaries
+):
+    if sys.platform != "linux":
+        pytest.skip("offline compiler coverage on Linux")
+    is_hip = target.backend == "hip"
+    accel_target = (
+        AcceleratorTarget("hip", str(target.arch))
+        if is_hip
+        else AcceleratorTarget("cuda", f"sm{target.arch}")
+    )
+    backend = amd_backend.BACKEND if is_hip else nv_backend.BACKEND
+    inputs = contracts.SparseProjectionInputs(
+        operation=operation,
+        head_dim=head_dim,
+        input_features=272,
+        heads=3,
+        rotary_dim=rotary_dim,
+        operands_aligned=False,
+    )
+    plan = backend.plan_projection(accel_target, inputs)
+    assert plan.kernel == "triton"
+    compiled = _compile_triton_projection(
+        inputs,
+        plan,
+        target,
+        aligned_projection=False,
+        mask_ragged_tail=True,
+        affine=has_norm,
+        with_bias=True,
+        emit_summaries=emit_summaries,
+        has_norm=has_norm,
+    )
+    if target.backend == "cuda":
+        assert compiled.asm["cubin"]
+    else:
+        assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
+
+
 def _compile_amd_gluon_kernel(  # noqa: PLR0913
     architecture: str,
     operation: contracts.ProjectionOperation,
@@ -305,6 +368,7 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
     mask_rows: bool,
     mask_block_lengths: bool,
     emit_summaries: bool = True,
+    has_norm: bool = True,
     input_features: int = 5376,
 ):
     function = getattr(amd_kernels, f"int8_piper_project_{operation}_amd_kernel")
@@ -326,7 +390,7 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
         "heads": heads,
         "head_dim": head_dim,
         "rotary_dim": rotary_dim,
-        "norm_epsilon": 1e-5,
+        "norm_epsilon": 1e-5 if has_norm else None,
         "softmax_scale": head_dim**-0.5,
         "mean_pool_summary": mean_pool_summary,
         "mask_block_lengths": mask_block_lengths,
@@ -339,10 +403,16 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
     }
     constants = {name: item for name, item in constants.items() if name in function.arg_names}
     signature, attributes = {}, {}
-    for index, name in enumerate(function.arg_names):
+    for index, parameter in enumerate(function.params):
+        name = parameter.name
         if name in constants:
             continue
-        if (name == "bias_ptr" and not with_bias) or (name == "norm_weight_ptr" and not affine):
+        assert not parameter.is_constexpr, f"missing constexpr {name!r} for {function.__name__}"
+        if (
+            (name == "bias_ptr" and not with_bias)
+            or (name == "norm_weight_ptr" and (not affine or not has_norm))
+            or (name in ("cos_ptr", "sin_ptr") and rotary_dim == 0)
+        ):
             constants[name], signature[name] = None, "constexpr"
         elif name.endswith("_ptr"):
             signature[name] = _GLUON_POINTER_TYPES.get(name, "*fp32")
@@ -357,6 +427,7 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
         mask_block_lengths=mask_block_lengths,
         mean_pool_summary=mean_pool_summary,
         emit_summaries=emit_summaries,
+        has_norm=has_norm,
         waves_per_eu=gluon_plan.waves_per_eu,
         lds_only_fence_attrs=LDS_ONLY_FENCE_ATTRS,
     )
@@ -405,28 +476,21 @@ _AMD_QK_D64_VARIANTS = {
     "block_lengths",
     "bias_without_norm",
     "dense_full_rotary",
+    "no_norm_no_rope",
+    "dense_no_norm_no_rope",
+    "norm_no_rope",
+    "no_norm_r64_bias",
 }
 
 
 @REQUIRES_LINUX_HIP
 @pytest.mark.parametrize(
-    (
-        "operation",
-        "head_dim",
-        "variant",
-        "affine",
-        "with_bias",
-        "mean_pool_summary",
-        "mask_rows",
-        "mask_bl",
-        "full_rotary",
-        "emit_summaries",
-    ),
+    ("operation", "head_dim", "spec"),
     [
         pytest.param(
             op,
             hd,
-            *spec,
+            spec,
             id=f"{op}-d{hd}-{spec[0]}",
         )
         for op in ("query", "key")
@@ -435,19 +499,24 @@ _AMD_QK_D64_VARIANTS = {
         if hd == 128 or spec[0] in _AMD_QK_D64_VARIANTS
     ],
 )
-def test_amd_gluon_qk_compile_variants_keep_zero_spills(
-    operation,
-    head_dim,
-    variant,
-    affine,
-    with_bias,
-    mean_pool_summary,
-    mask_rows,
-    mask_bl,
-    full_rotary,
-    emit_summaries,
-):
-    rotary_dim = head_dim if full_rotary else (48 if head_dim == 64 else 96)
+def test_amd_gluon_qk_compile_variants_keep_zero_spills(operation, head_dim, spec):
+    (
+        variant,
+        affine,
+        with_bias,
+        mean_pool_summary,
+        mask_rows,
+        mask_bl,
+        full_rotary,
+        emit_summaries,
+        has_norm,
+    ) = spec
+    if "no_rope" in variant:
+        rotary_dim = 0
+    elif "_r64_" in variant:
+        rotary_dim = 64
+    else:
+        rotary_dim = head_dim if full_rotary else (48 if head_dim == 64 else 96)
     _compile_amd_gluon_kernel(
         "gfx1201",
         operation,
@@ -459,6 +528,7 @@ def test_amd_gluon_qk_compile_variants_keep_zero_spills(
         mask_rows=mask_rows,
         mask_block_lengths=mask_bl,
         emit_summaries=emit_summaries,
+        has_norm=has_norm,
     )
 
 
@@ -504,25 +574,42 @@ def test_amd_gluon_gfx1200_compiles_unseeded_with_zero_spills(operation):
 
 def _compile_sparse_kernel(architecture, operation, variant, *, input_features, use_tma):
     function = getattr(nv_kernels, f"int8_piper_project_{operation}_nvidia_kernel")
+    has_norm = "no_norm" not in variant
+    rotary_dim = 0 if "no_rope" in variant else 96
     constants = {
         "input_features": input_features,
         "heads": 3,
-        "rotary_dim": 96,
-        "norm_epsilon": 1e-5,
+        "rotary_dim": rotary_dim,
+        "norm_epsilon": 1e-5 if has_norm else None,
         "softmax_scale": 128**-0.5,
         "mean_pool_summary": variant in ("full_tiles_mean_routing", "mean_routing"),
         "mask_block_lengths": variant == "block_lengths",
-        "mask_rows": variant not in ("full_tiles", "full_tiles_mean_routing", "dense_full_tiles"),
+        "mask_rows": variant
+        not in (
+            "full_tiles",
+            "full_tiles_mean_routing",
+            "dense_full_tiles",
+            "dense_no_norm_no_rope",
+        ),
         "emit_summaries": not variant.startswith("dense_"),
     }
     constants = {name: value for name, value in constants.items() if name in function.arg_names}
     signature, attributes = {}, {}
-    for index, name in enumerate(function.arg_names):
+    for index, parameter in enumerate(function.params):
+        name = parameter.name
         if name in constants:
             continue
-        omitted_bias = name == "bias_ptr" and variant != "bias_without_norm"
-        omitted_norm = name == "norm_weight_ptr" and variant == "bias_without_norm"
-        if omitted_bias or omitted_norm:
+        assert not parameter.is_constexpr, f"missing constexpr {name!r} for {function.__name__}"
+        omitted_bias = name == "bias_ptr" and variant not in (
+            "bias_without_norm",
+            "no_norm_no_rope",
+            "no_norm_with_rope",
+        )
+        omitted_norm = name == "norm_weight_ptr" and (
+            variant == "bias_without_norm" or not has_norm
+        )
+        omitted_rope = name in ("cos_ptr", "sin_ptr") and rotary_dim == 0
+        if omitted_bias or omitted_norm or omitted_rope:
             constants[name], signature[name] = None, "constexpr"
         elif use_tma and name in ("input_ptr", "weight_ptr"):
             signature[name] = _TMA_DESCRIPTOR_SIGNATURE
