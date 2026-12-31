@@ -8,6 +8,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._triton.fp8 import decode_fp8_f32
+
 MXFP_FORMAT_E2M1 = 0
 MXFP_FORMAT_E4M3FN = 1
 MXFP_FORMAT_E5M2 = 2
@@ -35,32 +37,6 @@ def _decode_e2m1_f32(nibble_u32):
         tl.full((), 0, tl.uint32),
         tl.where(mag == 1, tl.full((), 0x3F000000, tl.uint32), 0x3F000000 + (mag << 22)),
     )
-    return (sign | mag_bits).to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _decode_fp8_f32(raw_u8, is_e5m2: tl.constexpr):
-    """Decode OCP FP8 (E4M3FN or E5M2) raw bytes to exact IEEE-754 FP32 on SM80+ and RDNA4."""
-    b = raw_u8.to(tl.uint32)
-    sign = (b & 0x80) << 24
-    if is_e5m2:
-        exp = (b >> 2) & 0x1F
-        mant = b & 0x3
-        sub = (mant.to(tl.float32) * (1.0 / 65536.0)).to(tl.uint32, bitcast=True)
-        special = tl.where(
-            mant == 0, tl.full((), 0x7F800000, tl.uint32), tl.full((), 0x7FC00000, tl.uint32)
-        )
-        normal = ((exp + 112) << 23) | (mant << 21)
-        mag_bits = tl.where(exp == 0, sub, tl.where(exp == 31, special, normal))
-    else:
-        exp = (b >> 3) & 0xF
-        mant = b & 0x7
-        sub = (mant.to(tl.float32) * (1.0 / 512.0)).to(tl.uint32, bitcast=True)
-        normal = ((exp + 120) << 23) | (mant << 20)
-        is_nan = (exp == 15) & (mant == 7)
-        mag_bits = tl.where(
-            exp == 0, sub, tl.where(is_nan, tl.full((), 0x7FC00000, tl.uint32), normal)
-        )
     return (sign | mag_bits).to(tl.float32, bitcast=True)
 
 
@@ -117,7 +93,7 @@ def mxfp_dequantize_kernel(
         values = tl.reshape(tl.join(lo, hi), (tile_blocks * 32,))
     else:
         values = tl.reshape(
-            _decode_fp8_f32(raw_u8, is_e5m2=(format_code == 2)) * scale_f32,
+            decode_fp8_f32(raw_u8, is_e5m2=(format_code == 2)) * scale_f32,
             (tile_blocks * 32,),
         )
 

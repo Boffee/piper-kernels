@@ -653,6 +653,8 @@ _TRITON_FREE_SEAM_MODULES: frozenset[str] = frozenset(
         "piper_kernels.weights._convrot.trellis._plans",
         "piper_kernels.weights._convrot.trellis.validation",
         "piper_kernels.weights._convrot.trellis._structural",
+        "piper_kernels.weights._fp8._plans",
+        "piper_kernels.weights._fp8.validation",
         "piper_kernels.weights._mxfp.validation",
     }
 )

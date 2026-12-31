@@ -142,7 +142,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
             }
         ),
     ),
-    "weights": ("domain_root", frozenset({"_convrot", "_mxfp", "trellis"})),
+    "weights": ("domain_root", frozenset({"_convrot", "_fp8", "_mxfp", "trellis"})),
     "ops/_conv3d/convrot": ("format_namespace", frozenset({"int8"})),
     "ops/_linear/convrot": ("format_namespace", frozenset({"int8", "trellis"})),
     "attention/_kernels/qk_quantization": ("format_namespace", frozenset({"int8"})),
@@ -175,6 +175,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
     "weights/_convrot/int8/_nvidia": ("weight_vendor_toolbox", frozenset()),
     "weights/_convrot/int8/kernels": ("weight_format", frozenset()),
     "weights/_convrot/trellis": ("weight_format", frozenset()),
+    "weights/_fp8": ("weight_format", frozenset()),
     "weights/_mxfp": ("weight_format", frozenset()),
     "weights/trellis": ("weight_format", frozenset({"_amd", "_decode", "_encoder", "_nvidia"})),
     "weights/trellis/_amd": ("weight_vendor_toolbox", frozenset()),

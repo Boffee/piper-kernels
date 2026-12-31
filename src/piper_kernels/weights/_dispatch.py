@@ -708,8 +708,8 @@ class QuantizedWeight(torch.Tensor):
                 f"{type(self).__name__} {operation} requires matching weight format, "
                 f"got {type(target).__name__}"
             )
-        weight_meta = self._export_metadata()
-        target_meta = target._export_metadata()
+        weight_meta = self._merge_compatible_metadata()
+        target_meta = target._merge_compatible_metadata()
         if weight_meta != target_meta:
             raise ValueError(
                 f"{type(self).__name__} {operation} requires matching quantization "
@@ -1065,6 +1065,9 @@ class QuantizedWeight(torch.Tensor):
             if name != "transposed":
                 metadata[name] = getattr(self, name)
         return metadata
+
+    def _merge_compatible_metadata(self) -> dict[str, object]:
+        return self._export_metadata()
 
     def as_storage(self) -> tuple[dict[str, torch.Tensor], dict[str, object]]:
         """Return canonical zero-copy storage tensors and plain metadata for transport."""

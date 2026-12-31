@@ -765,11 +765,11 @@ def test_nonfoldable_3d_activation_views_cuda(
 
 def test_weights_public_contract_exports_and_capabilities() -> None:
     expected_exports = (
-        "ConcatSlotSpan ConvRotInt8Tensor ConvRotTrellisTensor GatherSlotSpan Mxfp4Tensor "
-        "Mxfp8Tensor QuantizedWeight SUPPORTED_GROUP_SIZES SUPPORTED_WEIGHT_FORMATS SliceSpan "
-        "SlotSpan StoragePlan StorageSlotSpec StridedSlotSpan WeightCapabilities WeightFormatId "
-        "WeightMetadataSpec decode_weight_metadata encode_weight_metadata resolve_weight_format "
-        "shard_quantized_weight trellis"
+        "ConcatSlotSpan ConvRotInt8Tensor ConvRotTrellisTensor Fp8Tensor GatherSlotSpan "
+        "Mxfp4Tensor Mxfp8Tensor QuantizedWeight SUPPORTED_GROUP_SIZES SUPPORTED_WEIGHT_FORMATS "
+        "SliceSpan SlotSpan StoragePlan StorageSlotSpec StridedSlotSpan WeightCapabilities "
+        "WeightFormatId WeightMetadataSpec decode_weight_metadata encode_weight_metadata "
+        "resolve_weight_format shard_quantized_weight trellis"
     )
     assert set(weights_pkg.__all__) == set(expected_exports.split())
 

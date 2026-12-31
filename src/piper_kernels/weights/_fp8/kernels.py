@@ -1,0 +1,67 @@
+"""Pure Triton FP8 (E4M3FN / E5M2 + scalar/per-row/blockwise float scale) dequantization kernel."""
+
+# Triton's JIT DSL and constexpr arguments are not fully represented in its Python typing surface.
+# pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportInvalidTypeForm=false, reportOperatorIssue=false, reportOptionalMemberAccess=false
+
+from __future__ import annotations
+
+import triton
+import triton.language as tl
+
+from piper_kernels._triton.fp8 import decode_fp8_f32
+
+
+@triton.jit(
+    do_not_specialize=[
+        "rows_per_slot",
+        "cols",
+        "tiles_per_row",
+        "q_slot_stride",
+        "s_slot_stride",
+        "s_row_stride",
+        "block_m",
+        "block_k",
+    ]
+)
+def fp8_dequantize_kernel(
+    qdata_ptr,
+    scale_ptr,
+    output_ptr,
+    rows_per_slot: tl.int64,
+    cols: tl.int64,
+    tiles_per_row: tl.int64,
+    q_slot_stride: tl.int64,
+    s_slot_stride: tl.int64,
+    s_row_stride: tl.int64,
+    block_m: tl.int64,
+    block_k: tl.int64,
+    tile_cols: tl.constexpr,
+    is_e5m2: tl.constexpr,
+    unit_scale_k: tl.constexpr,
+):
+    """Dequantize 2-D or 3-D (including outer-strided) FP8 weights directly into ``output``."""
+    tile_id = tl.program_id(0).to(tl.int64)
+    tile_in_row = tile_id % tiles_per_row
+    flat_row = tile_id // tiles_per_row
+    slot = flat_row // rows_per_slot
+    row_in_slot = flat_row - slot * rows_per_slot
+
+    col_ids = tile_in_row * tile_cols + tl.arange(0, tile_cols).to(tl.int64)
+    col_mask = col_ids < cols
+    q_off = slot * q_slot_stride + row_in_slot * cols + col_ids
+    raw_u8 = tl.load(qdata_ptr + q_off, mask=col_mask, other=0)
+    q_vals = decode_fp8_f32(raw_u8, is_e5m2=is_e5m2)
+
+    s_row = row_in_slot // block_m
+    s_base = slot * s_slot_stride + s_row * s_row_stride
+    if unit_scale_k:
+        scale_f32 = tl.load(scale_ptr + s_base).to(tl.float32)
+    else:
+        s_cols = col_ids // block_k
+        scale_f32 = tl.load(scale_ptr + s_base + s_cols, mask=col_mask, other=1.0).to(tl.float32)
+
+    out_vals = (q_vals * scale_f32).to(output_ptr.dtype.element_ty)
+    tl.store(output_ptr + flat_row * cols + col_ids, out_vals, mask=col_mask)
+
+
+__all__ = ["fp8_dequantize_kernel"]

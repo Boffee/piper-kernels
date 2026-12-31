@@ -51,6 +51,8 @@ _SUITE = (
     "tests/trellis_format/test_encode.py",
     "tests/weights/convrot/test_rotation.py",
     "tests/weights/convrot/int8/test_trellis.py",
+    "tests/weights/test_fp8.py",
+    "tests/weights/test_mxfp.py",
     "tests/ffn",
     "tests/hyper_connections",
     "tests/recurrent",
