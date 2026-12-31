@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from torch.fx.experimental.symbolic_shapes import guard_scalar
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._norm.validation import Norm
@@ -87,6 +88,14 @@ def _unpack_fast_norm(spec: Norm | None) -> tuple[torch.Tensor | None, float | N
     if spec is None:
         return None, None
     return _optional_contiguous(spec._weight), spec._eps_value
+
+
+def _concrete_float(value: float | None) -> float | None:
+    return None if value is None else float(guard_scalar(value))
+
+
+def _concrete_int(value: int) -> int:
+    return int(guard_scalar(value))
 
 
 def _can_use_fused_residual(plan: ProjectedAttentionPlan) -> bool:
@@ -256,197 +265,32 @@ def _is_fast_qk_norm(spec: Norm | None) -> bool:
     )
 
 
-def _has_common_fast_path_prereqs(plan: ProjectedAttentionPlan) -> bool:
+def _can_use_convrot_int8_fast_path(
+    input: torch.Tensor,  # noqa: A002
+    plan: ProjectedAttentionPlan,
+) -> bool:
     t = plan.transform
+    sp = plan.sparse
     optional_tensors = (
         plan.weights.q_bias,
         plan.weights.k_bias,
         plan.weights.v_bias,
         plan.weights.o_bias,
-        plan.sparse.coarse_gate_bias,
+        sp.coarse_gate_bias,
     )
-    return (
-        plan.dtype in ACTIVATION_DTYPES
-        and _is_fast_qk_norm(t.q_norm)
-        and _is_fast_qk_norm(t.k_norm)
-        and all(
+    if (
+        (
+            sp.coarse_gate_weight is not None
+            and not isinstance(sp.coarse_gate_weight, ConvRotInt8Tensor)
+        )
+        or plan.dtype not in ACTIVATION_DTYPES
+        or not _is_fast_qk_norm(t.q_norm)
+        or not _is_fast_qk_norm(t.k_norm)
+        or not all(
             tensor is None or tensor.dtype in _FAST_NORM_AND_BIAS_DTYPES
             for tensor in optional_tensors
         )
-    )
-
-
-def _can_use_dense_fast_path(input: torch.Tensor, plan: ProjectedAttentionPlan) -> bool:  # noqa: A002
-    if not _has_common_fast_path_prereqs(plan):
-        return False
-    target = AcceleratorTarget.from_device(input.device)
-    return sparse_fusion_backend.supports_projection_target(
-        target, head_dim=plan.head_dim
-    ) and sparse_fusion_backend.supports_output_target(target)
-
-
-def _run_dense_slices(
-    plan: ProjectedAttentionPlan,
-    fast: _FastInputs,
-    *,
-    fused_target: _FusedTarget | None,
-) -> torch.Tensor:
-    w = plan.weights
-    assert isinstance(w.o, ConvRotInt8Tensor)
-    q_norm, q_eps = _unpack_fast_norm(plan.transform.q_norm)
-    k_norm, k_eps = _unpack_fast_norm(plan.transform.k_norm)
-    key_length = cast(int, plan.seq_kv)
-    window_left = -1 if plan.window_left is None else plan.window_left
-    window_right = -1 if plan.window_right is None else plan.window_right
-
-    for s in _iter_head_slices(plan):
-        key_q, key_s, key_c, key_cs, _key_sum, _key_aux = sparse_ops.project_key_op(
-            fast.k_in[0],
-            fast.k_in[1],
-            s.kw_q,
-            s.kw_s,
-            k_norm,
-            fast.k_cos_f32,
-            fast.k_sin_f32,
-            k_eps,
-            0,
-            None,
-            s.kb,
-            head_dim=plan.head_dim,
-            emit_summaries=False,
-        )
-        val_q, val_m, val_mean = sparse_ops.project_value_op(
-            fast.v_in[0],
-            fast.v_in[1],
-            s.vw_q,
-            s.vw_s,
-            None,
-            plan.head_dim,
-            s.vb,
-        )
-        if fused_target is None:
-            return sparse_ops.projected_query_attention_output_op(
-                fast.q_in[0],
-                fast.q_in[1],
-                s.qw_q,
-                s.qw_s,
-                q_norm,
-                fast.cos_f32,
-                fast.sin_f32,
-                q_eps,
-                plan.eff_scale,
-                key_q,
-                key_s,
-                key_c,
-                key_cs,
-                None,
-                None,
-                val_q,
-                val_m,
-                val_mean,
-                sparse_ops.DENSE_RATIO_PROFILE,
-                0,
-                key_length,
-                0,
-                s.ow_q,
-                w.o.scale,
-                s.ob,
-                w.o.group_size,
-                plan.workspace_bytes,
-                query_bias=s.qb,
-                output_input_scale=w.o.act_per_tensor_scale,
-                sinks=s.sinks,
-                attn_gate=s.attn_gate,
-                output_dtype=plan.dtype,
-                is_dense=True,
-                is_causal=plan.is_causal,
-                window_left=window_left,
-                window_right=window_right,
-            )
-        base_target, fused_res = fused_target
-        sparse_ops.projected_query_attention_residual_add_op(
-            base_target,
-            fused_res.gate,
-            fused_res.gate_indices,
-            fused_res.python_indexing,
-            fast.q_in[0],
-            fast.q_in[1],
-            s.qw_q,
-            s.qw_s,
-            q_norm,
-            fast.cos_f32,
-            fast.sin_f32,
-            q_eps,
-            plan.eff_scale,
-            key_q,
-            key_s,
-            key_c,
-            key_cs,
-            None,
-            None,
-            val_q,
-            val_m,
-            val_mean,
-            sparse_ops.DENSE_RATIO_PROFILE,
-            0,
-            key_length,
-            0,
-            s.ow_q,
-            w.o.scale,
-            s.ob,
-            w.o.group_size,
-            plan.workspace_bytes,
-            query_bias=s.qb,
-            output_input_scale=w.o.act_per_tensor_scale,
-            sinks=s.sinks,
-            attn_gate=s.attn_gate,
-            head_slice_index=s.idx,
-            num_head_slices=plan.head_slices,
-            is_dense=True,
-            is_causal=plan.is_causal,
-            window_left=window_left,
-            window_right=window_right,
-        )
-        del key_q, key_s, key_c, key_cs, val_q, val_m, val_mean
-    assert fused_target is not None
-    return fused_target[0]
-
-
-def _try_run_dense(
-    input: torch.Tensor | PreparedActivation,  # noqa: A002
-    plan: ProjectedAttentionPlan,
-) -> torch.Tensor | None:
-    ref_tensor = input.data if isinstance(input, PreparedActivation) else input
-    if not _can_use_dense_fast_path(ref_tensor, plan):
-        return None
-    w = plan.weights
-    t = plan.transform
-    assert isinstance(w.q, ConvRotInt8Tensor)
-    assert isinstance(w.k, ConvRotInt8Tensor)
-    assert isinstance(w.v, ConvRotInt8Tensor)
-
-    prep_cache: list[_Int8SourceCacheEntry] = []
-    q_in = _prepare_int8_source(input, w.q, cache=prep_cache)
-    k_in = _prepare_int8_source(plan.kv_source, w.k, cache=prep_cache)
-    v_in = _prepare_int8_source(plan.kv_source, w.v, cache=prep_cache)
-    cos_f32 = _optional_rope_f32(t.cos)
-    sin_f32 = _optional_rope_f32(t.sin)
-    k_cos_f32 = cos_f32 if t.k_cos is t.cos else _optional_rope_f32(t.k_cos)
-    k_sin_f32 = sin_f32 if t.k_sin is t.sin else _optional_rope_f32(t.k_sin)
-    fast = _FastInputs(q_in, k_in, v_in, cos_f32, sin_f32, k_cos_f32, k_sin_f32)
-    return _run_with_residual(
-        ref_tensor,
-        plan,
-        lambda fused_target: _run_dense_slices(plan, fast, fused_target=fused_target),
-    )
-
-
-def _can_use_sparse_fast_path(input: torch.Tensor, plan: ProjectedAttentionPlan) -> bool:  # noqa: A002
-    sp = plan.sparse
-    if (
-        sp.coarse_gate_weight is not None
-        and not isinstance(sp.coarse_gate_weight, ConvRotInt8Tensor)
-    ) or not _has_common_fast_path_prereqs(plan):
+    ):
         return False
     target = AcceleratorTarget.from_device(input.device)
     return sparse_fusion_backend.supports_projection_target(
@@ -465,7 +309,7 @@ def _resolve_coarse_key_blocks(plan: ProjectedAttentionPlan) -> int | None:
     return cast(int, (plan.seq_q + 63) // 64)
 
 
-def _run_sparse_slices(
+def _run_convrot_int8_slices(
     plan: ProjectedAttentionPlan,
     fast: _FastInputs,
     *,
@@ -473,20 +317,63 @@ def _run_sparse_slices(
 ) -> torch.Tensor:
     w = plan.weights
     sp = plan.sparse
+    is_dense = sp.config is None
     assert isinstance(w.o, ConvRotInt8Tensor)
-    assert sp.config is not None
-    assert sp.key_blocks is not None
     assert sp.coarse_gate_weight is None or isinstance(sp.coarse_gate_weight, ConvRotInt8Tensor)
 
     q_norm, q_eps = _unpack_fast_norm(plan.transform.q_norm)
     k_norm, k_eps = _unpack_fast_norm(plan.transform.k_norm)
     cg_bias = _optional_contiguous(sp.coarse_gate_bias)
     slices = plan.head_slices
-    routing_mode = sp.config._routing_mode
-    ratio_profile = sp.config._ratio_profile
-    coarse_key_blocks = _resolve_coarse_key_blocks(plan)
+    if is_dense:
+        routing_mode = 0
+        ratio_profile = sparse_ops.DENSE_RATIO_PROFILE
+        sparse_key_blocks = 0
+        coarse_key_blocks = None
+    else:
+        assert sp.config is not None
+        assert sp.key_blocks is not None
+        routing_mode = _concrete_int(sp.config._routing_mode)
+        ratio_profile = sp.config._ratio_profile
+        sparse_key_blocks = sp.key_blocks
+        coarse_key_blocks = _resolve_coarse_key_blocks(plan)
+
+    logical_sequence_length = cast(int, plan.seq_kv)
+    window_left = -1 if plan.window_left is None else _concrete_int(plan.window_left)
+    window_right = -1 if plan.window_right is None else _concrete_int(plan.window_right)
+    head_dim_c = _concrete_int(plan.head_dim)
+    key_config = sparse_ops.KeyProjectionConfig(
+        norm_epsilon=_concrete_float(k_eps),
+        routing_mode=routing_mode,
+        head_dim=head_dim_c,
+        emit_summaries=not is_dense,
+    )
+    eff_scale = float(guard_scalar(plan.eff_scale))
+    group_size_c = _concrete_int(w.o.group_size)
+    q_eps_c = _concrete_float(q_eps)
+    coarse_scale_c = _concrete_float(sp.coarse_scale)
+    out_dtype = plan.dtype if fused_target is None else fused_target[0].dtype
+    py_indexing = False if fused_target is None else fused_target[1].python_indexing
+    slices_c = 1 if fused_target is None else _concrete_int(slices)
     gate_q = None if fast.gate_in is None else fast.gate_in[0]
     gate_s = None if fast.gate_in is None else fast.gate_in[1]
+
+    def _output_config(slice_idx: int = 0) -> sparse_ops.AttentionOutputConfig:
+        return sparse_ops.AttentionOutputConfig(
+            softmax_scale=eff_scale,
+            group_size=group_size_c,
+            query_norm_epsilon=q_eps_c,
+            routing_mode=routing_mode,
+            coarse_scale=coarse_scale_c,
+            output_dtype=out_dtype,
+            is_dense=is_dense,
+            is_causal=plan.is_causal,
+            window_left=window_left,
+            window_right=window_right,
+            python_indexing=py_indexing,
+            head_slice_index=slice_idx,
+            num_head_slices=slices_c,
+        )
 
     for s in _iter_head_slices(plan):
         cg_slice = (
@@ -517,12 +404,16 @@ def _run_sparse_slices(
             )
         )
         cgb = cg_bias if (cg_bias is None or slices == 1) else cg_bias[s.qs0 : s.qs1]
-        force_ids_slice, force_counts_slice = slice_force_blocks_for_heads(
-            sp.force_block_indices,
-            sp.force_block_counts,
-            start_head=s.h0,
-            end_head=s.h1,
-            total_heads=plan.q_heads,
+        force_ids_slice, force_counts_slice = (
+            (None, None)
+            if is_dense
+            else slice_force_blocks_for_heads(
+                sp.force_block_indices,
+                sp.force_block_counts,
+                start_head=s.h0,
+                end_head=s.h1,
+                total_heads=plan.q_heads,
+            )
         )
 
         key_q, key_s, key_c, key_cs, key_sum, key_aux = sparse_ops.project_key_op(
@@ -530,14 +421,12 @@ def _run_sparse_slices(
             fast.k_in[1],
             s.kw_q,
             s.kw_s,
-            k_norm,
-            fast.cos_f32,
-            fast.sin_f32,
-            k_eps,
-            routing_mode,
-            sp.block_lengths,
-            s.kb,
-            head_dim=plan.head_dim,
+            key_config,
+            norm_weight=k_norm,
+            cos=fast.k_cos_f32,
+            sin=fast.k_sin_f32,
+            block_lengths=sp.block_lengths,
+            bias=s.kb,
         )
         val_q, val_m, val_mean = sparse_ops.project_value_op(
             fast.v_in[0],
@@ -548,50 +437,47 @@ def _run_sparse_slices(
             plan.head_dim,
             s.vb,
         )
+        op_key_sum = None if is_dense else key_sum
+        op_key_aux = None if is_dense else key_aux
         if fused_target is None:
             return sparse_ops.projected_query_attention_output_op(
                 fast.q_in[0],
                 fast.q_in[1],
                 s.qw_q,
                 s.qw_s,
-                q_norm,
-                fast.cos_f32,
-                fast.sin_f32,
-                q_eps,
-                plan.eff_scale,
                 key_q,
                 key_s,
                 key_c,
                 key_cs,
-                key_sum,
-                key_aux,
                 val_q,
                 val_m,
                 val_mean,
-                ratio_profile,
-                sp.key_blocks,
-                cast(int, plan.seq_q),
-                routing_mode,
                 s.ow_q,
                 w.o.scale,
-                s.ob,
-                w.o.group_size,
-                plan.workspace_bytes,
-                sp.block_lengths,
-                cg_slice,
-                sp.coarse_scale,
-                coarse_key_blocks,
-                sp.query_blocks,
-                gate_q,
-                gate_s,
-                cgw_q,
-                cgw_s,
-                cgb,
-                s.qb,
-                w.o.act_per_tensor_scale,
-                force_ids_slice,
-                force_counts_slice,
-                output_dtype=plan.dtype,
+                _output_config(),
+                ratio_profile,
+                logical_sequence_length,
+                sparse_key_blocks,
+                workspace_bytes=plan.workspace_bytes,
+                sparse_query_blocks=sp.query_blocks,
+                coarse_key_blocks=coarse_key_blocks,
+                query_norm_weight=q_norm,
+                query_bias=s.qb,
+                cos=fast.cos_f32,
+                sin=fast.sin_f32,
+                key_summary=op_key_sum,
+                key_aux=op_key_aux,
+                bias=s.ob,
+                output_input_scale=w.o.act_per_tensor_scale,
+                block_lengths=sp.block_lengths,
+                force_block_indices=force_ids_slice,
+                force_block_counts=force_counts_slice,
+                coarse_gate=cg_slice,
+                gate_input=gate_q,
+                gate_input_scale=gate_s,
+                gate_weight_qdata=cgw_q,
+                gate_weight_scale=cgw_s,
+                gate_bias=cgb,
                 sinks=s.sinks,
                 attn_gate=s.attn_gate,
             )
@@ -600,50 +486,43 @@ def _run_sparse_slices(
             base_target,
             fused_res.gate,
             fused_res.gate_indices,
-            fused_res.python_indexing,
             fast.q_in[0],
             fast.q_in[1],
             s.qw_q,
             s.qw_s,
-            q_norm,
-            fast.cos_f32,
-            fast.sin_f32,
-            q_eps,
-            plan.eff_scale,
             key_q,
             key_s,
             key_c,
             key_cs,
-            key_sum,
-            key_aux,
             val_q,
             val_m,
             val_mean,
-            ratio_profile,
-            sp.key_blocks,
-            cast(int, plan.seq_q),
-            routing_mode,
             s.ow_q,
             w.o.scale,
-            s.ob,
-            w.o.group_size,
-            plan.workspace_bytes,
-            sp.block_lengths,
-            cg_slice,
-            sp.coarse_scale,
-            coarse_key_blocks,
-            sp.query_blocks,
-            gate_q,
-            gate_s,
-            cgw_q,
-            cgw_s,
-            cgb,
-            s.qb,
-            w.o.act_per_tensor_scale,
-            force_ids_slice,
-            force_counts_slice,
-            head_slice_index=s.idx,
-            num_head_slices=slices,
+            _output_config(s.idx),
+            ratio_profile,
+            logical_sequence_length,
+            sparse_key_blocks,
+            workspace_bytes=plan.workspace_bytes,
+            sparse_query_blocks=sp.query_blocks,
+            coarse_key_blocks=coarse_key_blocks,
+            query_norm_weight=q_norm,
+            query_bias=s.qb,
+            cos=fast.cos_f32,
+            sin=fast.sin_f32,
+            key_summary=op_key_sum,
+            key_aux=op_key_aux,
+            bias=s.ob,
+            output_input_scale=w.o.act_per_tensor_scale,
+            block_lengths=sp.block_lengths,
+            force_block_indices=force_ids_slice,
+            force_block_counts=force_counts_slice,
+            coarse_gate=cg_slice,
+            gate_input=gate_q,
+            gate_input_scale=gate_s,
+            gate_weight_qdata=cgw_q,
+            gate_weight_scale=cgw_s,
+            gate_bias=cgb,
             sinks=s.sinks,
             attn_gate=s.attn_gate,
         )
@@ -652,12 +531,12 @@ def _run_sparse_slices(
     return fused_target[0]
 
 
-def _try_run_sparse(
+def _try_run_convrot_int8(
     input: torch.Tensor | PreparedActivation,  # noqa: A002
     plan: ProjectedAttentionPlan,
 ) -> torch.Tensor | None:
     ref_tensor = input.data if isinstance(input, PreparedActivation) else input
-    if not _can_use_sparse_fast_path(ref_tensor, plan):
+    if not _can_use_convrot_int8_fast_path(ref_tensor, plan):
         return None
     w = plan.weights
     t = plan.transform
@@ -669,8 +548,8 @@ def _try_run_sparse(
 
     prep_cache: list[_Int8SourceCacheEntry] = []
     q_in = _prepare_int8_source(input, w.q, cache=prep_cache)
-    k_in = _prepare_int8_source(input, w.k, cache=prep_cache)
-    v_in = _prepare_int8_source(input, w.v, cache=prep_cache)
+    k_in = _prepare_int8_source(plan.kv_source, w.k, cache=prep_cache)
+    v_in = _prepare_int8_source(plan.kv_source, w.v, cache=prep_cache)
     gate_in = (
         None
         if sp.coarse_gate_weight is None
@@ -678,11 +557,13 @@ def _try_run_sparse(
     )
     cos_f32 = _optional_rope_f32(t.cos)
     sin_f32 = _optional_rope_f32(t.sin)
-    fast = _FastInputs(q_in, k_in, v_in, cos_f32, sin_f32, cos_f32, sin_f32, gate_in=gate_in)
+    k_cos_f32 = cos_f32 if t.k_cos is t.cos else _optional_rope_f32(t.k_cos)
+    k_sin_f32 = sin_f32 if t.k_sin is t.sin else _optional_rope_f32(t.k_sin)
+    fast = _FastInputs(q_in, k_in, v_in, cos_f32, sin_f32, k_cos_f32, k_sin_f32, gate_in=gate_in)
     return _run_with_residual(
         ref_tensor,
         plan,
-        lambda fused_target: _run_sparse_slices(plan, fast, fused_target=fused_target),
+        lambda fused_target: _run_convrot_int8_slices(plan, fast, fused_target=fused_target),
     )
 
 
@@ -707,16 +588,13 @@ def dispatch_projected_attention(
     w = plan.weights
     if (
         plan.device.type == "cuda"
+        and (plan.sparse.config is not None or plan.attention == "piper")
         and is_convrot_int8(w.q)
         and is_convrot_int8(w.k)
         and is_convrot_int8(w.v)
         and is_convrot_int8(w.o)
     ):
-        fast_out: torch.Tensor | None = None
-        if plan.sparse.config is not None:
-            fast_out = _try_run_sparse(input, plan)
-        elif plan.attention == "piper":
-            fast_out = _try_run_dense(input, plan)
+        fast_out = _try_run_convrot_int8(input, plan)
         if fast_out is not None:
             return fast_out
     return reference.run_general_projected_attention(input, plan)

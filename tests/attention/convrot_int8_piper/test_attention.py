@@ -132,12 +132,11 @@ def _prepare(
         operands.input_scale,
         operands.key_weight,
         operands.key_weight_scale,
-        operands.key_norm,
-        operands.cos,
-        operands.sin,
-        1e-5,
-        _MINMAX_ROUTING,
-        block_lengths,
+        ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=_MINMAX_ROUTING),
+        norm_weight=operands.key_norm,
+        cos=operands.cos,
+        sin=operands.sin,
+        block_lengths=block_lengths,
     )
     prepared_value = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         operands.input_qdata,
