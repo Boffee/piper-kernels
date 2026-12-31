@@ -63,8 +63,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "68a0e2ed",
-        "src_hash": "12370c9834ed",
+        "git": "a14d8c1e",
+        "src_hash": "4dc1db2e82cc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -74,8 +74,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "68a0e2ed",
-        "src_hash": "12370c9834ed",
+        "git": "a14d8c1e",
+        "src_hash": "4dc1db2e82cc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -85,8 +85,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "68a0e2ed",
-        "src_hash": "12370c9834ed",
+        "git": "a14d8c1e",
+        "src_hash": "4dc1db2e82cc",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -96,41 +96,41 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "68a0e2ed",
-        "src_hash": "12370c9834ed",
+        "git": "a14d8c1e",
+        "src_hash": "4dc1db2e82cc",
         "zero_spill": true,
         "cuda_graph": true
       }
     },
     "attn_d128": {
       "tiles": [
-        {"config": {"block_m": 16, "block_n": 128, "block_k": 32, "num_stages": 3}, "wave_cost": 1.0, "cta_cost": 1.27, "split_slope": 0.012},
-        {"config": {"block_m": 32, "block_n": 128, "block_k": 32, "num_stages": 3}, "wave_cost": 1.29, "cta_cost": 1.73, "split_slope": 0.019},
-        {"config": {"block_m": 64, "block_n": 128, "block_k": 16, "num_stages": 3}, "wave_cost": 3.43, "cta_cost": 4.59, "split_slope": 0.039}
+        {"config": {"block_m": 16, "block_n": 128, "block_k": 32, "num_stages": 3}, "wave_cost": 1.0, "cta_cost": 1.31, "split_slope": 0.014},
+        {"config": {"block_m": 32, "block_n": 128, "block_k": 32, "num_stages": 3}, "wave_cost": 1.3, "cta_cost": 1.73, "split_slope": 0.021},
+        {"config": {"block_m": 64, "block_n": 128, "block_k": 16, "num_stages": 3}, "wave_cost": 3.46, "cta_cost": 4.57, "split_slope": 0.035}
       ],
       "k_ref": 6144,
-      "split_fixed": 0.034
+      "split_fixed": 0.024
     },
     "reduce": {
       "traits": ["head_dim"],
-      "entries": {"head_dim=64": {"block_size": 16, "num_warps": 4}, "head_dim=128": {"block_size": 8, "num_warps": 4}, "head_dim=256": {"block_size": 4, "num_warps": 2}}
+      "entries": {"head_dim=64": {"block_size": 8, "num_warps": 2}, "head_dim=128": {"block_size": 8, "num_warps": 4}, "head_dim=256": {"block_size": 4, "num_warps": 2}}
     },
     "attn_d64": {
       "tiles": [
-        {"config": {"block_m": 16, "block_n": 64, "block_k": 64, "num_warps": 8}, "wave_cost": 1.0, "cta_cost": 1.91, "split_slope": 0.015},
-        {"config": {"block_m": 32, "block_n": 64, "block_k": 64}, "wave_cost": 1.09, "cta_cost": 2.17, "split_slope": 0.024},
-        {"config": {"block_m": 64, "block_n": 64, "block_k": 32, "num_stages": 3}, "wave_cost": 1.85, "cta_cost": 2.4, "split_slope": 0.023}
+        {"config": {"block_m": 16, "block_n": 64, "block_k": 64, "num_warps": 8}, "wave_cost": 1.0, "cta_cost": 1.92, "split_slope": 0.015},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 64}, "wave_cost": 1.1, "cta_cost": 2.17, "split_slope": 0.024},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 32, "num_stages": 3}, "wave_cost": 1.86, "cta_cost": 2.43, "split_slope": 0.024}
       ],
       "k_ref": 6144,
-      "split_fixed": 0.045
+      "split_fixed": 0.04
     },
     "attn_d256": {
       "tiles": [
         {"config": {"block_m": 16, "block_n": 256, "block_k": 32}, "wave_cost": 1.0, "cta_cost": 1.3, "split_slope": 0.012},
-        {"config": {"block_m": 32, "block_n": 256, "block_k": 16, "num_stages": 3}, "wave_cost": 1.58, "cta_cost": 1.98, "split_slope": 0.017}
+        {"config": {"block_m": 32, "block_n": 256, "block_k": 16, "num_stages": 3}, "wave_cost": 1.59, "cta_cost": 1.98, "split_slope": 0.017}
       ],
       "k_ref": 6144,
-      "split_fixed": 0.017
+      "split_fixed": 0.014
     }
   },
   "sm121": {
