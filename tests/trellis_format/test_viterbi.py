@@ -8,15 +8,13 @@ from piper_kernels.weights.trellis import TrellisLayout
 from piper_kernels.weights.trellis._encoder._nvidia.backend import (
     FP16_SCALE,
     SHARED_NEED,
+    run_viterbi,
     run_viterbi_tail_biting,
     select_viterbi_schedule,
     supports_viterbi_properties,
     viterbi_geometry,
 )
-from piper_kernels.weights.trellis._encoder.dispatch import (
-    run_viterbi,
-    supports_encoder_device,
-)
+from piper_kernels.weights.trellis._encoder.dispatch import supports_encoder_device
 from piper_kernels.weights.trellis._reference import compute_code_numerator_pairs
 
 _nvidia = pytest.mark.skipif(

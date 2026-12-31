@@ -23,6 +23,7 @@ from piper_kernels.weights.trellis import (
 from piper_kernels.weights.trellis._encoder.dispatch import (
     EncodeTargets,
     encode_chunk,
+    max_encode_chunk_rows,
     pack_states_into,
 )
 from piper_kernels.weights.trellis._reference import compute_states
@@ -1212,25 +1213,26 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
 
     h512, x512 = _correlated_hessian(512, seed=209, device="cuda")
     f_chunk = TrellisHessian.from_hessian(h512, group_size=256)
-    w_big = _randn_w((4100, 512), 210, gen_dtype=torch.bfloat16)
+    chunk_rows = max_encode_chunk_rows(512, has_feedback=True)
+    w_big = _randn_w((chunk_rows + 4, 512), 210, gen_dtype=torch.bfloat16)
     s_big = from_hp(w_big, group_size=256, code_bits=3.5, hessian=f_chunk)
-    assert (s_big.bitstreams.shape, s_big.row_offsets) == ((4100, 2 * 112), None)
-    s_tail_h = from_hp(w_big[4096:], group_size=256, code_bits=3.5, hessian=f_chunk)
-    s_tail_df = from_hp(w_big[4096:], group_size=256, code_bits=3.5)
+    assert (s_big.bitstreams.shape, s_big.row_offsets) == ((chunk_rows + 4, 2 * 112), None)
+    s_tail_h = from_hp(w_big[chunk_rows:], group_size=256, code_bits=3.5, hessian=f_chunk)
+    s_tail_df = from_hp(w_big[chunk_rows:], group_size=256, code_bits=3.5)
     assert s_tail_h.row_offsets is None
-    assert torch.equal(s_big.bitstreams[4096:], s_tail_h.bitstreams)
-    assert torch.equal(s_big.block_scales[4096:], s_tail_h.block_scales)
-    assert_close(s_big.scale[4096:], s_tail_h.scale, rtol=1e-6, atol=1e-9)
+    assert torch.equal(s_big.bitstreams[chunk_rows:], s_tail_h.bitstreams)
+    assert torch.equal(s_big.block_scales[chunk_rows:], s_tail_h.block_scales)
+    assert_close(s_big.scale[chunk_rows:], s_tail_h.scale, rtol=1e-6, atol=1e-9)
 
     tail_h_dec = decode_trellis_to_int8(
-        s_big.bitstreams[4096:],
-        s_big.block_scales[4096:],
-        s_big.scale[4096:],
+        s_big.bitstreams[chunk_rows:],
+        s_big.block_scales[chunk_rows:],
+        s_big.scale[chunk_rows:],
         None,
         block_size=256,
         group_size=256,
     ).dequantize(torch.float32)
-    ref_out = F.linear(x512, w_big[4096:].float())
+    ref_out = F.linear(x512, w_big[chunk_rows:].float())
     assert _sqnr_db(ref_out, F.linear(x512, tail_h_dec)) > _sqnr_db(
         ref_out, F.linear(x512, _decode_f32(s_tail_df))
     )

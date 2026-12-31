@@ -736,6 +736,5 @@ __all__ = [
     "encode_chunk",
     "max_encode_chunk_rows",
     "pack_states_into",
-    "run_viterbi",
     "supports_encoder_device",
 ]
