@@ -14,6 +14,8 @@ from ._policy import (
     TRACEBACK_SEQUENCES,
     viterbi_bp_bytes,
     viterbi_butterfly_steps,
+    viterbi_csr_bp_bytes,
+    viterbi_csr_compile_args,
     viterbi_forward_compile_args,
     viterbi_geometry,
 )
@@ -153,7 +155,39 @@ def viterbi_forward_compile_source(
     return GluonASTSource(kernel, signature, constexprs=constexprs), options, SHARED_NEED
 
 
+def viterbi_csr_compile_source(
+    step_bits: int,
+) -> tuple[GluonASTSource, dict[str, object], int]:
+    """Build ``(GluonASTSource, options, shared_limit)`` for high-rate Uniform-2D CSR Viterbi."""
+    bp_sig = {1: "*u8", 2: "*u16"}[viterbi_csr_bp_bytes(step_bits)]
+    signature: dict[str, str] = {
+        "w_u32_ptr": "*u32",
+        "scale_codes_ptr": "*u8",
+        "offsets_ptr": "*i32",
+        "csr_states_ptr": "*u32",
+        "integral_ptr": "*i32",
+        "bp_ws_ptr": bp_sig,
+        "states_out_ptr": "*i32",
+        "n_rows": "i32",
+        "length": "i32",
+        "overlap_span": "i32",
+        "grid_size": "i32",
+    }
+    constexprs, options = viterbi_csr_compile_args(step_bits)
+    shared_limit = 2 * (1 << (18 - step_bits)) * 4
+    return (
+        GluonASTSource(
+            viterbi_kernels.trellis_viterbi_tail_biting_csr_nvidia_kernel,
+            signature,
+            constexprs=constexprs,
+        ),
+        options,
+        shared_limit,
+    )
+
+
 __all__ = [
+    "viterbi_csr_compile_source",
     "viterbi_forward_compile_source",
     "viterbi_utility_compile_sources",
 ]

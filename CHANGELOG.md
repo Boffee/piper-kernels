@@ -7,6 +7,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights`: accelerated high-rate Trellis v4 encoding (`3.0–6.0 bpw`, ~2.7–4.2×
+  faster on uniform 4.0–6.0 bpw and ~1.3–2.0× faster on mixed-rate 3-D MoE workloads with
+  `<= 0.03 dB` output SQNR delta and zero wire-format or decode changes) via a single-launch
+  persistent Gluon SMEM Uniform-2D CSR tail-biting Viterbi kernel backed by a cached 1.03 MiB
+  spatial index and integral image over all `2^18` codewords.
 - `piper_kernels.weights`: accelerated Trellis v4 encoding across `1.0–6.0 bpw` (~1.2–1.3x
   faster on uniform and variable-rate 3-D MoE workloads) by scaling Stage 3a wrap-overlap
   spans to `ceil(48 / step_bits)` clamped to `[6, 18]` steps, sharing `m_b`-bucket packing
