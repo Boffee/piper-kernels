@@ -11,6 +11,7 @@ import torch
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from piper_kernels._source_hash import package_source_digest
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     SUPPORTED_LOGICAL_DTYPES,
     in_fake_mode,
@@ -882,6 +883,16 @@ class QuantizedWeight(torch.Tensor):
         """Optional eager-only post-dequantization check (e.g. finiteness validation)."""
         del out
 
+    def _require_dense_transcode_device(self, *, operation: str) -> None:
+        if (
+            self.device.type != "cpu"
+            and not AcceleratorTarget.from_device(self.device).is_supported
+        ):
+            raise ValueError(
+                f"{type(self).__name__} {operation} requires CPU or a supported CUDA/ROCm GPU, "
+                f"got {self.device}"
+            )
+
     def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor:
         """Recover the logical weight as a floating-point tensor in ``output_dtype``."""
         if torch.Tensor not in self._transcode_targets:
@@ -899,8 +910,11 @@ class QuantizedWeight(torch.Tensor):
             *canonical._storage_tensors(),
             operator=f"{type(self).__name__}.dequantize",
         )
+        unmaterialized = canonical._is_unmaterialized()
+        if not unmaterialized:
+            canonical._require_dense_transcode_device(operation="dequantize")
         out = torch.empty(tuple(canonical.shape), dtype=resolved_dtype, device=canonical.device)
-        if out.numel() > 0 and not canonical._is_unmaterialized(out):
+        if out.numel() > 0 and not unmaterialized:
             canonical._transcode_into(out)
             if not torch.compiler.is_compiling():
                 canonical._validate_dequantized(out)
@@ -1020,11 +1034,15 @@ class QuantizedWeight(torch.Tensor):
                 self, *self._storage_tensors(), operator=f"{type(self).__name__}.transcode"
             )
             if resolved is torch.Tensor:
+                if not self._is_unmaterialized():
+                    self._require_dense_transcode_device(operation="transcode")
                 target = torch.empty(tuple(self.shape), dtype=self.dtype, device=self.device)
             else:
                 target = self._empty_active_target(resolved, device=self.device)
         else:
             target = self._validate_transcode_out(out)
+            if is_plain_tensor(target) and not self._is_unmaterialized(target):
+                self._require_dense_transcode_device(operation="transcode")
         if is_plain_tensor(target):
             if target.numel() > 0 and not self._is_unmaterialized(target):
                 self._transcode_into(target)

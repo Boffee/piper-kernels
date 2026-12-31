@@ -111,12 +111,16 @@ def dequantize_mxfp_into(
     is_mxfp4: bool,
 ) -> None:
     """Dequantize OCP MXFP4 or MXFP8 storage in place into contiguous ``out`` (0 B GPU scratch)."""
-    if out.device.type == "meta" or out.numel() == 0:
-        return
     if is_fake_or_compiling((qdata, scale, out)):
         out.copy_(_decode_mxfp_chunk(qdata, scale, out.dtype, is_mxfp4=is_mxfp4))
         return
-    if qdata.device.type == "cuda" and runtime.supports_device(qdata.device):
+    if qdata.device.type == "cuda":
+        if not runtime.supports_device(qdata.device):
+            fmt = "MXFP4" if is_mxfp4 else "MXFP8"
+            raise ValueError(
+                f"{fmt} GPU dequantization requires a supported Triton accelerator, "
+                f"got {qdata.device}"
+            )
         _launch_mxfp_gpu(qdata, scale, out, is_mxfp4=is_mxfp4)
         return
 

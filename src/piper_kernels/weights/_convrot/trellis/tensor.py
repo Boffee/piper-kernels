@@ -612,9 +612,15 @@ class ConvRotTrellisTensor(QuantizedWeight):
                 dequantize_weight_into(q_chunk, scale_s[r0:r1], self.group_size, target_s[r0:r1])
 
     def _transcode_into_dense(self, target: torch.Tensor) -> None:
-        if not is_fake_or_compiling((self.bitstreams, target)) and runtime.supports_device(
-            self.device
-        ):
+        if is_fake_or_compiling((self.bitstreams, target)):
+            self._dequantize_into_reference(target)
+            return
+        if self.device.type == "cuda":
+            if not runtime.supports_device(self.device):
+                raise ValueError(
+                    "ConvRot Trellis GPU dequantization requires a supported Triton accelerator, "
+                    f"got {self.device}"
+                )
             self._dequantize_into_gpu(target)
             return
         self._dequantize_into_reference(target)

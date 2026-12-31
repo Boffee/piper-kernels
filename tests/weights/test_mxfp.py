@@ -6,9 +6,11 @@ import math
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -17,6 +19,8 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.weights import (
     ConcatSlotSpan,
+    ConvRotInt8Tensor,
+    ConvRotTrellisTensor,
     Mxfp4Tensor,
     Mxfp8Tensor,
     QuantizedWeight,
@@ -923,3 +927,61 @@ def test_mxfp_gpu_compile_fullgraph_dynamic() -> None:
         assert s_ctr.frame_count == 1
     finally:
         torch.compiler.reset()
+
+
+@pytest.mark.gpu
+@_gpu
+def test_dense_transcode_rejects_unsupported_gpu_without_mutating_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weights: tuple[QuantizedWeight, ...] = (
+        _make_mxfp4((8, 64), device="cuda", seed=101),
+        _make_mxfp8((8, 64), fp8_dtype=_E4M3, device="cuda", seed=102),
+        ConvRotInt8Tensor.from_hp(torch.randn(8, 64, device="cuda", dtype=_BF16), group_size=16),
+        ConvRotTrellisTensor.from_quantized(
+            torch.zeros((8, 32), dtype=torch.uint8, device="cuda"),
+            torch.full((8, 4), 0x80, dtype=torch.uint8, device="cuda"),
+            torch.ones((8, 1), dtype=_FP32, device="cuda"),
+            block_size=16,
+            group_size=16,
+            logical_dtype=_BF16,
+        ),
+    )
+
+    # Excluded GPU architecture (sm90 / gfx1100): fails closed eagerly and under compile.
+    if getattr(torch.version, "hip", None) is not None:
+        monkeypatch.setattr(
+            torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(gcnArchName="gfx1100")
+        )
+    else:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+    for w in weights:
+        sentinel = torch.full(w.shape, 7.5, dtype=w.dtype, device="cuda")
+        _err("supported CUDA/ROCm GPU", partial(w.transcode, out=sentinel))
+        assert (sentinel == 7.5).all()
+        _err("supported CUDA/ROCm GPU", w.dequantize)
+
+    try:
+        torch.compiler.reset()
+        compiled_tc = torch.compile(
+            lambda weight, buf: weight.transcode(out=buf), fullgraph=True, dynamic=True
+        )
+        sentinel = torch.full((8, 64), 7.5, dtype=_BF16, device="cuda")
+        _err(
+            "supported CUDA/ROCm GPU",
+            partial(compiled_tc, weights[0], sentinel),
+            (ValueError, RuntimeError),
+        )
+        assert (sentinel == 7.5).all()
+    finally:
+        torch.compiler.reset()
+
+    monkeypatch.undo()
+
+    # Active Triton driver unavailable on CUDA: fails closed eagerly without mutating out.
+    monkeypatch.setattr(triton.runtime, "driver", None)
+    for w in weights:
+        sentinel = torch.full(w.shape, 3.25, dtype=w.dtype, device="cuda")
+        _err("supported Triton accelerator", partial(w.transcode, out=sentinel))
+        assert (sentinel == 3.25).all()
+        _err("supported Triton accelerator", w.dequantize)
