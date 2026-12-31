@@ -6,8 +6,10 @@ import torch
 from piper_kernels._triton.targets import device_multiprocessor_count
 from piper_kernels.weights.trellis import TrellisLayout
 from piper_kernels.weights.trellis._encoder._nvidia.backend import (
+    BACKPOINTER_BUDGET_BYTES,
     FP16_SCALE,
     SHARED_NEED,
+    estimate_viterbi_bucket_work,
     run_viterbi,
     run_viterbi_tail_biting,
     select_viterbi_schedule,
@@ -394,12 +396,12 @@ def test_select_viterbi_schedule_wave_cost_tiers() -> None:
 @pytest.mark.gpu
 @_nvidia
 @pytest.mark.parametrize(
-    ("step_bits", "span", "length"), [(2, 18, 64), (6, 8, 64), (10, 6, 64), (6, 4, 8)]
+    ("step_bits", "span", "length"), [(2, 18, 64), (4, 12, 64), (5, 10, 64), (4, 4, 8)]
 )
 def test_run_viterbi_tail_biting_matches_two_pass_bit_exact(
     step_bits: int, span: int, length: int
 ) -> None:
-    """Shared-bucket run_viterbi_tail_biting matches two-pass roll + run_viterbi bit-exactly."""
+    """Shared-bucket exact run_viterbi_tail_biting (k < 6) matches two-pass roll bit-exactly."""
     if not supports_encoder_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     w_norm_h, scale_codes = _make_inputs(length, seed=850 + step_bits + length)
@@ -423,3 +425,124 @@ def test_run_viterbi_tail_biting_matches_two_pass_bit_exact(
             run_viterbi_tail_biting(18, step_bits, w_norm_h[:4], scale_codes[:4], bad_span)
     with pytest.raises(ValueError, match="length >= 2"):
         run_viterbi_tail_biting(18, step_bits, w_norm_h[:4, :1], scale_codes[:4], 1)
+
+
+def _assert_valid_tail_biting_states(states: torch.Tensor, step_bits: int) -> None:
+    mask = (1 << (18 - step_bits)) - 1
+    assert (states >= 0).all()
+    assert (states < (1 << 18)).all()
+    assert torch.equal(states[:, :-1] & mask, states[:, 1:] >> step_bits)
+    assert torch.equal(states[:, 0] >> step_bits, states[:, -1] & mask)
+
+
+def _sqnr_db_for_states(
+    w_norm_h: torch.Tensor, scale_codes: torch.Tensor, states: torch.Tensor
+) -> float:
+    n0, n1 = compute_code_numerator_pairs(states.to(torch.int64))
+    mb = (scale_codes.to(torch.int64) & 63)[:, None]
+    q0 = (((n0 * mb + 128) >> 8).to(torch.float32) * FP16_SCALE).double()
+    q1 = (((n1 * mb + 128) >> 8).to(torch.float32) * FP16_SCALE).double()
+    w = w_norm_h.double()
+    noise = (w[:, :, 0] - q0).square().sum() + (w[:, :, 1] - q1).square().sum()
+    return float(10.0 * torch.log10(w.square().sum() / noise))
+
+
+@pytest.mark.gpu
+@_nvidia
+@pytest.mark.parametrize("step_bits", [6, 7, 8, 9, 10, 11, 12])
+def test_run_viterbi_tail_biting_csr_validity_determinism_and_quality(step_bits: int) -> None:
+    """High-rate CSR tail-biting Viterbi (k >= 6) is valid, deterministic, and near-exact."""
+    if not supports_encoder_device(torch.device("cuda")):
+        pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
+    span = max(6, min(18, (48 + step_bits - 1) // step_bits))
+    gen = torch.Generator(device="cuda").manual_seed(900 + step_bits)
+    scale_codes = torch.tensor(
+        [12, 24, 40, 63] * (_BATCH // 4 + 1), dtype=torch.uint8, device="cuda"
+    )[:_BATCH].contiguous()
+    # Match each row's input std to its codebook std (~148 * m_b / 256), as Stage 1 does.
+    row_std = (scale_codes.float() * (148.0 / 256.0) * FP16_SCALE)[:, None, None]
+    w_norm_h = (
+        (torch.randn(_BATCH, 64, 2, generator=gen, device="cuda") * row_std)
+        .to(torch.float16)
+        .contiguous()
+    )
+
+    got = run_viterbi_tail_biting(18, step_bits, w_norm_h, scale_codes, span)
+    _assert_valid_tail_biting_states(got, step_bits)
+
+    # Deterministic across persistent grid capping and single-row isolation.
+    got_capped = run_viterbi_tail_biting(
+        18, step_bits, w_norm_h, scale_codes, span, max_backpointer_bytes=1 << 16
+    )
+    assert torch.equal(got_capped, got)
+    got_row0 = run_viterbi_tail_biting(18, step_bits, w_norm_h[:1], scale_codes[:1], span)
+    assert torch.equal(got_row0, got[:1])
+
+    # Near-exact SQNR vs two-pass exact Viterbi.
+    ov_w_h = w_norm_h.roll(32, 1)[:, 32 - span : 32 + span, :].contiguous()
+    ov_states = run_viterbi(18, step_bits, ov_w_h, scale_codes, cost_only=False, write_bp_from=span)
+    exact = run_viterbi(18, step_bits, w_norm_h, scale_codes, (ov_states[:, 0] >> step_bits))
+    assert _sqnr_db_for_states(w_norm_h, scale_codes, got) >= (
+        _sqnr_db_for_states(w_norm_h, scale_codes, exact) - 0.15
+    )
+
+    # Adversarial extreme inputs (zeros, +256, -256, alternating, all m_b=0..63), including
+    # length=64 (past the high-radius diagonal extinction horizon) and short boundaries (2, 8).
+    mb_all = torch.arange(0, 64, dtype=torch.uint8, device="cuda")
+    for length, short_span in ((2, 1), (8, 4), (64, span)):
+        w_zero = torch.zeros(64, length, 2, dtype=torch.float16, device="cuda")
+        w_hi = torch.full((64, length, 2), 256.0 * FP16_SCALE, dtype=torch.float16, device="cuda")
+        w_alt = w_hi.clone()
+        w_alt[:, 1::2, :] = -256.0 * FP16_SCALE
+        w_adv = torch.cat((w_zero, w_hi, -w_hi, w_alt), dim=0).contiguous()
+        st_adv = run_viterbi_tail_biting(18, step_bits, w_adv, mb_all.repeat(4), short_span)
+        _assert_valid_tail_biting_states(st_adv, step_bits)
+        if length == 64:
+            # Verify sustained high-radius diagonal inputs never go extinct / collapse to state 0.
+            n0_hi, n1_hi = compute_code_numerator_pairs(st_adv[64 + 16 : 128].to(torch.int64))
+            assert float(n0_hi.float().mean().item()) > 150.0
+            assert float(n1_hi.float().mean().item()) > 150.0
+
+    # Non-4-byte-aligned FP16 view exercises the alignment clone in _as_aligned_u32.
+    unaligned_buf = torch.empty(1 + w_norm_h[:4].numel(), dtype=torch.float16, device="cuda")
+    unaligned_buf[1:].copy_(w_norm_h[:4].reshape(-1))
+    w_unaligned = unaligned_buf[1:].view(4, 64, 2)
+    assert w_unaligned.data_ptr() % 4 != 0
+    assert torch.equal(
+        run_viterbi_tail_biting(18, step_bits, w_unaligned, scale_codes[:4], span), got[:4]
+    )
+
+    # FP16 cost overflow (t=0 near overflow + huge mid-row) still preserves tail-biting wraps.
+    w_ovf = torch.full((4, 64, 2), 300.0, dtype=torch.float16, device="cuda")
+    w_ovf[:, 0] = 184.0
+    w_ovf[:, 1:span] = w_norm_h[:4, 1:span]
+    w_ovf[:, -span:] = w_norm_h[:4, -span:]
+    st_ovf = run_viterbi_tail_biting(
+        18, step_bits, w_ovf, torch.full((4,), 63, dtype=torch.uint8, device="cuda"), span
+    )
+    _assert_valid_tail_biting_states(st_ovf, step_bits)
+
+    # Inference-mode -> normal-mode call sequence safely reuses cached CSR tables.
+    with torch.inference_mode():
+        got_inf = run_viterbi_tail_biting(18, step_bits, w_norm_h[:2], scale_codes[:2], span)
+    assert torch.equal(got_inf, got[:2])
+
+    empty = run_viterbi_tail_biting(18, step_bits, w_norm_h[:0], scale_codes[:0], span)
+    assert (empty.shape, empty.dtype) == ((0, 64), torch.int32)
+
+
+def test_viterbi_csr_bucket_work_bounds() -> None:
+    """CSR work estimates cover k in 6..12, stay within budget, and fall back outside 6..12."""
+    assert estimate_viterbi_bucket_work(18, 6, 0, 128, 170) == (0, 0)
+    for k in range(6, 13):
+        ctas, bp_bytes = estimate_viterbi_bucket_work(18, k, 2048, 128, 170)
+        assert ctas == 2048
+        assert 0 < bp_bytes <= BACKPOINTER_BUDGET_BYTES
+        # num_sms=0 does not divide by zero and still returns a valid positive estimate.
+        ctas0, bp0 = estimate_viterbi_bucket_work(18, k, 64, 128, 0)
+        assert ctas0 == 64
+        assert 0 < bp0 <= BACKPOINTER_BUDGET_BYTES
+    # Outside L=18 k in 6..12 falls back to the bucketed estimator without KeyError.
+    assert estimate_viterbi_bucket_work(18, 5, 128, 128, 170)[0] < 128
+    assert estimate_viterbi_bucket_work(18, 13, 128, 128, 170)[0] > 0
+    assert estimate_viterbi_bucket_work(12, 8, 128, 128, 170)[0] > 0

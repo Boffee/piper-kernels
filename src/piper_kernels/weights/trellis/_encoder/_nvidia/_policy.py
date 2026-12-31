@@ -25,6 +25,57 @@ _PAIRS_WAVE_COST: tuple[tuple[int, float], ...] = (
     (16, 6.6),
 )
 _EST_MB_PADDING_CTAS = 12
+CSR_GRID = 64
+CSR_MIN_STEP_BITS = 6
+# High-rate L=18 Uniform-2D CSR schedule: step_bits -> (threads, w0_tier, w1_tier, w2_tier).
+_CSR_SCHEDULE: dict[int, tuple[int, int, int, int]] = {
+    6: (512, 8, 12, 18),
+    7: (512, 6, 9, 16),
+    8: (256, 4, 6, 16),
+    9: (256, 3, 5, 16),
+    10: (128, 3, 5, 16),
+    11: (128, 2, 4, 16),
+    12: (128, 2, 3, 16),
+}
+
+
+def viterbi_csr_supported(state_bits: int, step_bits: int) -> bool:
+    """Whether ``(state_bits, step_bits)`` uses the high-rate Uniform-2D CSR tail-biting kernel."""
+    return state_bits == 18 and step_bits in _CSR_SCHEDULE
+
+
+def viterbi_csr_bp_bytes(step_bits: int) -> int:
+    """Per-state backpointer width in bytes for 1-row-per-CTA CSR Viterbi (1 for k<=8, 2 else)."""
+    return 1 if step_bits <= 8 else 2
+
+
+def viterbi_csr_cta_bp_bytes(step_bits: int, length: int) -> int:
+    """Per-CTA backpointer workspace bytes for one persistent CSR Viterbi CTA."""
+    return length * (1 << (18 - step_bits)) * viterbi_csr_bp_bytes(step_bits)
+
+
+def viterbi_csr_compile_args(step_bits: int) -> tuple[dict[str, object], dict[str, object]]:
+    """Return ``(constexprs, options)`` shared by live CSR launches and offline compile specs."""
+    threads, w0_tier, w1_tier, w2_tier = _CSR_SCHEDULE[step_bits]
+    constexprs: dict[str, object] = {
+        "step_bits": step_bits,
+        "threads": threads,
+        "w0_tier": w0_tier,
+        "w1_tier": w1_tier,
+        "w2_tier": w2_tier,
+    }
+    return constexprs, {"num_warps": threads // WARP_SIZE}
+
+
+def viterbi_csr_grid_size(
+    step_bits: int, num_rows: int, length: int, num_sms: int, budget_bytes: int
+) -> int:
+    """Persistent CTA grid size targeting 1024 active threads/SM within ``budget_bytes``."""
+    threads = _CSR_SCHEDULE[step_bits][0]
+    cta_bp_bytes = viterbi_csr_cta_bp_bytes(step_bits, length)
+    max_ctas_by_mem = max(1, budget_bytes // max(1, cta_bp_bytes))
+    target_ctas = max(1, num_sms) * (1024 // threads)
+    return min(num_rows, max_ctas_by_mem, target_ctas)
 
 
 def viterbi_bp_bytes(step_bits: int) -> int:
@@ -147,6 +198,8 @@ def select_viterbi_schedule(
 __all__ = [
     "BUCKET_HIST_BLOCK",
     "BUCKET_SCATTER_BLOCK",
+    "CSR_GRID",
+    "CSR_MIN_STEP_BITS",
     "FP16_SCALE",
     "MAX_MB_BINS",
     "PACK_W_BLOCK",
@@ -157,6 +210,11 @@ __all__ = [
     "supports_viterbi_properties",
     "viterbi_bp_bytes",
     "viterbi_butterfly_steps",
+    "viterbi_csr_bp_bytes",
+    "viterbi_csr_compile_args",
+    "viterbi_csr_cta_bp_bytes",
+    "viterbi_csr_grid_size",
+    "viterbi_csr_supported",
     "viterbi_forward_compile_args",
     "viterbi_geometry",
 ]

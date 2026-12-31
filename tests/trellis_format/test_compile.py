@@ -16,6 +16,7 @@ from piper_kernels.weights.trellis._decode.kernels import (
     trellis_decode_slots_int8_kernel,
 )
 from piper_kernels.weights.trellis._encoder._nvidia._compile import (
+    viterbi_csr_compile_source,
     viterbi_forward_compile_source,
     viterbi_utility_compile_sources,
 )
@@ -389,5 +390,29 @@ def test_viterbi_smem_kernel_compiles_zero_spills(
     source, options, shared_limit = viterbi_forward_compile_source(
         step_bits, has_warmup=has_warmup, butterfly=False
     )
+    compiled = compile_and_assert_zero_spills(source, target, options)
+    assert compiled.metadata.shared <= shared_limit
+
+
+_VITERBI_CSR_CASES = [
+    *arch_covering_params(
+        [(k,) for k in range(6, 13)],
+        primary=cuda_target(120),
+        canaries=[(_NVIDIA_SM86_CANARY, (10,))],
+        id_fn=lambda t, c: f"cuda-{t.arch}-k{c[0]}",
+    ),
+    *arch_covering_params(
+        [(k,) for k in range(6, 13)],
+        split=(cuda_target(89), cuda_target(80)),
+        id_fn=lambda t, c: f"cuda-{t.arch}-k{c[0]}",
+    ),
+]
+
+
+@pytest.mark.parametrize(("target", "step_bits"), _VITERBI_CSR_CASES)
+def test_viterbi_csr_tail_biting_kernel_compiles_zero_spills(
+    target: GPUTarget, step_bits: int
+) -> None:
+    source, options, shared_limit = viterbi_csr_compile_source(step_bits)
     compiled = compile_and_assert_zero_spills(source, target, options)
     assert compiled.metadata.shared <= shared_limit

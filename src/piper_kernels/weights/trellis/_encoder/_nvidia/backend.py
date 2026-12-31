@@ -48,10 +48,12 @@ from piper_kernels._triton.targets import (
     nvidia_max_active_ctas_per_sm,
 )
 
-from ..._layout import VECTOR_DIM
+from ..._layout import STATE_BITS, VECTOR_DIM
+from ..._reference import compute_code_numerator_pairs
 from ._policy import (
     BUCKET_HIST_BLOCK,
     BUCKET_SCATTER_BLOCK,
+    CSR_GRID,
     FP16_SCALE,
     MAX_MB_BINS,
     PACK_W_BLOCK,
@@ -60,6 +62,11 @@ from ._policy import (
     select_viterbi_schedule,
     supports_viterbi_properties,
     viterbi_bp_bytes,
+    viterbi_csr_bp_bytes,
+    viterbi_csr_compile_args,
+    viterbi_csr_cta_bp_bytes,
+    viterbi_csr_grid_size,
+    viterbi_csr_supported,
     viterbi_forward_compile_args,
     viterbi_geometry,
 )
@@ -70,6 +77,7 @@ from .kernels import (
     trellis_viterbi_forward_butterfly_nvidia_kernel,
     trellis_viterbi_forward_smem_nvidia_kernel,
     trellis_viterbi_pack_pairs_nvidia_kernel,
+    trellis_viterbi_tail_biting_csr_nvidia_kernel,
     trellis_viterbi_traceback_nvidia_kernel,
 )
 
@@ -229,6 +237,25 @@ def _max_bucket_ctas(n: int, rows_per_cta: int) -> int:
     return active_bins + (n - active_bins) // rows_per_cta
 
 
+@functools.cache
+def _uniform_csr_tables(index: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build and cache the 1.02 MiB 64x64 uniform numerator CSR for all ``2^18`` states."""
+    device = torch.device("cuda", index)
+    with torch.cuda.device(index), torch.inference_mode(False), torch.no_grad():
+        all_s = torch.arange(1 << STATE_BITS, dtype=torch.int64, device=device)
+        n0, n1 = compute_code_numerator_pairs(all_s)
+        bx = ((n0 + 512) >> 4).clamp(0, CSR_GRID - 1)
+        by = ((n1 + 512) >> 4).clamp(0, CSR_GRID - 1)
+        cell = by * CSR_GRID + bx
+        sorted_states = torch.argsort(cell).to(torch.uint32).contiguous()
+        cell_counts = torch.bincount(cell, minlength=CSR_GRID * CSR_GRID)
+        cell_offsets = torch.zeros(CSR_GRID * CSR_GRID + 1, dtype=torch.int32, device=device)
+        torch.cumsum(cell_counts, dim=0, out=cell_offsets[1:])
+        # Synchronize once so concurrent worker streams may read these immutable tables safely.
+        torch.cuda.current_stream(index).synchronize()
+    return sorted_states, cell_offsets
+
+
 def estimate_viterbi_bucket_work(
     state_bits: int,
     step_bits: int,
@@ -239,6 +266,11 @@ def estimate_viterbi_bucket_work(
     """Estimate ``(padded_ctas, backpointer_bytes)`` for one Viterbi bucket launch."""
     if num_blocks <= 0:
         return (0, 0)
+    if viterbi_csr_supported(state_bits, step_bits):
+        grid_size = viterbi_csr_grid_size(
+            step_bits, num_blocks, length, num_sms, BACKPOINTER_BUDGET_BYTES
+        )
+        return (num_blocks, grid_size * viterbi_csr_cta_bp_bytes(step_bits, length))
     _, pairs, _ = select_viterbi_schedule(
         state_bits, step_bits, num_blocks, num_sms, cost_only=False
     )
@@ -416,6 +448,14 @@ def _resolve_walk_config(
     )
 
 
+def _as_aligned_u32(w_norm_h: torch.Tensor) -> torch.Tensor:
+    """Return a 4-byte-aligned contiguous ``uint32`` view of FP16x2 ``w_norm_h [N, T, 2]``."""
+    w_contig = w_norm_h.contiguous()
+    if w_contig.data_ptr() % 4 != 0:
+        w_contig = w_contig.clone()
+    return w_contig.view(torch.uint32)
+
+
 def _run_walk(
     w_norm_h: torch.Tensor,
     buckets: _BucketLayout,
@@ -428,10 +468,7 @@ def _run_walk(
     n = w_norm_h.shape[0]
 
     with device_context(device):
-        w_contig = w_norm_h.contiguous()
-        if w_contig.data_ptr() % 4 != 0:
-            w_contig = w_contig.clone()
-        w_u32 = w_contig.view(torch.uint32)
+        w_u32 = _as_aligned_u32(w_norm_h)
 
         batch_ctas = _resolve_batch_ctas(cfg, buckets.total_ctas, device, max_backpointer_bytes)
         batch_pairs = batch_ctas * cfg.pairs_per_cta
@@ -569,6 +606,46 @@ def run_viterbi(
     return _run_walk(w_norm_h, buckets, overlap, cfg, max_backpointer_bytes=max_backpointer_bytes)
 
 
+def _run_tail_biting_csr(
+    step_bits: int,
+    w_norm_h: torch.Tensor,
+    scale_codes: torch.Tensor,
+    overlap_span: int,
+    *,
+    max_backpointer_bytes: int | None = None,
+) -> torch.Tensor:
+    device = w_norm_h.device
+    n, length, _ = w_norm_h.shape
+    num_sms = max(1, device_multiprocessor_count(device))
+    budget = BACKPOINTER_BUDGET_BYTES if max_backpointer_bytes is None else max_backpointer_bytes
+    grid_size = viterbi_csr_grid_size(step_bits, n, length, num_sms, budget)
+    cap = 1 << (STATE_BITS - step_bits)
+    bp_dtype = _bp_dtype(viterbi_csr_bp_bytes(step_bits))
+    sorted_states, cell_offsets = _uniform_csr_tables(_index(device))
+    constexprs, options = viterbi_csr_compile_args(step_bits)
+
+    with device_context(device):
+        w_u32 = _as_aligned_u32(w_norm_h).reshape(n, length)
+        bp_ws = torch.empty((grid_size, length, cap), dtype=bp_dtype, device=device)
+        states_out = torch.empty((n, length), dtype=torch.int32, device=device)
+        trellis_viterbi_tail_biting_csr_nvidia_kernel[(grid_size,)](
+            w_u32,
+            scale_codes.contiguous(),
+            cell_offsets,
+            sorted_states,
+            bp_ws,
+            states_out,
+            n,
+            length,
+            overlap_span,
+            grid_size,
+            **constexprs,
+            **options,
+        )
+        del bp_ws
+        return states_out
+
+
 def run_viterbi_tail_biting(
     state_bits: int,
     step_bits: int,
@@ -578,7 +655,11 @@ def run_viterbi_tail_biting(
     *,
     max_backpointer_bytes: int | None = None,
 ) -> torch.Tensor:
-    """Run QTIP Algorithm 4 overlap + constrained tail-biting Viterbi sharing one bucket pack."""
+    """Run QTIP Algorithm 4 overlap + constrained tail-biting Viterbi.
+
+    Uses the single-launch persistent Uniform-2D CSR kernel for ``state_bits == 18`` and
+    ``step_bits >= 6`` (3.0-6.0 bpw), and the exact shared-bucket two-pass path otherwise.
+    """
     n, length = _validate_w_norm_h(w_norm_h)
     if length < 2:
         raise ValueError(f"tail-biting Viterbi requires length >= 2, got {length}")
@@ -586,6 +667,14 @@ def run_viterbi_tail_biting(
         raise ValueError(f"overlap_span must be in [1, {length // 2}], got {overlap_span}")
     if n == 0:
         return torch.empty(0, length, dtype=torch.int32, device=w_norm_h.device)
+    if viterbi_csr_supported(state_bits, step_bits):
+        return _run_tail_biting_csr(
+            step_bits,
+            w_norm_h,
+            scale_codes,
+            overlap_span,
+            max_backpointer_bytes=max_backpointer_bytes,
+        )
 
     cfg_main = _resolve_walk_config(state_bits, step_bits, w_norm_h, cost_only=False)
     buckets = _bucket_pack_rows(scale_codes, cfg_main.rows_per_cta)
