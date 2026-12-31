@@ -21,6 +21,7 @@ from piper_kernels.weights._convrot._quantization import (
 from piper_kernels.weights._convrot.dispatch import dequantize_convrot_int8_out
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.validation import (
+    resolve_target_device,
     validate_activation_scale,
     validate_group_size,
     validate_hp_weight,
@@ -379,13 +380,17 @@ class ConvRotTrellisTensor(QuantizedWeight):
         hessian: torch.Tensor | TrellisHessian | None = None,
         hessian_damping: float | None = None,
         act_per_tensor_scale: torch.Tensor | None = None,
+        device: torch.device | str | None = None,
     ) -> ConvRotTrellisTensor:
         """Rotate and Trellis v4 encode a 2-D or 3-D high-precision weight.
 
         ``hp_tensor`` is a float16, bfloat16, or float32 tensor of shape ``[out, in]``
         or ``[num_slots, out, in]``. Non-empty encoding requires a supported NVIDIA CUDA
-        device (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``, ``>= 64 KiB`` opt-in SMEM,
-        Triton 3.9+) and finite rotated values; ``hp_tensor`` is detached first.
+        target device (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``, ``>= 64 KiB`` opt-in
+        SMEM, Triton 3.9+) and finite rotated values; ``hp_tensor`` is detached first.
+        Pass ``device`` (defaulting to ``hp_tensor.device``) to stream chunks from a CPU
+        or mmap-backed weight directly onto CUDA without holding the full high-precision
+        weight in VRAM.
 
         ``group_size`` sets the ConvRot block-Hadamard rotation width (16, 64, or 256).
         ``block_size`` optionally sets the Trellis block width in
@@ -405,11 +410,17 @@ class ConvRotTrellisTensor(QuantizedWeight):
         """
         source = hp_tensor.detach()
         validate_hp_weight(source, group_size, ndims=(2, 3))
+        target_device = resolve_target_device(
+            source.device,
+            device,
+            prefix="ConvRot Trellis",
+            is_symbolic=is_fake_or_compiling((source,)),
+        )
         if source.ndim == 3:
             if act_per_tensor_scale is not None:
                 raise ValueError("ConvRot Trellis 3-D weights do not support act_per_tensor_scale")
         else:
-            validate_activation_scale(act_per_tensor_scale, source.device, prefix="ConvRot Trellis")
+            validate_activation_scale(act_per_tensor_scale, target_device, prefix="ConvRot Trellis")
         bitstreams, block_scales, scale, row_offsets, slot_offsets, resolved_block_size = (
             encode_hp_trellis(
                 source,
@@ -418,6 +429,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
                 block_size=block_size,
                 hessian=hessian,
                 hessian_damping=hessian_damping,
+                target_device=target_device,
             )
         )
         return cls._wrap_unchecked(

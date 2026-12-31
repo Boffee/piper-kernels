@@ -7,7 +7,6 @@ import torch
 from piper_kernels._triton import runtime
 from piper_kernels._validation import all_finite, autocast_disabled
 from piper_kernels.weights._convrot._rotation import rotate_groups
-from piper_kernels.weights._convrot.validation import validate_hp_weight
 
 from ._encoder.dispatch import (
     EncodeTargets,
@@ -144,8 +143,15 @@ def _resolve_slot_hessian(
     return fb, bf
 
 
-def _rotate_finite(rows_3d: torch.Tensor, group_size: int) -> torch.Tensor:
-    rotated = rotate_groups(rows_3d, group_size, dtype=torch.float32)
+def _rotate_finite(
+    rows_3d: torch.Tensor,
+    group_size: int,
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    chunk = rows_3d.to(device=device) if rows_3d.device != device else rows_3d
+    rotated = rotate_groups(chunk, group_size, dtype=torch.float32)
+    del chunk
     if not all_finite(rotated):
         raise ValueError("trellis encoding requires a finite weight")
     return rotated
@@ -164,23 +170,24 @@ def _encode_slot_batch(
 ) -> None:
     slots, rows, cols = src_s.shape
     blocks = cols // block_size
-    device = src_s.device
+    target_device = targets.bitstreams.device
 
     if slots == 1 and not isinstance(rate_spec, TrellisLayout) and rows > chunk_rows:
         widths_s, unique_widths = rate_spec
         for idx_cpu, chunk_widths, chunk_unique in _pack_rate_chunks(
             widths_s[0], unique_widths, chunk_rows
         ):
-            idx_gpu = idx_cpu.to(device=device)
+            idx_dst = idx_cpu.to(device=target_device)
+            idx_src = idx_dst if src_s.device == target_device else idx_cpu.to(device=src_s.device)
             chunk_n = int(idx_cpu.numel())
-            bscales_c = torch.empty((1, chunk_n, blocks), dtype=torch.uint8, device=device)
-            scale_c = torch.empty((1, chunk_n, 1), dtype=torch.float32, device=device)
+            bscales_c = torch.empty((1, chunk_n, blocks), dtype=torch.uint8, device=target_device)
+            scale_c = torch.empty((1, chunk_n, 1), dtype=torch.float32, device=target_device)
             encode_chunk(
-                _rotate_finite(src_s.index_select(1, idx_gpu), group_size),
+                _rotate_finite(src_s.index_select(1, idx_src), group_size, device=target_device),
                 (chunk_widths, chunk_unique),
                 block_size=block_size,
                 targets=EncodeTargets(
-                    targets.dst_starts.index_select(1, idx_gpu),
+                    targets.dst_starts.index_select(1, idx_dst),
                     targets.bitstreams,
                     bscales_c,
                     scale_c,
@@ -188,8 +195,8 @@ def _encode_slot_batch(
                 feedback=feedback,
                 block_factors=block_factors,
             )
-            targets.block_scales.index_copy_(1, idx_gpu, bscales_c)
-            targets.scale.index_copy_(1, idx_gpu, scale_c)
+            targets.block_scales.index_copy_(1, idx_dst, bscales_c)
+            targets.scale.index_copy_(1, idx_dst, scale_c)
         return
 
     rows_step = max(1, chunk_rows // slots)
@@ -201,7 +208,7 @@ def _encode_slot_batch(
             else (rate_spec[0][:, r0:r1], rate_spec[1])
         )
         encode_chunk(
-            _rotate_finite(src_s[:, r0:r1], group_size),
+            _rotate_finite(src_s[:, r0:r1], group_size, device=target_device),
             chunk_rate,
             block_size=block_size,
             targets=EncodeTargets(
@@ -215,6 +222,29 @@ def _encode_slot_batch(
         )
 
 
+def _prepare_source_view(
+    source: torch.Tensor,
+    *,
+    is_stacked: bool,
+    num_slots: int,
+    out_features: int,
+    in_features: int,
+    is_per_slot_hessian: bool,
+) -> tuple[torch.Tensor, int, int]:
+    """Return a zero-copy 3-D view ``(src_3d, eff_slots, eff_rows)`` without copying strided 3-D."""
+    can_flatten = not is_per_slot_hessian and (
+        not is_stacked
+        or num_slots <= 1
+        or out_features <= 1
+        or source.stride(0) == out_features * source.stride(1)
+    )
+    if can_flatten:
+        total_rows = num_slots * out_features
+        src_3d = source.unsqueeze(0) if not is_stacked else source.view(1, total_rows, in_features)
+        return src_3d, 1, total_rows
+    return source, num_slots, out_features
+
+
 def encode_hp_trellis(
     source: torch.Tensor,
     *,
@@ -223,9 +253,9 @@ def encode_hp_trellis(
     block_size: int | None = None,
     hessian: torch.Tensor | TrellisHessian | None = None,
     hessian_damping: float | None = None,
+    target_device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int]:
-    """Rotate and Trellis v4 encode a 2-D ``[out, in]`` or 3-D ``[slots, out, in]`` weight."""
-    validate_hp_weight(source, group_size, ndims=(2, 3))
+    """Rotate and Trellis v4 encode a validated 2-D ``[out, in]`` or 3-D ``[slots, out, in]``."""
     is_stacked = source.ndim == 3
     lead_shape = source.shape[:-1]
     num_slots, out_features, in_features = (
@@ -244,7 +274,7 @@ def encode_hp_trellis(
         code_bits,
         block_size=resolved_block,
         expected_shape=tuple(lead_shape),
-        weight_device=source.device,
+        weight_device=target_device,
     )
     damping = validate_hessian_argument(
         hessian,
@@ -252,19 +282,20 @@ def encode_hp_trellis(
         in_features=in_features,
         group_size=group_size,
         block_size=resolved_block,
-        weight_device=source.device,
+        weight_device=target_device,
         num_slots=num_slots if is_stacked else None,
     )
 
     blocks = in_features // resolved_block
     total_rows = num_slots * out_features
-    device = source.device
     if total_rows == 0:
-        bscales_empty = source.new_empty((*lead_shape, blocks), dtype=torch.uint8)
-        scale_empty = source.new_empty((*lead_shape, 1), dtype=torch.float32)
+        bscales_empty = torch.empty((*lead_shape, blocks), dtype=torch.uint8, device=target_device)
+        scale_empty = torch.empty((*lead_shape, 1), dtype=torch.float32, device=target_device)
         if uniform_width is not None:
             return (
-                source.new_empty((*lead_shape, blocks * uniform_width), dtype=torch.uint8),
+                torch.empty(
+                    (*lead_shape, blocks * uniform_width), dtype=torch.uint8, device=target_device
+                ),
                 bscales_empty,
                 scale_empty,
                 None,
@@ -272,11 +303,15 @@ def encode_hp_trellis(
                 resolved_block,
             )
         return (
-            source.new_empty((0,), dtype=torch.uint8),
+            torch.empty((0,), dtype=torch.uint8, device=target_device),
             bscales_empty,
             scale_empty,
-            torch.zeros((*lead_shape[:-1], out_features + 1), dtype=torch.int32, device=device),
-            torch.zeros((num_slots,), dtype=torch.int64, device=device) if is_stacked else None,
+            torch.zeros(
+                (*lead_shape[:-1], out_features + 1), dtype=torch.int32, device=target_device
+            ),
+            torch.zeros((num_slots,), dtype=torch.int64, device=target_device)
+            if is_stacked
+            else None,
             resolved_block,
         )
 
@@ -295,10 +330,10 @@ def encode_hp_trellis(
         isinstance(hessian, torch.Tensor) and hessian.ndim == 3
     )
 
-    _require_encoder_device(device)
-    with torch.no_grad(), autocast_disabled(device):
-        block_scales = torch.empty((*lead_shape, blocks), dtype=torch.uint8, device=device)
-        scale = torch.empty((*lead_shape, 1), dtype=torch.float32, device=device)
+    _require_encoder_device(target_device)
+    with torch.no_grad(), autocast_disabled(target_device):
+        block_scales = torch.empty((*lead_shape, blocks), dtype=torch.uint8, device=target_device)
+        scale = torch.empty((*lead_shape, 1), dtype=torch.float32, device=target_device)
         bitstreams_out, bitstreams_flat, starts_flat, row_offsets_out, slot_offsets_out = (
             _plan_bitstreams(
                 num_slots,
@@ -307,12 +342,18 @@ def encode_hp_trellis(
                 is_stacked=is_stacked,
                 uniform_width=uniform_width,
                 row_widths_cpu=row_widths_cpu,
-                device=device,
+                device=target_device,
             )
         )
 
-        eff_slots, eff_rows = (num_slots, out_features) if is_per_slot_hessian else (1, total_rows)
-        src_3d = source.reshape(eff_slots, eff_rows, in_features)
+        src_3d, eff_slots, eff_rows = _prepare_source_view(
+            source,
+            is_stacked=is_stacked,
+            num_slots=num_slots,
+            out_features=out_features,
+            in_features=in_features,
+            is_per_slot_hessian=is_per_slot_hessian,
+        )
         starts_2d = starts_flat.view(eff_slots, eff_rows)
         bscales_3d = block_scales.view(eff_slots, eff_rows, blocks)
         scale_3d = scale.view(eff_slots, eff_rows, 1)
@@ -323,21 +364,42 @@ def encode_hp_trellis(
         )
 
         chunk_rows = max_encode_chunk_rows(in_features, has_feedback=hessian is not None)
-        slot_chunk = max(1, min(eff_slots, chunk_rows // max(1, eff_rows)))
-        if isinstance(hessian, torch.Tensor):
+        shared_2d_hessian = hessian is not None and not is_per_slot_hessian
+        shared_fb, shared_bf = (
+            _resolve_slot_hessian(
+                hessian,
+                damping,
+                0,
+                1,
+                group_size=group_size,
+                block_size=resolved_block,
+                device=target_device,
+            )
+            if shared_2d_hessian
+            else (None, None)
+        )
+        slot_chunk = (
+            1
+            if shared_2d_hessian and eff_slots > 1
+            else max(1, min(eff_slots, chunk_rows // max(1, eff_rows)))
+        )
+        if isinstance(hessian, torch.Tensor) and is_per_slot_hessian:
             slot_chunk = min(slot_chunk, max_factor_chunk_slots(in_features))
 
         for s0 in range(0, eff_slots, slot_chunk):
             s1 = min(eff_slots, s0 + slot_chunk)
-            fb_chunk, bf_chunk = _resolve_slot_hessian(
-                hessian,
-                damping,
-                s0,
-                s1,
-                group_size=group_size,
-                block_size=resolved_block,
-                device=device,
-            )
+            if shared_2d_hessian:
+                fb_chunk, bf_chunk = shared_fb, shared_bf
+            else:
+                fb_chunk, bf_chunk = _resolve_slot_hessian(
+                    hessian,
+                    damping,
+                    s0,
+                    s1,
+                    group_size=group_size,
+                    block_size=resolved_block,
+                    device=target_device,
+                )
             slot_rate: TrellisLayout | tuple[torch.Tensor, list[int]]
             if uniform_layout is not None:
                 slot_rate = uniform_layout
@@ -356,7 +418,9 @@ def encode_hp_trellis(
                 feedback=fb_chunk,
                 block_factors=bf_chunk,
             )
-            del fb_chunk, bf_chunk
+            if not shared_2d_hessian:
+                del fb_chunk, bf_chunk
+        del shared_fb, shared_bf
 
     return bitstreams_out, block_scales, scale, row_offsets_out, slot_offsets_out, resolved_block
 

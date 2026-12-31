@@ -64,6 +64,43 @@ def validate_hp_weight(
         )
 
 
+def resolve_target_device(
+    source_device: torch.device,
+    device: torch.device | str | None,
+    *,
+    prefix: str = "ConvRot INT8",
+    is_symbolic: bool = False,
+) -> torch.device:
+    """Resolve and canonicalize an optional output device for ``from_hp`` quantization."""
+    if device is None:
+        return source_device
+    if not isinstance(device, (torch.device, str)):
+        raise TypeError(
+            f"{prefix} device must be a torch.device, str, or None, got {type(device).__name__}"
+        )
+    try:
+        target = torch.device(device)
+    except RuntimeError as exc:
+        raise ValueError(f"{prefix} invalid target device {device!r}: {exc}") from exc
+    if target.type == "meta":
+        raise ValueError(f"{prefix} cannot quantize onto a meta device")
+    if target.type == "cpu":
+        return torch.device("cpu")
+    if target.type != "cuda":
+        raise ValueError(f"{prefix} target device must be cpu or cuda, got {target}")
+    if is_symbolic:
+        return torch.empty((0,), device=target).device if target.index is None else target
+    if not torch.cuda.is_available():
+        raise ValueError(f"{prefix} target CUDA device is not available")
+    index = torch.cuda.current_device() if target.index is None else target.index
+    device_count = torch.cuda.device_count()
+    if index < 0 or index >= device_count:
+        raise ValueError(
+            f"{prefix} target CUDA device index {index} is out of range [0, {device_count})"
+        )
+    return torch.device("cuda", index)
+
+
 def validate_activation_scale(
     scale: torch.Tensor | None,
     device: torch.device,
@@ -127,6 +164,7 @@ def merge_act_per_tensor_scales(
 __all__ = [
     "SUPPORTED_GROUP_SIZES",
     "merge_act_per_tensor_scales",
+    "resolve_target_device",
     "validate_activation_scale",
     "validate_group_size",
     "validate_hp_weight",

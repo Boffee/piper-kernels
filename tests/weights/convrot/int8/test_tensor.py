@@ -3,6 +3,7 @@
 import pytest
 import torch
 from _oracles import profile_allocations, rotate_groups
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.weights import ConvRotInt8Tensor
@@ -482,3 +483,160 @@ def test_from_hp_multichunk_noncontiguous_3d_matches_contiguous() -> None:
     ref = ConvRotInt8Tensor.from_hp(w.contiguous(), group_size=256)
     assert torch.equal(got.qdata, ref.qdata)
     assert torch.equal(got.scale, ref.scale)
+
+
+def test_from_hp_device_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validate target device canonicalization, bounds, ordering, and FakeTensor/compile support."""
+    w = torch.randn(4, 64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="meta device"):
+        ConvRotInt8Tensor.from_hp(w, group_size=64, device="meta")
+    with pytest.raises(TypeError, match=r"torch\.device, str, or None"):
+        ConvRotInt8Tensor.from_hp(w, group_size=64, device=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cpu or cuda"):
+        ConvRotInt8Tensor.from_hp(w, group_size=64, device="mps")
+    with pytest.raises(ValueError, match="invalid target device"):
+        ConvRotInt8Tensor.from_hp(w, group_size=64, device="not_a_device")
+
+    # Validation ordering: invalid meta weight fails before act_per_tensor_scale / device checks.
+    with pytest.raises(ValueError, match="cannot quantize a meta tensor"):
+        ConvRotInt8Tensor.from_hp(
+            torch.empty(4, 64, device="meta"),
+            group_size=64,
+            act_per_tensor_scale=torch.tensor(0.05),
+        )
+
+    # Indexed "cpu:0" canonicalizes to "cpu" and matches CPU act_per_tensor_scale.
+    act_cpu = torch.tensor(0.05)
+    q_cpu0 = ConvRotInt8Tensor.from_hp(
+        w, group_size=64, act_per_tensor_scale=act_cpu, device="cpu:0"
+    )
+    assert q_cpu0.device == torch.device("cpu")
+    assert q_cpu0.act_per_tensor_scale is act_cpu
+
+    # Empty / zero-column CPU weight targeting CPU preserves canonical 1e-30 scales.
+    empty = ConvRotInt8Tensor.from_hp(
+        torch.empty(4, 0, dtype=torch.bfloat16), group_size=64, device="cpu:0"
+    )
+    assert empty.device == torch.device("cpu")
+    assert torch.equal(empty.scale, torch.full((4, 1), 1e-30))
+
+    # Out-of-range CUDA ordinal fails with clean ValueError (when CUDA is available).
+    if torch.cuda.is_available():
+        with pytest.raises(ValueError, match="out of range"):
+            ConvRotInt8Tensor.from_hp(w, group_size=64, device="cuda:99")
+
+    # Unavailable CUDA rejects both "cuda" and "cuda:0" cleanly, while FakeTensorMode succeeds.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    for cuda_spec in ("cuda", "cuda:0"):
+        with pytest.raises(ValueError, match="not available"):
+            ConvRotInt8Tensor.from_hp(w, group_size=64, device=cuda_spec)
+    with FakeTensorMode():
+        fake_w = torch.empty(4, 64, dtype=torch.bfloat16)
+        fake_q = ConvRotInt8Tensor.from_hp(fake_w, group_size=64, device="cuda")
+        assert fake_q.device.type == "cuda"
+        assert fake_q.qdata.shape == (4, 64)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
+def test_from_hp_streams_mmap_2d_and_compile_to_cuda(tmp_path) -> None:
+    """Disk-backed mmap 2-D streaming stays VRAM-bounded and matches GPU + torch.compile."""
+    _ = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 256, dtype=torch.bfloat16), group_size=256, device="cuda"
+    )
+    rows, cols = 16384, 2048
+    mmap_file = tmp_path / "w2d.bin"
+    mapped = torch.from_file(
+        str(mmap_file), shared=True, size=rows * cols, dtype=torch.bfloat16
+    ).view(rows, cols)
+    mapped.copy_(torch.randn(rows, cols, dtype=torch.bfloat16))
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    act_scale = torch.tensor(0.05, device="cuda")
+    q2 = ConvRotInt8Tensor.from_hp(
+        mapped, group_size=256, act_per_tensor_scale=act_scale, device="cuda"
+    )
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - base
+    assert q2.device.type == "cuda"
+    assert q2.act_per_tensor_scale is act_scale
+    assert peak < 72 * 1024 * 1024
+    for start, stop in ((0, 16), (2044, 2052), (rows - 16, rows)):
+        ref2 = ConvRotInt8Tensor.from_hp(mapped[start:stop].cuda(), group_size=256)
+        assert torch.equal(q2.qdata[start:stop], ref2.qdata)
+        assert torch.equal(q2.scale[start:stop], ref2.scale)
+    del q2, ref2, mapped
+
+    q_empty = ConvRotInt8Tensor.from_hp(
+        torch.empty(4, 0, dtype=torch.bfloat16), group_size=64, device="cuda"
+    )
+    assert q_empty.device.type == "cuda"
+    assert torch.equal(q_empty.scale, torch.full((4, 1), 1e-30, device="cuda"))
+
+    torch.compiler.reset()
+
+    def _quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        wrapped = ConvRotInt8Tensor.from_hp(x, group_size=64, device="cuda")
+        return wrapped.qdata, wrapped.scale
+
+    compiled = torch.compile(_quant, backend="aot_eager", fullgraph=True, dynamic=True)
+    w_c = torch.randn(8, 128, dtype=torch.bfloat16)
+    cq, cs = compiled(w_c)
+    ref_c = ConvRotInt8Tensor.from_hp(w_c.cuda(), group_size=64)
+    assert torch.equal(cq, ref_c.qdata)
+    assert torch.equal(cs, ref_c.scale)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
+def test_from_hp_streams_cpu_3d_5d_and_noncontiguous_to_cuda() -> None:
+    """Streaming 3-D, 5-D, non-contiguous, autocast, and GPU->CPU match bit-exactly."""
+    w2_nc = torch.randn(256, 32, dtype=torch.bfloat16).t()
+    assert not w2_nc.is_contiguous()
+    with torch.autocast("cuda", dtype=torch.float16):
+        q2_nc = ConvRotInt8Tensor.from_hp(w2_nc, group_size=256, device="cuda")
+    ref2_nc = ConvRotInt8Tensor.from_hp(w2_nc.contiguous().cuda(), group_size=256)
+    assert torch.equal(q2_nc.qdata, ref2_nc.qdata)
+    assert torch.equal(q2_nc.scale, ref2_nc.scale)
+
+    q2_to_cpu = ConvRotInt8Tensor.from_hp(w2_nc.contiguous().cuda(), group_size=256, device="cpu")
+    ref2_cpu = ConvRotInt8Tensor.from_hp(w2_nc.contiguous(), group_size=256)
+    assert q2_to_cpu.device == torch.device("cpu")
+    assert torch.equal(q2_to_cpu.qdata, ref2_cpu.qdata)
+    assert torch.equal(q2_to_cpu.scale, ref2_cpu.scale)
+
+    w3 = torch.randn(4, 2048, 1024, dtype=torch.bfloat16)
+    q3 = ConvRotInt8Tensor.from_hp(w3, group_size=256, device="cuda")
+    ref3 = ConvRotInt8Tensor.from_hp(w3.cuda(), group_size=256)
+    assert torch.equal(q3.qdata, ref3.qdata)
+    assert torch.equal(q3.scale, ref3.scale)
+
+    w3_nc = w3[:2, :128, :256].transpose(0, 1)
+    assert not w3_nc.is_contiguous()
+    q3_nc = ConvRotInt8Tensor.from_hp(w3_nc, group_size=256, device="cuda")
+    ref3_nc = ConvRotInt8Tensor.from_hp(w3_nc.contiguous().cuda(), group_size=256)
+    assert torch.equal(q3_nc.qdata, ref3_nc.qdata)
+    assert torch.equal(q3_nc.scale, ref3_nc.scale)
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        w3_bad = w3[:2, :16, :256].clone()
+        w3_bad[-1, -1, 3] = bad_val
+        with pytest.raises(ValueError, match="non-finite"):
+            ConvRotInt8Tensor.from_hp(w3_bad, group_size=256, device="cuda")
+
+    w5 = torch.randn(16, 64, 3, 3, 3, dtype=torch.bfloat16)
+    q5 = ConvRotInt8Tensor.from_hp(w5, group_size=64, device="cuda")
+    ref5 = ConvRotInt8Tensor.from_hp(w5.cuda(), group_size=64)
+    assert q5.device.type == "cuda"
+    assert torch.equal(q5.qdata, ref5.qdata)
+    assert torch.equal(q5.scale, ref5.scale)
+
+    with pytest.raises(ValueError, match="must share the weight device"):
+        ConvRotInt8Tensor.from_hp(
+            w3[0, :4, :256],
+            group_size=256,
+            act_per_tensor_scale=torch.tensor(0.05),
+            device="cuda",
+        )

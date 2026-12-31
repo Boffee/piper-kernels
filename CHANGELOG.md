@@ -7,6 +7,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights`: added optional `device: torch.device | str | None = None` to
+  `ConvRotInt8Tensor.from_hp` and `ConvRotTrellisTensor.from_hp` (matching
+  `TrellisHessian.from_hessian`) so CPU and disk mmap-backed high-precision weights stream
+  in bounded single-pass chunks directly onto a target GPU without holding the full
+  high-precision weight in VRAM, updated `tests/public_api_snapshot.txt`.
 - `piper_kernels.weights`: bounded peak quantization and update VRAM across ConvRot INT8 and
   ConvRot Trellis while preserving throughput:
   - Row/slot/channel-chunked `ConvRotInt8Tensor.from_hp` (2-D, 3-D, and 5-D at 16 MiB FP32 per

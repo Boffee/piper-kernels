@@ -1468,3 +1468,130 @@ def test_from_hp_trellis_peak_vram_bounded() -> None:
     peak_alloc, peak_res = _measure_from_hp(w_small_df, rates_low)
     assert peak_alloc < 1800 * 1024 * 1024
     assert peak_res < 2400 * 1024 * 1024
+
+
+def test_from_hp_trellis_device_validation() -> None:
+    """Portable target-device validation for ConvRotTrellisTensor.from_hp."""
+    from_hp = ConvRotTrellisTensor.from_hp
+    w_small = torch.randn(4, 256, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="meta device"):
+        from_hp(w_small, group_size=256, code_bits=4.0, device="meta")
+    with pytest.raises(TypeError, match=r"torch\.device, str, or None"):
+        from_hp(w_small, group_size=256, code_bits=4.0, device=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cpu or cuda"):
+        from_hp(w_small, group_size=256, code_bits=4.0, device="mps")
+    with pytest.raises(ValueError, match="NVIDIA CUDA"):
+        from_hp(w_small, group_size=256, code_bits=4.0, device="cpu")
+    with pytest.raises(ValueError, match="NVIDIA CUDA"):
+        from_hp(w_small, group_size=256, code_bits=4.0, device="cpu:0")
+    if torch.cuda.is_available():
+        with pytest.raises(ValueError, match="out of range"):
+            from_hp(w_small, group_size=256, code_bits=4.0, device="cuda:99")
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_from_hp_trellis_streams_mmap_2d_to_cuda(tmp_path) -> None:
+    """Multi-chunk disk-mmap 2-D weights stream onto CUDA bit-exactly with bounded VRAM."""
+    from_hp = ConvRotTrellisTensor.from_hp
+
+    empty = from_hp(
+        torch.empty(0, 256, dtype=torch.bfloat16), group_size=256, code_bits=4.0, device="cuda"
+    )
+    assert empty.device.type == "cuda"
+    assert empty.bitstreams.shape == (0, TrellisLayout.from_code_bits(256, 4.0).bytes_per_block)
+
+    rows, cols = 4200, 4096
+    mmap_file = tmp_path / "trellis_w2d.bin"
+    mapped = torch.from_file(
+        str(mmap_file), shared=True, size=rows * cols, dtype=torch.bfloat16
+    ).view(rows, cols)
+    gen = torch.Generator().manual_seed(960)
+    mapped.copy_(torch.randn(rows, cols, generator=gen, dtype=torch.bfloat16) * 0.02)
+    rates = torch.tensor([3.0, 4.0, 5.0] * (rows // 3), dtype=torch.float32)
+    act_scale = torch.tensor(0.03, device="cuda")
+
+    _ = from_hp(mapped[:64], group_size=256, code_bits=4.0, device="cuda")
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    got_uni = from_hp(mapped, group_size=256, code_bits=4.0, device="cuda")
+    torch.cuda.synchronize()
+    peak_uni = torch.cuda.max_memory_allocated() - base
+    assert peak_uni < 900 * 1024 * 1024
+    ref_uni = from_hp(mapped.cuda(), group_size=256, code_bits=4.0)
+    _assert_enc_eq(got_uni, ref_uni)
+    del got_uni, ref_uni
+
+    got_var = from_hp(
+        mapped, group_size=256, code_bits=rates, act_per_tensor_scale=act_scale, device="cuda"
+    )
+    ref_var = from_hp(
+        mapped.cuda(), group_size=256, code_bits=rates, act_per_tensor_scale=act_scale
+    )
+    assert got_var.device.type == "cuda"
+    assert got_var.act_per_tensor_scale is act_scale
+    _assert_enc_eq(got_var, ref_var, row_off=True)
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_from_hp_trellis_streams_cpu_3d_and_ldlq_to_cuda() -> None:
+    """Non-contiguous 2-D, sliced 3-D, per-slot LDLQ, and error paths stream CPU -> CUDA."""
+    from_hp = ConvRotTrellisTensor.from_hp
+    gen = torch.Generator().manual_seed(961)
+
+    w2_nc = (torch.randn(512, 32, generator=gen, dtype=torch.bfloat16) * 0.02).t()
+    assert not w2_nc.is_contiguous()
+    _assert_enc_eq(
+        from_hp(w2_nc, group_size=256, code_bits=4.0, device="cuda"),
+        from_hp(w2_nc.contiguous().cuda(), group_size=256, code_bits=4.0),
+    )
+
+    h_cpu = _correlated_hessian(512, seed=961)[0]
+    h_gpu = TrellisHessian.from_hessian(h_cpu, group_size=256, device="cuda")
+    gate_up_cpu = torch.randn(3, 32, 512, generator=gen, dtype=torch.bfloat16) * 0.02
+    w3_sliced = gate_up_cpu[:, :16, :]
+    assert w3_sliced.stride(0) != w3_sliced.shape[1] * w3_sliced.stride(1)
+    _assert_enc_eq(
+        from_hp(w3_sliced, group_size=256, code_bits=4.0, device="cuda"),
+        from_hp(w3_sliced.contiguous().cuda(), group_size=256, code_bits=4.0),
+    )
+    _assert_enc_eq(
+        from_hp(w3_sliced, group_size=256, code_bits=4.0, hessian=h_cpu, device="cuda"),
+        from_hp(w3_sliced.contiguous().cuda(), group_size=256, code_bits=4.0, hessian=h_cpu),
+    )
+    _assert_enc_eq(
+        from_hp(w3_sliced, group_size=256, code_bits=4.0, hessian=h_gpu, device="cuda"),
+        from_hp(w3_sliced.contiguous().cuda(), group_size=256, code_bits=4.0, hessian=h_gpu),
+    )
+
+    w3_cpu = gate_up_cpu[:, :16, :].contiguous()
+    h3_cpu = torch.stack([_correlated_hessian(512, seed=962 + i)[0] for i in range(3)], dim=0)
+    _assert_enc_eq(
+        from_hp(w3_cpu, group_size=256, code_bits=3.5, hessian=h3_cpu, device="cuda"),
+        from_hp(w3_cpu.cuda(), group_size=256, code_bits=3.5, hessian=h3_cpu),
+    )
+
+    w2_cpu = w3_cpu[0]
+    with pytest.raises(ValueError, match="does not match weight device"):
+        from_hp(w2_cpu, group_size=256, code_bits=4.0, hessian=h_gpu.to("cpu"), device="cuda")
+    with pytest.raises(ValueError, match="must share the weight device"):
+        from_hp(
+            w2_cpu,
+            group_size=256,
+            code_bits=4.0,
+            act_per_tensor_scale=torch.tensor(0.03),
+            device="cuda",
+        )
+    rates_gpu = torch.full((w2_cpu.shape[0],), 4.0, device="cuda")
+    _assert_enc_eq(
+        from_hp(w2_cpu, group_size=256, code_bits=rates_gpu, device="cuda"),
+        from_hp(w2_cpu.cuda(), group_size=256, code_bits=rates_gpu),
+        row_off=True,
+    )
+    w_bad = w2_cpu.clone()
+    w_bad[-1, 5] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        from_hp(w_bad, group_size=256, code_bits=4.0, device="cuda")
