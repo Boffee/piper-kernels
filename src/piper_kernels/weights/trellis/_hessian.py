@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._validation import validate_finite_float
+from piper_kernels._validation import all_finite, validate_finite_float
 from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights._convrot.validation import validate_group_size
 
@@ -222,11 +222,6 @@ def _cholesky_with_damping_retry(
     return l_c, s_final, used_damping
 
 
-def _all_finite(tensor: torch.Tensor) -> bool:
-    """Zero-allocation finiteness check using NaN-propagating min/max reductions."""
-    return bool(torch.isfinite(tensor.amin())) and bool(torch.isfinite(tensor.amax()))
-
-
 def _resolve_scales_and_zero_mask(
     tensor: torch.Tensor, *, damping: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -315,7 +310,7 @@ def _factorize_batch_fp32(
             l_c[:, e:, s:e].copy_(solved)
         l_c[:, s:e, s:e].copy_(eye_t)
     feedback = _make_contiguous_inplace(l_c)
-    if not _all_finite(feedback) or not _all_finite(block_factors):
+    if not all_finite(feedback) or not all_finite(block_factors):
         raise ValueError("trellis Hessian feedback overflowed float32; increase damping")
     return feedback, block_factors, used_damping
 

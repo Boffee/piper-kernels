@@ -32,6 +32,14 @@ SUPPORTED_LOGICAL_DTYPES: tuple[torch.dtype, ...] = (
 )
 
 
+def all_finite(tensor: torch.Tensor) -> bool:
+    """Zero-allocation finiteness check via single-pass NaN-propagating aminmax."""
+    if tensor.numel() == 0:
+        return True
+    lo, hi = torch.aminmax(tensor)
+    return bool(torch.isfinite(lo) & torch.isfinite(hi))
+
+
 def _require_real_scalar(
     value: object,
     message: str,
@@ -527,6 +535,7 @@ __all__ = [
     "INT64_MAX",
     "SUPPORTED_LOGICAL_DTYPES",
     "PrevalidationSlot",
+    "all_finite",
     "autocast_disabled",
     "check_tensor_mutability",
     "decode_compile_float",

@@ -75,9 +75,17 @@ from .kernels import (
 
 _MIN_TRITON = (3, 9)
 _TRITON_VERSION = triton_version()
-_BACKPOINTER_BYTES = 1 << 32
+# Cap multi-wave backpointer batching and concurrent worker-stream pools at 512 MiB; default
+# calls still run at least one full GPU wave (<= 1.36 GiB on 170-SM sm120 under <= 8 MiB/CTA).
+BACKPOINTER_BUDGET_BYTES = 512 << 20
 
 type _Specialization = tuple[int, int, int, int, int, bool, bool]
+
+
+def _cta_bp_bytes(state_bits: int, step_bits: int, pairs_per_cta: int, trace_steps: int) -> int:
+    cap = 1 << (state_bits - step_bits)
+    bp_width = (cap >> 1) if step_bits == 2 else cap
+    return pairs_per_cta * trace_steps * bp_width * viterbi_bp_bytes(step_bits)
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +229,25 @@ def _max_bucket_ctas(n: int, rows_per_cta: int) -> int:
     return active_bins + (n - active_bins) // rows_per_cta
 
 
+def estimate_viterbi_bucket_work(
+    state_bits: int,
+    step_bits: int,
+    num_blocks: int,
+    length: int,
+    num_sms: int,
+) -> tuple[int, int]:
+    """Estimate ``(padded_ctas, backpointer_bytes)`` for one Viterbi bucket launch."""
+    if num_blocks <= 0:
+        return (0, 0)
+    _, pairs, _ = select_viterbi_schedule(
+        state_bits, step_bits, num_blocks, num_sms, cost_only=False
+    )
+    padded_ctas = _max_bucket_ctas(num_blocks, 2 * pairs)
+    cta_bytes = _cta_bp_bytes(state_bits, step_bits, pairs, length)
+    wave_cap = max(num_sms, BACKPOINTER_BUDGET_BYTES // max(1, cta_bytes))
+    return (padded_ctas, min(padded_ctas, wave_cap) * cta_bytes)
+
+
 def _bucket_pack_rows(scale_codes: torch.Tensor, rows_per_cta: int) -> _BucketLayout:
     """Zero-sync GPU ``m_b``-bucket packing for ``scale_codes [N]``."""
     n = scale_codes.shape[0]
@@ -339,17 +366,19 @@ def _resolve_batch_ctas(
     cfg: _WalkConfig,
     total_ctas: int,
     device: torch.device,
-    max_backpointer_bytes: int,
+    max_backpointer_bytes: int | None,
 ) -> int:
     if cfg.cost_only:
         return total_ctas
     wave_ctas = max(1, _wave_ctas_for_index(cfg.specialization, _index(device)))
-    max_bp_ctas = max(
-        1,
-        max_backpointer_bytes
-        // (cfg.pairs_per_cta * cfg.trace_steps * cfg.bp_width * cfg.bp_bytes),
-    )
-    return min(total_ctas, max(1, max_bp_ctas // wave_ctas) * wave_ctas)
+    cta_bytes = _cta_bp_bytes(cfg.state_bits, cfg.step_bits, cfg.pairs_per_cta, cfg.trace_steps)
+    budget = BACKPOINTER_BUDGET_BYTES if max_backpointer_bytes is None else max_backpointer_bytes
+    max_bp_ctas = budget // cta_bytes
+    if max_bp_ctas >= wave_ctas:
+        return min(total_ctas, (max_bp_ctas // wave_ctas) * wave_ctas)
+    if max_backpointer_bytes is None:
+        return min(total_ctas, wave_ctas)
+    return min(total_ctas, max(1, max_bp_ctas))
 
 
 def _run_walk(
@@ -358,7 +387,7 @@ def _run_walk(
     overlap: torch.Tensor | None,
     cfg: _WalkConfig,
     *,
-    max_backpointer_bytes: int = _BACKPOINTER_BYTES,
+    max_backpointer_bytes: int | None = None,
 ) -> torch.Tensor:
     device = w_norm_h.device
     n = w_norm_h.shape[0]
@@ -408,9 +437,9 @@ def _run_walk(
         bp_storage = torch.empty(
             cfg.trace_steps * batch_pairs * cfg.bp_width, dtype=cfg.bp_dtype, device=device
         )
-        overlap_c = None if overlap is None else overlap.contiguous()
-        dummy_ov = torch.empty(1, dtype=torch.int64, device=device)
-        states_t = torch.empty((cfg.trace_steps, n), dtype=torch.int64, device=device)
+        overlap_c = None if overlap is None else overlap.to(torch.int32).contiguous()
+        dummy_ov = torch.empty(1, dtype=torch.int32, device=device)
+        states_t = torch.empty((cfg.trace_steps, n), dtype=torch.int32, device=device)
 
         for c0 in range(0, buckets.total_ctas, batch_ctas):
             nb_ctas = min(buckets.total_ctas, c0 + batch_ctas) - c0
@@ -464,6 +493,7 @@ def _run_walk(
                 has_overlap=overlap_c is not None,
                 num_warps=2,
             )
+        del bp_storage, w0_buf, w1_buf, out_buf, ws
         return states_t.T.contiguous()
 
 
@@ -476,13 +506,13 @@ def run_viterbi(
     *,
     cost_only: bool = False,
     write_bp_from: int = 0,
-    max_backpointer_bytes: int = _BACKPOINTER_BYTES,
+    max_backpointer_bytes: int | None = None,
 ) -> torch.Tensor:
     """Run constant-stride FP16x2 V=2 Viterbi over ``w_norm_h [N, T, 2]`` and ``scale_codes [N]``.
 
     With ``cost_only=True``, returns minimum final costs ``[N]`` (float16) without writing
     backpointers. Otherwise traces back steps ``write_bp_from..T-1`` and returns ``state_bits``-bit
-    states ``[N, T - write_bp_from]`` (int64).
+    states ``[N, T - write_bp_from]`` (int32).
     """
     if cost_only and overlap is not None:
         raise ValueError("overlap is not supported with cost_only=True")
@@ -491,12 +521,16 @@ def run_viterbi(
             f"w_norm_h must have shape [N, T, {VECTOR_DIM}], got {tuple(w_norm_h.shape)}"
         )
     n, length, _ = w_norm_h.shape
+    if write_bp_from < 0 or write_bp_from > length:
+        raise ValueError(f"write_bp_from must be in [0, {length}], got {write_bp_from}")
     device = w_norm_h.device
     trace_steps = length - write_bp_from
     if n == 0:
         if cost_only:
             return torch.empty(0, dtype=torch.float16, device=device)
-        return torch.empty(0, trace_steps, dtype=torch.int64, device=device)
+        return torch.empty(0, trace_steps, dtype=torch.int32, device=device)
+    if not cost_only and trace_steps == 0:
+        return torch.empty(n, 0, dtype=torch.int32, device=device)
 
     num_sms = max(1, device_multiprocessor_count(device))
     threads, pairs_per_cta, m_steps = select_viterbi_schedule(
@@ -519,8 +553,10 @@ def run_viterbi(
 
 
 __all__ = [
+    "BACKPOINTER_BUDGET_BYTES",
     "FP16_SCALE",
     "SHARED_NEED",
+    "estimate_viterbi_bucket_work",
     "run_viterbi",
     "select_viterbi_schedule",
     "supports_encoder_device",

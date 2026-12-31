@@ -199,7 +199,7 @@ def trellis_viterbi_traceback_nvidia_kernel(
             ).to(tl.uint32)
             a = ((packed >> shift_bits) & mask_a).to(tl.int64)
         state = (a << out_bits) | j
-        tl.store(states_ptr + bp_t * batch + row, state, mask=valid)
+        tl.store(states_ptr + bp_t * batch + row, state.to(tl.int32), mask=valid)
         j = state >> step_bits
 
 

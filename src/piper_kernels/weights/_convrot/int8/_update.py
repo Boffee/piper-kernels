@@ -291,23 +291,37 @@ def _triton_add_(
     alpha: float,
     rounding_seed: int | None = None,
 ) -> None:
-    """Rotate a dense update and merge it into existing rowwise storage."""
-    has_update = alpha != 0
-    if has_update:
-        update_contiguous = update.contiguous()
-        rotated_update = torch.empty_like(update_contiguous)
-        rotate_input(update_contiguous, rotated_update, group_size, num_warps=4)
-    else:
-        rotated_update = qdata
-    _requantize_update_(
-        qdata,
-        scale,
-        rotated_update,
-        beta=beta,
-        alpha=alpha,
-        rounding_seed=rounding_seed,
-        has_update=has_update,
-    )
+    """Rotate a dense update in bounded row batches and merge into existing rowwise storage."""
+    if alpha == 0:
+        _requantize_update_(
+            qdata,
+            scale,
+            qdata,
+            beta=beta,
+            alpha=alpha,
+            rounding_seed=rounding_seed,
+            has_update=False,
+        )
+        return
+    if _shares_storage(update, qdata) or _shares_storage(update, scale):
+        update = update.clone()
+    rows, width = qdata.shape
+    batch_rows = min(rows, max(1, _UPDATE_WORKSPACE_BYTES // max(1, width * update.element_size())))
+    rotated_buf = torch.empty((batch_rows, width), dtype=update.dtype, device=update.device)
+    for start in range(0, rows, batch_rows):
+        stop = min(start + batch_rows, rows)
+        rot_slice = rotated_buf[: stop - start]
+        rotate_input(update[start:stop].contiguous(), rot_slice, group_size, num_warps=4)
+        _requantize_update_(
+            qdata[start:stop],
+            scale[start:stop],
+            rot_slice,
+            beta=beta,
+            alpha=alpha,
+            rounding_seed=rounding_seed,
+            has_update=True,
+            start_row=start,
+        )
 
 
 def _require_triton_device(device: torch.device, operation: str) -> None:

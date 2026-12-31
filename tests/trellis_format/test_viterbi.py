@@ -81,11 +81,11 @@ def _pytorch_viterbi_v2_fp16(
     if cost_only:
         return costs.amin(dim=1)
     j = costs.argmin(dim=1) if overlap is None else overlap.clone()
-    walk = torch.empty((n, length), dtype=torch.int64, device=device)
+    walk = torch.empty((n, length), dtype=torch.int32, device=device)
     for t in range(length - 1, -1, -1):
         a = backpointers[t].gather(1, j[:, None]).squeeze(1).long()
         state = (a << out_bits) | j
-        walk[:, t] = state
+        walk[:, t] = state.to(torch.int32)
         j = state >> step_bits
     return walk
 
@@ -138,7 +138,7 @@ def test_viterbi_coarse_cost_only_matches_oracle(name: str) -> None:
         "k2_bfly",
         "k3_bfly",
         "k4_bfly",
-        "k5_bfly_p8",
+        "k5_bfly_p4",
         "k6_bfly",
         "k7_bfly",
         "k8_smem",
@@ -153,7 +153,7 @@ def test_viterbi_large_batch_matches_small_batch(step_bits: int) -> None:
     if not supports_encoder_device(torch.device("cuda")):
         pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
     gen = torch.Generator(device="cuda").manual_seed(999 + step_bits)
-    # Large enough to hit max_pairs (P=4 k=2..3, P=8 k=4..8, P=16 k=9..12) on 170-SM SM120.
+    # Large enough to hit max_pairs (P=2 k=2..3, P=4 k=4..5, P=8 k=6..8, P=16 k=9..12) on SM120.
     large_n = 16384
     length = 5 if step_bits <= 4 else 2
     w_base = (torch.randn(16, length, 2, generator=gen, device="cuda") * 2.5 * FP16_SCALE).to(
@@ -242,8 +242,8 @@ def test_viterbi_l18_walks_match_oracle(name: str, constrained: bool) -> None:
 
     if constrained:
         assert overlap is not None
-        assert torch.equal(got[:, 0] >> step_bits, overlap)
-        assert torch.equal(got[:, -1] & ((1 << (18 - step_bits)) - 1), overlap)
+        assert torch.equal(got[:, 0] >> step_bits, overlap.to(torch.int32))
+        assert torch.equal(got[:, -1] & ((1 << (18 - step_bits)) - 1), overlap.to(torch.int32))
     else:
         half = length // 2
         partial = run_viterbi(
@@ -314,3 +314,46 @@ def test_viterbi_multibatch_and_large_hist_match_single_batch(step_bits: int) ->
             18, step_bits, w_norm_h, scale_codes, ov, max_backpointer_bytes=1 << 16
         )
         assert torch.equal(got_multi, ref_single)
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_viterbi_geometry_and_explicit_backpointer_cap_bound_vram() -> None:
+    """Per-CTA backpointers stay <= 8 MiB across rates, and explicit caps strictly bind VRAM."""
+    if not supports_encoder_device(torch.device("cuda")):
+        pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
+
+    # Every rate keeps per-CTA backpointer storage <= 8 MiB on block_size=256 (T=128).
+    for step_bits in range(2, 13):
+        _, max_pairs = viterbi_geometry(18, step_bits)
+        bp_bytes = 1 if step_bits <= 4 else (2 if step_bits <= 8 else 4)
+        cap = 1 << (18 - step_bits)
+        bp_width = (cap >> 1) if step_bits == 2 else cap
+        assert max_pairs * 128 * bp_width * bp_bytes <= 8 << 20
+
+    # Verify explicit small max_backpointer_bytes strictly caps allocated backpointer VRAM
+    # below a full GPU wave while producing bit-exact walks vs default batching.
+    gen = torch.Generator(device="cuda").manual_seed(777)
+    w_norm_h = (torch.randn(1024, 128, 2, generator=gen, device="cuda") * 2.0 * FP16_SCALE).to(
+        torch.float16
+    )
+    scale_codes = torch.randint(1, 64, (1024,), generator=gen, device="cuda", dtype=torch.uint8)
+    _ = run_viterbi(18, 4, w_norm_h[:32], scale_codes[:32])
+
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    got_capped = run_viterbi(18, 4, w_norm_h, scale_codes, max_backpointer_bytes=32 << 20)
+    torch.cuda.synchronize()
+    peak_capped = torch.cuda.max_memory_allocated() - base
+    assert got_capped.dtype is torch.int32
+    assert peak_capped < 128 * 1024 * 1024
+
+    ref_default = run_viterbi(18, 4, w_norm_h, scale_codes)
+    assert torch.equal(got_capped, ref_default)
+
+    # Zero trace steps (write_bp_from == length) returns empty int32 walks; out-of-range raises.
+    empty_walk = run_viterbi(18, 4, w_norm_h[:8], scale_codes[:8], write_bp_from=128)
+    assert (empty_walk.shape, empty_walk.dtype) == ((8, 0), torch.int32)
+    with pytest.raises(ValueError, match="write_bp_from"):
+        run_viterbi(18, 4, w_norm_h[:8], scale_codes[:8], write_bp_from=129)

@@ -667,3 +667,89 @@ def test_updates_reject_invalid_coefficients_before_mutation(operation, coeffici
     with pytest.raises(error, match=f"{coefficient} must be"):
         getattr(weight, f"{operation}_")(*operands, **{"alpha": 0, coefficient: value})
     assert versions == (weight.qdata._version, weight.scale._version)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_add_bounds_peak_vram_and_matches_chunked_rows() -> None:
+    """Large dense add_ stays bounded by _UPDATE_WORKSPACE_BYTES and matches rowwise updates."""
+    rows, width = 16384, 4096  # 128 MiB BF16 update -> 4 batches of 4096 rows
+    weight = ConvRotInt8Tensor.from_hp(
+        torch.randn(rows, width, dtype=torch.bfloat16, device="cuda"), group_size=256
+    )
+    update = torch.randn(rows, width, dtype=torch.bfloat16, device="cuda")
+
+    # Warm up Triton kernels before peak-memory accounting.
+    warm = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, width, dtype=torch.bfloat16, device="cuda"), group_size=256
+    )
+    warm.add_(torch.randn(64, width, dtype=torch.bfloat16, device="cuda"), beta=0.5, alpha=0.25)
+    del warm
+
+    # Snapshot rows spanning batch boundary (4095, 4096) and tail before in-place update.
+    check_rows = [0, 4095, 4096, rows - 1]
+    ref_slices = [
+        ConvRotInt8Tensor.from_quantized(
+            weight.qdata[r : r + 1].clone(),
+            weight.scale[r : r + 1].clone(),
+            group_size=256,
+            logical_dtype=torch.bfloat16,
+        )
+        for r in check_rows
+    ]
+    for r, ref in zip(check_rows, ref_slices, strict=True):
+        ref.add_(update[r : r + 1], beta=0.5, alpha=0.25)
+
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    weight.add_(update, beta=0.5, alpha=0.25)
+    torch.cuda.synchronize()
+    peak_scratch = torch.cuda.max_memory_allocated() - baseline
+
+    assert peak_scratch < 48 * 1024 * 1024
+    for r, ref in zip(check_rows, ref_slices, strict=True):
+        assert torch.equal(weight.qdata[r : r + 1], ref.qdata)
+        assert torch.equal(weight.scale[r : r + 1], ref.scale)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
+def test_add_multibatch_stochastic_seed_and_aliasing_invariants() -> None:
+    """Multi-batch add_ advances row seeds across batches and snapshots aliased storage."""
+    # 1. Stochastic rounding across batches: rows=8192, width=4096 (64 MiB BF16 -> 2 batches).
+    # Identical rows across batches must receive distinct Philox streams (start_row=start)
+    # while replaying bit-exactly under the same rounding_seed.
+    rows, width = 8192, 4096
+    row_rot = torch.ones(1, width, dtype=torch.bfloat16, device="cuda")
+    row_rot[:, -1] = 2.0
+    update = rotate_groups(row_rot, 64).expand(rows, width).contiguous()
+    base = ConvRotInt8Tensor.from_quantized(
+        torch.zeros(rows, width, dtype=torch.int8, device="cuda"),
+        torch.ones(rows, 1, dtype=torch.float32, device="cuda"),
+        group_size=64,
+        logical_dtype=torch.bfloat16,
+    )
+    replay = base.clone()
+    base.add_(update, beta=0, rounding_seed=987654321)
+    replay.add_(update, beta=0, rounding_seed=987654321)
+    assert torch.equal(base.qdata, replay.qdata)
+    assert torch.equal(base.scale, replay.scale)
+    # Batch 0 (rows 0..4095) and Batch 1 (rows 4096..8191) must not repeat identical noise.
+    assert not torch.equal(base.qdata[:4096, :-1], base.qdata[4096:, :-1])
+    del base, replay, update
+
+    # 2. Aliased storage across batches: rows=4096, width=4096 FP32 (64 MiB -> 2 batches of 2048).
+    # update aliases scale[0], which batch 0 overwrites before batch 1 reads it.
+    w_alias = ConvRotInt8Tensor.from_quantized(
+        torch.zeros(4096, 4096, dtype=torch.int8, device="cuda"),
+        torch.linspace(0.5, 2.0, 4096, dtype=torch.float32, device="cuda")[:, None],
+        group_size=256,
+        logical_dtype=torch.float32,
+    )
+    aliased_update = w_alias.scale[:1].expand(4096, 4096)
+    expected = w_alias.clone()
+    expected.add_(aliased_update.clone(), beta=0.5, alpha=0.25)
+    w_alias.add_(aliased_update, beta=0.5, alpha=0.25)
+    assert torch.equal(w_alias.qdata, expected.qdata)
+    assert torch.equal(w_alias.scale, expected.scale)
