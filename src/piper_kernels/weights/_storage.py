@@ -135,6 +135,15 @@ class WeightCapabilities:
     column_sharding: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class SlotGrid:
+    """2-D spatial mapping of storage slots to ``(row_div, col_div)`` block granularities."""
+
+    axes: Mapping[str, tuple[int | None, int | None]]
+    col_align: int = 1
+    col_align_label: str = "block size"
+
+
 def is_plain_tensor(value: object) -> TypeGuard[torch.Tensor]:
     """Return whether ``value`` is a plain (non-wrapper-subclass) ``torch.Tensor``."""
     return isinstance(value, torch.Tensor) and not hasattr(value, "__tensor_flatten__")
@@ -146,6 +155,13 @@ def require_untransposed(weight: WeightStorageLike, operation: str) -> None:
         raise NotImplementedError(
             f"{type(weight).__name__} {operation} does not support a transposed weight"
         )
+
+
+def canonicalize_slot_storage(tensor: torch.Tensor, *, stacked: bool) -> torch.Tensor:
+    """Reuse contiguous 2-D or slot-contiguous 3-D storage zero-copy; copy otherwise."""
+    if stacked:
+        return tensor if is_slot_contiguous(tensor) else tensor.contiguous()
+    return tensor.contiguous()
 
 
 def is_slot_contiguous(tensor: torch.Tensor) -> bool:
@@ -335,6 +351,87 @@ def validate_col_slice_bounds(
     )
 
 
+def plan_grid_slice(
+    weight: WeightStorageLike,
+    grid: SlotGrid,
+    start: int,
+    end: int,
+    *,
+    axis: int,
+    cpu_slots: object = None,
+) -> StoragePlan:
+    """Build a 2-D row or column ``StoragePlan`` from a weight's declarative :class:`SlotGrid`."""
+    operation = "row_slice_plan" if axis == 0 else "col_slice_plan"
+    _, _, _, metadata = _validate_2d_slice_bounds(
+        weight,
+        start,
+        end,
+        axis=axis,
+        operation=operation,
+        alignment=1 if axis == 0 else grid.col_align,
+        cpu_slots=cpu_slots,
+    )
+    exported = weight._export_storage_tensors()
+    slots: dict[str, StorageSlotSpec] = {}
+    for name, (r_div, c_div) in grid.axes.items():
+        div = r_div if axis == 0 else c_div
+        if div is None:
+            slots[name] = None
+            continue
+        tensor = exported[name]
+        s0, s1 = start // div, end // div
+        if axis == 0:
+            tail = tuple(int(d) for d in tensor.shape[1:])
+            slots[name] = SlotSpan(s0 * math.prod(tail), (s1 - s0, *tail))
+        else:
+            s_rows, s_cols = int(tensor.shape[0]), int(tensor.shape[1])
+            slots[name] = strided_2d_slot_span(s_rows, s_cols, s0, s1, shape=(s_rows, s1 - s0))
+    return StoragePlan(slots=slots, metadata=metadata)
+
+
+def shard_grid_slots(
+    weight: WeightStorageLike,
+    grid: SlotGrid,
+    dim: int,
+    start: int,
+    length: int,
+) -> dict[str, torch.Tensor]:
+    """Copy one aligned row or column partition for a 2-D grid-aligned weight."""
+    if dim == 1 and grid.col_align > 1 and (start % grid.col_align or length % grid.col_align):
+        raise ValueError(
+            f"input-channel shards must align to {grid.col_align_label} {grid.col_align}"
+        )
+    exported = weight._export_storage_tensors()
+    tensors: dict[str, torch.Tensor] = {}
+    for name, (r_div, c_div) in grid.axes.items():
+        div = r_div if dim == 0 else c_div
+        val = exported[name]
+        if div is not None:
+            val = val.narrow(dim, start // div, length // div)
+        tensors[name] = val.clone(memory_format=torch.contiguous_format)
+    return tensors
+
+
+def merge_dense_slots_dim0(
+    weights: Sequence[WeightStorageLike],
+    slot_names: Sequence[str],
+    *,
+    stack: bool,
+) -> dict[str, torch.Tensor]:
+    """Stack or concatenate dense dim-0 storage slots into fresh contiguous tensors."""
+    if stack:
+        return {
+            name: torch.stack([getattr(w, name) for w in weights], dim=0) for name in slot_names
+        }
+    if len(weights) == 1:
+        first = weights[0]
+        return {
+            name: getattr(first, name).clone(memory_format=torch.contiguous_format)
+            for name in slot_names
+        }
+    return {name: torch.cat([getattr(w, name) for w in weights], dim=0) for name in slot_names}
+
+
 def fixed_slot_slice_plans(
     exported: Mapping[str, torch.Tensor],
     metadata: Mapping[str, object],
@@ -402,6 +499,34 @@ def merge_slot_spec(
         else tuple((i, None) for i in range(num_inputs))
     )
     return ConcatSlotSpan(parts, (total_dim0, *tail_shape))
+
+
+def plan_dense_merge_dim0(
+    weights: Sequence[WeightStorageLike],
+    slot_names: Sequence[str],
+    *,
+    cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
+    stack: bool,
+    extra_slots: Mapping[str, StorageSlotSpec] | None = None,
+) -> StoragePlan:
+    """Build a dim-0 ``cat_plan`` or ``stack_plan`` for dense row/slot-aligned storage slots."""
+    validate_empty_cpu_slots(weights, cpu_slots, operation="stack_plan" if stack else "cat_plan")
+    first = weights[0]
+    first_exported = first._export_storage_tensors()
+    total_dim0 = len(weights) if stack else sum(int(w.shape[0]) for w in weights)
+    tail = 0 if stack else 1
+    slots: dict[str, StorageSlotSpec] = {
+        name: merge_slot_spec(
+            len(weights),
+            total_dim0=total_dim0,
+            tail_shape=tuple(int(d) for d in first_exported[name].shape[tail:]),
+            stack=stack,
+        )
+        for name in slot_names
+    }
+    if extra_slots:
+        slots.update(extra_slots)
+    return StoragePlan(slots=slots, metadata=first._export_metadata())
 
 
 def validate_empty_cpu_slots(
@@ -557,6 +682,7 @@ def validate_shared_merge_attrs(
     device = first.device
     dtype = first.dtype
     first_attrs = first._export_metadata()
+    first_dtypes = {name: tensor.dtype for name, tensor in first._export_storage_tensors().items()}
     for weight in weights:
         weight._validate_storage_for_export()
         if weight.device != device:
@@ -573,6 +699,13 @@ def validate_shared_merge_attrs(
                 f"{cls_name} {op_name} requires matching quantization metadata: "
                 f"{first_attrs} vs {attrs}"
             )
+        for name, tensor in weight._export_storage_tensors().items():
+            expected_dtype = first_dtypes.setdefault(name, tensor.dtype)
+            if tensor.dtype is not expected_dtype:
+                raise ValueError(
+                    f"{cls_name} {op_name} requires matching storage dtype for {name!r}: "
+                    f"{expected_dtype} vs {tensor.dtype}"
+                )
 
 
 def validate_merge_shapes(
@@ -627,21 +760,27 @@ __all__ = [
     "ConcatSlotSpan",
     "GatherSlotSpan",
     "SliceSpan",
+    "SlotGrid",
     "SlotSpan",
     "StoragePlan",
     "StorageSlotSpec",
     "StridedSlotSpan",
     "WeightCapabilities",
     "WeightStorageLike",
+    "canonicalize_slot_storage",
     "fixed_slot_slice_plans",
     "is_plain_tensor",
     "is_slot_contiguous",
+    "merge_dense_slots_dim0",
     "merge_kind",
     "merge_slot_spec",
     "normalize_slot_indices",
     "parse_storage_metadata",
     "parse_storage_tensors",
+    "plan_dense_merge_dim0",
+    "plan_grid_slice",
     "require_untransposed",
+    "shard_grid_slots",
     "strided_2d_slot_span",
     "validate_col_slice_bounds",
     "validate_cpu_slot_mapping",

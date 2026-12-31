@@ -45,9 +45,19 @@ def dequantize_weight_into(
     if is_fake_or_compiling((qdata, scale, out)):
         out.copy_(_dequantize_chunk(qdata, scale, group_size, out.dtype))
         return
-    if qdata.device.type == "cuda" and runtime.supports_device(qdata.device):
+    if qdata.device.type == "cuda":
+        if not runtime.supports_device(qdata.device):
+            raise ValueError(
+                "ConvRot INT8 GPU dequantization requires a supported Triton accelerator, "
+                f"got {qdata.device}"
+            )
         dequantize_convrot_int8_out(qdata, scale, group_size, out)
         return
+    if qdata.device.type != "cpu":
+        raise ValueError(
+            "ConvRot INT8 dequantization requires CPU or a supported CUDA/ROCm GPU, "
+            f"got {qdata.device}"
+        )
 
     if qdata.ndim in (2, 3):
         q3 = qdata.unsqueeze(0) if qdata.ndim == 2 else qdata

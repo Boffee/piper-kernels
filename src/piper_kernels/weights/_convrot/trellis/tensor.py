@@ -33,6 +33,7 @@ from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._storage import (
     StoragePlan,
     WeightCapabilities,
+    canonicalize_slot_storage,
     is_plain_tensor,
     require_untransposed,
     validate_transcode_target,
@@ -67,7 +68,6 @@ from ._structural import (
     shard_trellis_weight,
 )
 from .validation import (
-    _canonicalize_storage_tensor,
     _validate_storage_core,
     validate_stacked_storage,
     validate_storage,
@@ -216,15 +216,15 @@ class ConvRotTrellisTensor(QuantizedWeight):
             require_contiguous=require_contiguous,
         )
         if not require_contiguous:
-            bitstreams = _canonicalize_storage_tensor(
-                bitstreams, stacked_slot=is_stacked and row_offsets is None
+            bitstreams = canonicalize_slot_storage(
+                bitstreams, stacked=is_stacked and row_offsets is None
             )
-            block_scales = _canonicalize_storage_tensor(block_scales, stacked_slot=is_stacked)
-            scale = _canonicalize_storage_tensor(scale, stacked_slot=is_stacked)
+            block_scales = canonicalize_slot_storage(block_scales, stacked=is_stacked)
+            scale = canonicalize_slot_storage(scale, stacked=is_stacked)
             if row_offsets is not None:
-                row_offsets = _canonicalize_storage_tensor(row_offsets, stacked_slot=is_stacked)
+                row_offsets = canonicalize_slot_storage(row_offsets, stacked=is_stacked)
             if slot_offsets is not None:
-                slot_offsets = _canonicalize_storage_tensor(slot_offsets, stacked_slot=False)
+                slot_offsets = canonicalize_slot_storage(slot_offsets, stacked=False)
         return cls._wrap_unchecked(
             bitstreams,
             block_scales,
@@ -254,21 +254,13 @@ class ConvRotTrellisTensor(QuantizedWeight):
         transposed: bool = False,
     ) -> Self:
         is_stacked = block_scales.ndim == 3
-        if is_stacked:
-            num_slots, rows, blocks = block_scales.shape
-            in_features = blocks * block_size
-            logical_shape: tuple[int, ...] = (num_slots, rows, in_features)
-        else:
-            rows = block_scales.shape[0]
-            in_features = block_scales.shape[1] * block_size
-            logical_shape = (in_features, rows) if transposed else (rows, in_features)
-        tensor = torch.Tensor._make_wrapper_subclass(
-            cls,
-            logical_shape,
-            strides=(1, max(1, in_features)) if (not is_stacked and transposed) else None,
-            device=bitstreams.device,
-            dtype=dtype,
-            requires_grad=False,
+        logical_shape: tuple[int, ...] = (
+            (block_scales.shape[0], block_scales.shape[1], block_scales.shape[2] * block_size)
+            if is_stacked
+            else (block_scales.shape[0], block_scales.shape[1] * block_size)
+        )
+        tensor = cls._make_wrapper(
+            logical_shape, device=bitstreams.device, dtype=dtype, transposed=transposed
         )
         tensor.bitstreams = bitstreams
         tensor.block_scales = block_scales
@@ -620,9 +612,15 @@ class ConvRotTrellisTensor(QuantizedWeight):
                 dequantize_weight_into(q_chunk, scale_s[r0:r1], self.group_size, target_s[r0:r1])
 
     def _transcode_into_dense(self, target: torch.Tensor) -> None:
-        if not is_fake_or_compiling((self.bitstreams, target)) and runtime.supports_device(
-            self.device
-        ):
+        if is_fake_or_compiling((self.bitstreams, target)):
+            self._dequantize_into_reference(target)
+            return
+        if self.device.type == "cuda":
+            if not runtime.supports_device(self.device):
+                raise ValueError(
+                    "ConvRot Trellis GPU dequantization requires a supported Triton accelerator, "
+                    f"got {self.device}"
+                )
             self._dequantize_into_gpu(target)
             return
         self._dequantize_into_reference(target)

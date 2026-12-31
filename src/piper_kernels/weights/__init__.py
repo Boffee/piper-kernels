@@ -15,6 +15,7 @@ from ._metadata import (
     encode_weight_metadata,
     resolve_weight_format,
 )
+from ._mxfp.tensor import Mxfp4Tensor, Mxfp8Tensor
 from ._sharding import shard_quantized_weight
 from ._storage import (
     ConcatSlotSpan,
@@ -34,6 +35,8 @@ __all__ = [
     "ConvRotInt8Tensor",
     "ConvRotTrellisTensor",
     "GatherSlotSpan",
+    "Mxfp4Tensor",
+    "Mxfp8Tensor",
     "QuantizedWeight",
     "SliceSpan",
     "SlotSpan",

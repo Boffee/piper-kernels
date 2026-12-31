@@ -1,0 +1,63 @@
+"""Offline Triton compilation checks for MXFP4/MXFP8 kernels across SM80+ and RDNA4."""
+
+from __future__ import annotations
+
+import pytest
+import triton
+from _compile_resources import REQUIRES_LINUX_HIP, cuda_target, hip_target
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+from piper_kernels.weights._mxfp.kernels import (
+    MXFP_FORMAT_E2M1,
+    MXFP_FORMAT_E4M3FN,
+    MXFP_FORMAT_E5M2,
+    mxfp_dequantize_kernel,
+)
+
+_TARGETS = [
+    pytest.param(cuda_target(80), id="sm80"),
+    pytest.param(cuda_target(86), id="sm86"),
+    pytest.param(cuda_target(89), id="sm89"),
+    pytest.param(cuda_target(120), id="sm120"),
+    pytest.param(hip_target(), marks=REQUIRES_LINUX_HIP, id="gfx1201"),
+]
+
+_FORMATS = (MXFP_FORMAT_E2M1, MXFP_FORMAT_E4M3FN, MXFP_FORMAT_E5M2)
+
+_BASE_SIG = {
+    "qdata_ptr": "*u8",
+    "scale_ptr": "*u8",
+    "s_row_width": "i64",
+    "rows_per_slot": "i64",
+    "tiles_per_row": "i64",
+    "q_slot_stride": "i64",
+    "s_slot_stride": "i64",
+}
+
+
+def _assert_zero_spills(compiled: object, target: GPUTarget) -> None:
+    asm = getattr(compiled, "asm", {})
+    if target.backend == "hip":
+        gcn = asm.get("amdgcn", "")
+        assert ".sgpr_spill_count: 0" in gcn
+        assert ".vgpr_spill_count: 0" in gcn
+    else:
+        assert ".local" not in asm.get("ptx", "")
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("out_dtype", ["*bf16", "*fp16", "*fp32"])
+def test_mxfp_dequantize_kernels_compile_zero_spills(target: GPUTarget, out_dtype: str) -> None:
+    sig = {**_BASE_SIG, "output_ptr": out_dtype}
+    for format_code in _FORMATS:
+        compiled = triton.compile(
+            ASTSource(
+                mxfp_dequantize_kernel,
+                sig,
+                {"tile_blocks": 8, "format_code": format_code},
+            ),
+            target=target,
+            options={"num_warps": 4},
+        )
+        _assert_zero_spills(compiled, target)

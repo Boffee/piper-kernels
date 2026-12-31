@@ -684,11 +684,6 @@ def validate_stacked_storage(
     return lead_shape[0], lead_shape[1], in_features
 
 
-def _canonicalize_storage_tensor(tensor: torch.Tensor, *, stacked_slot: bool) -> torch.Tensor:
-    ok = is_slot_contiguous(tensor) if stacked_slot else tensor.is_contiguous()
-    return tensor if ok else tensor.contiguous()
-
-
 __all__ = [
     "TrellisWeightLike",
     "row_slice_byte_range",
