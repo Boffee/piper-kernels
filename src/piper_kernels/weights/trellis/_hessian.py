@@ -30,11 +30,6 @@ def _validate_damping(damping: float) -> float:
     return validated
 
 
-def max_factor_chunk_slots(cols: int) -> int:
-    """Maximum Hessian slots factored per FP32 batch under the factorization VRAM budget."""
-    return max(1, _MAX_FACTOR_FP32_BYTES // max(1, cols * cols * 4))
-
-
 def _validate_tensor_base(tensor: object, *, label: str) -> torch.Tensor:
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{label} must be a torch.Tensor, got {type(tensor).__name__}")
@@ -332,7 +327,7 @@ def factorize_rotated_hessian(
     is_2d = hessian.ndim == 2
     detached = hessian.detach().unsqueeze(0) if is_2d else hessian.detach()
     num_slots, cols, _ = detached.shape
-    chunk_slots = min(num_slots, max_factor_chunk_slots(cols))
+    chunk_slots = min(num_slots, max(1, _MAX_FACTOR_FP32_BYTES // max(1, cols * cols * 4)))
 
     if num_slots <= chunk_slots:
         fb, bf, used_damping = _factorize_batch_fp32(
@@ -555,6 +550,5 @@ def validate_hessian_argument(
 __all__ = [
     "TrellisHessian",
     "factorize_rotated_hessian",
-    "max_factor_chunk_slots",
     "validate_hessian_argument",
 ]
