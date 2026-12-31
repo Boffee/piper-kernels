@@ -66,6 +66,7 @@ from ._policy import (
     viterbi_csr_compile_args,
     viterbi_csr_cta_bp_bytes,
     viterbi_csr_grid_size,
+    viterbi_csr_sm_ctas,
     viterbi_csr_supported,
     viterbi_forward_compile_args,
     viterbi_geometry,
@@ -238,8 +239,8 @@ def _max_bucket_ctas(n: int, rows_per_cta: int) -> int:
 
 
 @functools.cache
-def _uniform_csr_tables(index: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build and cache the 1.02 MiB 64x64 uniform numerator CSR for all ``2^18`` states."""
+def _uniform_csr_tables(index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build and cache the 1.03 MiB 64x64 uniform numerator CSR + integral image for ``2^18``."""
     device = torch.device("cuda", index)
     with torch.cuda.device(index), torch.inference_mode(False), torch.no_grad():
         all_s = torch.arange(1 << STATE_BITS, dtype=torch.int64, device=device)
@@ -251,9 +252,11 @@ def _uniform_csr_tables(index: int) -> tuple[torch.Tensor, torch.Tensor]:
         cell_counts = torch.bincount(cell, minlength=CSR_GRID * CSR_GRID)
         cell_offsets = torch.zeros(CSR_GRID * CSR_GRID + 1, dtype=torch.int32, device=device)
         torch.cumsum(cell_counts, dim=0, out=cell_offsets[1:])
+        integral = torch.zeros((CSR_GRID + 1, CSR_GRID + 1), dtype=torch.int32, device=device)
+        integral[1:, 1:] = cell_counts.view(CSR_GRID, CSR_GRID).cumsum(0).cumsum(1)
         # Synchronize once so concurrent worker streams may read these immutable tables safely.
         torch.cuda.current_stream(index).synchronize()
-    return sorted_states, cell_offsets
+    return sorted_states, cell_offsets, integral
 
 
 def estimate_viterbi_bucket_work(
@@ -270,7 +273,10 @@ def estimate_viterbi_bucket_work(
         grid_size = viterbi_csr_grid_size(
             step_bits, num_blocks, length, num_sms, BACKPOINTER_BUDGET_BYTES
         )
-        return (num_blocks, grid_size * viterbi_csr_cta_bp_bytes(step_bits, length))
+        return (
+            viterbi_csr_sm_ctas(step_bits, num_blocks),
+            grid_size * viterbi_csr_cta_bp_bytes(step_bits, length),
+        )
     _, pairs, _ = select_viterbi_schedule(
         state_bits, step_bits, num_blocks, num_sms, cost_only=False
     )
@@ -621,7 +627,7 @@ def _run_tail_biting_csr(
     grid_size = viterbi_csr_grid_size(step_bits, n, length, num_sms, budget)
     cap = 1 << (STATE_BITS - step_bits)
     bp_dtype = _bp_dtype(viterbi_csr_bp_bytes(step_bits))
-    sorted_states, cell_offsets = _uniform_csr_tables(_index(device))
+    sorted_states, cell_offsets, integral = _uniform_csr_tables(_index(device))
     constexprs, options = viterbi_csr_compile_args(step_bits)
 
     with device_context(device):
@@ -633,6 +639,7 @@ def _run_tail_biting_csr(
             scale_codes.contiguous(),
             cell_offsets,
             sorted_states,
+            integral,
             bp_ws,
             states_out,
             n,
@@ -658,7 +665,7 @@ def run_viterbi_tail_biting(
     """Run QTIP Algorithm 4 overlap + constrained tail-biting Viterbi.
 
     Uses the single-launch persistent Uniform-2D CSR kernel for ``state_bits == 18`` and
-    ``step_bits >= 6`` (3.0-6.0 bpw), and the exact shared-bucket two-pass path otherwise.
+    ``step_bits in [6..12]`` (3.0-6.0 bpw), and the exact shared-bucket two-pass path otherwise.
     """
     n, length = _validate_w_norm_h(w_norm_h)
     if length < 2:

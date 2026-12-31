@@ -408,21 +408,26 @@ def pack_bp_2states(arg):
 
 
 @gluon.jit
+def eval_v2_cost(w0, w1, q0, q1, prev):
+    """Evaluate FP16x2 ``(w0 - q0)^2 + (w1 - q1)^2 + prev``."""
+    return gl.inline_asm_elementwise(
+        _h2_v2_asm("first"),
+        "=r,r,r,r,r,r",
+        [w0, w1, q0, q1, prev],
+        dtype=gl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def _v2_update_one(
     w0, w1, q0, q1, prev, best, arg, cand_a_h2, zero_u32,
     min_only: gl.constexpr, const_i: gl.constexpr,
 ):  # fmt: skip
     """Single-pair V=2 FMA update: ``CONST_I == 0`` first, ``> 0`` const argmin, ``< 0`` dyn."""
     if const_i == 0:
-        b = gl.inline_asm_elementwise(
-            _h2_v2_asm("first"),
-            "=r,r,r,r,r,r",
-            [w0, w1, q0, q1, prev],
-            dtype=gl.uint32,
-            is_pure=True,
-            pack=1,
-        )
-        return b, zero_u32
+        return eval_v2_cost(w0, w1, q0, q1, prev), zero_u32
     elif min_only:
         b = gl.inline_asm_elementwise(
             _h2_v2_asm("min"),
@@ -562,6 +567,7 @@ __all__ = [
     "bp_pack2",
     "butterfly_groups",
     "decode_v2_h2",
+    "eval_v2_cost",
     "load_pairs",
     "load_u32_vec",
     "merge_chunk_min",

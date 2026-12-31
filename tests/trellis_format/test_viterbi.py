@@ -1,5 +1,8 @@
 """Tests for the Trellis v4 (V=2, L=18) FP16x2 Gluon persistent Viterbi forward."""
 
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -478,18 +481,19 @@ def test_run_viterbi_tail_biting_csr_validity_determinism_and_quality(step_bits:
     got_row0 = run_viterbi_tail_biting(18, step_bits, w_norm_h[:1], scale_codes[:1], span)
     assert torch.equal(got_row0, got[:1])
 
-    # Near-exact SQNR vs two-pass exact Viterbi.
+    # Confirm the CSR fast path actually ran (not a silent fallback to exact) and stays near-exact.
     ov_w_h = w_norm_h.roll(32, 1)[:, 32 - span : 32 + span, :].contiguous()
     ov_states = run_viterbi(18, step_bits, ov_w_h, scale_codes, cost_only=False, write_bp_from=span)
     exact = run_viterbi(18, step_bits, w_norm_h, scale_codes, (ov_states[:, 0] >> step_bits))
+    assert not torch.equal(got, exact)
     assert _sqnr_db_for_states(w_norm_h, scale_codes, got) >= (
         _sqnr_db_for_states(w_norm_h, scale_codes, exact) - 0.15
     )
 
     # Adversarial extreme inputs (zeros, +256, -256, alternating, all m_b=0..63), including
-    # length=64 (past the high-radius diagonal extinction horizon) and short boundaries (2, 8).
+    # length=64 (past the high-radius diagonal extinction horizon) and short/odd boundaries.
     mb_all = torch.arange(0, 64, dtype=torch.uint8, device="cuda")
-    for length, short_span in ((2, 1), (8, 4), (64, span)):
+    for length, short_span in ((2, 1), (3, 1), (8, 4), (64, span)):
         w_zero = torch.zeros(64, length, 2, dtype=torch.float16, device="cuda")
         w_hi = torch.full((64, length, 2), 256.0 * FP16_SCALE, dtype=torch.float16, device="cuda")
         w_alt = w_hi.clone()
@@ -512,35 +516,50 @@ def test_run_viterbi_tail_biting_csr_validity_determinism_and_quality(step_bits:
         run_viterbi_tail_biting(18, step_bits, w_unaligned, scale_codes[:4], span), got[:4]
     )
 
-    # FP16 cost overflow (t=0 near overflow + huge mid-row) still preserves tail-biting wraps.
-    w_ovf = torch.full((4, 64, 2), 300.0, dtype=torch.float16, device="cuda")
-    w_ovf[:, 0] = 184.0
-    w_ovf[:, 1:span] = w_norm_h[:4, 1:span]
-    w_ovf[:, -span:] = w_norm_h[:4, -span:]
-    st_ovf = run_viterbi_tail_biting(
-        18, step_bits, w_ovf, torch.full((4,), 63, dtype=torch.uint8, device="cuda"), span
-    )
+    # Partial and full-row FP16 cost overflow (including m_b=0) preserve tail-biting wraps.
+    w_ovf = torch.full((5, 64, 2), 300.0, dtype=torch.float16, device="cuda")
+    w_ovf[:4, 0] = 184.0
+    w_ovf[:4, 1:span] = w_norm_h[:4, 1:span]
+    w_ovf[:4, -span:] = w_norm_h[:4, -span:]
+    mb_ovf = torch.tensor([63, 63, 63, 0, 63], dtype=torch.uint8, device="cuda")
+    st_ovf = run_viterbi_tail_biting(18, step_bits, w_ovf, mb_ovf, span)
     _assert_valid_tail_biting_states(st_ovf, step_bits)
-
-    # Inference-mode -> normal-mode call sequence safely reuses cached CSR tables.
-    with torch.inference_mode():
-        got_inf = run_viterbi_tail_biting(18, step_bits, w_norm_h[:2], scale_codes[:2], span)
-    assert torch.equal(got_inf, got[:2])
 
     empty = run_viterbi_tail_biting(18, step_bits, w_norm_h[:0], scale_codes[:0], span)
     assert (empty.shape, empty.dtype) == ((0, 64), torch.int32)
 
 
+@pytest.mark.gpu
+@_nvidia
+def test_run_viterbi_tail_biting_csr_cold_inference_mode_then_normal() -> None:
+    """Building cached CSR tables inside inference_mode still allows normal-mode reuse."""
+    if not supports_encoder_device(torch.device("cuda")):
+        pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
+    snippet = (
+        "import torch\n"
+        "from piper_kernels.weights.trellis._encoder._nvidia.backend import "
+        "run_viterbi_tail_biting\n"
+        "w = torch.randn(4, 16, 2, device='cuda', dtype=torch.float16)\n"
+        "sc = torch.full((4,), 32, device='cuda', dtype=torch.uint8)\n"
+        "with torch.inference_mode():\n"
+        "    a = run_viterbi_tail_biting(18, 10, w, sc, 6)\n"
+        "b = run_viterbi_tail_biting(18, 10, w, sc, 6)\n"
+        "assert torch.equal(a, b)\n"
+    )
+    subprocess.run([sys.executable, "-c", snippet], check=True)
+
+
 def test_viterbi_csr_bucket_work_bounds() -> None:
-    """CSR work estimates cover k in 6..12, stay within budget, and fall back outside 6..12."""
+    """CSR work estimates reflect SM-equivalent CTAs, stay in budget, and fall back."""
     assert estimate_viterbi_bucket_work(18, 6, 0, 128, 170) == (0, 0)
-    for k in range(6, 13):
+    expected_sm_ctas = {6: 1024, 7: 1024, 8: 512, 9: 512, 10: 256, 11: 256, 12: 256}
+    for k, want_ctas in expected_sm_ctas.items():
         ctas, bp_bytes = estimate_viterbi_bucket_work(18, k, 2048, 128, 170)
-        assert ctas == 2048
+        assert ctas == want_ctas
         assert 0 < bp_bytes <= BACKPOINTER_BUDGET_BYTES
         # num_sms=0 does not divide by zero and still returns a valid positive estimate.
         ctas0, bp0 = estimate_viterbi_bucket_work(18, k, 64, 128, 0)
-        assert ctas0 == 64
+        assert ctas0 > 0
         assert 0 < bp0 <= BACKPOINTER_BUDGET_BYTES
     # Outside L=18 k in 6..12 falls back to the bucketed estimator without KeyError.
     assert estimate_viterbi_bucket_work(18, 5, 128, 128, 170)[0] < 128

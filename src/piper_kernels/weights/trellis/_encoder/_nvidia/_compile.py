@@ -165,6 +165,7 @@ def viterbi_csr_compile_source(
         "scale_codes_ptr": "*u8",
         "offsets_ptr": "*i32",
         "csr_states_ptr": "*u32",
+        "integral_ptr": "*i32",
         "bp_ws_ptr": bp_sig,
         "states_out_ptr": "*i32",
         "n_rows": "i32",
