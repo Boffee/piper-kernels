@@ -54,6 +54,7 @@ def launch_query(
     if batch == 0 or operands.chunk_rows == 0:
         return
     mask_block_lengths = operands.block_lengths is not None
+    rotary_dim = 0 if operands.cos is None else operands.cos.shape[1]
 
     with device_context(operands.input_qdata.device):
         input_operand, weight_operand = gluon_host.resolve_operands(
@@ -81,7 +82,7 @@ def launch_query(
                 storage_sequence_length // TILE_ROWS,
                 input_features=operands.input_qdata.shape[2],
                 heads=heads,
-                rotary_dim=operands.cos.shape[1],
+                rotary_dim=rotary_dim,
                 norm_epsilon=operands.norm_epsilon,
                 softmax_scale=operands.softmax_scale,
                 mean_pool_summary=operands.routing_mode == _MEAN_ROUTING,
@@ -109,6 +110,7 @@ def launch_key(
     if batch == 0 or sequence_length == 0:
         return
     mask_block_lengths = operands.block_lengths is not None
+    rotary_dim = 0 if operands.cos is None else operands.cos.shape[1]
 
     with device_context(operands.input_qdata.device):
         input_operand, weight_operand = gluon_host.resolve_operands(
@@ -137,7 +139,7 @@ def launch_key(
                 storage_sequence_length // TILE_ROWS,
                 input_features=operands.input_qdata.shape[2],
                 heads=heads,
-                rotary_dim=operands.cos.shape[1],
+                rotary_dim=rotary_dim,
                 norm_epsilon=operands.norm_epsilon,
                 mean_pool_summary=operands.routing_mode == _MEAN_ROUTING,
                 mask_block_lengths=mask_block_lengths,

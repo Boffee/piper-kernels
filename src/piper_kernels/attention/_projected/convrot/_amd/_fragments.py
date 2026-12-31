@@ -359,7 +359,6 @@ def _dequantize_halves(
     logical_sequence_length,
     head_dim: gl.constexpr,
     norm_epsilon: gl.constexpr,
-    apply_rmsnorm_flag: gl.constexpr,
     mask_rows: gl.constexpr,
 ):
     """Dequantize, add bias, and optionally RMSNorm both halves with disjoint vector lifetimes."""
@@ -382,7 +381,7 @@ def _dequantize_halves(
         half_top = half_top + bias[None, :]
         half_bot = half_bot + bias[None, :]
 
-    if apply_rmsnorm_flag:
+    if norm_epsilon is not None:
         half_top = _apply_rmsnorm(half_top, head_dim, norm_epsilon)
         half_bot = _apply_rmsnorm(half_bot, head_dim, norm_epsilon)
         if norm_weight_ptr is not None:
@@ -411,7 +410,6 @@ def project_dequantized_halves(
     heads: gl.constexpr,
     head_dim: gl.constexpr,
     norm_epsilon: gl.constexpr,
-    apply_rmsnorm_flag: gl.constexpr,
     mask_rows: gl.constexpr,
     group_m: gl.constexpr,
     accumulator_seed: gl.constexpr = 0,
@@ -455,7 +453,6 @@ def project_dequantized_halves(
         logical_sequence_length,
         head_dim,
         norm_epsilon,
-        apply_rmsnorm_flag,
         mask_rows,
     )
     return half_top, half_bot, batch_head_index, batch_head_stride, tile_top, seq_first_row

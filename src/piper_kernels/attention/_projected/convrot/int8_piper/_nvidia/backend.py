@@ -153,7 +153,7 @@ class NvidiaSparseProjectionBackend:
                 operands.weight_qdata,
                 operation="query",
                 head_dim=operands.out[0].shape[3],
-                rotary_dim=operands.cos.shape[1],
+                rotary_dim=0 if operands.cos is None else operands.cos.shape[1],
                 target=target,
             )
             if plan is None
@@ -178,7 +178,7 @@ class NvidiaSparseProjectionBackend:
                 operands.weight_qdata,
                 operation="key",
                 head_dim=operands.out[0].shape[3],
-                rotary_dim=operands.cos.shape[1],
+                rotary_dim=0 if operands.cos is None else operands.cos.shape[1],
                 target=target,
             )
             if plan is None

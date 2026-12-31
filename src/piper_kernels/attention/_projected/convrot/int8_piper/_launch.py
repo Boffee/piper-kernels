@@ -33,7 +33,7 @@ def launch_triton_query(
     if batch == 0 or operands.chunk_rows == 0:
         return
     sequence_length = operands.input_qdata.shape[1]
-    rotary_dim = operands.cos.shape[1]
+    rotary_dim = 0 if operands.cos is None else operands.cos.shape[1]
     has_block_lengths = operands.block_lengths is not None
     block_lengths_ptr = operands.block_lengths if has_block_lengths else query_scale
     summary_ptr = query_summary if operands.emit_summaries else query_scale
@@ -99,7 +99,7 @@ def launch_triton_key(
     sequence_length = operands.input_qdata.shape[1]
     if batch == 0 or sequence_length == 0:
         return
-    rotary_dim = operands.cos.shape[1]
+    rotary_dim = 0 if operands.cos is None else operands.cos.shape[1]
     has_block_lengths = operands.block_lengths is not None
     block_lengths_ptr = operands.block_lengths if has_block_lengths else key_scale
     summary_ptr = key_summary if operands.emit_summaries else key_scale

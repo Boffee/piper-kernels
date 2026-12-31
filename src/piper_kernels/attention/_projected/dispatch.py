@@ -46,10 +46,10 @@ class _FastInputs:
     q_in: tuple[torch.Tensor, torch.Tensor]
     k_in: tuple[torch.Tensor, torch.Tensor]
     v_in: tuple[torch.Tensor, torch.Tensor]
-    cos_f32: torch.Tensor
-    sin_f32: torch.Tensor
-    k_cos_f32: torch.Tensor
-    k_sin_f32: torch.Tensor
+    cos_f32: torch.Tensor | None
+    sin_f32: torch.Tensor | None
+    k_cos_f32: torch.Tensor | None
+    k_sin_f32: torch.Tensor | None
     gate_in: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
@@ -77,6 +77,16 @@ class _SliceOperands:
 
 def _optional_contiguous(tensor: torch.Tensor | None) -> torch.Tensor | None:
     return None if tensor is None else tensor.contiguous()
+
+
+def _optional_rope_f32(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    return None if tensor is None else tensor.to(dtype=torch.float32).contiguous()
+
+
+def _unpack_fast_norm(spec: Norm | None) -> tuple[torch.Tensor | None, float | None]:
+    if spec is None:
+        return None, None
+    return _optional_contiguous(spec._weight), spec._eps_value
 
 
 def _can_use_fused_residual(plan: ProjectedAttentionPlan) -> bool:
@@ -237,7 +247,9 @@ def _prepare_int8_source(
 
 
 def _is_fast_qk_norm(spec: Norm | None) -> bool:
-    if spec is None or spec.name != "rms":
+    if spec is None:
+        return True
+    if spec.name != "rms":
         return False
     eps = spec._eps_value
     offset = spec._weight_offset_value
@@ -263,10 +275,6 @@ def _has_common_fast_path_prereqs(plan: ProjectedAttentionPlan) -> bool:
         plan.dtype in ACTIVATION_DTYPES
         and _is_fast_qk_norm(t.q_norm)
         and _is_fast_qk_norm(t.k_norm)
-        and t.cos is not None
-        and t.sin is not None
-        and t.k_cos is not None
-        and t.k_sin is not None
         and all(
             tensor is None or tensor.dtype in _FAST_NORM_AND_BIAS_DTYPES
             for tensor in optional_tensors
@@ -292,12 +300,8 @@ def _run_dense_slices(
 ) -> torch.Tensor:
     w = plan.weights
     assert isinstance(w.o, ConvRotInt8Tensor)
-    assert plan.transform.q_norm is not None
-    assert plan.transform.k_norm is not None
-    q_norm = _optional_contiguous(plan.transform.q_norm._weight)
-    k_norm = _optional_contiguous(plan.transform.k_norm._weight)
-    q_eps = plan.transform.q_norm._eps_value
-    k_eps = plan.transform.k_norm._eps_value
+    q_norm, q_eps = _unpack_fast_norm(plan.transform.q_norm)
+    k_norm, k_eps = _unpack_fast_norm(plan.transform.k_norm)
     slice_chunk_rows = (
         None if resolved_chunk_rows is None else resolved_chunk_rows * plan.head_slices
     )
@@ -430,19 +434,15 @@ def _try_run_dense(
     assert isinstance(w.q, ConvRotInt8Tensor)
     assert isinstance(w.k, ConvRotInt8Tensor)
     assert isinstance(w.v, ConvRotInt8Tensor)
-    assert t.cos is not None
-    assert t.sin is not None
-    assert t.k_cos is not None
-    assert t.k_sin is not None
 
     prep_cache: list[_Int8SourceCacheEntry] = []
     q_in = _prepare_int8_source(input, w.q, cache=prep_cache)
     k_in = _prepare_int8_source(plan.kv_source, w.k, cache=prep_cache)
     v_in = _prepare_int8_source(plan.kv_source, w.v, cache=prep_cache)
-    cos_f32 = t.cos.to(dtype=torch.float32).contiguous()
-    sin_f32 = t.sin.to(dtype=torch.float32).contiguous()
-    k_cos_f32 = cos_f32 if t.k_cos is t.cos else t.k_cos.to(dtype=torch.float32).contiguous()
-    k_sin_f32 = sin_f32 if t.k_sin is t.sin else t.k_sin.to(dtype=torch.float32).contiguous()
+    cos_f32 = _optional_rope_f32(t.cos)
+    sin_f32 = _optional_rope_f32(t.sin)
+    k_cos_f32 = cos_f32 if t.k_cos is t.cos else _optional_rope_f32(t.k_cos)
+    k_sin_f32 = sin_f32 if t.k_sin is t.sin else _optional_rope_f32(t.k_sin)
     fast = _FastInputs(q_in, k_in, v_in, cos_f32, sin_f32, k_cos_f32, k_sin_f32)
     resolved_chunk_rows = _resolve_chunk_rows(plan.chunk_rows, 64)
     return _run_with_residual(
@@ -495,12 +495,8 @@ def _run_sparse_slices(
     assert sp.key_blocks is not None
     assert sp.coarse_gate_weight is None or isinstance(sp.coarse_gate_weight, ConvRotInt8Tensor)
 
-    assert plan.transform.q_norm is not None
-    assert plan.transform.k_norm is not None
-    q_norm = _optional_contiguous(plan.transform.q_norm._weight)
-    k_norm = _optional_contiguous(plan.transform.k_norm._weight)
-    q_eps = plan.transform.q_norm._eps_value
-    k_eps = plan.transform.k_norm._eps_value
+    q_norm, q_eps = _unpack_fast_norm(plan.transform.q_norm)
+    k_norm, k_eps = _unpack_fast_norm(plan.transform.k_norm)
     cg_bias = _optional_contiguous(sp.coarse_gate_bias)
     slices = plan.head_slices
     routing_mode = sp.config._routing_mode
@@ -687,8 +683,6 @@ def _try_run_sparse(
     assert isinstance(w.k, ConvRotInt8Tensor)
     assert isinstance(w.v, ConvRotInt8Tensor)
     assert sp.coarse_gate_weight is None or isinstance(sp.coarse_gate_weight, ConvRotInt8Tensor)
-    assert t.cos is not None
-    assert t.sin is not None
 
     prep_cache: list[_Int8SourceCacheEntry] = []
     q_in = _prepare_int8_source(input, w.q, cache=prep_cache)
@@ -699,8 +693,8 @@ def _try_run_sparse(
         if sp.coarse_gate_weight is None
         else _prepare_int8_source(input, sp.coarse_gate_weight, cache=prep_cache)
     )
-    cos_f32 = t.cos.to(dtype=torch.float32).contiguous()
-    sin_f32 = t.sin.to(dtype=torch.float32).contiguous()
+    cos_f32 = _optional_rope_f32(t.cos)
+    sin_f32 = _optional_rope_f32(t.sin)
     fast = _FastInputs(q_in, k_in, v_in, cos_f32, sin_f32, cos_f32, sin_f32, gate_in=gate_in)
     resolved_chunk_rows = _resolve_chunk_rows(plan.chunk_rows, 64)
     return _run_with_residual(

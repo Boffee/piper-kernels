@@ -23,8 +23,8 @@ def supports_gluon(
     """Return whether NVIDIA's D128 Gluon projection fragments cover these operands.
 
     Gluon's Q/K epilogue pairs RoPE features within registers, so Q/K need rotary widths
-    in multiples of 32; V has no RoPE. Whole K64 slices and 16-byte-aligned contiguous
-    operands keep ``cp.async`` and TMA loads valid.
+    in multiples of 32 (including 0 for no RoPE); V has no RoPE. Whole K64 slices and
+    16-byte-aligned contiguous operands keep ``cp.async`` and TMA loads valid.
     """
     return (
         head_dim == HEAD_DIM

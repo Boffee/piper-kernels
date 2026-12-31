@@ -529,6 +529,32 @@ def test_projected_query_attention_output_gqa_parity_and_opcheck(
             (base, res_gate, res_idx, False, *op_args),
             {"sinks": sinks, "attn_gate": attn_gate},
         )
+        if not projected_coarse_gate:
+            no_transform_args = (*op_args[:4], None, None, None, None, *op_args[8:])
+            _assert_opcheck(output_fusion.projected_query_attention_output_op, no_transform_args)
+            _assert_opcheck(
+                output_fusion.projected_query_attention_residual_add_op,
+                (base, res_gate, res_idx, False, *no_transform_args),
+            )
+            dense_args = (
+                *no_transform_args[:13],
+                None,
+                None,
+                *no_transform_args[15:18],
+                output_fusion.DENSE_RATIO_PROFILE,
+                0,
+                *no_transform_args[20:26],
+            )
+            _assert_opcheck(
+                output_fusion.projected_query_attention_output_op,
+                dense_args,
+                {"is_dense": True},
+            )
+            _assert_opcheck(
+                output_fusion.projected_query_attention_residual_add_op,
+                (base, res_gate, res_idx, False, *dense_args),
+                {"is_dense": True},
+            )
 
 
 @pytest.mark.gpu
@@ -660,8 +686,14 @@ def test_projected_query_output_and_residual_fake_kernels() -> None:
     gqa_gate = torch.empty((2, 191, 6, 1), device="meta", dtype=torch.bfloat16)
     wrong_counts = torch.empty(1, device="meta", dtype=torch.int32)
     bad_gqa_args = _meta_args(q_heads=3, kv_heads=2)
+    meta_norm = torch.empty(128, device="meta", dtype=torch.bfloat16)
     with _OutputOnly():
         assert out_fake(*args, force_block_indices=ids, force_block_counts=counts).shape == (
+            2,
+            191,
+            _OUTPUT_FEATURES,
+        )
+        assert out_fake(*args[:4], None, None, None, None, *args[8:]).shape == (
             2,
             191,
             _OUTPUT_FEATURES,
@@ -675,6 +707,10 @@ def test_projected_query_output_and_residual_fake_kernels() -> None:
             out_fake(*args, force_block_indices=ids, force_block_counts=wrong_counts)
         with pytest.raises(ValueError, match="divisible by sparse attention key heads"):
             out_fake(*bad_gqa_args)
+        with pytest.raises(ValueError, match="RMSNorm weight requires norm_epsilon"):
+            out_fake(*args[:4], meta_norm, *args[5:7], None, *args[8:])
+        with pytest.raises(ValueError, match="cos and sin must both be provided or both None"):
+            out_fake(*args[:6], None, *args[7:])
 
     # Residual-add fake contracts: padded rows, mismatched base shapes, and head-slice checks.
     good_base = torch.empty((2, 192, _OUTPUT_FEATURES), device="meta", dtype=torch.bfloat16)

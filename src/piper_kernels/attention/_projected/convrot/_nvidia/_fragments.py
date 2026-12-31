@@ -249,7 +249,7 @@ def project_rmsnorm_rope(
     norm_epsilon: gl.constexpr,
     mask_rows: gl.constexpr,
 ):
-    """Project 128 rows onto a D128 head, then apply FP32 RMSNorm and RoPE by feature.
+    """Project 128 rows onto a D128 head, then apply optional FP32 RMSNorm and RoPE.
 
     Returns the tile, its sequence positions, and its features. With ``mask_rows``,
     rows past the sequence end repeat its last row; callers mask their outputs.
@@ -300,17 +300,21 @@ def project_rmsnorm_rope(
     if bias_ptr is not None:
         projection += gl.load(bias_ptr + head * _GL_HEAD_DIM + features).to(gl.float32)[None, :]
 
-    variance = gl.sum(projection * projection, axis=1) / _GL_HEAD_DIM + norm_epsilon
-    inverse_rms = libdevice.rsqrt_rn(variance)
-    normalized = projection * inverse_rms[:, None]  # pyright: ignore[reportOptionalSubscript]
-    if norm_weight_ptr is not None:
-        normalized = normalized * gl.load(norm_weight_ptr + features).to(gl.float32)[None, :]
-    rotary_features = features < rotary_dim
-    rope_offsets = positions[:, None] * rotary_dim + features[None, :]
-    cos = gl.load(cos_ptr + rope_offsets, mask=rotary_features[None, :], other=1.0)
-    sin = gl.load(sin_ptr + rope_offsets, mask=rotary_features[None, :], other=0.0)
-    rotary = normalized * cos + _rotate_half(normalized, rotary_dim) * sin
-    return gl.where(rotary_features[None, :], rotary, normalized), positions, features
+    values = projection
+    if norm_epsilon is not None:
+        variance = gl.sum(values * values, axis=1) / _GL_HEAD_DIM + norm_epsilon
+        inverse_rms = libdevice.rsqrt_rn(variance)
+        values = values * inverse_rms[:, None]  # pyright: ignore[reportOptionalSubscript]
+        if norm_weight_ptr is not None:
+            values = values * gl.load(norm_weight_ptr + features).to(gl.float32)[None, :]
+    if rotary_dim > 0:
+        rotary_features = features < rotary_dim
+        rope_offsets = positions[:, None] * rotary_dim + features[None, :]
+        cos = gl.load(cos_ptr + rope_offsets, mask=rotary_features[None, :], other=1.0)
+        sin = gl.load(sin_ptr + rope_offsets, mask=rotary_features[None, :], other=0.0)
+        rotary = values * cos + _rotate_half(values, rotary_dim) * sin
+        values = gl.where(rotary_features[None, :], rotary, values)
+    return values, positions, features
 
 
 @gluon.jit
