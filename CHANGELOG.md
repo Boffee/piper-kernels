@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-30
+
 ### Changed
 
 - `piper_kernels.weights`: added read-only / transcode-on-load `Fp8Tensor` (`float8_e4m3fn` /
@@ -4107,7 +4109,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/Boffee/piper-kernels/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Boffee/piper-kernels/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/Boffee/piper-kernels/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/Boffee/piper-kernels/compare/v0.10.1...v0.11.0
