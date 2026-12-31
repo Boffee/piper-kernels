@@ -272,7 +272,7 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):
   attr tensor_attribute_names: tuple
   attr tensor_data_names: tuple
   attr transposed: bool
-  classmethod from_hp(cls, hp_tensor: torch.Tensor, *, group_size: int, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotInt8Tensor
+  classmethod from_hp(cls, hp_tensor: torch.Tensor, *, group_size: int, act_per_tensor_scale: torch.Tensor | None = None, device: torch.device | str | None = None) -> ConvRotInt8Tensor
   classmethod from_quantized(cls, qdata: torch.Tensor, scale: torch.Tensor, *, group_size: int, logical_dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotInt8Tensor
   def __init__(self, qdata: torch.Tensor, scale: torch.Tensor, group_size: int, dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None, transposed: bool = False) -> None
   field act_per_tensor_scale: torch.Tensor | None
@@ -295,7 +295,7 @@ class ConvRotTrellisTensor(QuantizedWeight):
   attr tensor_data_names: tuple
   attr transposed: bool
   attr variable_storage_slots: tuple
-  classmethod from_hp(cls, hp_tensor: torch.Tensor, *, group_size: int, code_bits: float | torch.Tensor, block_size: int | None = None, hessian: torch.Tensor | TrellisHessian | None = None, hessian_damping: float | None = None, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotTrellisTensor
+  classmethod from_hp(cls, hp_tensor: torch.Tensor, *, group_size: int, code_bits: float | torch.Tensor, block_size: int | None = None, hessian: torch.Tensor | TrellisHessian | None = None, hessian_damping: float | None = None, act_per_tensor_scale: torch.Tensor | None = None, device: torch.device | str | None = None) -> ConvRotTrellisTensor
   classmethod from_quantized(cls, bitstreams: torch.Tensor, block_scales: torch.Tensor, scale: torch.Tensor, row_offsets: torch.Tensor | None = None, *, block_size: int, group_size: int, logical_dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None, slot_offsets: torch.Tensor | None = None) -> ConvRotTrellisTensor
   def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
   def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan

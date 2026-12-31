@@ -5,7 +5,7 @@ from typing import Any, ClassVar, Self, cast
 
 import torch
 
-from piper_kernels._validation import reject_autograd
+from piper_kernels._validation import is_fake_or_compiling, reject_autograd
 from piper_kernels.weights._convrot._quantization import (
     dequantize_weight,
     dequantize_weight_into,
@@ -14,8 +14,10 @@ from piper_kernels.weights._convrot.int8._quantization import quantize_weight
 from piper_kernels.weights._convrot.int8.validation import validate_storage
 from piper_kernels.weights._convrot.validation import (
     merge_act_per_tensor_scales,
+    resolve_target_device,
     validate_activation_scale,
     validate_group_size,
+    validate_hp_weight,
 )
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._matmul import register_matrix_ops
@@ -168,12 +170,26 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         *,
         group_size: int,
         act_per_tensor_scale: torch.Tensor | None = None,
+        device: torch.device | str | None = None,
     ) -> ConvRotInt8Tensor:
-        """Rotate and quantize a high-precision weight into ConvRot INT8 storage."""
+        """Rotate and quantize a high-precision weight into ConvRot INT8 storage.
+
+        Pass ``device`` to stream chunks directly onto a target device (for example,
+        quantizing a CPU or mmap-backed tensor onto CUDA without holding the full
+        high-precision weight in VRAM). Defaults to ``hp_tensor.device``.
+        """
         source = hp_tensor.detach()
+        validate_hp_weight(source, group_size, ndims=(2, 3, 5))
         if source.ndim == 3 and act_per_tensor_scale is not None:
             raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
-        qdata, scale = quantize_weight(source, group_size)
+        is_symbolic = is_fake_or_compiling((source,))
+        target_device = resolve_target_device(
+            source.device, device, prefix="ConvRot INT8", is_symbolic=is_symbolic
+        )
+        validate_activation_scale(act_per_tensor_scale, target_device, prefix="ConvRot INT8")
+        qdata, scale = quantize_weight(
+            source, group_size, target_device=target_device, is_symbolic=is_symbolic
+        )
         return cls(qdata, scale, group_size, source.dtype, act_per_tensor_scale)
 
     def _transcode_into(self, target: torch.Tensor) -> None:
