@@ -12,6 +12,7 @@ from piper_kernels._norm.validation import Norm, validate_norm_instance
 from piper_kernels._validation import (
     tensors_may_overlap,
     validate_positive_finite_float,
+    validate_workspace_bytes,
 )
 from piper_kernels.attention._piper import SparsePiperConfig
 from piper_kernels.attention._piper.validation import (
@@ -157,7 +158,7 @@ class ProjectedAttentionPlan:
     is_causal: bool
     window_left: int | None
     window_right: int | None
-    chunk_rows: int | None
+    workspace_bytes: int | None
     head_slices: int
     has_quantized_weight: bool
     kv_source: torch.Tensor | PreparedActivation
@@ -822,7 +823,7 @@ def validate_projected_attention(  # noqa: PLR0913
     residual_gate_indices: torch.Tensor | None,
     python_indexing: bool,
     out: torch.Tensor | None,
-    chunk_rows: int | None,
+    workspace_bytes: int | None,
     head_slices: int,
     sinks: torch.Tensor | None,
     attn_gate: torch.Tensor | None,
@@ -835,8 +836,7 @@ def validate_projected_attention(  # noqa: PLR0913
 
     if not _is_positive_int(head_dim):
         raise ValueError(f"projected_attention head_dim must be a positive integer, got {head_dim}")
-    if chunk_rows is not None and not _is_positive_int(chunk_rows):
-        raise ValueError("projected_attention chunk_rows must be a positive integer or None")
+    validate_workspace_bytes(workspace_bytes, operator="projected_attention")
     if not _is_positive_int(head_slices):
         raise ValueError("projected_attention head_slices must be a positive integer")
 
@@ -1035,7 +1035,7 @@ def validate_projected_attention(  # noqa: PLR0913
         is_causal=is_causal,
         window_left=window_left,
         window_right=window_right,
-        chunk_rows=chunk_rows,
+        workspace_bytes=workspace_bytes,
         head_slices=resolved_head_slices,
         has_quantized_weight=has_quantized_weight,
         kv_source=kv_source,

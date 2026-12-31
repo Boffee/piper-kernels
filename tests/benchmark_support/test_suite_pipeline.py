@@ -82,16 +82,16 @@ def _fused_graph(argument_style):
     index = next(
         i
         for i, argument in enumerate(target._schema.arguments)
-        if argument.name == "query_chunk_rows"
+        if argument.name == "workspace_bytes"
     )
     graph = torch.fx.Graph()
     operand = graph.placeholder("operand")
     args = (operand,) * index
     kwargs = {}
     if argument_style == "positional":
-        args += (4096,)
+        args += (64 * 1024 * 1024,)
     elif argument_style == "keyword":
-        kwargs["query_chunk_rows"] = 4096
+        kwargs["workspace_bytes"] = 64 * 1024 * 1024
     node = graph.call_function(target, args=args, kwargs=kwargs)
     graph.output(node)
     return graph, node
@@ -104,7 +104,7 @@ def test_capture_reports_actual_window_without_rewriting_graph(sparse, argument_
     args, kwargs = node.args, node.kwargs.copy()
     capture = pipeline.CaptureFusion(sparse=sparse)
     capture(graph, True)
-    assert capture.query_chunk_rows == (None if argument_style == "default" else 4096)
+    assert capture.workspace_bytes == (None if argument_style == "default" else 64 * 1024 * 1024)
     assert node.args == args
     assert node.kwargs == kwargs
     # Projection producers are required too; a lone output node is insufficient evidence.

@@ -17,7 +17,11 @@ from piper_kernels._input_activations import (
     validate_activation_op_args,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._validation import is_fake_or_compiling, tensors_may_overlap
+from piper_kernels._validation import (
+    is_fake_or_compiling,
+    tensors_may_overlap,
+    validate_workspace_bytes,
+)
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import dispatch, validation
@@ -156,6 +160,7 @@ def _moe_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by t
     down_block_size: int = 0,
     act_params: Sequence[float] | None = None,
     logical_dtype: torch.dtype | None = None,
+    workspace_bytes: int | None = None,
 ) -> torch.Tensor:
     """Execute a slot-indirect unquantized or quantized MoE FFN and return a fresh output tensor."""
     validated_activation = validate_activation_op_args(
@@ -192,6 +197,7 @@ def _moe_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema required by t
             False,
             active_slots_hint,
             logical_dtype,
+            workspace_bytes,
         )
     )
 
@@ -237,6 +243,7 @@ def _moe_ffn_inplace_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema requi
     down_block_size: int = 0,
     act_params: Sequence[float] | None = None,
     logical_dtype: torch.dtype | None = None,
+    workspace_bytes: int | None = None,
 ) -> None:
     """Execute a slot-indirect unquantized or quantized MoE FFN into caller-owned ``out``."""
     validated_activation = validate_activation_op_args(
@@ -273,6 +280,7 @@ def _moe_ffn_inplace_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema requi
             accumulate,
             active_slots_hint,
             logical_dtype,
+            workspace_bytes,
         )
     )
 
@@ -327,7 +335,7 @@ def _dispatch_moe_ffn_op(ops: MoEOperands) -> torch.Tensor:
     return out
 
 
-def moe_ffn(
+def moe_ffn(  # noqa: PLR0913 - public MoE FFN API
     input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     gate_up_weight: torch.Tensor,
     down_weight: torch.Tensor,
@@ -339,6 +347,7 @@ def moe_ffn(
     out: torch.Tensor | None = None,
     accumulate: bool = False,
     active_slots_hint: int | None = None,
+    workspace_bytes: int | None = None,
 ) -> torch.Tensor:
     """Execute a routed MoE FFN over 3-D unquantized or quantized slot weights.
 
@@ -356,11 +365,16 @@ def moe_ffn(
     ``stride(-1) == 1`` with disjoint rows for ``M > 1`` (``out is input`` is
     supported zero-copy at ``M == 1``) and must not alias weight storage or use
     negated/conjugated views.
+
+    ``workspace_bytes`` sets an optional positive soft byte cap on ephemeral per-chunk
+    routed activation scratch buffers (default 512 MiB; clamped to at least one row;
+    excludes caller inputs and the returned output tensor).
     """
     if not isinstance(accumulate, bool):
         raise TypeError("MoE accumulate must be a bool")
     if accumulate and out is None:
         raise ValueError("accumulate=True requires a caller-owned out tensor")
+    validate_workspace_bytes(workspace_bytes, operator="MoE")
 
     storage, logical_dtype, hidden_size, device, weight_format = validation.extract_weight_storage(
         gate_up_weight,
@@ -403,6 +417,7 @@ def moe_ffn(
             accumulate=accumulate,
             active_slots_hint=hint,
             logical_dtype=op_logical_dtype,
+            workspace_bytes=workspace_bytes,
         )
     )
 

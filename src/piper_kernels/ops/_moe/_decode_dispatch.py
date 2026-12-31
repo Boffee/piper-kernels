@@ -248,9 +248,13 @@ def dispatch_w8a8_gemv_chunks(  # noqa: PLR0913 - shared GEMV input-prep and chu
     num_sms = device_multiprocessor_count(input_2d.device)
     up_n_tiles, up_k_iters, up_tile_bytes = up_geom
     down_n_tiles, down_k_iters, down_tile_bytes = down_geom
-    inp_q_2d, inp_s_1d = prepare_input(input_2d, prepared_scale)
+    prep_s_full = None if prepared_scale is None else prepared_scale.reshape(rows)
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
+        inp_q_chunk, inp_s_chunk = prepare_input(
+            input_2d[start:end],
+            None if prep_s_full is None else prep_s_full[start:end],
+        )
         num_pairs = (end - start) * top_k
         if batched:
             active_tiles = min(
@@ -283,8 +287,8 @@ def dispatch_w8a8_gemv_chunks(  # noqa: PLR0913 - shared GEMV input-prep and chu
         )
         _run_w8a8_chunk(
             ctx,
-            inp_q_2d[start:end],
-            inp_s_1d[start:end],
+            inp_q_chunk,
+            inp_s_chunk,
             ids_2d[start:end],
             weights_2d[start:end],
             out_2d[start:end],

@@ -24,9 +24,10 @@ from .reference import apply_residual, ffn_slice
 from .validation import (
     LinearOperands,
     ValidatedFfn,
-    generic_default_chunk_rows,
     is_convrot_int8,
     is_convrot_trellis,
+    resolve_convrot_int8_chunk_rows,
+    resolve_generic_chunk_rows,
     validate_convrot_int8_ffn,
 )
 
@@ -215,21 +216,21 @@ def run_chunked_ffn(
     gate_up: LinearOperands,
     down: LinearOperands,
     activation: Activation,
-    chunk_rows: int,
+    workspace_bytes: int | None = None,
     *,
     residual_add: ResidualAdd | None = None,
     out: torch.Tensor | None = None,
     prepared_scale: torch.Tensor | None = None,
     logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Project, activate, and down-project row chunks with topology-sized workspaces."""
+    """Project, activate, and down-project row chunks bounded by ``workspace_bytes``."""
     input_features, intermediate_features, output_features, resolved_dtype = (
         validate_convrot_int8_ffn(
             input,
             gate_up,
             down,
             activation,
-            chunk_rows,
+            workspace_bytes,
             prepared_scale=prepared_scale,
             logical_dtype=logical_dtype,
         )
@@ -239,6 +240,15 @@ def run_chunked_ffn(
     backend = int8_backend.require_linear_backend(input)
     leading_shape = tuple(input.shape[:-1])
     rows = math.prod(leading_shape)
+    chunk_rows = resolve_convrot_int8_chunk_rows(
+        gate_up.weight_qdata,
+        down.weight_qdata,
+        activation,
+        adds_residual=residual_add is not None,
+        logical_dtype=resolved_dtype,
+        total_rows=rows,
+        workspace_bytes=workspace_bytes,
+    )
     capacity = min(rows, chunk_rows)
     input_2d = input.view(rows, input_features)
     source_q_2d = input_2d if prepared_scale is not None else None
@@ -524,19 +534,24 @@ def run_generic_ffn(  # noqa: PLR0913
     residual_gate_indices: torch.Tensor | None,
     python_indexing: bool,
     out: torch.Tensor | None,
-    chunk_rows: int | None,
+    workspace_bytes: int | None,
 ) -> torch.Tensor:
     """Execute unquantized, Trellis, or mixed-format FFN with bounded row chunking."""
     is_compiling = torch.compiler.is_compiling()
-    default_chunk = generic_default_chunk_rows(spec.input_dtype, gate_up_weight.shape[0])
-    resolved_chunk = default_chunk if chunk_rows is None else chunk_rows
+    resolved_chunk = resolve_generic_chunk_rows(
+        spec.input_dtype,
+        gate_up_weight.shape[0],
+        spec.activation,
+        total_rows=spec.rows,
+        workspace_bytes=workspace_bytes,
+    )
     ref_tensor = input.data if isinstance(input, PreparedActivation) else input
     should_chunk = (
         isinstance(spec.rows, int)
         and spec.rows > resolved_chunk
         and spec.device.type != "meta"
         and not is_fake_tensor(ref_tensor)
-        and (not is_compiling or chunk_rows is not None)
+        and (not is_compiling or workspace_bytes is not None)
     )
     if not should_chunk:
         projected = _run_generic_ffn_slice(

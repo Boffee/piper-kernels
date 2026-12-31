@@ -15,6 +15,7 @@ from .gdn_chunk import (
     gdn_chunk_state_scan_kernel,
     gdn_chunk_wy_kernel,
     gdn_prepare_qk_kernel,
+    gdn_state_slot_transfer_kernel,
 )
 from .gdn_recurrent import gdn_recurrent_kernel
 
@@ -29,5 +30,6 @@ __all__ = [
     "gdn_chunk_wy_kernel",
     "gdn_prepare_qk_kernel",
     "gdn_recurrent_kernel",
+    "gdn_state_slot_transfer_kernel",
     "softplus_decay_gates_kernel",
 ]

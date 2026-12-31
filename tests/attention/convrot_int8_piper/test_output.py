@@ -289,20 +289,25 @@ def _meta_residual_args(base: torch.Tensor, *, profile_heads: int = 3) -> tuple[
 @pytest.mark.gpu
 @_REQUIRE_OUTPUT
 @pytest.mark.parametrize(
-    ("batch", "seq", "chunk_rows", "bias", "bias_dtype", "static"),
+    ("batch", "seq", "workspace_bytes", "bias", "bias_dtype", "static"),
     [
-        (1, 64, 64, False, torch.bfloat16, False),
-        (1, 64, 64, False, torch.bfloat16, True),
-        (1, 65, 64, True, torch.bfloat16, False),
-        (1, 65, 64, True, torch.bfloat16, True),
-        (2, 193, 128, True, torch.bfloat16, False),
-        (2, 193, 128, True, torch.bfloat16, True),
-        (1, 65, 64, True, torch.float16, False),
-        (1, 65, 64, True, torch.float32, False),
+        (1, 64, 1, False, torch.bfloat16, False),
+        (1, 64, 1, False, torch.bfloat16, True),
+        (1, 65, 1, True, torch.bfloat16, False),
+        (1, 65, 1, True, torch.bfloat16, True),
+        (2, 193, 2 * 128 * _HEADS * _HEAD_DIM * 4, True, torch.bfloat16, False),
+        (2, 193, 2 * 128 * _HEADS * _HEAD_DIM * 4, True, torch.bfloat16, True),
+        (1, 65, 1, True, torch.float16, False),
+        (1, 65, 1, True, torch.float32, False),
     ],
 )
 def test_projected_query_attention_output_matches_materialized_boundary(
-    batch: int, seq: int, chunk_rows: int, bias: bool, bias_dtype: torch.dtype, static: bool
+    batch: int,
+    seq: int,
+    workspace_bytes: int,
+    bias: bool,
+    bias_dtype: torch.dtype,
+    static: bool,
 ) -> None:
     input_scale = torch.tensor(0.04, device="cuda") if static else None
     arguments, expected = _arguments(
@@ -310,7 +315,7 @@ def test_projected_query_attention_output_matches_materialized_boundary(
     )
     with torch.no_grad():
         actual = output_fusion.projected_query_attention_output_op(
-            *arguments, chunk_rows, output_input_scale=input_scale
+            *arguments, workspace_bytes, output_input_scale=input_scale
         )
     assert expected is not None
     assert (actual.shape, actual.dtype) == ((batch, seq, _OUTPUT_FEATURES), torch.bfloat16)
@@ -338,7 +343,7 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
         batch=1, sequence_length=193, bias=True, force_blocks=force_blocks
     )
     with torch.no_grad():
-        actual = output_fusion.projected_query_attention_output_op(*arguments, 64, **force_blocks)
+        actual = output_fusion.projected_query_attention_output_op(*arguments, 1, **force_blocks)
     assert expected is not None
     assert_fusion_output_close(actual, expected)
 
@@ -348,11 +353,11 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
 def test_projected_query_attention_output_obeys_a_nondefault_current_stream() -> None:
     arguments, _ = _arguments(batch=1, sequence_length=193, bias=False, compute_expected=False)
     with torch.no_grad():
-        expected = output_fusion.projected_query_attention_output_op(*arguments, 128)
+        expected = output_fusion.projected_query_attention_output_op(*arguments, 1)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.no_grad(), torch.cuda.stream(stream):
-        actual = output_fusion.projected_query_attention_output_op(*arguments, 128)
+        actual = output_fusion.projected_query_attention_output_op(*arguments, 1)
     stream.synchronize()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -381,7 +386,7 @@ def test_projected_query_attention_output_supports_bounded_attention_features(
     c_gate, c_scale, c_blocks = coarse_spec if coarse_spec is not None else (None, None, None)
     with torch.no_grad():
         actual = output_fusion.projected_query_attention_output_op(
-            *op_args, 64, block_lengths, c_gate, c_scale, c_blocks, sparse_query_blocks
+            *op_args, 1, block_lengths, c_gate, c_scale, c_blocks, sparse_query_blocks
         )
     assert expected is not None
     assert actual.shape == expected.shape == (1, 192, _OUTPUT_FEATURES)
@@ -403,7 +408,7 @@ def test_projected_query_attention_output_projects_a_bounded_coarse_gate(
     stream = torch.cuda.Stream() if nondefault_stream else torch.cuda.current_stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        actual = output_fusion.projected_query_attention_output_op(*op_args, 64, **gate_kw)
+        actual = output_fusion.projected_query_attention_output_op(*op_args, 1, **gate_kw)
     stream.synchronize()
     assert expected is not None
     assert_fusion_output_close(actual, expected)
@@ -411,13 +416,13 @@ def test_projected_query_attention_output_projects_a_bounded_coarse_gate(
 
 @pytest.mark.gpu
 @_REQUIRE_OUTPUT
-def test_sparse_output_custom_ops_pass_opcheck_and_reject_bad_chunks() -> None:
+def test_sparse_output_custom_ops_pass_opcheck_and_reject_bad_workspace_bytes() -> None:
     arguments, _ = _arguments(batch=1, sequence_length=128, bias=True, compute_expected=False)
     with torch.no_grad():
         for static in (False, True):
             _assert_opcheck(
                 output_fusion.projected_query_attention_output_op,
-                (*arguments, 64),
+                (*arguments, 1),
                 {"output_input_scale": torch.tensor(0.04, device="cuda") if static else None},
             )
         assert isinstance(arguments[9], torch.Tensor)
@@ -431,17 +436,19 @@ def test_sparse_output_custom_ops_pass_opcheck_and_reject_bad_chunks() -> None:
             )
             _assert_opcheck(
                 output_fusion.projected_query_attention_output_op,
-                (*arguments, 64),
+                (*arguments, 1),
                 {"attn_gate": attn_gate},
             )
             _assert_opcheck(
                 output_fusion.projected_query_attention_residual_add_op,
-                (base, gate, gate_idx, False, *arguments, 64),
+                (base, gate, gate_idx, False, *arguments, 1),
                 {"attn_gate": attn_gate},
             )
-    for bad_chunk in (0, 63, 65):
-        with pytest.raises(ValueError, match="positive multiple of 64"):
-            output_fusion.projected_query_attention_output_op(*arguments, bad_chunk)
+    for bad_budget in (0, -64):
+        with pytest.raises(ValueError, match="workspace_bytes"):
+            output_fusion.projected_query_attention_output_op(*arguments, bad_budget)
+    with pytest.raises(RuntimeError, match="workspace_bytes"):
+        output_fusion.projected_query_attention_output_op(*arguments, 1.5)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -636,7 +643,7 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
 @pytest.mark.parametrize("coarse", [False, True])
 def test_residual_add_matches_materialized_projected_query_output(seq: int, coarse: bool) -> None:
     op_args, _ = _arguments(batch=1, sequence_length=seq, bias=True, compute_expected=False)
-    attn_operands = (*op_args, 64)
+    attn_operands = (*op_args, 1)
     optional = _projected_coarse_gate(seq)[1] if coarse else {}
     with torch.no_grad():
         projected = output_fusion.projected_query_attention_output_op(*attn_operands, **optional)

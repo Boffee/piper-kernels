@@ -132,7 +132,7 @@ class SparseOutputOperands:
     bias: torch.Tensor | None
     group_size: int
     output_dtype: torch.dtype
-    query_chunk_rows: int | None = None
+    workspace_bytes: int | None = None
     block_lengths: torch.Tensor | None = None
     coarse_gate: torch.Tensor | None = None
     coarse_scale: float | None = None

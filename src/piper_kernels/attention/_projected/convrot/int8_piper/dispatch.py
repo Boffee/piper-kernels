@@ -55,7 +55,6 @@ from .validation import (
     validate_value_inputs,
 )
 
-DEFAULT_QUERY_CHUNK_ROWS = output_pipeline.DEFAULT_QUERY_CHUNK_ROWS
 select_workspace_query_chunk_rows = output_pipeline.select_workspace_query_chunk_rows
 _MIN_PROJECTED_GATE_PIPELINE_CHUNKS = 8
 
@@ -783,21 +782,18 @@ def _run_validated_output_pipeline(
         projection_backend=projection_backend,
         validated_shape=validated_shape,
     )
-    resolved_chunk_rows = (
-        select_workspace_query_chunk_rows(
-            validated_shape,
-            alignment=2 * TILE_ROWS if operands.is_dense else TILE_ROWS,
-            output_dtype=operands.output_dtype,
-            allocates_attention_buffer=(
-                residual_add is not None
-                or operands.weight_qdata.shape[0] < validated.heads * validated.head_dim
-            ),
-            has_projected_auxiliary=validated.has_projected_gate,
-            overlap_streams=projection_backend.overlap_streams,
-            balance=True,
-        )
-        if operands.query_chunk_rows is None
-        else operands.query_chunk_rows
+    resolved_chunk_rows = select_workspace_query_chunk_rows(
+        validated_shape,
+        alignment=2 * TILE_ROWS if operands.is_dense else TILE_ROWS,
+        output_dtype=operands.output_dtype,
+        allocates_attention_buffer=(
+            residual_add is not None
+            or operands.weight_qdata.shape[0] < validated.heads * validated.head_dim
+        ),
+        has_projected_auxiliary=validated.has_projected_gate,
+        overlap_streams=projection_backend.overlap_streams,
+        balance=True,
+        workspace_bytes=operands.workspace_bytes,
     )
     project_chunk, projector_tensors = prepare_chunk_projector(
         validated.sequence_length,
@@ -894,7 +890,6 @@ def run_projected_query_attention_residual_add(
 
 
 __all__ = [
-    "DEFAULT_QUERY_CHUNK_ROWS",
     "PreparedSparseAttentionContext",
     "launch_key_projection",
     "launch_projected_query_chunk",

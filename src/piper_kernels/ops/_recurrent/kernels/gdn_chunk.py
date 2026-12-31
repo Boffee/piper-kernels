@@ -1015,3 +1015,43 @@ def gdn_chunk_output_kernel(
         out.to(o_ptr.dtype.element_ty),
         mask=t_mask[:, None] & v_mask[None, :],
     )
+
+
+@triton.jit
+def gdn_state_slot_transfer_kernel(
+    user_ptr,
+    carry_ptr,
+    state_idx_ptr,
+    num_slots,
+    h_v,
+    d_k,
+    d_v,
+    stride_ub,
+    stride_uh,
+    stride_uk,
+    stride_uv,
+    stride_si,
+    to_carry: tl.constexpr,
+    block_n: tl.constexpr,
+):
+    """Gather/scatter indexed GDN state slots between user pool and contiguous FP32 carry."""
+    bh = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    b = bh // h_v
+    hv = bh % h_v
+    slot = tl.load(state_idx_ptr + b * stride_si).to(tl.int64)
+    valid = (slot >= 0) & (slot < num_slots)
+    offs_n = pid_n * block_n + tl.arange(0, block_n).to(tl.int64)
+    mask = offs_n < (d_k * d_v)
+    offs_k = offs_n // d_v
+    offs_v = offs_n % d_v
+    carry_ptrs = carry_ptr + (bh * d_k) * d_v + offs_n
+    user_ptrs = (
+        user_ptr + slot * stride_ub + hv * stride_uh + offs_k * stride_uk + offs_v * stride_uv
+    )
+    if to_carry:
+        val = tl.load(user_ptrs, mask=mask & valid, other=0.0).to(tl.float32)
+        tl.store(carry_ptrs, val, mask=mask)
+    elif valid:
+        val = tl.load(carry_ptrs, mask=mask, other=0.0).to(user_ptr.dtype.element_ty)
+        tl.store(user_ptrs, val, mask=mask)

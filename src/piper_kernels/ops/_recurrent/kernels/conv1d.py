@@ -141,6 +141,7 @@ def _eval_conv1d_2d_tile(
     ring_pos,
     tile_t_start,
     offs_t,
+    offs_y,
     offs_c,
     c_mask,
     mask_2d,
@@ -212,7 +213,7 @@ def _eval_conv1d_2d_tile(
     if apply_silu:
         acc = acc * tl.sigmoid(acc)
     tl.store(
-        y_ptr + b * stride_yb + offs_t[:, None] * stride_yt + offs_c[None, :] * stride_yc,
+        y_ptr + b * stride_yb + offs_y[:, None] * stride_yt + offs_c[None, :] * stride_yc,
         acc.to(y_ptr.dtype.element_ty),
         mask=mask_2d,
     )
@@ -225,6 +226,7 @@ def _commit_conv_state(
     valid_slot,
     state_len,
     ring_pos,
+    ring_offset,
     ring_size,
     seq_len,
     offs_c,
@@ -248,7 +250,7 @@ def _commit_conv_state(
         max_prefix = tl.maximum(state_len, ring_size - state_len)
         k_write = tl.where(seq_len <= max_prefix, seq_len, state_len)
         start_j = seq_len - k_write
-        dst_t = _ring_wrap(ring_pos + start_j, ring_size, pow2_ring=pow2_ring)
+        dst_t = _ring_wrap(ring_pos + ring_offset + start_j, ring_size, pow2_ring=pow2_ring)
         zero_i64 = tl.full((), 0, dtype=tl.int64)
         for step in range(k_write):
             j = start_j + step
@@ -341,6 +343,7 @@ def causal_conv1d_step_kernel(
         ring_pos,
         0,
         offs_t,
+        offs_t,
         offs_c,
         c_mask,
         mask_2d,
@@ -428,6 +431,8 @@ def causal_conv1d_prefill_kernel(
     stride_yb,
     stride_yt,
     stride_yc,
+    t_start,
+    window_len,
     has_bias: tl.constexpr,
     apply_silu: tl.constexpr,
     has_state: tl.constexpr,
@@ -445,11 +450,12 @@ def causal_conv1d_prefill_kernel(
     b = (pid_cb // num_c_tiles).to(tl.int64)
     pid_t = tl.program_id(1).to(tl.int64)
 
-    tile_t_start = pid_t * block_t
+    offs_y = pid_t * block_t + tl.arange(0, block_t).to(tl.int64)
+    tile_t_start = t_start + pid_t * block_t
     offs_t = tile_t_start + tl.arange(0, block_t).to(tl.int64)
     offs_c = pid_c * block_c + tl.arange(0, block_c).to(tl.int64)
     c_mask = offs_c < channels
-    mask_2d = (offs_t < seq_len)[:, None] & c_mask[None, :]
+    mask_2d = (offs_y < window_len)[:, None] & c_mask[None, :]
 
     slot, valid_slot, ring_pos = _resolve_conv_slot(
         b,
@@ -474,6 +480,7 @@ def causal_conv1d_prefill_kernel(
         ring_pos,
         tile_t_start,
         offs_t,
+        offs_y,
         offs_c,
         c_mask,
         mask_2d,
@@ -522,6 +529,7 @@ def causal_conv1d_commit_state_kernel(
     stride_sc,
     stride_cp,
     stride_si,
+    ring_offset,
     pow2_ring: tl.constexpr,
     has_state_indices: tl.constexpr,
     block_c: tl.constexpr,
@@ -549,6 +557,7 @@ def causal_conv1d_commit_state_kernel(
         valid_slot,
         state_len,
         ring_pos,
+        ring_offset,
         ring_size,
         seq_len,
         offs_c,

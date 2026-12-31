@@ -12,6 +12,7 @@ from piper_kernels._input_activations import (
     validate_activation_op_args,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._validation import DEFAULT_WORKSPACE_BYTES, balance_chunk_size
 from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 if TYPE_CHECKING:
@@ -42,7 +43,6 @@ TRELLIS_GLUON_BLOCK_SIZES: tuple[int, ...] = (64, 128, 256)
 BATCH_BLOCK_M = 16
 BUCKET_MAX_PAIRS = 1024
 
-PREFILL_WORKSPACE_BYTES = 512 * 1024 * 1024
 PREFILL_BUCKET_BLOCK_P = 256
 PREFILL_BUCKET_SCAN_BLOCK_S = 1024
 PREFILL_BUCKET_NUM_WARPS = 4
@@ -67,6 +67,7 @@ _OP_TAIL_DEFAULTS: tuple[object, ...] = (
     None,
     0,
     0,
+    None,
     None,
     None,
 )
@@ -135,15 +136,23 @@ def prefill_bytes_per_pair(
     return 8 + max(mid + act, act + down, 8)
 
 
-def max_prefill_pairs(bytes_per_pair: int) -> int:
-    """Return the maximum routed pairs per prefill chunk fitting ``PREFILL_WORKSPACE_BYTES``."""
-    return max(1, PREFILL_WORKSPACE_BYTES // max(1, bytes_per_pair))
+def max_prefill_pairs(bytes_per_pair: int, *, workspace_bytes: int | None = None) -> int:
+    """Return the maximum routed pairs per prefill chunk fitting ``workspace_bytes``."""
+    budget = DEFAULT_WORKSPACE_BYTES if workspace_bytes is None else workspace_bytes
+    return max(1, budget // max(1, bytes_per_pair))
 
 
-def select_prefill_chunk_rows(rows: int, top_k: int, bytes_per_pair: int) -> int:
+def select_prefill_chunk_rows(
+    rows: int,
+    top_k: int,
+    bytes_per_pair: int,
+    *,
+    workspace_bytes: int | None = None,
+) -> int:
     """Bound and balance rows per prefill chunk to fit the prefill workspace budget."""
-    max_rows = max(1, min(rows, max_prefill_pairs(bytes_per_pair) // top_k))
-    return cdiv(rows, cdiv(rows, max_rows))
+    max_pairs = max_prefill_pairs(bytes_per_pair, workspace_bytes=workspace_bytes)
+    max_rows = max(1, min(rows, max_pairs // top_k))
+    return balance_chunk_size(rows, max_rows)
 
 
 def expected_skewed_m_tiles(num_pairs: int, active_slots: int, block_m: int) -> int:
@@ -157,16 +166,23 @@ def clamp_batched_gemv_block_m(max_block_m: int, rows: int) -> int:
 
 
 def select_moe_execution_regime(
-    rows: int, top_k: int, bytes_per_pair: int
+    rows: int,
+    top_k: int,
+    bytes_per_pair: int,
+    *,
+    workspace_bytes: int | None = None,
 ) -> tuple[Literal["m1", "batched", "prefill"], int]:
     """Choose between ``m1``, single-CTA bucketable ``batched``, and chunked ``prefill``."""
     if rows == 1:
         return "m1", 1
-    if rows * top_k <= BUCKET_MAX_PAIRS:
+    max_pairs = max_prefill_pairs(bytes_per_pair, workspace_bytes=workspace_bytes)
+    if rows * top_k <= BUCKET_MAX_PAIRS and rows * top_k <= max_pairs:
         return "batched", rows
-    if top_k > max_prefill_pairs(bytes_per_pair):
+    if top_k > max_pairs:
         return "m1", 1
-    return "prefill", select_prefill_chunk_rows(rows, top_k, bytes_per_pair)
+    return "prefill", select_prefill_chunk_rows(
+        rows, top_k, bytes_per_pair, workspace_bytes=workspace_bytes
+    )
 
 
 def select_prefill_block_m(
@@ -352,6 +368,7 @@ class MoEOperands:
     accumulate: bool = False
     active_slots_hint: int = 0
     logical_dtype: torch.dtype | None = None
+    workspace_bytes: int | None = None
 
     @classmethod
     def from_op_args(cls, *args: object, inplace: bool) -> MoEOperands:
@@ -399,6 +416,7 @@ class MoEOperands:
             accumulate=acc,
             active_slots_hint=tail[3],
             logical_dtype=tail[13],
+            workspace_bytes=tail[14],
         )
 
     def op_args(self, *, inplace: bool) -> tuple[Any, ...]:
@@ -429,6 +447,7 @@ class MoEOperands:
             w.down_block_size,
             act._pack_op_params(),
             self.logical_dtype,
+            self.workspace_bytes,
         )
         if inplace:
             assert self.out is not None
@@ -455,6 +474,7 @@ class MoEOperands:
             w.gate_up_block_size,
             w.down_block_size,
             self.logical_dtype,
+            self.workspace_bytes,
         )
 
 
@@ -596,6 +616,7 @@ class Int8MoEPlanInputs:
     gate_up_out: int
     logical_dtype_supported: bool = True
     weights_aligned: bool = True
+    workspace_bytes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,6 +640,7 @@ class TrellisMoEPlanInputs:
     down_aligned: bool = True
     up_qdata_align8: bool = True
     num_sms: int = 0
+    workspace_bytes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -826,9 +848,15 @@ def resolve_quantized_moe_regime(
         gate_up_out=inp.gate_up_out,
         logical_elem_bytes=inp.logical_elem_bytes,
     )
-    regime, chunk_rows = select_moe_execution_regime(inp.rows, inp.top_k, bpp)
+    regime, chunk_rows = select_moe_execution_regime(
+        inp.rows, inp.top_k, bpp, workspace_bytes=inp.workspace_bytes
+    )
     prefill_rows = (
-        chunk_rows if regime == "prefill" else select_prefill_chunk_rows(inp.rows, inp.top_k, bpp)
+        chunk_rows
+        if regime == "prefill"
+        else select_prefill_chunk_rows(
+            inp.rows, inp.top_k, bpp, workspace_bytes=inp.workspace_bytes
+        )
     )
     return (
         regime,
@@ -916,6 +944,7 @@ class MoERunOperands:
     intermediate_size: int
     gate_up_out: int
     activation: Activation
+    workspace_bytes: int | None = None
 
 
 __all__ = [
@@ -928,7 +957,6 @@ __all__ = [
     "PREFILL_BUCKET_NUM_WARPS",
     "PREFILL_BUCKET_SCAN_BLOCK_S",
     "PREFILL_GROUP_M",
-    "PREFILL_WORKSPACE_BYTES",
     "SHARED_STAGES",
     "TRELLIS_GLUON_BLOCK_SIZES",
     "WEIGHTED_REDUCE_BLOCK_N",

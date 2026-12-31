@@ -128,6 +128,7 @@ def _dispatch_int8_moe(
             gate_up_out=ctx.gate_up_out,
             logical_dtype_supported=(out_2d.dtype in SUPPORTED_LOGICAL_DTYPES),
             weights_aligned=int8_gemv_weights_aligned(ctx),
+            workspace_bytes=ctx.workspace_bytes,
         )
     )
     if plan.kind == "gemv":
@@ -228,6 +229,7 @@ def _dispatch_trellis_moe(
             ),
             up_qdata_align8=is_trellis_qdata_aligned(w.gate_up_qdata, min_bytes=8, align_bytes=8),
             num_sms=device_multiprocessor_count(input_2d.device),
+            workspace_bytes=ctx.workspace_bytes,
         )
     )
     if plan.kind == "w8a8_decode":
@@ -331,6 +333,7 @@ def run_moe_ffn(
         intermediate_size=intermediate_size,
         gate_up_out=gate_up_out,
         activation=w.activation,
+        workspace_bytes=ops.workspace_bytes,
     )
 
     if w.gate_up_block_scales is not None:

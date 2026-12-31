@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`, `piper_kernels.attention`: standardized workspace-bounded prefill
+  chunking on a single optional `workspace_bytes: int | None = None` soft scratch cap
+  (default 512 MiB) across `gated_delta_net`, `ffn`, `projected_attention`, and `moe_ffn`
+  (replacing `chunk_rows` on `ffn` and `projected_attention` and `chunk_rows` /
+  `query_chunk_rows` on their `custom_op` schemas). Added balanced 64-token windowed
+  execution with FP32 carry-state handoff, windowed fused `causal_conv1d`, and per-window
+  unfused output-norm fallback to `gated_delta_net` so long-context prefill bounds scratch
+  VRAM with bitwise-identical outputs, updated `tests/public_api_snapshot.txt`.
 - `piper_kernels.weights`: decoupled 3-D Block-LDLQ Trellis encoding's per-slot FP32 feedback
   residency budget (512 MiB) from Cholesky factorization's 64 MiB temporary scratch cap and
   removed the `slot_chunk = 1` throttle on strided 3-D weights with shared 2-D Hessians

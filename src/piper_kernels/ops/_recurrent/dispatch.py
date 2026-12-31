@@ -10,12 +10,7 @@ from typing import Literal
 
 import torch
 
-from piper_kernels._norm import (
-    Norm,
-    can_launch_norm,
-    norm_reference,
-    norm_triton,
-)
+from piper_kernels._norm import Norm
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import acquire_last_cta_counters, cdiv, device_context
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
@@ -31,7 +26,12 @@ from ._conv1d_dispatch import (
     stride0,
     strides,
 )
-from ._gdn_chunk_dispatch import GdnLaunchSpec, launch_gdn_chunked, unpack_out_norm
+from ._gdn_chunk_dispatch import (
+    GdnLaunchSpec,
+    apply_out_norm_fallback,
+    launch_gdn_chunked,
+    unpack_out_norm,
+)
 from ._nvidia.backend import BACKEND as _NVIDIA_BACKEND
 from ._planning import next_pow2
 from .contracts import (
@@ -44,7 +44,6 @@ from .contracts import (
     GdnRecurrentPlan,
     RecurrentBackend,
 )
-from .reference import update_gdn_pending_buffers
 
 
 def select_recurrent_backend(
@@ -94,20 +93,6 @@ def launch_causal_conv1d(
         commit=commit,
         plan=plan,
     )
-
-
-def _apply_out_norm_fallback(
-    raw_output: torch.Tensor,
-    out_norm: Norm,
-    *,
-    output_dtype: torch.dtype,
-) -> torch.Tensor:
-    """Apply FP32 output RMSNorm + optional gate before casting to ``output_dtype``."""
-    gate = out_norm._gate
-    if (gate is None or gate.stride(-1) == 1) and can_launch_norm(raw_output, gate, None):
-        output = torch.empty(raw_output.shape, dtype=output_dtype, device=raw_output.device)
-        return norm_triton(raw_output, out_norm, out=output)
-    return norm_reference(raw_output, out_norm).to(output_dtype)
 
 
 def _launch_gdn_recurrent(
@@ -314,6 +299,7 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
     conv_dilation: int = 1,
     conv_activation: Literal["silu"] | None = "silu",
     update_pending: bool = False,
+    workspace_bytes: int | None = None,
     backend: RecurrentBackend | None = None,
 ) -> torch.Tensor:
     """Launch Gated DeltaNet / Gated DeltaProduct GPU kernels on ``query.device``."""
@@ -365,32 +351,6 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
         and rec_plan.use_pdl
     )
 
-    if conv_weight is not None and seq_len > 0:
-        q_dim = h_k * d_k
-        k_dim = h_k * n_h * d_k
-        qkv = pack_qkv_for_conv(query, key, value)
-        conv_plan = be.plan_conv1d(
-            target,
-            CausalConv1dInputs(channels=qkv.shape[2], seq_len=seq_len, batch=batch),
-            num_sms=num_sms,
-        )
-        qkv_conv = launch_causal_conv1d_impl(
-            qkv,
-            conv_weight,
-            conv_bias,
-            dilation=conv_dilation,
-            activation=conv_activation,
-            conv_state=conv_state,
-            conv_state_pos=conv_state_pos,
-            state_indices=state_indices,
-            commit=commit or update_pending,
-            plan=conv_plan,
-            use_pdl=use_conv_pdl,
-        )
-        query = qkv_conv[:, :, :q_dim].view(query.shape)
-        key = qkv_conv[:, :, q_dim : q_dim + k_dim].view(key.shape)
-        value = qkv_conv[:, :, q_dim + k_dim :].view(value.shape)
-
     spec = GdnLaunchSpec(
         query=query,
         key=key,
@@ -417,52 +377,69 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
         pending_len=pending_len,
         commit=commit,
         update_pending=update_pending,
+        conv_weight=conv_weight,
+        conv_bias=conv_bias,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
+        conv_dilation=conv_dilation,
+        conv_activation=conv_activation,
+        workspace_bytes=workspace_bytes,
     )
 
     if use_recurrent:
+        if conv_weight is not None and seq_len > 0:
+            q_dim = h_k * d_k
+            k_dim = h_k * n_h * d_k
+            qkv = pack_qkv_for_conv(query, key, value)
+            conv_plan = be.plan_conv1d(
+                target,
+                CausalConv1dInputs(channels=qkv.shape[2], seq_len=seq_len, batch=batch),
+                num_sms=num_sms,
+            )
+            qkv_conv = launch_causal_conv1d_impl(
+                qkv,
+                conv_weight,
+                conv_bias,
+                dilation=conv_dilation,
+                activation=conv_activation,
+                conv_state=conv_state,
+                conv_state_pos=conv_state_pos,
+                state_indices=state_indices,
+                commit=commit or update_pending,
+                plan=conv_plan,
+                use_pdl=use_conv_pdl,
+            )
+            spec = replace(
+                spec,
+                query=qkv_conv[:, :, :q_dim].view(query.shape),
+                key=qkv_conv[:, :, q_dim : q_dim + k_dim].view(key.shape),
+                value=qkv_conv[:, :, q_dim + k_dim :].view(value.shape),
+            )
+
         output, norm_fused = _launch_gdn_recurrent(spec, rec_plan=rec_plan, pdl_wait=use_conv_pdl)
-    else:
-        chunk_spec = spec
-        if has_pending:
-            if not has_state:
-                chunk_spec = replace(
-                    spec,
-                    state=torch.zeros(
-                        (batch, h_v, d_k, d_v), dtype=torch.float32, device=query.device
-                    ),
-                    state_indices=None,
-                    commit=False,
-                )
-            _launch_gdn_recurrent(
-                replace(
-                    chunk_spec,
-                    seq_len=0,
-                    out_norm=None,
-                    commit=True,
-                    update_pending=False,
-                )
-            )
+        if norm is not None and not norm_fused and seq_len > 0:
+            return apply_out_norm_fallback(output, norm, output_dtype=query.dtype)
+        return output
 
-        output, norm_fused = launch_gdn_chunked(chunk_spec)
-        if update_pending and has_pending:
-            assert pending_key is not None
-            assert pending_value is not None
-            assert pending_beta is not None
-            update_gdn_pending_buffers(
-                pending_key,
-                pending_value,
-                pending_g,
-                pending_beta,
-                key,
-                value,
-                g,
-                beta,
-                seq_len,
+    initial_state: torch.Tensor | None = None
+    if has_pending:
+        replay_spec = spec
+        if not has_state:
+            initial_state = torch.zeros(
+                (batch, h_v, d_k, d_v), dtype=torch.float32, device=query.device
             )
+            replay_spec = replace(spec, state=initial_state, state_indices=None)
+        _launch_gdn_recurrent(
+            replace(
+                replay_spec,
+                seq_len=0,
+                out_norm=None,
+                commit=True,
+                update_pending=False,
+            )
+        )
 
-    if norm is not None and not norm_fused and seq_len > 0:
-        return _apply_out_norm_fallback(output, norm, output_dtype=query.dtype)
-    return output
+    return launch_gdn_chunked(spec, initial_state=initial_state)
 
 
 __all__ = [

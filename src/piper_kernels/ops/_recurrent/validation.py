@@ -15,6 +15,7 @@ from piper_kernels._validation import (
     tensors_may_overlap,
     validate_finite_float,
     validate_nonnegative_int,
+    validate_workspace_bytes,
 )
 
 SUPPORTED_DTYPES: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16, torch.float32)
@@ -72,6 +73,7 @@ class GdnOpArgs(NamedTuple):
     norm_before_gate: bool = True
     decay_lower_bound: float | None = None
     allow_neg_eigval: bool = False
+    workspace_bytes: int | None = None
 
     @property
     def tensors(self) -> tuple[torch.Tensor | None, ...]:
@@ -802,6 +804,7 @@ def validate_gated_delta_net(args: GdnOpArgs) -> ValidatedGdnArgs:
         args.scale,
         args.l2norm_eps,
     )
+    validate_workspace_bytes(args.workspace_bytes, operator="gated_delta_net")
     resolved_decay_lower_bound = _validate_decay_lower_bound(
         args.decay_lower_bound, operator="gated_delta_net"
     )
