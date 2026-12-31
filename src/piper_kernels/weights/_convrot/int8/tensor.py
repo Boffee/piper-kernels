@@ -20,19 +20,13 @@ from piper_kernels.weights._convrot.validation import (
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._storage import (
-    SlotSpan,
+    SlotGrid,
     StoragePlan,
-    StorageSlotSpec,
     WeightCapabilities,
-    fixed_slot_slice_plans,
-    is_slot_contiguous,
-    merge_slot_spec,
+    canonicalize_slot_storage,
+    merge_dense_slots_dim0,
+    plan_dense_merge_dim0,
     require_untransposed,
-    strided_2d_slot_span,
-    validate_col_slice_bounds,
-    validate_cpu_slot_mapping,
-    validate_empty_cpu_slots,
-    validate_row_slice_bounds,
 )
 from piper_kernels.weights._update import UpdatableWeightMixin, register_update_ops
 from piper_kernels.weights._views import register_view_ops
@@ -91,21 +85,10 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         if qdata.ndim == 3 and act_per_tensor_scale is not None:
             raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
         validate_activation_scale(act_per_tensor_scale, qdata.device)
-        if type(transposed) is not bool:
-            raise TypeError("ConvRot INT8 transposed must be bool")
-        if qdata.ndim != 2 and transposed:
-            raise NotImplementedError("ConvRot INT8 transpose requires a 2-D weight")
         shape = (
             (qdata.shape[0], qdata.shape[4], *qdata.shape[1:4]) if qdata.ndim == 5 else qdata.shape
         )
-        return torch.Tensor._make_wrapper_subclass(
-            cls,
-            shape[::-1] if transposed else shape,
-            strides=(1, max(1, qdata.shape[1])) if transposed else None,
-            device=qdata.device,
-            dtype=dtype,
-            requires_grad=False,
-        )
+        return cls._make_wrapper(shape, device=qdata.device, dtype=dtype, transposed=transposed)
 
     def __init__(
         self,
@@ -124,18 +107,6 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         self.group_size = validate_group_size(group_size)
         self.act_per_tensor_scale = act_per_tensor_scale
         self.transposed = transposed
-
-    def _transpose(self) -> Self:
-        """Reverse the logical axes while retaining canonical rowwise storage."""
-        self._require_matrix("transpose")
-        return type(self)(
-            self.qdata,
-            self.scale,
-            self.group_size,
-            self.dtype,
-            self.act_per_tensor_scale,
-            not self.transposed,
-        )
 
     @classmethod
     def from_quantized(
@@ -167,15 +138,9 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
                     f"got {tuple(scale.shape)}"
                 )
             canonical_scale = scale.unsqueeze(2) if scale.ndim == 2 else scale
-            canonical_qdata = qdata if is_slot_contiguous(qdata) else qdata.contiguous()
-            canonical_scale = (
-                canonical_scale
-                if is_slot_contiguous(canonical_scale)
-                else canonical_scale.contiguous()
-            )
             return cls(
-                canonical_qdata,
-                canonical_scale,
+                canonicalize_slot_storage(qdata, stacked=True),
+                canonicalize_slot_storage(canonical_scale, stacked=True),
                 group_size,
                 logical_dtype,
                 act_per_tensor_scale,
@@ -254,112 +219,30 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
             )
         return WeightCapabilities(direct_execution=False)
 
-    def row_slice_plan(
-        self,
-        start: int,
-        end: int,
-        *,
-        cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> StoragePlan:
-        """Return contiguous ``qdata`` and ``scale`` spans for logical rows ``[start, end)``."""
-        _, cols, _, metadata = validate_row_slice_bounds(self, start, end, cpu_slots=cpu_slots)
-        length = end - start
-        slots: dict[str, StorageSlotSpec] = {
-            "qdata": SlotSpan(start * cols, (length, cols)),
-            "scale": SlotSpan(start, (length, 1)),
-        }
+    def _slot_grid(self) -> SlotGrid:
+        axes: dict[str, tuple[int | None, int | None]] = {"qdata": (1, 1), "scale": (1, None)}
         if self.act_per_tensor_scale is not None:
-            slots["act_per_tensor_scale"] = None
-        return StoragePlan(slots=slots, metadata=metadata)
-
-    def col_slice_plan(
-        self,
-        start: int,
-        end: int,
-        *,
-        cpu_slots: Mapping[str, torch.Tensor] | None = None,
-    ) -> StoragePlan:
-        """Return ``qdata`` and shared ``scale`` spans for input columns ``[start, end)``."""
-        rows, cols, _, metadata = validate_col_slice_bounds(
-            self,
-            start,
-            end,
-            alignment=self.group_size,
-            cpu_slots=cpu_slots,
-        )
-        length = end - start
-        slots: dict[str, StorageSlotSpec] = {
-            "qdata": strided_2d_slot_span(rows, cols, start, end, shape=(rows, length)),
-            "scale": None,
-        }
-        if self.act_per_tensor_scale is not None:
-            slots["act_per_tensor_scale"] = None
-        return StoragePlan(slots=slots, metadata=metadata)
-
-    def _slot_slice_plans(
-        self,
-        indices: Sequence[int],
-        *,
-        exported: Mapping[str, torch.Tensor],
-        cpu_slots: Mapping[str, torch.Tensor] | None,
-        metadata: Mapping[str, object],
-    ) -> tuple[StoragePlan, ...]:
-        validate_cpu_slot_mapping(
-            self, {} if cpu_slots is None else cpu_slots, operation="slot_slice_plans"
-        )
-        return fixed_slot_slice_plans(exported, metadata, indices)
+            axes["act_per_tensor_scale"] = (None, None)
+        return SlotGrid(axes, col_align=self.group_size, col_align_label="rotation group size")
 
     def _unsqueeze_slot(self) -> Self:
         if self.act_per_tensor_scale is not None:
             raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
-        return type(self)(
-            self.qdata.unsqueeze(0),
-            self.scale.unsqueeze(0),
-            self.group_size,
-            self.dtype,
-        )
-
-    def _shard(self, dim: int, start: int, length: int) -> Self:
-        if dim == 1 and (start % self.group_size or length % self.group_size):
-            raise ValueError(
-                f"input-channel shards must align to rotation group size {self.group_size}"
-            )
-        scale = self.scale.narrow(0, start, length) if dim == 0 else self.scale
-        qdata = self.qdata.narrow(dim, start, length)
-        names, metadata = self.__tensor_flatten__()
-        tensors = {name: getattr(self, name) for name in names}
-        tensors.update(qdata=qdata, scale=scale)
-        tensors = {
-            name: value.clone(memory_format=torch.contiguous_format)
-            for name, value in tensors.items()
-        }
-        return type(self).__tensor_unflatten__(tensors, metadata, None, None)
+        return super()._unsqueeze_slot()
 
     @classmethod
     def _merge_dim0(cls, weights: Sequence[QuantizedWeight], *, stack: bool) -> Self:
         typed = cast("Sequence[ConvRotInt8Tensor]", weights)
-        if stack:
-            if any(w.act_per_tensor_scale is not None for w in typed):
-                raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
-            return cls(
-                torch.stack([w.qdata for w in typed], dim=0),
-                torch.stack([w.scale for w in typed], dim=0),
-                typed[0].group_size,
-                typed[0].dtype,
-            )
+        if stack and any(w.act_per_tensor_scale is not None for w in typed):
+            raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
         _, metadata = typed[0].__tensor_flatten__()
-        if len(typed) == 1:
-            qdata = typed[0].qdata.clone(memory_format=torch.contiguous_format)
-            scale = typed[0].scale.clone(memory_format=torch.contiguous_format)
-        else:
-            qdata = torch.cat([w.qdata for w in typed], dim=0)
-            scale = torch.cat([w.scale for w in typed], dim=0)
-        tensors: dict[str, torch.Tensor] = {"qdata": qdata, "scale": scale}
-        act_scale = merge_act_per_tensor_scales(
-            [w.act_per_tensor_scale for w in typed], prefix=cls.__name__
-        )
-        if act_scale is not None:
-            tensors["act_per_tensor_scale"] = act_scale
+        tensors = merge_dense_slots_dim0(typed, cls.tensor_data_names, stack=stack)
+        if not stack:
+            act_scale = merge_act_per_tensor_scales(
+                [w.act_per_tensor_scale for w in typed], prefix=cls.__name__
+            )
+            if act_scale is not None:
+                tensors["act_per_tensor_scale"] = act_scale
         return cls.__tensor_unflatten__(tensors, metadata, None, None)
 
     @classmethod
@@ -373,7 +256,6 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         typed = cast("Sequence[ConvRotInt8Tensor]", weights)
         if stack and any(w.act_per_tensor_scale is not None for w in typed):
             raise ValueError("ConvRot INT8 3-D weights do not support act_per_tensor_scale")
-        validate_empty_cpu_slots(typed, cpu_slots, operation="stack_plan" if stack else "cat_plan")
         act_scale = (
             None
             if stack
@@ -381,26 +263,13 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
                 [w.act_per_tensor_scale for w in typed], prefix=cls.__name__, clone=False
             )
         )
-        first = typed[0]
-        total_dim0 = len(typed) if stack else sum(int(w.shape[0]) for w in typed)
-        tail = 0 if stack else 1
-        slots: dict[str, StorageSlotSpec] = {
-            "qdata": merge_slot_spec(
-                len(typed),
-                total_dim0=total_dim0,
-                tail_shape=tuple(int(d) for d in first.qdata.shape[tail:]),
-                stack=stack,
-            ),
-            "scale": merge_slot_spec(
-                len(typed),
-                total_dim0=total_dim0,
-                tail_shape=tuple(int(d) for d in first.scale.shape[tail:]),
-                stack=stack,
-            ),
-        }
-        if act_scale is not None:
-            slots["act_per_tensor_scale"] = None
-        return StoragePlan(slots=slots, metadata=first._export_metadata())
+        return plan_dense_merge_dim0(
+            typed,
+            cls.tensor_data_names,
+            cpu_slots=cpu_slots,
+            stack=stack,
+            extra_slots={"act_per_tensor_scale": None} if act_scale is not None else None,
+        )
 
     def _require_matrix(self, operation: str) -> None:
         if self.ndim != 2:

@@ -275,8 +275,6 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):
   classmethod from_hp(cls, hp_tensor: torch.Tensor, *, group_size: int, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotInt8Tensor
   classmethod from_quantized(cls, qdata: torch.Tensor, scale: torch.Tensor, *, group_size: int, logical_dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None) -> ConvRotInt8Tensor
   def __init__(self, qdata: torch.Tensor, scale: torch.Tensor, group_size: int, dtype: torch.dtype = torch.bfloat16, act_per_tensor_scale: torch.Tensor | None = None, transposed: bool = False) -> None
-  def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
-  def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
   field act_per_tensor_scale: torch.Tensor | None
   field format_id: ClassVar[str]
   field optional_tensor_attribute_names: ClassVar[tuple[str, ...]]
@@ -324,6 +322,34 @@ class GatherSlotSpan:
   field lengths: torch.Tensor
   field offsets: torch.Tensor
   field shape: tuple[int, ...]
+class Mxfp4Tensor(QuantizedWeight):
+  attr optional_tensor_attribute_names: tuple
+  attr tensor_attribute_names: tuple
+  attr tensor_data_names: tuple
+  attr transposed: bool
+  classmethod from_quantized(cls, qdata: torch.Tensor, scale: torch.Tensor, *, logical_dtype: torch.dtype = torch.bfloat16) -> Mxfp4Tensor
+  def __init__(self, qdata: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype = torch.bfloat16, transposed: bool = False) -> None
+  field optional_tensor_attribute_names: ClassVar[tuple[str, ...]]
+  field qdata: torch.Tensor
+  field scale: torch.Tensor
+  field tensor_attribute_names: ClassVar[tuple[str, ...]]
+  field tensor_data_names: ClassVar[tuple[str, ...]]
+  field transposed: bool
+  property capabilities -> WeightCapabilities
+class Mxfp8Tensor(QuantizedWeight):
+  attr optional_tensor_attribute_names: tuple
+  attr tensor_attribute_names: tuple
+  attr tensor_data_names: tuple
+  attr transposed: bool
+  classmethod from_quantized(cls, qdata: torch.Tensor, scale: torch.Tensor, *, logical_dtype: torch.dtype = torch.bfloat16) -> Mxfp8Tensor
+  def __init__(self, qdata: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype = torch.bfloat16, transposed: bool = False) -> None
+  field optional_tensor_attribute_names: ClassVar[tuple[str, ...]]
+  field qdata: torch.Tensor
+  field scale: torch.Tensor
+  field tensor_attribute_names: ClassVar[tuple[str, ...]]
+  field tensor_data_names: ClassVar[tuple[str, ...]]
+  field transposed: bool
+  property capabilities -> WeightCapabilities
 class QuantizedWeight(Tensor):
   attr cpu_validated_slots: tuple
   attr format_id: str

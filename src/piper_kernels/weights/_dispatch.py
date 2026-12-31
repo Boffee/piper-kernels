@@ -17,14 +17,20 @@ from piper_kernels._validation import (
     reject_autograd,
 )
 from piper_kernels.weights._storage import (
+    SlotGrid,
     StoragePlan,
     WeightCapabilities,
+    fixed_slot_slice_plans,
     is_plain_tensor,
+    merge_dense_slots_dim0,
     merge_kind,
     normalize_slot_indices,
     parse_storage_metadata,
     parse_storage_tensors,
+    plan_dense_merge_dim0,
+    plan_grid_slice,
     require_untransposed,
+    shard_grid_slots,
     validate_cpu_slot_mapping,
     validate_merge_shapes,
     validate_plan_inputs,
@@ -571,6 +577,43 @@ class QuantizedWeight(torch.Tensor):
             f"{type(self).__name__} does not implement quantized weight capabilities"
         )
 
+    @classmethod
+    def _is_fixed_layout(cls) -> bool:
+        return (
+            hasattr(cls, "tensor_data_names")
+            and hasattr(cls, "tensor_attribute_names")
+            and cls._slot_grid is not QuantizedWeight._slot_grid
+            and not cls.variable_storage_slots
+            and not cls.cpu_validated_slots
+        )
+
+    @classmethod
+    def _make_wrapper(
+        cls,
+        logical_shape: Sequence[int],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        transposed: bool = False,
+    ) -> Self:
+        """Validate ``transposed`` and allocate a wrapper subclass tensor."""
+        if type(transposed) is not bool:
+            raise TypeError(f"{cls._format_name} transposed must be bool")
+        shape = tuple(logical_shape)
+        if len(shape) != 2 and transposed:
+            raise NotImplementedError(f"{cls._format_name} transpose requires a 2-D weight")
+        return torch.Tensor._make_wrapper_subclass(
+            cls,
+            shape[::-1] if transposed else shape,
+            strides=(1, max(1, shape[1])) if transposed else None,
+            device=device,
+            dtype=dtype,
+            requires_grad=False,
+        )
+
+    def _slot_grid(self) -> SlotGrid | None:
+        return None
+
     def validate_cpu_slots(self, cpu_slots: Mapping[str, torch.Tensor]) -> None:
         """Validate host-resident storage slots required before slicing or execution."""
         validate_cpu_slot_mapping(self, cpu_slots, expected_names=())
@@ -583,10 +626,12 @@ class QuantizedWeight(torch.Tensor):
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
     ) -> StoragePlan:
         """Compute contiguous per-slot element spans for logical output rows ``[start, end)``."""
-        del start, end, cpu_slots
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement contiguous row slicing"
-        )
+        grid = self._slot_grid()
+        if grid is None:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement contiguous row slicing"
+            )
+        return plan_grid_slice(self, grid, start, end, axis=0, cpu_slots=cpu_slots)
 
     def col_slice_plan(
         self,
@@ -596,8 +641,10 @@ class QuantizedWeight(torch.Tensor):
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
     ) -> StoragePlan:
         """Compute per-slot element spans for logical input columns ``[start, end)``."""
-        del start, end, cpu_slots
-        raise NotImplementedError(f"{type(self).__name__} does not implement column slicing")
+        grid = self._slot_grid()
+        if grid is None:
+            raise NotImplementedError(f"{type(self).__name__} does not implement column slicing")
+        return plan_grid_slice(self, grid, start, end, axis=1, cpu_slots=cpu_slots)
 
     def _slot_slice_plans(
         self,
@@ -607,8 +654,12 @@ class QuantizedWeight(torch.Tensor):
         cpu_slots: Mapping[str, torch.Tensor] | None,
         metadata: Mapping[str, object],
     ) -> tuple[StoragePlan, ...]:
-        del indices, exported, cpu_slots, metadata
-        raise NotImplementedError(f"{type(self).__name__} does not implement 3-D slot slicing")
+        if not type(self)._is_fixed_layout():
+            raise NotImplementedError(f"{type(self).__name__} does not implement 3-D slot slicing")
+        validate_cpu_slot_mapping(
+            self, {} if cpu_slots is None else cpu_slots, operation="slot_slice_plans"
+        )
+        return fixed_slot_slice_plans(exported, metadata, indices)
 
     def slot_slice_plans(
         self,
@@ -617,7 +668,8 @@ class QuantizedWeight(torch.Tensor):
         cpu_slots: Mapping[str, torch.Tensor] | None = None,
     ) -> tuple[StoragePlan, ...]:
         """Compute contiguous 3-D→2-D slot slice plans for ``indices`` (default all slots)."""
-        if type(self)._slot_slice_plans is QuantizedWeight._slot_slice_plans:
+        is_default = type(self)._slot_slice_plans is QuantizedWeight._slot_slice_plans
+        if is_default and not type(self)._is_fixed_layout():
             raise NotImplementedError(f"{type(self).__name__} does not implement 3-D slot slicing")
         require_untransposed(self, "slot_slice_plans")
         if self.ndim != 3:
@@ -670,14 +722,22 @@ class QuantizedWeight(torch.Tensor):
         variable_slots = {
             slot for pair in type(self).variable_storage_slots for slot in pair
         } | set(type(self).cpu_validated_slots)
-        self_fixed = set(self._export_storage_tensors()) - variable_slots
-        target_fixed = set(target._export_storage_tensors()) - variable_slots
+        self_tensors = self._export_storage_tensors()
+        target_tensors = target._export_storage_tensors()
+        self_fixed = set(self_tensors) - variable_slots
+        target_fixed = set(target_tensors) - variable_slots
         if self_fixed != target_fixed:
             diff = ", ".join(sorted(self_fixed ^ target_fixed))
             raise ValueError(
                 f"{type(self).__name__} {operation} requires matching {diff} "
                 "presence between weight and target"
             )
+        for name in sorted(self_fixed):
+            if self_tensors[name].dtype is not target_tensors[name].dtype:
+                raise ValueError(
+                    f"{type(self).__name__} {operation} requires matching storage dtype for "
+                    f"{name!r}: {self_tensors[name].dtype} vs {target_tensors[name].dtype}"
+                )
 
     def _align_storage_layout(self, target: QuantizedWeight) -> Self:
         del target
@@ -686,10 +746,7 @@ class QuantizedWeight(torch.Tensor):
     def align_storage_layout(self, target: QuantizedWeight) -> Self:
         """Return a weight sharing this weight's storage aligned to ``target``'s storage layout."""
         is_default = type(self)._align_storage_layout is QuantizedWeight._align_storage_layout
-        has_variable_layout = bool(
-            type(self).variable_storage_slots or type(self).cpu_validated_slots
-        )
-        if not hasattr(self, "tensor_data_names") or (has_variable_layout and is_default):
+        if is_default and not type(self)._is_fixed_layout():
             raise NotImplementedError(
                 f"{type(self).__name__} does not implement storage layout alignment"
             )
@@ -705,10 +762,7 @@ class QuantizedWeight(torch.Tensor):
         is_default = (
             type(self)._align_storage_layout_plan is QuantizedWeight._align_storage_layout_plan
         )
-        has_variable_layout = bool(
-            type(self).variable_storage_slots or type(self).cpu_validated_slots
-        )
-        if not hasattr(self, "tensor_data_names") or (has_variable_layout and is_default):
+        if is_default and not type(self)._is_fixed_layout():
             raise NotImplementedError(
                 f"{type(self).__name__} does not implement declarative storage layout alignment"
             )
@@ -721,6 +775,15 @@ class QuantizedWeight(torch.Tensor):
         return self._align_storage_layout_plan(target)
 
     @classmethod
+    def _is_dense_dim0_mergeable(cls, weights: Sequence[QuantizedWeight], *, stack: bool) -> bool:
+        if not cls._is_fixed_layout() or cls.optional_tensor_data_names:
+            return False
+        if stack or weights[0].ndim == 3:
+            return True
+        grid = weights[0]._slot_grid()
+        return grid is not None and all(r_div == 1 for r_div, _ in grid.axes.values())
+
+    @classmethod
     def _merge_dim0_plan(
         cls,
         weights: Sequence[QuantizedWeight],
@@ -728,7 +791,10 @@ class QuantizedWeight(torch.Tensor):
         cpu_slots: Sequence[Mapping[str, torch.Tensor] | None] | None,
         stack: bool,
     ) -> StoragePlan:
-        del cpu_slots
+        if cls._is_dense_dim0_mergeable(weights, stack=stack):
+            return plan_dense_merge_dim0(
+                weights, cls.tensor_data_names, cpu_slots=cpu_slots, stack=stack
+            )
         raise NotImplementedError(
             f"{cls.__name__} does not implement declarative {merge_kind(weights, stack=stack)}"
         )
@@ -751,7 +817,10 @@ class QuantizedWeight(torch.Tensor):
             stack=stack,
             expected_cls=None if cls is QuantizedWeight else cls,
         )
-        if resolved_cls._merge_dim0_plan is QuantizedWeight._merge_dim0_plan:
+        if (
+            resolved_cls._merge_dim0_plan is QuantizedWeight._merge_dim0_plan
+            and not resolved_cls._is_dense_dim0_mergeable(resolved_weights, stack=stack)
+        ):
             kind = merge_kind(resolved_weights, stack=stack)
             raise NotImplementedError(
                 f"{resolved_cls.__name__} does not implement declarative {kind}"
@@ -809,6 +878,10 @@ class QuantizedWeight(torch.Tensor):
             f"{type(self).__name__} does not support transcoding to {target_type.__name__}"
         )
 
+    def _validate_dequantized(self, out: torch.Tensor) -> None:
+        """Optional eager-only post-dequantization check (e.g. finiteness validation)."""
+        del out
+
     def dequantize(self, output_dtype: torch.dtype | None = None) -> torch.Tensor:
         """Recover the logical weight as a floating-point tensor in ``output_dtype``."""
         if torch.Tensor not in self._transcode_targets:
@@ -829,6 +902,8 @@ class QuantizedWeight(torch.Tensor):
         out = torch.empty(tuple(canonical.shape), dtype=resolved_dtype, device=canonical.device)
         if out.numel() > 0 and not canonical._is_unmaterialized(out):
             canonical._transcode_into(out)
+            if not torch.compiler.is_compiling():
+                canonical._validate_dequantized(out)
         return out.t() if self.transposed else out
 
     def _resolve_transcode_target_type(
@@ -1066,21 +1141,45 @@ class QuantizedWeight(torch.Tensor):
         return self._export_storage_tensors()
 
     def _transpose(self) -> Self:
-        raise NotImplementedError
+        if not (
+            hasattr(self, "tensor_data_names")
+            and hasattr(self, "tensor_attribute_names")
+            and "transposed" in self.optional_tensor_attribute_names
+        ):
+            raise NotImplementedError
+        if self.ndim != 2:
+            name = getattr(self, "_format_name", type(self).__name__)
+            raise NotImplementedError(f"{name} transpose requires a 2-D weight")
+        names, attributes = self.__tensor_flatten__()
+        updated = dict(attributes)
+        updated["transposed"] = not self.transposed
+        return type(self).__tensor_unflatten__(
+            {name: getattr(self, name) for name in names}, updated, None, None
+        )
 
     def _unsqueeze_slot(self) -> Self:
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement 2-D to 3-D slot promotion"
-        )
+        if not type(self)._is_fixed_layout():
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement 2-D to 3-D slot promotion"
+            )
+        return self._apply_fn_to_data(lambda value: value.unsqueeze(0))
 
     def _shard(self, dim: int, start: int, length: int) -> Self:
-        del dim, start, length
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement quantized weight sharding"
-        )
+        grid = self._slot_grid()
+        if grid is None:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement quantized weight sharding"
+            )
+        _, metadata = self.__tensor_flatten__()
+        tensors = shard_grid_slots(self, grid, dim, start, length)
+        return type(self).__tensor_unflatten__(tensors, metadata, None, None)
 
     @classmethod
     def _merge_dim0(cls, weights: Sequence[QuantizedWeight], *, stack: bool) -> Self:
+        if cls._is_dense_dim0_mergeable(weights, stack=stack):
+            _, metadata = weights[0].__tensor_flatten__()
+            tensors = merge_dense_slots_dim0(weights, cls.tensor_data_names, stack=stack)
+            return cls.__tensor_unflatten__(tensors, metadata, None, None)
         raise NotImplementedError(
             f"{cls.__name__} does not implement {merge_kind(weights, stack=stack)}"
         )

@@ -7,6 +7,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights`: added read-only / transcode-on-load OCP MXFP4 (`Mxfp4Tensor`) and
+  OCP MXFP8 (`Mxfp8Tensor`) `QuantizedWeight` subclasses supporting 2-D and 3-D (including
+  outer-strided slab) storage, zero-scratch GPU Triton dequantization
+  (`mxfp_dequantize_kernel`), zero-sync CUDA/HIP Graph-safe `transcode(out=...)`, strict
+  finiteness checks on eager `dequantize()`, zero-I/O `StoragePlan` operations
+  (`row_slice_plan`, `col_slice_plan`, `slot_slice_plans`, `cat_plan`, `stack_plan`,
+  `align_storage_layout_plan`), `shard_quantized_weight`, `torch.cat`/`torch.stack`, and
+  single-frame dynamic `torch.compile(fullgraph=True, dynamic=True)`, and generalized
+  fixed-layout `QuantizedWeight` defaults (`SlotGrid`-driven slicing/sharding/dim-0 merges,
+  `_make_wrapper`, `_transpose`, `_unsqueeze_slot`, `_slot_slice_plans`).
 - **Breaking (`projected_attention` `Norm` migration & generalized `all_reduce` / norm cleanup):**
   - Replaced `projected_attention`'s loose `q_norm_weight`, `k_norm_weight`, `qk_norm`, and
     `norm_eps` keyword arguments with `q_norm: Norm | None = None` and

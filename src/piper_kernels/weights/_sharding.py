@@ -30,12 +30,13 @@ def shard_quantized_weight[Weight: QuantizedWeight](
 ) -> Weight:
     """Copy one aligned row or input-channel partition without requantization.
 
-    Accepts contiguous, untransposed 2-D ``ConvRotInt8Tensor`` and
-    ``ConvRotTrellisTensor`` weights on CPU, CUDA, or ``meta`` (variable-row
-    Trellis requires materialized ``row_offsets``). ``dim`` is 0 (output
-    rows) or 1 (input channels), with negative dimensions also accepted.
-    ``start`` must be nonnegative and ``length`` positive. Input partitions
-    must align to Trellis's ``block_size`` and ConvRot groups.
+    Accepts contiguous, untransposed 2-D ``ConvRotInt8Tensor``,
+    ``ConvRotTrellisTensor``, ``Mxfp4Tensor``, and ``Mxfp8Tensor`` weights on
+    CPU, CUDA, or ``meta`` (variable-row Trellis requires materialized
+    ``row_offsets``). ``dim`` is 0 (output rows) or 1 (input channels), with
+    negative dimensions also accepted. ``start`` must be nonnegative and
+    ``length`` positive. Input partitions must align to Trellis's
+    ``block_size``, ConvRot groups, or MXFP's 32-element block size.
 
     The result owns its tensor storage and retains the concrete wrapper,
     scales, rotation, and rate layout configuration. Trellis ``dim=1``
