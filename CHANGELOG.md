@@ -7,6 +7,21 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights`: bounded peak quantization and update VRAM across ConvRot INT8 and
+  ConvRot Trellis while preserving throughput:
+  - Row/slot/channel-chunked `ConvRotInt8Tensor.from_hp` (2-D, 3-D, and 5-D at 16 MiB FP32 per
+    chunk, rotating BF16/FP16 directly into FP32 via `rotate_groups(..., dtype=torch.float32)`
+    with single-pass `aminmax` scaling, in-place quantization, and zero-alloc `all_finite`
+    checks) and row-batched `ConvRotInt8Tensor.add_` (32 MiB workspace, matching `addmm_`),
+    reducing `from_hp` peak scratch on large weights by >200x and speeding up GPU quantization
+    by >2x via L2 locality and eliminated FP32 pre-casts.
+  - Bounded `ConvRotTrellisTensor.from_hp` peak allocated and reserved VRAM (3-7x lower) by
+    capping NVIDIA Viterbi geometry to <= 8 MiB/CTA (`viterbi_geometry`), lowering default
+    multi-wave backpointer batching to 512 MiB (and honoring explicit `max_backpointer_bytes`
+    caps below one wave), switching Viterbi walk states to `int32`, streaming
+    `_refit_row_scale_hessian` in 16 MiB FP32 row chunks, lowering LDLQ chunk budgets, and
+    capping concurrent multi-rate worker-stream backpointers (<= 512 MiB total, accounting for
+    ``m_b``-bucket CTA padding) while preserving worker-stream overlap for small tail buckets.
 - `piper_kernels.weights`: added read-only / transcode-on-load OCP MXFP4 (`Mxfp4Tensor`) and
   OCP MXFP8 (`Mxfp8Tensor`) `QuantizedWeight` subclasses supporting 2-D and 3-D (including
   outer-strided slab) storage, zero-scratch GPU Triton dequantization

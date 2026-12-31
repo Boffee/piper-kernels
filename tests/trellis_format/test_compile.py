@@ -255,7 +255,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
                 trellis_encode_refit_scale_kernel,
                 {
                     "w_ptr": "*fp32",
-                    "states_ptr": "*i64",
+                    "states_ptr": "*i32",
                     "p2_ptr": "*fp32",
                     "base_codes_ptr": "*u8",
                     "out_codes_ptr": "*u8",
@@ -272,7 +272,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
             ASTSource(
                 trellis_encode_pack_states_kernel,
                 {
-                    "states_ptr": "*i64",
+                    "states_ptr": "*i32",
                     "dst_ptr": "*u8",
                     "dst_row_byte_starts_ptr": "*i64",
                     "num_blocks": "i32",
@@ -292,7 +292,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
             ASTSource(
                 trellis_encode_pack_states_kernel,
                 {
-                    "states_ptr": "*i64",
+                    "states_ptr": "*i32",
                     "dst_ptr": "*u8",
                     "dst_row_byte_starts_ptr": "*i64",
                     "num_blocks": "i32",

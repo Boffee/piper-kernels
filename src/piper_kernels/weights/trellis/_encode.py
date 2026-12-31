@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._triton import runtime
-from piper_kernels._validation import autocast_disabled
+from piper_kernels._validation import all_finite, autocast_disabled
 from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights._convrot.validation import validate_hp_weight
 
@@ -145,11 +145,10 @@ def _resolve_slot_hessian(
 
 
 def _rotate_finite(rows_3d: torch.Tensor, group_size: int) -> torch.Tensor:
-    slots, rows, cols = rows_3d.shape
-    rotated = rotate_groups(rows_3d.reshape(slots * rows, cols).float(), group_size)
-    if not bool(torch.isfinite(rotated).all()):
+    rotated = rotate_groups(rows_3d, group_size, dtype=torch.float32)
+    if not all_finite(rotated):
         raise ValueError("trellis encoding requires a finite weight")
-    return rotated.view(slots, rows, cols)
+    return rotated
 
 
 def _encode_slot_batch(

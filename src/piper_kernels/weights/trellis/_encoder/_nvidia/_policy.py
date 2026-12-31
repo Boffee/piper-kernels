@@ -73,19 +73,23 @@ def viterbi_butterfly_steps(state_bits: int, step_bits: int, pairs: int) -> int:
 
 
 def viterbi_geometry(state_bits: int, step_bits: int) -> tuple[int, int]:
-    """Large-batch ``(threads, max_pairs_per_cta)`` for ``(L, K)`` (power-of-2 pairs)."""
+    """Large-batch ``(threads, max_pairs_per_cta)`` for ``(L, K)`` (<=8 MiB/CTA)."""
     cap_bits = state_bits - step_bits
     if cap_bits >= 15:
-        return (512, 4)
-    if cap_bits >= 11:
-        return (512, 8)
-    if cap_bits == 10:
-        return (256, 8)
-    if cap_bits >= 8:
-        return (256, 16)
-    if cap_bits == 7 or (cap_bits == 6 and step_bits >= 10):
-        return (128, 16)
-    return (32 if cap_bits == 0 else 64, 16)
+        geom = (512, 2)
+    elif cap_bits >= 13:
+        geom = (512, 4)
+    elif cap_bits >= 11:
+        geom = (512, 8)
+    elif cap_bits == 10:
+        geom = (256, 8)
+    elif cap_bits >= 8:
+        geom = (256, 16)
+    elif cap_bits == 7 or (cap_bits == 6 and step_bits >= 10):
+        geom = (128, 16)
+    else:
+        geom = (32 if cap_bits == 0 else 64, 16)
+    return geom
 
 
 def _threads_for_schedule(state_bits: int, step_bits: int, pairs: int) -> int:

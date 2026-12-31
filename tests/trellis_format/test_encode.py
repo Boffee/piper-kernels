@@ -1409,3 +1409,62 @@ def test_trellis_hessian_peak_vram_bounded() -> None:
     assert f_retry.damping > 0.2
     del f_retry, h_cuda_f32
     assert peak_retry <= 2.3 * unit_bytes
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_from_hp_trellis_peak_vram_bounded() -> None:
+    """Data-free and mixed low-bit LDLQ trellis from_hp stay well below multi-GiB blowups."""
+    cols = 4096
+    x = _randn_w((256, cols), 950, scale=1.0)
+    h_mat = (x.T @ x) / 256.0 + 0.05 * torch.eye(cols, device="cuda")
+    hessian = TrellisHessian.from_hessian(h_mat, group_size=256, device="cuda")
+    del x, h_mat
+
+    def _measure_from_hp(
+        weight: _T, code_bits: float | _T, *, h: TrellisHessian | None = None
+    ) -> tuple[int, int]:
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        base_alloc = torch.cuda.memory_allocated()
+        base_res = torch.cuda.memory_reserved()
+        enc = ConvRotTrellisTensor.from_hp(weight, group_size=256, code_bits=code_bits, hessian=h)
+        torch.cuda.synchronize()
+        peak_alloc = torch.cuda.max_memory_allocated() - base_alloc
+        peak_res = torch.cuda.max_memory_reserved() - base_res
+        del enc
+        return peak_alloc, peak_res
+
+    w_df = _randn_w((8192, cols), 951, out_dtype=torch.bfloat16)
+    w_ldlq = _randn_w((4096, cols), 952, out_dtype=torch.bfloat16)
+    rates = torch.tensor([2.0, 2.5, 3.0, 3.5] * 1024, dtype=torch.float32)
+
+    # Warm up kernels before measuring steady-state peak memory.
+    _ = ConvRotTrellisTensor.from_hp(w_df[:64], group_size=256, code_bits=4.0)
+    _ = ConvRotTrellisTensor.from_hp(
+        w_ldlq[:64], group_size=256, code_bits=rates[:64], hessian=hessian
+    )
+
+    # 1. Data-free 4.0 bpw (old peaked ~4.6 GB alloc / ~6.0 GB reserved).
+    peak_alloc, peak_res = _measure_from_hp(w_df, 4.0)
+    assert peak_alloc < 1100 * 1024 * 1024
+    assert peak_res < 1600 * 1024 * 1024
+
+    # 2. Mixed low-bit LDLQ (old peaked ~4.4-5.2 GB alloc / ~7.8-14.5 GB reserved).
+    peak_alloc, peak_res = _measure_from_hp(w_ldlq, rates, h=hessian)
+    assert peak_alloc < 2200 * 1024 * 1024
+    assert peak_res < 3000 * 1024 * 1024
+
+    # 3. Mid-sized mixed-rate buckets (640 blocks/bkt): must not multiply pools across streams.
+    w_mid = _randn_w((2560, cols), 953, out_dtype=torch.bfloat16)
+    peak_alloc, peak_res = _measure_from_hp(w_mid, rates[:2560], h=hessian)
+    assert peak_alloc < 1800 * 1024 * 1024
+    assert peak_res < 2400 * 1024 * 1024
+
+    # 4. Small data-free mixed low-bit (160 rows -> 640 blocks/bkt across [1.0..2.5]).
+    w_small_df = _randn_w((160, cols), 954, out_dtype=torch.bfloat16)
+    rates_low = torch.tensor([1.0, 1.5, 2.0, 2.5] * 40, dtype=torch.float32)
+    peak_alloc, peak_res = _measure_from_hp(w_small_df, rates_low)
+    assert peak_alloc < 1800 * 1024 * 1024
+    assert peak_res < 2400 * 1024 * 1024

@@ -35,6 +35,7 @@ import torch
 import triton
 
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import device_multiprocessor_count
 
 from .._layout import (
     BLOCK_SCALE_MASK,
@@ -47,7 +48,13 @@ from .._layout import (
     TrellisLayout,
 )
 from .._reference import compute_code_numerators
-from ._nvidia.backend import FP16_SCALE, run_viterbi, supports_encoder_device
+from ._nvidia.backend import (
+    BACKPOINTER_BUDGET_BYTES,
+    FP16_SCALE,
+    estimate_viterbi_bucket_work,
+    run_viterbi,
+    supports_encoder_device,
+)
 from .kernels import (
     trellis_encode_estimate_scales_kernel,
     trellis_encode_pack_states_kernel,
@@ -62,8 +69,9 @@ _SCALE_REFIT_RADIUS = 8
 _ROW_MULTIPLIERS = tuple(2.0 ** (i / 16) for i in range(-4, 25))
 """Row-scale candidates ``m · s_c0``: 29 values in 4.4% steps from 0.84 to 2.83."""
 _MAX_CHUNK_WEIGHTS = 1 << 24
-_MAX_LDLQ_CHUNK_ROWS = 16384
-_MAX_LDLQ_CHUNK_WEIGHTS = 1 << 27
+_MAX_LDLQ_CHUNK_ROWS = 8192
+_MAX_LDLQ_CHUNK_WEIGHTS = 1 << 25
+_REFIT_CHUNK_WEIGHTS = 4 * 1024 * 1024
 _MAX_RATE_STREAMS = 11
 _MAX_STD_Q = CODE_DIVISOR * (BLOCK_SCALE_MASK / float(1 << BLOCK_SCALE_SHIFT))
 
@@ -206,7 +214,7 @@ def _run_viterbi_stage(
     v_states = run_viterbi(
         STATE_BITS, step_bits, w_rev_h, block_codes, overlap, cost_only=False, write_bp_from=0
     )
-    return v_states.flip(1).to(torch.int32).contiguous(), block_codes
+    return v_states.flip(1).contiguous(), block_codes
 
 
 def _refit_block_scale_l2(
@@ -287,18 +295,25 @@ def _refit_row_scale_hessian(
     block_factors: torch.Tensor,
 ) -> torch.Tensor:
     """Closed-form H-optimal float32 row scale minimizing ``||(w_orig - scale * q_i8) L||^2``."""
-    y_w = torch.matmul(w_orig / base_scale.unsqueeze(-1), feedback)
-    y_q = torch.matmul(q_i8.to(torch.float32), feedback)
+    num_slots, rows_per_slot, cols = w_orig.shape
     blocks, block_size = block_factors.shape[1], block_factors.shape[3]
     num = torch.zeros(base_scale.shape, dtype=torch.float64, device=w_orig.device)
     den = torch.zeros(base_scale.shape, dtype=torch.float64, device=w_orig.device)
-    for b in range(blocks):
-        s, e = b * block_size, (b + 1) * block_size
-        l_bb = block_factors[:, b]
-        u_b = torch.matmul(y_w[:, :, s:e], l_bb).to(torch.float64)
-        v_b = torch.matmul(y_q[:, :, s:e], l_bb).to(torch.float64)
-        num.add_((u_b * v_b).sum(dim=-1))
-        den.add_((v_b * v_b).sum(dim=-1))
+    row_step = max(1, _REFIT_CHUNK_WEIGHTS // max(1, num_slots * cols))
+    for r0 in range(0, rows_per_slot, row_step):
+        r1 = min(rows_per_slot, r0 + row_step)
+        y_w = torch.matmul(w_orig[:, r0:r1] / base_scale[:, r0:r1].unsqueeze(-1), feedback)
+        y_q = torch.matmul(q_i8[:, r0:r1].to(torch.float32), feedback)
+        num_c = num[:, r0:r1]
+        den_c = den[:, r0:r1]
+        for b in range(blocks):
+            s, e = b * block_size, (b + 1) * block_size
+            l_bb = block_factors[:, b]
+            u_b = torch.matmul(y_w[:, :, s:e], l_bb).to(torch.float64)
+            v_b = torch.matmul(y_q[:, :, s:e], l_bb).to(torch.float64)
+            num_c.add_((u_b * v_b).sum(dim=-1))
+            den_c.add_((v_b * v_b).sum(dim=-1))
+        del y_w, y_q
     ratio = num / den.clamp_min(1e-30)
     opt = (base_scale.to(torch.float64) * ratio).to(torch.float32)
     ok = torch.isfinite(opt) & (den > 1e-24) & (ratio > 1e-6) & (ratio < 4.0) & (opt > 0.0)
@@ -344,22 +359,70 @@ def max_encode_chunk_rows(cols: int, *, has_feedback: bool) -> int:
     return max(1, _MAX_CHUNK_WEIGHTS // cols)
 
 
+def _partition_stream_buckets(
+    buckets: list[_RateBucket],
+    *,
+    blocks_per_row: int,
+    num_sms: int,
+) -> tuple[list[_RateBucket], list[_RateBucket]]:
+    """Split buckets into ``(large_sequential, small_concurrent)`` within stream VRAM bounds."""
+    candidates: list[tuple[int, _RateBucket]] = []
+    large: list[_RateBucket] = []
+    for bucket in buckets:
+        layout, idx = bucket
+        if idx is None:
+            large.append(bucket)
+            continue
+        padded_ctas, bp_bytes = estimate_viterbi_bucket_work(
+            STATE_BITS,
+            layout.step_bits,
+            int(idx.numel()) * blocks_per_row,
+            layout.num_steps,
+            num_sms,
+        )
+        if padded_ctas >= num_sms // 2:
+            large.append(bucket)
+        else:
+            candidates.append((bp_bytes, bucket))
+    small: list[_RateBucket] = []
+    concurrent_bp_bytes = 0
+    for bp_bytes, bucket in sorted(candidates, key=lambda item: item[0]):
+        if concurrent_bp_bytes + bp_bytes <= BACKPOINTER_BUDGET_BYTES:
+            small.append(bucket)
+            concurrent_bp_bytes += bp_bytes
+        else:
+            large.append(bucket)
+    return large, small
+
+
 def _run_streams(
     device: torch.device,
     buckets: list[_RateBucket],
     shared_tensors: tuple[torch.Tensor, ...],
     encode_bucket: Callable[[_RateBucket], None],
+    *,
+    blocks_per_row: int = 1,
 ) -> None:
-    """Run 1 bucket on the current stream or multiple rate buckets concurrently across streams."""
+    """Run wide/heavy buckets sequentially on main stream and overlap small low-VRAM buckets."""
     if len(buckets) == 1:
         encode_bucket(buckets[0])
         return
+    num_sms = max(1, device_multiprocessor_count(device))
+    large, small = _partition_stream_buckets(
+        buckets, blocks_per_row=blocks_per_row, num_sms=num_sms
+    )
+    for bucket in large:
+        encode_bucket(bucket)
+    if len(small) <= 1:
+        if small:
+            encode_bucket(small[0])
+        return
     main_stream = torch.cuda.current_stream(device)
-    streams = _worker_streams(device, len(buckets))
+    streams = _worker_streams(device, len(small))
     ready_ev = main_stream.record_event()
     done_evs: list[torch.cuda.Event] = []
     try:
-        for stream, bucket in zip(streams, buckets, strict=True):
+        for stream, bucket in zip(streams, small, strict=True):
             stream.wait_event(ready_ev)
             for shared in shared_tensors:
                 shared.record_stream(stream)
@@ -596,6 +659,7 @@ def _encode_data_free(
         buckets,
         (w_2d, p2_2d, codes_2d, dst_starts_flat, bscales_2d, targets.bitstreams),
         _encode_df,
+        blocks_per_row=blocks_per_row,
     )
 
 

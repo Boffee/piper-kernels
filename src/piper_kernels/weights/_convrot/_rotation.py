@@ -12,7 +12,12 @@ from piper_kernels.weights._convrot.dispatch import rotate_input
 from piper_kernels.weights._convrot.validation import validate_group_size
 
 
-def _rotate_groups_butterfly(value: torch.Tensor, group_size: int) -> torch.Tensor:
+def _rotate_groups_butterfly(
+    value: torch.Tensor,
+    group_size: int,
+    *,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
     """Apply factorized H4 butterfly stages without materializing a dense matrix."""
     features = value.shape[-1]
     compute = value.float() if value.dtype in (torch.float16, torch.bfloat16) else value
@@ -35,10 +40,15 @@ def _rotate_groups_butterfly(value: torch.Tensor, group_size: int) -> torch.Tens
         s = third - fourth
         rotated = torch.stack((p + s, p - s, q + r, r - q), dim=-2).reshape(rotated.shape)
         stride *= 4
-    return rotated.to(dtype=value.dtype).reshape(value.shape)
+    return rotated.to(dtype=out_dtype).reshape(value.shape)
 
 
-def rotate_groups(value: torch.Tensor, group_size: int) -> torch.Tensor:
+def rotate_groups(
+    value: torch.Tensor,
+    group_size: int,
+    *,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
     """Multiply groups along the final dimension by ConvRot's regular Hadamard."""
     validate_group_size(group_size)
     features = value.shape[-1]
@@ -46,19 +56,21 @@ def rotate_groups(value: torch.Tensor, group_size: int) -> torch.Tensor:
         raise ValueError(
             f"ConvRot feature dimension {features} is not divisible by group size {group_size}"
         )
+    out_dtype = value.dtype if dtype is None else dtype
     if (
         value.device.type == "cuda"
-        and value.dtype is torch.float32
+        and out_dtype is torch.float32
+        and value.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and value.numel() > 0
         and not value.requires_grad
         and not is_fake_or_compiling((value,))
         and runtime.supports_device(value.device)
     ):
         flat = value.reshape(-1, features).resolve_neg().contiguous()
-        rotated = torch.empty_like(flat)
+        rotated = torch.empty(flat.shape, dtype=out_dtype, device=flat.device)
         rotate_input(flat, rotated, group_size, num_warps=4)
         return rotated.reshape(value.shape)
-    return _rotate_groups_butterfly(value, group_size)
+    return _rotate_groups_butterfly(value, group_size, out_dtype=out_dtype)
 
 
 __all__ = ["rotate_groups"]

@@ -386,3 +386,99 @@ def test_embedding_rejects_unsupported_weights_and_renormalization() -> None:
         F.embedding(ids, kernel)
     with pytest.raises(NotImplementedError, match="embedding_renorm"):
         F.embedding(ids, table, max_norm=1.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
+def test_from_hp_chunked_bit_exact_and_bounded_vram() -> None:
+    """Chunked 2-D, 3-D, and 5-D from_hp stay bit-exact with ~O(chunk) scratch instead of 8x."""
+
+    def _quantize_oracle(row: torch.Tensor, group_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        rot = rotate_groups(row.float(), group_size)
+        scale = (rot.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
+        return (rot / scale).round().clamp(-128, 127).to(torch.int8), scale
+
+    # Warm up rotation/quantize kernels before peak-memory accounting.
+    _ = ConvRotInt8Tensor.from_hp(
+        torch.randn(64, 256, dtype=torch.bfloat16, device="cuda"), group_size=256
+    )
+
+    # 1. 2-D: [16384, 2048] BF16 (64 MiB input -> 32 MiB INT8; old unchunked peaked at ~512 MiB).
+    w2 = torch.randn(16384, 2048, dtype=torch.bfloat16, device="cuda")
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    q2 = ConvRotInt8Tensor.from_hp(w2, group_size=256)
+    torch.cuda.synchronize()
+    peak2 = torch.cuda.max_memory_allocated() - base
+    assert peak2 < 96 * 1024 * 1024
+    # Spot-check rows spanning chunk boundaries against unchunked oracle.
+    for row in (0, 2047, 2048, 16383):
+        exp_q, exp_s = _quantize_oracle(w2[row : row + 1], 256)
+        assert torch.equal(q2.qdata[row : row + 1], exp_q)
+        assert torch.equal(q2.scale[row : row + 1], exp_s)
+    del q2, w2
+
+    # 2. 3-D multi-slot chunking ([32, 1024, 1024]) and per-slot row chunking ([4, 4096, 2048]).
+    for shape in ((32, 1024, 1024), (4, 4096, 2048)):
+        w3 = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        q3 = ConvRotInt8Tensor.from_hp(w3, group_size=256)
+        torch.cuda.synchronize()
+        peak3 = torch.cuda.max_memory_allocated() - base
+        assert peak3 < 96 * 1024 * 1024
+        exp_q, exp_s = _quantize_oracle(w3[-1, -1:], 256)
+        assert torch.equal(q3.qdata[-1, -1:], exp_q)
+        assert torch.equal(q3.scale[-1, -1:], exp_s)
+        # Non-finite values in the final chunk still fail closed.
+        w3[-1, -1, 0] = float("nan")
+        with pytest.raises(ValueError, match="non-finite"):
+            ConvRotInt8Tensor.from_hp(w3, group_size=256)
+        del q3, w3
+
+    # 3. 5-D Conv3D: [1280, 1024, 3, 3, 3] BF16 (67.5 MiB -> 33.75 MiB INT8; old peaked ~540 MiB).
+    w5 = torch.randn(1280, 1024, 3, 3, 3, dtype=torch.bfloat16, device="cuda")
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    q5 = ConvRotInt8Tensor.from_hp(w5, group_size=64)
+    torch.cuda.synchronize()
+    peak5 = torch.cuda.max_memory_allocated() - base
+    assert peak5 < 110 * 1024 * 1024
+    for oc in (0, 1279):
+        ref = ConvRotInt8Tensor.from_hp(w5[oc : oc + 1], group_size=64)
+        assert torch.equal(q5.qdata[oc : oc + 1], ref.qdata)
+        assert torch.equal(q5.scale[oc : oc + 1], ref.scale)
+
+
+def test_from_hp_noncontiguous_3d_matches_contiguous() -> None:
+    """Non-contiguous 3-D views and zero-column weights quantize cleanly and deterministically."""
+    w = torch.randn(6, 4, 64, dtype=torch.bfloat16).transpose(0, 1)
+    assert not w.is_contiguous()
+    got = ConvRotInt8Tensor.from_hp(w, group_size=64)
+    ref = ConvRotInt8Tensor.from_hp(w.contiguous(), group_size=64)
+    assert torch.equal(got.qdata, ref.qdata)
+    assert torch.equal(got.scale, ref.scale)
+
+    # Zero-column inputs with non-zero rows must produce finite 1e-30 scales (never uninitialized).
+    for empty_shape in ((4, 0), (2, 4, 0)):
+        empty_q = ConvRotInt8Tensor.from_hp(
+            torch.empty(empty_shape, dtype=torch.bfloat16), group_size=64
+        )
+        assert bool(torch.isfinite(empty_q.scale).all())
+        assert torch.equal(empty_q.scale, torch.full_like(empty_q.scale, 1e-30))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
+def test_from_hp_multichunk_noncontiguous_3d_matches_contiguous() -> None:
+    """Multi-chunk non-contiguous 3-D GPU weights match contiguous without copying up front."""
+    # [1024, 8, 1024].transpose(0, 1) -> [8, 1024, 1024] (8M elems > 4M chunk), non-contiguous.
+    w = torch.randn(1024, 8, 1024, dtype=torch.bfloat16, device="cuda").transpose(0, 1)
+    assert not w.is_contiguous()
+    got = ConvRotInt8Tensor.from_hp(w, group_size=256)
+    ref = ConvRotInt8Tensor.from_hp(w.contiguous(), group_size=256)
+    assert torch.equal(got.qdata, ref.qdata)
+    assert torch.equal(got.scale, ref.scale)
