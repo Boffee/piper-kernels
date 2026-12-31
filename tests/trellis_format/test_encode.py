@@ -23,6 +23,7 @@ from piper_kernels.weights.trellis import (
 from piper_kernels.weights.trellis._encoder.dispatch import (
     EncodeTargets,
     encode_chunk,
+    max_encode_chunk_rows,
     pack_states_into,
 )
 from piper_kernels.weights.trellis._reference import compute_states
@@ -904,8 +905,8 @@ def test_from_hp_3d_per_slot_hessian_variable_edge_cases_and_moe() -> None:
     num_slots, out_f, in_f, from_hp = 4, 24, 512, ConvRotTrellisTensor.from_hp
     weight = _randn_w((num_slots, out_f, in_f), 701, gen_dtype=torch.bfloat16)
     h3_cpu, _ = _make_per_slot_hessians(num_slots, in_f, 710)
-    h3_gpu = h3_cpu.cuda()
     f3_gpu = TrellisHessian.from_hessian(h3_cpu, group_size=64, block_size=128, device="cuda")
+    assert f3_gpu.block_factors is not None
 
     rates = torch.stack(
         [
@@ -921,7 +922,17 @@ def test_from_hp_3d_per_slot_hessian_variable_edge_cases_and_moe() -> None:
     cursor = 0
     for s in range(num_slots):
         per = from_hp(
-            weight[s], group_size=64, code_bits=rates[s], block_size=128, hessian=h3_gpu[s]
+            weight[s],
+            group_size=64,
+            code_bits=rates[s],
+            block_size=128,
+            hessian=TrellisHessian(
+                f3_gpu.feedback[s],
+                group_size=64,
+                block_size=128,
+                damping=f3_gpu.damping,
+                block_factors=f3_gpu.block_factors[s],
+            ),
         )
         nbytes = per.bitstreams.numel()
         assert v_pre.slot_offsets is not None
@@ -973,7 +984,6 @@ def test_from_hp_3d_per_slot_hessian_variable_edge_cases_and_moe() -> None:
     assert empty3_var.slot_offsets is not None
     assert (empty3_var.row_offsets.shape, empty3_var.slot_offsets.shape) == ((num_slots, 1), (4,))
 
-    assert f3_gpu.block_factors is not None
     f3_grad = TrellisHessian(
         f3_gpu.feedback.clone().requires_grad_(True),
         group_size=64,
@@ -1096,7 +1106,7 @@ def test_from_hp_3d_per_slot_hessian_multichunk_factor_and_rows() -> None:
         assert_close(f5.feedback[idx], f_ref.feedback, atol=2e-5, rtol=2e-5)
         assert_close(f5.block_factors[idx], f_ref.block_factors, atol=1e-5, rtol=1e-5)
 
-    # Raw 3-D Hessian in from_hp batches all 5 slots (80 MiB <= 512 MiB) while internal
+    # Raw 3-D Hessian in from_hp batches all 5 slots (80 MiB <= 1 GiB) while internal
     # factorization still chunks under the 64 MiB Cholesky scratch budget.
     w5 = _randn_w((5, 8, cols), 805, gen_dtype=torch.bfloat16)
     enc5_raw = from_hp(w5, group_size=256, code_bits=3.0, hessian=h5, hessian_damping=1e-5)
@@ -1203,25 +1213,26 @@ def test_from_hp_ldlq_autograd_and_multichunk() -> None:
 
     h512, x512 = _correlated_hessian(512, seed=209, device="cuda")
     f_chunk = TrellisHessian.from_hessian(h512, group_size=256)
-    w_big = _randn_w((4100, 512), 210, gen_dtype=torch.bfloat16)
+    chunk_rows = max_encode_chunk_rows(512, has_feedback=True)
+    w_big = _randn_w((chunk_rows + 4, 512), 210, gen_dtype=torch.bfloat16)
     s_big = from_hp(w_big, group_size=256, code_bits=3.5, hessian=f_chunk)
-    assert (s_big.bitstreams.shape, s_big.row_offsets) == ((4100, 2 * 112), None)
-    s_tail_h = from_hp(w_big[4096:], group_size=256, code_bits=3.5, hessian=f_chunk)
-    s_tail_df = from_hp(w_big[4096:], group_size=256, code_bits=3.5)
+    assert (s_big.bitstreams.shape, s_big.row_offsets) == ((chunk_rows + 4, 2 * 112), None)
+    s_tail_h = from_hp(w_big[chunk_rows:], group_size=256, code_bits=3.5, hessian=f_chunk)
+    s_tail_df = from_hp(w_big[chunk_rows:], group_size=256, code_bits=3.5)
     assert s_tail_h.row_offsets is None
-    assert torch.equal(s_big.bitstreams[4096:], s_tail_h.bitstreams)
-    assert torch.equal(s_big.block_scales[4096:], s_tail_h.block_scales)
-    assert_close(s_big.scale[4096:], s_tail_h.scale, rtol=1e-6, atol=1e-9)
+    assert torch.equal(s_big.bitstreams[chunk_rows:], s_tail_h.bitstreams)
+    assert torch.equal(s_big.block_scales[chunk_rows:], s_tail_h.block_scales)
+    assert_close(s_big.scale[chunk_rows:], s_tail_h.scale, rtol=1e-6, atol=1e-9)
 
     tail_h_dec = decode_trellis_to_int8(
-        s_big.bitstreams[4096:],
-        s_big.block_scales[4096:],
-        s_big.scale[4096:],
+        s_big.bitstreams[chunk_rows:],
+        s_big.block_scales[chunk_rows:],
+        s_big.scale[chunk_rows:],
         None,
         block_size=256,
         group_size=256,
     ).dequantize(torch.float32)
-    ref_out = F.linear(x512, w_big[4096:].float())
+    ref_out = F.linear(x512, w_big[chunk_rows:].float())
     assert _sqnr_db(ref_out, F.linear(x512, tail_h_dec)) > _sqnr_db(
         ref_out, F.linear(x512, _decode_f32(s_tail_df))
     )
@@ -1617,52 +1628,52 @@ class _BaddbmmBatchRecorder(TorchDispatchMode):
 @_nvidia
 @pytest.mark.usefixtures("large_device_memory")
 def test_from_hp_3d_ldlq_batches_wide_raw_hessians_and_strided_shared() -> None:
-    """Raw 3-D K=4096 Hessians batch under 512 MiB residency; strided 3-D + shared 2-D batches."""
+    """Raw 3-D K=4096 Hessians batch under 1 GiB residency; strided 3-D + shared 2-D batches."""
     from_hp = ConvRotTrellisTensor.from_hp
     gen = torch.Generator().manual_seed(970)
 
-    # 1. Raw 3-D per-slot Hessian at K=4096 (64 MiB/slot): 10 slots must split 8 + 2 under the
-    # 512 MiB residency budget instead of throttling to slot_chunk=1, while matching per-slot.
-    slots, rows, cols = 10, 16, 4096
+    # 1. Raw 3-D per-slot Hessian at K=4096 (64 MiB/slot): 18 slots must split 16 + 2 under the
+    # 1 GiB residency budget instead of throttling to slot_chunk=1, while matching per-slot.
+    slots, rows, cols = 18, 16, 4096
     w_cpu = torch.randn(slots, rows, cols, generator=gen, dtype=torch.bfloat16) * 0.02
     eye = torch.eye(cols, dtype=torch.float32)
     h_list = []
     for s in range(slots):
         u = torch.randn(64, cols, generator=gen, dtype=torch.float32)
         h_list.append((u.T @ u) / 64.0 + (0.05 + 0.01 * s) * eye)
-    h10_cpu = torch.stack(h_list, dim=0)
+    h_cpu = torch.stack(h_list, dim=0)
     rates = torch.tensor(
         [[(2.5, 3.0, 3.5, 4.0)[(s + r) % 4] for r in range(rows)] for s in range(slots)],
         dtype=torch.float32,
     )
 
     # Warm up before peak-VRAM measurement so compilation/allocator overhead is excluded.
-    _ = from_hp(w_cpu[:1], group_size=256, code_bits=rates[:1], hessian=h10_cpu[:1], device="cuda")
+    _ = from_hp(w_cpu[:1], group_size=256, code_bits=rates[:1], hessian=h_cpu[:1], device="cuda")
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     base_alloc = torch.cuda.memory_allocated()
     with _BaddbmmBatchRecorder() as rec:
-        got_raw = from_hp(w_cpu, group_size=256, code_bits=rates, hessian=h10_cpu, device="cuda")
+        got_raw = from_hp(w_cpu, group_size=256, code_bits=rates, hessian=h_cpu, device="cuda")
     torch.cuda.synchronize()
     peak_alloc = torch.cuda.max_memory_allocated() - base_alloc
-    # 16 blocks/row -> 15 baddbmm_ updates per slot chunk -> chunk 0 has 8 slots, chunk 1 has 2.
-    assert rec.shapes == [(8, rows)] * 15 + [(2, rows)] * 15
-    assert peak_alloc < 1024 * 1024 * 1024
+    # 16 blocks/row -> 15 baddbmm_ updates per slot chunk -> chunk 0 has 16 slots, chunk 1 has 2.
+    assert rec.shapes == [(16, rows)] * 15 + [(2, rows)] * 15
+    assert peak_alloc < 1600 * 1024 * 1024
     assert got_raw.slot_offsets is not None
     assert got_raw.row_offsets is not None
-    for s_idx in (0, 7, 8, 9):
+    for s_idx in (0, 15, 16, 17):
         per = from_hp(
             w_cpu[s_idx].cuda(),
             group_size=256,
             code_bits=rates[s_idx],
-            hessian=h10_cpu[s_idx],
+            hessian=h_cpu[s_idx],
         )
         assert per.row_offsets is not None
         b0 = int(got_raw.slot_offsets[s_idx].item())
         _assert_row_eq(got_raw, per, b0, b0 + int(per.bitstreams.numel()), s_idx, None, close=True)
         assert torch.equal(got_raw.row_offsets[s_idx], per.row_offsets)
-    del got_raw, h10_cpu, w_cpu
+    del got_raw, h_cpu, w_cpu
 
     # 2. Strided/sliced 3-D weight (e.g. gate_up[:, :R, :]) + shared 2-D Hessian (raw, full,
     # feedback-only) and data-free mixed-rate must batch all 4 slots in one flattened chunk.

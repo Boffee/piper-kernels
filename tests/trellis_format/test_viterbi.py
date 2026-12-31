@@ -8,14 +8,13 @@ from piper_kernels.weights.trellis import TrellisLayout
 from piper_kernels.weights.trellis._encoder._nvidia.backend import (
     FP16_SCALE,
     SHARED_NEED,
+    run_viterbi,
+    run_viterbi_tail_biting,
     select_viterbi_schedule,
     supports_viterbi_properties,
     viterbi_geometry,
 )
-from piper_kernels.weights.trellis._encoder.dispatch import (
-    run_viterbi,
-    supports_encoder_device,
-)
+from piper_kernels.weights.trellis._encoder.dispatch import supports_encoder_device
 from piper_kernels.weights.trellis._reference import compute_code_numerator_pairs
 
 _nvidia = pytest.mark.skipif(
@@ -281,8 +280,23 @@ def test_viterbi_schedule_tiers_match_oracle_bit_exact(step_bits: int) -> None:
     ov_base[0] = cap - 1
 
     expected = _pytorch_viterbi_v2_fp16(18, step_bits, w_base, mb_base, ov_base, cost_only=False)
-    # Exercise real select_viterbi_schedule tiers: P=1 (63 rows), P=2 (441), P=4 / >1024 hist.
-    for reps in (1, 7, 18):
+    # Exercise real select_viterbi_schedule tiers: P=1 (63 rows), P=2 (441), P=4 / >1024 hist,
+    # and the newly unlocked P=8 tier whenever max_pairs >= 8.
+    reps_list = [1, 7, 18]
+    if viterbi_geometry(18, step_bits)[1] >= 8:
+        num_sms = device_multiprocessor_count(torch.device("cuda"))
+        p8_reps = next(
+            (
+                r
+                for r in range(1, 200)
+                if select_viterbi_schedule(18, step_bits, base_n * r, num_sms)[1] == 8
+            ),
+            None,
+        )
+        assert p8_reps is not None
+        if p8_reps not in reps_list:
+            reps_list.append(p8_reps)
+    for reps in reps_list:
         w_rep = w_base.repeat(reps, 1, 1).contiguous()
         mb_rep = mb_base.repeat(reps).contiguous()
         ov_rep = ov_base.repeat(reps).contiguous()
@@ -357,3 +371,55 @@ def test_viterbi_geometry_and_explicit_backpointer_cap_bound_vram() -> None:
     assert (empty_walk.shape, empty_walk.dtype) == ((8, 0), torch.int32)
     with pytest.raises(ValueError, match="write_bp_from"):
         run_viterbi(18, 4, w_norm_h[:8], scale_codes[:8], write_bp_from=129)
+
+
+def test_select_viterbi_schedule_wave_cost_tiers() -> None:
+    """Wave-cost scheduler hits P=1..16 tiers without skipping P=8 and reaches max_pairs."""
+    assert select_viterbi_schedule(18, 10, 300, 170)[1] == 1
+    assert select_viterbi_schedule(18, 10, 500, 170)[1] == 2
+    assert select_viterbi_schedule(18, 10, 1000, 170)[1] == 4
+    assert select_viterbi_schedule(18, 10, 1536, 170)[1] == 8
+    assert select_viterbi_schedule(18, 10, 4096, 170)[1] == 16
+    # Small batches never estimate > num_rows CTAs, and num_sms=0 does not divide by zero.
+    assert select_viterbi_schedule(18, 10, 18, 20)[1] == 1
+    assert select_viterbi_schedule(18, 10, 0, 0)[1] == 1
+    for num_sms in (48, 84, 128, 170):
+        for step_bits in range(2, 13):
+            assert (
+                select_viterbi_schedule(18, step_bits, 16384, num_sms)[1]
+                == viterbi_geometry(18, step_bits)[1]
+            )
+
+
+@pytest.mark.gpu
+@_nvidia
+@pytest.mark.parametrize(
+    ("step_bits", "span", "length"), [(2, 18, 64), (6, 8, 64), (10, 6, 64), (6, 4, 8)]
+)
+def test_run_viterbi_tail_biting_matches_two_pass_bit_exact(
+    step_bits: int, span: int, length: int
+) -> None:
+    """Shared-bucket run_viterbi_tail_biting matches two-pass roll + run_viterbi bit-exactly."""
+    if not supports_encoder_device(torch.device("cuda")):
+        pytest.skip("this GPU or Triton release does not run the Trellis v4 persistent forward")
+    w_norm_h, scale_codes = _make_inputs(length, seed=850 + step_bits + length)
+    half = length // 2
+    ov_w_h = w_norm_h.roll(half, 1)[:, half - span : half + span, :].contiguous()
+    ov_states = run_viterbi(18, step_bits, ov_w_h, scale_codes, cost_only=False, write_bp_from=span)
+    overlap = (ov_states[:, 0] >> step_bits).contiguous()
+    expected = run_viterbi(18, step_bits, w_norm_h, scale_codes, overlap, cost_only=False)
+
+    got = run_viterbi_tail_biting(18, step_bits, w_norm_h, scale_codes, span)
+    assert torch.equal(got, expected)
+    got_multi = run_viterbi_tail_biting(
+        18, step_bits, w_norm_h, scale_codes, span, max_backpointer_bytes=1 << 16
+    )
+    assert torch.equal(got_multi, expected)
+
+    empty = run_viterbi_tail_biting(18, step_bits, w_norm_h[:0], scale_codes[:0], span)
+    assert (empty.shape, empty.dtype) == ((0, length), torch.int32)
+    for bad_span in (0, half + 1):
+        with pytest.raises(ValueError, match="overlap_span"):
+            run_viterbi_tail_biting(18, step_bits, w_norm_h[:4], scale_codes[:4], bad_span)
+    with pytest.raises(ValueError, match="length >= 2"):
+        run_viterbi_tail_biting(18, step_bits, w_norm_h[:4, :1], scale_codes[:4], 1)

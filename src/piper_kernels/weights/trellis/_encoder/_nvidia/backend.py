@@ -34,7 +34,7 @@ wave-tail stalls):
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import triton
@@ -370,20 +370,55 @@ def _resolve_batch_ctas(
 ) -> int:
     if cfg.cost_only:
         return total_ctas
-    wave_ctas = max(1, _wave_ctas_for_index(cfg.specialization, _index(device)))
     cta_bytes = _cta_bp_bytes(cfg.state_bits, cfg.step_bits, cfg.pairs_per_cta, cfg.trace_steps)
     budget = BACKPOINTER_BUDGET_BYTES if max_backpointer_bytes is None else max_backpointer_bytes
     max_bp_ctas = budget // cta_bytes
+    if total_ctas <= max_bp_ctas:
+        return total_ctas
+    wave_ctas = max(1, _wave_ctas_for_index(cfg.specialization, _index(device)))
     if max_bp_ctas >= wave_ctas:
-        return min(total_ctas, (max_bp_ctas // wave_ctas) * wave_ctas)
+        return (max_bp_ctas // wave_ctas) * wave_ctas
     if max_backpointer_bytes is None:
         return min(total_ctas, wave_ctas)
-    return min(total_ctas, max(1, max_bp_ctas))
+    return max(1, max_bp_ctas)
+
+
+def _validate_w_norm_h(w_norm_h: torch.Tensor) -> tuple[int, int]:
+    if w_norm_h.ndim != 3 or w_norm_h.shape[2] != VECTOR_DIM:
+        raise ValueError(
+            f"w_norm_h must have shape [N, T, {VECTOR_DIM}], got {tuple(w_norm_h.shape)}"
+        )
+    return w_norm_h.shape[0], w_norm_h.shape[1]
+
+
+def _resolve_walk_config(
+    state_bits: int,
+    step_bits: int,
+    w_norm_h: torch.Tensor,
+    *,
+    cost_only: bool,
+    write_bp_from: int = 0,
+) -> _WalkConfig:
+    num_sms = max(1, device_multiprocessor_count(w_norm_h.device))
+    threads, pairs_per_cta, m_steps = select_viterbi_schedule(
+        state_bits, step_bits, w_norm_h.shape[0], num_sms, cost_only=cost_only
+    )
+    return _WalkConfig(
+        state_bits=state_bits,
+        step_bits=step_bits,
+        m_steps=m_steps,
+        threads=threads,
+        pairs_per_cta=pairs_per_cta,
+        length=w_norm_h.shape[1],
+        write_bp_from=write_bp_from,
+        cost_only=cost_only,
+        num_sms=num_sms,
+    )
 
 
 def _run_walk(
     w_norm_h: torch.Tensor,
-    scale_codes: torch.Tensor,
+    buckets: _BucketLayout,
     overlap: torch.Tensor | None,
     cfg: _WalkConfig,
     *,
@@ -391,7 +426,6 @@ def _run_walk(
 ) -> torch.Tensor:
     device = w_norm_h.device
     n = w_norm_h.shape[0]
-    buckets = _bucket_pack_rows(scale_codes, cfg.rows_per_cta)
 
     with device_context(device):
         w_contig = w_norm_h.contiguous()
@@ -516,11 +550,7 @@ def run_viterbi(
     """
     if cost_only and overlap is not None:
         raise ValueError("overlap is not supported with cost_only=True")
-    if w_norm_h.ndim != 3 or w_norm_h.shape[2] != VECTOR_DIM:
-        raise ValueError(
-            f"w_norm_h must have shape [N, T, {VECTOR_DIM}], got {tuple(w_norm_h.shape)}"
-        )
-    n, length, _ = w_norm_h.shape
+    n, length = _validate_w_norm_h(w_norm_h)
     if write_bp_from < 0 or write_bp_from > length:
         raise ValueError(f"write_bp_from must be in [0, {length}], got {write_bp_from}")
     device = w_norm_h.device
@@ -532,23 +562,42 @@ def run_viterbi(
     if not cost_only and trace_steps == 0:
         return torch.empty(n, 0, dtype=torch.int32, device=device)
 
-    num_sms = max(1, device_multiprocessor_count(device))
-    threads, pairs_per_cta, m_steps = select_viterbi_schedule(
-        state_bits, step_bits, n, num_sms, cost_only=cost_only
+    cfg = _resolve_walk_config(
+        state_bits, step_bits, w_norm_h, cost_only=cost_only, write_bp_from=write_bp_from
     )
-    cfg = _WalkConfig(
-        state_bits=state_bits,
-        step_bits=step_bits,
-        m_steps=m_steps,
-        threads=threads,
-        pairs_per_cta=pairs_per_cta,
-        length=length,
-        write_bp_from=write_bp_from,
-        cost_only=cost_only,
-        num_sms=num_sms,
+    buckets = _bucket_pack_rows(scale_codes, cfg.rows_per_cta)
+    return _run_walk(w_norm_h, buckets, overlap, cfg, max_backpointer_bytes=max_backpointer_bytes)
+
+
+def run_viterbi_tail_biting(
+    state_bits: int,
+    step_bits: int,
+    w_norm_h: torch.Tensor,
+    scale_codes: torch.Tensor,
+    overlap_span: int,
+    *,
+    max_backpointer_bytes: int | None = None,
+) -> torch.Tensor:
+    """Run QTIP Algorithm 4 overlap + constrained tail-biting Viterbi sharing one bucket pack."""
+    n, length = _validate_w_norm_h(w_norm_h)
+    if length < 2:
+        raise ValueError(f"tail-biting Viterbi requires length >= 2, got {length}")
+    if overlap_span <= 0 or overlap_span > length // 2:
+        raise ValueError(f"overlap_span must be in [1, {length // 2}], got {overlap_span}")
+    if n == 0:
+        return torch.empty(0, length, dtype=torch.int32, device=w_norm_h.device)
+
+    cfg_main = _resolve_walk_config(state_bits, step_bits, w_norm_h, cost_only=False)
+    buckets = _bucket_pack_rows(scale_codes, cfg_main.rows_per_cta)
+    ov_w_h = torch.cat((w_norm_h[:, length - overlap_span :], w_norm_h[:, :overlap_span]), dim=1)
+    cfg_ov = replace(cfg_main, length=2 * overlap_span, write_bp_from=overlap_span)
+    ov_states = _run_walk(
+        ov_w_h, buckets, None, cfg_ov, max_backpointer_bytes=max_backpointer_bytes
     )
+    overlap = (ov_states[:, 0] >> step_bits).contiguous()
+    del ov_w_h, ov_states
     return _run_walk(
-        w_norm_h, scale_codes, overlap, cfg, max_backpointer_bytes=max_backpointer_bytes
+        w_norm_h, buckets, overlap, cfg_main, max_backpointer_bytes=max_backpointer_bytes
     )
 
 
@@ -558,6 +607,7 @@ __all__ = [
     "SHARED_NEED",
     "estimate_viterbi_bucket_work",
     "run_viterbi",
+    "run_viterbi_tail_biting",
     "select_viterbi_schedule",
     "supports_encoder_device",
     "supports_viterbi_properties",

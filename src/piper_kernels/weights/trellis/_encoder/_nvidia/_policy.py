@@ -16,6 +16,15 @@ BUCKET_HIST_BLOCK = 1024
 BUCKET_SCATTER_BLOCK = 256
 PACK_W_BLOCK = 128
 TRACEBACK_SEQUENCES = 64
+# Relative 1-wave runtime by pairs_per_cta (amortized hash decode + FP16x2 FMA).
+_PAIRS_WAVE_COST: tuple[tuple[int, float], ...] = (
+    (1, 1.0),
+    (2, 1.4),
+    (4, 2.2),
+    (8, 3.9),
+    (16, 6.6),
+)
+_EST_MB_PADDING_CTAS = 12
 
 
 def viterbi_bp_bytes(step_bits: int) -> int:
@@ -111,18 +120,26 @@ def select_viterbi_schedule(
     *,
     cost_only: bool = False,
 ) -> tuple[int, int, int]:
-    """Choose ``(threads, pairs_per_cta, m_steps)`` balancing decode reuse against SM occupancy."""
+    """Choose ``(threads, pairs_per_cta, m_steps)`` minimizing estimated GPU wave time."""
+    sms = max(1, num_sms)
     max_pairs = viterbi_geometry(state_bits, step_bits)[1]
-    min_waves = 2 if viterbi_butterfly_steps(state_bits, step_bits, max_pairs) > 0 else 3
-    if state_bits == 18 and not cost_only and num_rows <= 2 * max(1, num_sms - 16):
-        # Leave small headroom for m_b-bucket rounding so 1-wave small/medium batches stay 1-wave.
-        pairs = 1
-    elif state_bits == 18 and not cost_only and num_rows <= 4 * max(1, num_sms - 12):
-        pairs = 2
-    elif max_pairs > 4 and num_rows >= 2 * max_pairs * min_waves * num_sms:
-        pairs = max_pairs
+    if state_bits == 18 and not cost_only:
+        best_pairs, best_cost = 1, float("inf")
+        for p, wave_cost in _PAIRS_WAVE_COST:
+            if p > max_pairs:
+                break
+            est_ctas = min(num_rows, (num_rows + 2 * p - 1) // (2 * p) + _EST_MB_PADDING_CTAS)
+            waves = (est_ctas + sms - 1) // sms
+            cost = waves * wave_cost
+            if cost < best_cost:
+                best_cost, best_pairs = cost, p
+        pairs = best_pairs
     else:
-        pairs = min(4, max_pairs)
+        min_waves = 2 if viterbi_butterfly_steps(state_bits, step_bits, max_pairs) > 0 else 3
+        if max_pairs > 4 and num_rows >= 2 * max_pairs * min_waves * sms:
+            pairs = max_pairs
+        else:
+            pairs = min(4, max_pairs)
     threads = _threads_for_schedule(state_bits, step_bits, pairs)
     return threads, pairs, viterbi_butterfly_steps(state_bits, step_bits, pairs)
 
