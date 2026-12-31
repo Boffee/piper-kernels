@@ -53,6 +53,7 @@ from ._nvidia.backend import (
     FP16_SCALE,
     estimate_viterbi_bucket_work,
     run_viterbi,
+    run_viterbi_tail_biting,
     supports_encoder_device,
 )
 from .kernels import (
@@ -63,14 +64,16 @@ from .kernels import (
 )
 
 _MIN_SCALE = 1e-8
-_OVERLAP_WINDOW = 24
+_OVERLAP_MIN_SPAN = 6
+_OVERLAP_MAX_SPAN = 18
+_OVERLAP_BIT_BUDGET = 48
 _SCALE_SEARCH_RADIUS = 2
 _SCALE_REFIT_RADIUS = 8
 _ROW_MULTIPLIERS = tuple(2.0 ** (i / 16) for i in range(-4, 25))
 """Row-scale candidates ``m · s_c0``: 29 values in 4.4% steps from 0.84 to 2.83."""
 _MAX_CHUNK_WEIGHTS = 1 << 24
-_MAX_LDLQ_CHUNK_ROWS = 8192
-_MAX_LDLQ_CHUNK_WEIGHTS = 1 << 25
+_MAX_LDLQ_CHUNK_ROWS = 16384
+_MAX_LDLQ_CHUNK_WEIGHTS = 1 << 26
 _REFIT_CHUNK_WEIGHTS = 4 * 1024 * 1024
 _MAX_RATE_STREAMS = 11
 _MAX_STD_Q = CODE_DIVISOR * (BLOCK_SCALE_MASK / float(1 << BLOCK_SCALE_SHIFT))
@@ -204,16 +207,14 @@ def _run_viterbi_stage(
     block_codes = cand_codes.gather(1, costs_coarse.argmin(0)[:, None]).squeeze(1).contiguous()
 
     half = num_steps // 2
-    span = min(half, max(12, min(_OVERLAP_WINDOW, 144 // step_bits)))
-    ov_w_h = w_rev_h.roll(half, 1)[:, half - span : half + span, :].contiguous()
-    ov_states = run_viterbi(
-        STATE_BITS, step_bits, ov_w_h, block_codes, cost_only=False, write_bp_from=span
+    span = min(
+        half,
+        max(
+            _OVERLAP_MIN_SPAN,
+            min(_OVERLAP_MAX_SPAN, (_OVERLAP_BIT_BUDGET + step_bits - 1) // step_bits),
+        ),
     )
-    overlap = (ov_states[:, 0] >> step_bits).contiguous()
-
-    v_states = run_viterbi(
-        STATE_BITS, step_bits, w_rev_h, block_codes, overlap, cost_only=False, write_bp_from=0
-    )
+    v_states = run_viterbi_tail_biting(STATE_BITS, step_bits, w_rev_h, block_codes, span)
     return v_states.flip(1).contiguous(), block_codes
 
 

@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights`: accelerated Trellis v4 encoding across `1.0–6.0 bpw` (~1.2–1.3x
+  faster on uniform and variable-rate 3-D MoE workloads) by scaling Stage 3a wrap-overlap
+  spans to `ceil(48 / step_bits)` clamped to `[6, 18]` steps, sharing `m_b`-bucket packing
+  across the tail-biting overlap and constrained passes, switching the NVIDIA Viterbi
+  scheduler to a wave-cost model (avoiding multi-wave cliffs and unlocking `pairs = 8/16`
+  in LDLQ), keeping backpointer launches unsplit when they fit in the 512 MiB budget, and
+  raising LDLQ chunk / feedback residency budgets (`16,384` rows / `256 MiB` weights /
+  `1 GiB` per-slot feedback).
 - `piper_kernels.ops`, `piper_kernels.attention`: standardized workspace-bounded prefill
   chunking on a single optional `workspace_bytes: int | None = None` soft scratch cap
   (default 512 MiB) across `gated_delta_net`, `ffn`, `projected_attention`, and `moe_ffn`

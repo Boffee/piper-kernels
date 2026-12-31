@@ -27,9 +27,9 @@ from ._layout import (
 )
 
 _INT32_MAX = (1 << 31) - 1
-# Cap per-slot FP32 feedback residency per encoder chunk (matching Viterbi's 512 MiB
-# backpointer budget) while factorize_rotated_hessian keeps Cholesky scratch <= 64 MiB.
-_MAX_FEEDBACK_RESIDENCY_BYTES = 512 << 20
+# Cap per-slot FP32 feedback residency per encoder chunk (1 GiB, sizing up to 16 K=4096 experts
+# on >=16 GB GPUs) while factorize_rotated_hessian keeps Cholesky scratch <= 64 MiB.
+_MAX_FEEDBACK_RESIDENCY_BYTES = 1024 << 20
 
 
 def _require_encoder_device(device: torch.device) -> None:
