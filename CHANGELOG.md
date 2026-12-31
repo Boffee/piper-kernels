@@ -7,6 +7,10 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights`: decoupled 3-D Block-LDLQ Trellis encoding's per-slot FP32 feedback
+  residency budget (512 MiB) from Cholesky factorization's 64 MiB temporary scratch cap and
+  removed the `slot_chunk = 1` throttle on strided 3-D weights with shared 2-D Hessians
+  (e.g., sliced `gate_up` views), unlocking 2–3x faster 3-D MoE encoding at wide `in_features`.
 - `piper_kernels.attention`: made per-head Q/K RMSNorm (`q_norm` / `k_norm`) and split-half
   RoPE (`cos`/`sin`, `kv_cos`/`kv_sin`) independently optional on the fused ConvRot INT8
   `projected_attention` fast path (NVIDIA SM8x/SM12x Gluon, AMD RDNA4 Gluon, and shared

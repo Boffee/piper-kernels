@@ -17,7 +17,6 @@ from ._encoder.dispatch import (
 from ._hessian import (
     TrellisHessian,
     factorize_rotated_hessian,
-    max_factor_chunk_slots,
     validate_hessian_argument,
 )
 from ._layout import (
@@ -28,6 +27,9 @@ from ._layout import (
 )
 
 _INT32_MAX = (1 << 31) - 1
+# Cap per-slot FP32 feedback residency per encoder chunk (matching Viterbi's 512 MiB
+# backpointer budget) while factorize_rotated_hessian keeps Cholesky scratch <= 64 MiB.
+_MAX_FEEDBACK_RESIDENCY_BYTES = 512 << 20
 
 
 def _require_encoder_device(device: torch.device) -> None:
@@ -172,7 +174,27 @@ def _encode_slot_batch(
     blocks = cols // block_size
     target_device = targets.bitstreams.device
 
-    if slots == 1 and not isinstance(rate_spec, TrellisLayout) and rows > chunk_rows:
+    if slots * rows <= chunk_rows:
+        rotated = _rotate_finite(src_s, group_size, device=target_device)
+        dst_starts, bscales, scale = targets.dst_starts, targets.block_scales, targets.scale
+        if slots > 1 and (feedback is None or feedback.shape[0] == 1):
+            flat_rows = slots * rows
+            rotated = rotated.view(1, flat_rows, cols)
+            dst_starts = dst_starts.view(1, flat_rows)
+            bscales = bscales.view(1, flat_rows, blocks)
+            scale = scale.view(1, flat_rows, 1)
+        encode_chunk(
+            rotated,
+            rate_spec,
+            block_size=block_size,
+            targets=EncodeTargets(dst_starts, targets.bitstreams, bscales, scale),
+            feedback=feedback,
+            block_factors=block_factors,
+        )
+        return
+
+    assert slots == 1
+    if not isinstance(rate_spec, TrellisLayout):
         widths_s, unique_widths = rate_spec
         for idx_cpu, chunk_widths, chunk_unique in _pack_rate_chunks(
             widths_s[0], unique_widths, chunk_rows
@@ -199,17 +221,11 @@ def _encode_slot_batch(
             targets.scale.index_copy_(1, idx_dst, scale_c)
         return
 
-    rows_step = max(1, chunk_rows // slots)
-    for r0 in range(0, rows, rows_step):
-        r1 = min(rows, r0 + rows_step)
-        chunk_rate: TrellisLayout | tuple[torch.Tensor, list[int]] = (
-            rate_spec
-            if isinstance(rate_spec, TrellisLayout)
-            else (rate_spec[0][:, r0:r1], rate_spec[1])
-        )
+    for r0 in range(0, rows, chunk_rows):
+        r1 = min(rows, r0 + chunk_rows)
         encode_chunk(
             _rotate_finite(src_s[:, r0:r1], group_size, device=target_device),
-            chunk_rate,
+            rate_spec,
             block_size=block_size,
             targets=EncodeTargets(
                 targets.dst_starts[:, r0:r1],
@@ -378,13 +394,12 @@ def encode_hp_trellis(
             if shared_2d_hessian
             else (None, None)
         )
-        slot_chunk = (
-            1
-            if shared_2d_hessian and eff_slots > 1
-            else max(1, min(eff_slots, chunk_rows // max(1, eff_rows)))
-        )
+        slot_chunk = max(1, min(eff_slots, chunk_rows // max(1, eff_rows)))
         if isinstance(hessian, torch.Tensor) and is_per_slot_hessian:
-            slot_chunk = min(slot_chunk, max_factor_chunk_slots(in_features))
+            slot_chunk = min(
+                slot_chunk,
+                max(1, _MAX_FEEDBACK_RESIDENCY_BYTES // max(1, in_features * in_features * 4)),
+            )
 
         for s0 in range(0, eff_slots, slot_chunk):
             s1 = min(eff_slots, s0 + slot_chunk)
