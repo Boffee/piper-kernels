@@ -12,7 +12,12 @@ from piper_kernels._input_activations import (
     parse_activation,
 )
 from piper_kernels._triton.targets import INT8_MAX_REDUCTION_WIDTH
-from piper_kernels._validation import SUPPORTED_LOGICAL_DTYPES, require_strided, tensors_may_overlap
+from piper_kernels._validation import (
+    SUPPORTED_LOGICAL_DTYPES,
+    require_strided,
+    tensors_may_overlap,
+    validate_workspace_bytes,
+)
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._convrot.trellis.validation import validate_stacked_trellis_tensors
@@ -626,6 +631,7 @@ def validate_op_operands(ops: MoEOperands) -> tuple[MoEWeightKind, int, int]:
         raise TypeError("MoE active_slots_hint must be an integer")
     if ops.active_slots_hint < 0:
         raise ValueError("MoE active_slots_hint must be non-negative")
+    validate_workspace_bytes(ops.workspace_bytes, operator="MoE")
 
     weight_format, num_slots, hidden_size, _inter, weight_device = _validate_weight_storage(
         ops.weights

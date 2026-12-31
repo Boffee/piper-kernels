@@ -13,6 +13,8 @@ import triton.language as tl
 from _accelerators import mock_cuda_target, sm12x_available
 from _triton_inspection import record_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels.ops import (
     GraphWorkspace,
@@ -3983,3 +3985,578 @@ def test_gpu_conv1d_pdl_waits_for_preceding_pdl_producer() -> None:
         torch.testing.assert_close(
             graph_out, ref, rtol=1e-2, atol=1e-2, msg=f"CUDA Graph PDL race step {step}"
         )
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize(
+    "state_mode", ["none", "bf16_commit", "fp16_commit", "commit_false", "guard_slots"]
+)
+def test_gpu_gdn_workspace_bytes_windowed_state_and_guard_slot_parity(state_mode: str) -> None:
+    """Windowed GDN carries FP32 state identically across windows, state dtypes, and guard slots."""
+    torch.manual_seed(7100)
+    dev = torch.device("cuda")
+    batch, seq_len, h_k, h_v, d_k, d_v = 3, 135, 2, 4, 64, 64
+    q, k, v, g, beta = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device=dev, dtype=torch.bfloat16
+    )
+    a_log = torch.randn((h_v,), device=dev, dtype=torch.float32) * 0.2
+    dt_bias = torch.randn((h_v,), device=dev, dtype=torch.float32) * 0.2
+    norm_w = torch.randn((h_v, d_v), device=dev, dtype=torch.bfloat16) * 0.2 + 1.0
+    norm_g = torch.randn((batch, seq_len, h_v, d_v), device=dev, dtype=torch.bfloat16) * 0.5
+    norm_spec = Norm.rms(norm_w, eps=1e-5).gated(norm_g, gate_type="silu", norm_before_gate=False)
+
+    commit = state_mode != "commit_false"
+    state_indices: torch.Tensor | None = None
+    if state_mode == "none":
+        state_base = None
+    elif state_mode == "guard_slots":
+        state_base = torch.randn((4, h_v, d_k, d_v), device=dev, dtype=torch.bfloat16) * 0.2
+        state_indices = torch.tensor([-1, 2, 5], device=dev, dtype=torch.int32)
+    else:
+        st_dtype = torch.float16 if state_mode == "fp16_commit" else torch.bfloat16
+        state_base = torch.randn((batch, h_v, d_k, d_v), device=dev, dtype=st_dtype) * 0.2
+
+    state_unchunked = None if state_base is None else state_base.clone()
+    state_windowed = None if state_base is None else state_base.clone()
+
+    with torch.inference_mode():
+        ref_out, ref_launches = record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                decay_lower_bound=-4.0,
+                allow_neg_eigval=True,
+                norm=norm_spec,
+                state=state_unchunked,
+                state_indices=state_indices,
+                commit=commit,
+            )
+        )
+        win_out, win_launches = record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                decay_lower_bound=-4.0,
+                allow_neg_eigval=True,
+                norm=norm_spec,
+                state=state_windowed,
+                state_indices=state_indices,
+                commit=commit,
+                workspace_bytes=1,
+            )
+        )
+
+    assert ref_launches.count("gdn_chunk_state_scan_kernel") == 1
+    assert win_launches.count("gdn_chunk_state_scan_kernel") == 3
+    torch.testing.assert_close(win_out, ref_out, rtol=0, atol=0)
+    if state_base is not None:
+        assert state_windowed is not None
+        assert state_unchunked is not None
+        torch.testing.assert_close(state_windowed, state_unchunked, rtol=0, atol=0)
+        if not commit:
+            torch.testing.assert_close(state_windowed, state_base, rtol=0, atol=0)
+        if state_mode == "guard_slots":
+            for untouched in (0, 1, 3):
+                torch.testing.assert_close(
+                    state_windowed[untouched], state_base[untouched], rtol=0, atol=0
+                )
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize("packed_qkv", [True, False])
+@pytest.mark.parametrize("ring_mode", ["tight", "full_prefix", "commit_false", "large_dilation"])
+def test_gpu_gdn_workspace_bytes_windowed_conv_unfused_norm_and_deltaproduct(
+    packed_qkv: bool, ring_mode: str
+) -> None:
+    """Windowed GDN handles conv1d, rings, large dilation, DeltaProduct, and unfused norm."""
+    torch.manual_seed(7200 + int(packed_qkv))
+    dev = torch.device("cuda")
+    batch, seq_len, h_k, h_v, d_k, d_v, n_h = 2, 135, 2, 4, 64, 128, 2
+    q_dim, k_dim, v_dim = h_k * d_k, h_k * n_h * d_k, h_v * n_h * d_v
+    conv_ch = q_dim + k_dim + v_dim
+    kernel_size = 4
+    dilation = 30 if ring_mode == "large_dilation" else 1
+    state_len = (kernel_size - 1) * dilation
+    ring_size = state_len + seq_len + 4 if ring_mode == "full_prefix" else max(8, state_len + 2)
+    commit = ring_mode != "commit_false"
+
+    if packed_qkv:
+        qkv = torch.randn((batch, seq_len, conv_ch), device=dev, dtype=torch.bfloat16) * 0.2
+        q = qkv[..., :q_dim].view(batch, seq_len, h_k, d_k)
+        k = qkv[..., q_dim : q_dim + k_dim].view(batch, seq_len, h_k, n_h, d_k)
+        v = qkv[..., q_dim + k_dim :].view(batch, seq_len, h_v, n_h, d_v)
+    else:
+        q = torch.randn((batch, seq_len, h_k, d_k), device=dev, dtype=torch.bfloat16) * 0.2
+        k = torch.randn((batch, seq_len, h_k, n_h, d_k), device=dev, dtype=torch.bfloat16) * 0.2
+        v = torch.randn((batch, seq_len, h_v, n_h, d_v), device=dev, dtype=torch.bfloat16) * 0.2
+    g = -torch.rand((batch, seq_len, h_v), device=dev, dtype=torch.float32) * 0.3
+    beta = torch.rand((batch, seq_len, h_v, n_h), device=dev, dtype=torch.float32) * 0.5
+    conv_w = torch.randn((conv_ch, kernel_size), device=dev, dtype=torch.bfloat16) * 0.2
+    conv_b = torch.randn((conv_ch,), device=dev, dtype=torch.bfloat16) * 0.05
+    conv_state_0 = torch.randn((3, ring_size, conv_ch), device=dev, dtype=torch.bfloat16) * 0.2
+    conv_pos = torch.tensor([3, 5], device=dev, dtype=torch.int32)
+    state_0 = torch.randn((3, h_v, d_k, d_v), device=dev, dtype=torch.float32) * 0.2
+    state_indices = torch.tensor([2, -1], device=dev, dtype=torch.int32)
+    # Non-contiguous gate exercises strided norm fallback on batch > 1 when out_block_v < d_v.
+    norm_w = torch.randn((d_v,), device=dev, dtype=torch.bfloat16) * 0.2 + 1.0
+    norm_g = torch.randn((batch, seq_len, h_v, d_v * 2), device=dev, dtype=torch.bfloat16)[..., ::2]
+    norm_spec = Norm.rms(norm_w, eps=1e-5).gated(norm_g, gate_type="sigmoid")
+
+    st_ref, cs_ref = state_0.clone(), conv_state_0.clone()
+    st_win, cs_win = state_0.clone(), conv_state_0.clone()
+    common = {
+        "norm": norm_spec,
+        "state_indices": state_indices,
+        "commit": commit,
+        "conv_weight": conv_w,
+        "conv_bias": conv_b,
+        "conv_state_pos": conv_pos,
+        "conv_dilation": dilation,
+    }
+    with torch.inference_mode():
+        out_ref = gated_delta_net(q, k, v, g, beta, state=st_ref, conv_state=cs_ref, **common)
+        out_win, win_launches = record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state=st_win,
+                conv_state=cs_win,
+                workspace_bytes=1,
+                **common,
+            )
+        )
+    assert win_launches.count("gdn_chunk_state_scan_kernel") == 3
+    torch.testing.assert_close(out_win, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(st_win, st_ref, rtol=0, atol=0)
+    torch.testing.assert_close(cs_win, cs_ref, rtol=0, atol=0)
+    if not commit:
+        torch.testing.assert_close(st_win, state_0, rtol=0, atol=0)
+        torch.testing.assert_close(cs_win, conv_state_0, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@_gpu
+def test_gpu_gdn_workspace_bytes_validation_and_pending() -> None:
+    """Verify GDN workspace_bytes validation and multi-window pending replay/updates."""
+    torch.manual_seed(7300)
+    dev = torch.device("cuda")
+    batch, seq_len, h_k, h_v, d_k, d_v = 2, 135, 2, 4, 64, 64
+    q, k, v, g, beta = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device=dev, dtype=torch.bfloat16
+    )
+
+    st_guard = torch.full((batch, h_v, d_k, d_v), 2.5, device=dev, dtype=torch.float32)
+    st_ver = st_guard._version
+    for bad in (0, -1024):
+        with pytest.raises(ValueError, match="workspace_bytes"):
+            gated_delta_net(q, k, v, g, beta, state=st_guard, workspace_bytes=bad)
+    with pytest.raises(TypeError, match="workspace_bytes"):
+        gated_delta_net(q, k, v, g, beta, state=st_guard, workspace_bytes=True)  # type: ignore[arg-type]
+    assert st_guard._version == st_ver
+    assert torch.all(st_guard == 2.5)
+
+    p_cap = seq_len + 4
+    pk0 = torch.randn((batch, p_cap, h_k, d_k), device=dev, dtype=torch.bfloat16) * 0.2
+    pv0 = torch.randn((batch, p_cap, h_v, d_v), device=dev, dtype=torch.bfloat16) * 0.2
+    pg0 = -torch.rand((batch, p_cap, h_v), device=dev, dtype=torch.float32) * 0.3
+    pb0 = torch.rand((batch, p_cap, h_v), device=dev, dtype=torch.float32) * 0.5
+    plen = torch.tensor([3, 1], device=dev, dtype=torch.int32)
+    st_p_ref = torch.randn((batch, h_v, d_k, d_v), device=dev, dtype=torch.float32) * 0.2
+    st_p_win = st_p_ref.clone()
+    pk_r, pv_r, pg_r, pb_r = pk0.clone(), pv0.clone(), pg0.clone(), pb0.clone()
+    pk_w, pv_w, pg_w, pb_w = pk0.clone(), pv0.clone(), pg0.clone(), pb0.clone()
+    with torch.inference_mode():
+        o_pr = gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=st_p_ref,
+            pending_key=pk_r,
+            pending_value=pv_r,
+            pending_g=pg_r,
+            pending_beta=pb_r,
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+        )
+        o_pw = gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=st_p_win,
+            pending_key=pk_w,
+            pending_value=pv_w,
+            pending_g=pg_w,
+            pending_beta=pb_w,
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+            workspace_bytes=1,
+        )
+    torch.testing.assert_close(o_pw, o_pr, rtol=0, atol=0)
+    torch.testing.assert_close(st_p_win, st_p_ref, rtol=0, atol=0)
+    for t_w, t_r in ((pk_w, pk_r), (pv_w, pv_r), (pg_w, pg_r), (pb_w, pb_r)):
+        torch.testing.assert_close(t_w, t_r, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@_gpu
+def test_gpu_gdn_workspace_bytes_compile_opcheck_graph_and_vram() -> None:
+    """Verify GDN workspace_bytes dynamic compile, opcheck, CUDA Graph replay, and peak VRAM."""
+    torch.manual_seed(7301)
+    dev = torch.device("cuda")
+    batch, seq_len, h_k, h_v, d_k, d_v = 2, 135, 2, 4, 64, 64
+    q, k, v, g, beta = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device=dev, dtype=torch.bfloat16
+    )
+
+    with torch.inference_mode():
+        compiled_fn, counter = _compile_with_counter(
+            lambda q_, k_, v_, g_, b_, s_: gated_delta_net(
+                q_, k_, v_, g_, b_, state=s_, workspace_bytes=1
+            )
+        )
+        for dyn_b, dyn_t in ((3, 135), (5, 199)):
+            dq, dk, dv, dg, db = _make_inputs(
+                dyn_b, dyn_t, h_k, h_v, d_k, d_v, device=dev, dtype=torch.bfloat16
+            )
+            ds_c = torch.zeros((dyn_b, h_v, d_k, d_v), device=dev, dtype=torch.float32)
+            ds_e = ds_c.clone()
+            oc = compiled_fn(dq, dk, dv, dg, db, ds_c)
+            oe = gated_delta_net(dq, dk, dv, dg, db, state=ds_e, workspace_bytes=1)
+            torch.testing.assert_close(oc, oe, rtol=0, atol=0)
+            torch.testing.assert_close(ds_c, ds_e, rtol=0, atol=0)
+        assert counter.frame_count == 1
+
+        torch.library.opcheck(
+            torch.ops.piper_kernels.gated_delta_net.default,
+            (
+                q,
+                k,
+                v,
+                g,
+                beta,
+                None,
+                True,
+                1e-6,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                True,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "silu",
+                None,
+                None,
+                None,
+                None,
+                1,
+                "silu",
+                False,
+                True,
+                None,
+                False,
+                1,
+            ),
+        )
+
+        st_cg = torch.zeros((batch, h_v, d_k, d_v), device=dev, dtype=torch.float32)
+        _ = gated_delta_net(q, k, v, g, beta, state=st_cg.clone(), workspace_bytes=1)
+        cg_out = torch.empty((batch, seq_len, h_v, d_v), device=dev, dtype=torch.bfloat16)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            st_cg.zero_()
+            cg_out.copy_(gated_delta_net(q, k, v, g, beta, state=st_cg, workspace_bytes=1))
+        graph.replay()
+        torch.cuda.synchronize()
+        st_exp = torch.zeros_like(st_cg)
+        exp_out = gated_delta_net(q, k, v, g, beta, state=st_exp)
+        torch.testing.assert_close(cg_out, exp_out, rtol=0, atol=0)
+        torch.testing.assert_close(st_cg, st_exp, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@_gpu
+def test_gpu_gdn_workspace_bytes_peak_vram() -> None:
+    """Tight workspace_bytes sharply reduces peak scratch VRAM on long GDN prefill."""
+    torch.manual_seed(7302)
+    dev = torch.device("cuda")
+    long_t, l_hk, l_hv, l_dk, l_dv = 16384, 8, 16, 128, 128
+    lq, lk, lv, lg, lb = _make_inputs(
+        1, long_t, l_hk, l_hv, l_dk, l_dv, device=dev, dtype=torch.bfloat16
+    )
+    st_full = torch.zeros((1, l_hv, l_dk, l_dv), device=dev, dtype=torch.float32)
+    st_bound = torch.zeros_like(st_full)
+    budget = 64 * 1024 * 1024
+    with torch.inference_mode():
+        _ = gated_delta_net(lq, lk, lv, lg, lb, state=st_full.clone(), workspace_bytes=budget)
+        torch.cuda.synchronize()
+        base_full = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        out_full = gated_delta_net(
+            lq, lk, lv, lg, lb, state=st_full, workspace_bytes=4 * 1024 * 1024 * 1024
+        )
+        torch.cuda.synchronize()
+        peak_full = torch.cuda.max_memory_allocated() - base_full
+        out_bytes = out_full.numel() * out_full.element_size()
+
+        torch.cuda.synchronize()
+        base_bound = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        out_bound, bound_launches = record_triton_launches(
+            lambda: gated_delta_net(lq, lk, lv, lg, lb, state=st_bound, workspace_bytes=budget)
+        )
+        torch.cuda.synchronize()
+        peak_bound = torch.cuda.max_memory_allocated() - base_bound
+
+    assert bound_launches.count("gdn_chunk_state_scan_kernel") > 4
+    torch.testing.assert_close(out_bound, out_full, rtol=0, atol=0)
+    torch.testing.assert_close(st_bound, st_full, rtol=0, atol=0)
+    assert (peak_bound - out_bytes) < (peak_full - out_bytes) // 4
+    assert (peak_bound - out_bytes) < budget + 16 * 1024 * 1024
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize(
+    ("case", "d_k", "d_v", "dtype"),
+    [
+        ("dk1", 1, 64, torch.bfloat16),
+        ("dv1", 64, 1, torch.bfloat16),
+        ("fp32_k2", 128, 64, torch.float32),
+        ("unfused_norm_contig", 64, 192, torch.bfloat16),
+        ("unfused_norm_strided", 64, 192, torch.bfloat16),
+    ],
+)
+def test_gpu_gdn_workspace_bytes_edge_shapes_and_unfused_norm(
+    case: str, d_k: int, d_v: int, dtype: torch.dtype
+) -> None:
+    """Windowed GDN matches unchunked across d_k/d_v=1, FP32 k2, strided state, and unfused norm."""
+    torch.manual_seed(7350)
+    dev = torch.device("cuda")
+    batch, seq_len, h_k, h_v = 2, 135, 2, 4
+    q, k, v, g, beta = _make_inputs(batch, seq_len, h_k, h_v, d_k, d_v, device=dev, dtype=dtype)
+    # Non-contiguous state (stride(2) > d_v) with valid and guard slots.
+    st_storage = torch.randn((4, h_v, d_k * 2, d_v), device=dev, dtype=torch.bfloat16) * 0.2
+    st_ref = st_storage[:, :, ::2, :].clone()
+    st_win = st_ref.clone()
+    state_indices = torch.tensor([2, -1], device=dev, dtype=torch.int32)
+    norm_spec: Norm | None = None
+    if case.startswith("unfused_norm"):
+        nw = torch.randn((d_v,), device=dev, dtype=dtype) * 0.2 + 1.0
+        if case == "unfused_norm_contig":
+            ng = torch.randn((batch, seq_len, h_v, d_v), device=dev, dtype=dtype) * 0.5
+        else:
+            ng = torch.randn((batch, seq_len, h_v, d_v * 2), device=dev, dtype=dtype)[..., ::2]
+        norm_spec = Norm.rms(nw, eps=1e-5).gated(ng, gate_type="silu")
+
+    with torch.inference_mode():
+        o_ref = gated_delta_net(
+            q, k, v, g, beta, norm=norm_spec, state=st_ref, state_indices=state_indices
+        )
+        o_win, launches = record_triton_launches(
+            lambda: gated_delta_net(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                norm=norm_spec,
+                state=st_win,
+                state_indices=state_indices,
+                workspace_bytes=1,
+            )
+        )
+    assert launches.count("gdn_chunk_state_scan_kernel") == 3
+    if case == "unfused_norm_contig":
+        assert any("rms_norm" in name or "norm" in name for name in launches)
+    torch.testing.assert_close(o_win, o_ref, rtol=0, atol=0)
+    torch.testing.assert_close(st_win, st_ref, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@_gpu
+def test_gpu_gdn_workspace_bytes_unpacked_conv_with_update_pending() -> None:
+    """Windowed GDN with unpacked conv1d + update_pending matches unchunked outputs and rings."""
+    torch.manual_seed(7360)
+    dev = torch.device("cuda")
+    batch, seq_len, h_k, h_v, d_k, d_v = 2, 135, 2, 4, 64, 64
+    q, k, v, g, beta = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device=dev, dtype=torch.bfloat16
+    )
+    conv_ch = 2 * h_k * d_k + h_v * d_v
+    conv_w = torch.randn((conv_ch, 4), device=dev, dtype=torch.bfloat16) * 0.2
+    conv_b = torch.randn((conv_ch,), device=dev, dtype=torch.bfloat16) * 0.05
+    conv_state_0 = torch.randn((batch, seq_len + 8, conv_ch), device=dev, dtype=torch.bfloat16)
+    conv_pos = torch.tensor([2, 4], device=dev, dtype=torch.int32)
+    st_0 = torch.randn((batch, h_v, d_k, d_v), device=dev, dtype=torch.float32) * 0.2
+    p_cap = seq_len + 4
+    pk0 = torch.zeros((batch, p_cap, h_k, d_k), device=dev, dtype=torch.bfloat16)
+    pv0 = torch.zeros((batch, p_cap, h_v, d_v), device=dev, dtype=torch.bfloat16)
+    pg0 = torch.zeros((batch, p_cap, h_v), device=dev, dtype=torch.float32)
+    pb0 = torch.zeros((batch, p_cap, h_v), device=dev, dtype=torch.float32)
+    plen = torch.zeros((batch,), device=dev, dtype=torch.int32)
+
+    st_r, cs_r = st_0.clone(), conv_state_0.clone()
+    st_w, cs_w = st_0.clone(), conv_state_0.clone()
+    pk_r, pv_r, pg_r, pb_r = pk0.clone(), pv0.clone(), pg0.clone(), pb0.clone()
+    pk_w, pv_w, pg_w, pb_w = pk0.clone(), pv0.clone(), pg0.clone(), pb0.clone()
+    with torch.inference_mode():
+        o_r = gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=st_r,
+            pending_key=pk_r,
+            pending_value=pv_r,
+            pending_g=pg_r,
+            pending_beta=pb_r,
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+            conv_weight=conv_w,
+            conv_bias=conv_b,
+            conv_state=cs_r,
+            conv_state_pos=conv_pos,
+        )
+        o_w = gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=st_w,
+            pending_key=pk_w,
+            pending_value=pv_w,
+            pending_g=pg_w,
+            pending_beta=pb_w,
+            pending_len=plen,
+            commit=False,
+            update_pending=True,
+            conv_weight=conv_w,
+            conv_bias=conv_b,
+            conv_state=cs_w,
+            conv_state_pos=conv_pos,
+            workspace_bytes=1,
+        )
+    torch.testing.assert_close(o_w, o_r, rtol=0, atol=0)
+    torch.testing.assert_close(cs_w, cs_r, rtol=0, atol=0)
+    for tw, tr in ((pk_w, pk_r), (pv_w, pv_r), (pg_w, pg_r), (pb_w, pb_r)):
+        torch.testing.assert_close(tw, tr, rtol=0, atol=0)
+
+
+def test_gdn_symint_workspace_bytes_in_fake_tensor_mode() -> None:
+    """FakeTensorMode accepts symbolic workspace_bytes on gated_delta_net."""
+    env = ShapeEnv()
+    with FakeTensorMode(shape_env=env):
+        wb = env.create_unbacked_symint()
+        q = torch.empty((2, 135, 2, 64), device="cuda", dtype=torch.bfloat16)
+        k = torch.empty((2, 135, 2, 64), device="cuda", dtype=torch.bfloat16)
+        v = torch.empty((2, 135, 4, 64), device="cuda", dtype=torch.bfloat16)
+        g = torch.empty((2, 135, 4), device="cuda", dtype=torch.float32)
+        beta = torch.empty((2, 135, 4), device="cuda", dtype=torch.float32)
+        with torch.inference_mode():
+            out = gated_delta_net(q, k, v, g, beta, workspace_bytes=wb)
+        assert tuple(out.shape) == (2, 135, 4, 64)
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.parametrize("workspace_bytes", [None, 1])
+def test_gpu_gdn_pending_without_state_preserves_conv_state_indices_and_commit(
+    workspace_bytes: int | None,
+) -> None:
+    """Chunked GDN with state=None + pending preserves conv_state commit and state_indices."""
+    torch.manual_seed(7370)
+    dev = torch.device("cuda")
+    batch, seq_len, h_k, h_v, d_k, d_v = 3, 135, 2, 4, 64, 64
+    q, k, v, g, beta = _make_inputs(
+        batch, seq_len, h_k, h_v, d_k, d_v, device=dev, dtype=torch.bfloat16
+    )
+    conv_ch = 2 * h_k * d_k + h_v * d_v
+    conv_w = torch.randn((conv_ch, 4), device=dev, dtype=torch.bfloat16) * 0.2
+    conv_b = torch.randn((conv_ch,), device=dev, dtype=torch.bfloat16) * 0.05
+    # Fewer conv_state slots than batch + negative guard slot catches clobbered state_indices.
+    conv_state_0 = torch.randn((2, 16, conv_ch), device=dev, dtype=torch.bfloat16) * 0.2
+    conv_pos = torch.tensor([3, 5, 7], device=dev, dtype=torch.int32)
+    state_indices = torch.tensor([1, -1, 0], device=dev, dtype=torch.int32)
+    pk = torch.randn((batch, 4, h_k, d_k), device=dev, dtype=torch.bfloat16) * 0.2
+    pv = torch.randn((batch, 4, h_v, d_v), device=dev, dtype=torch.bfloat16) * 0.2
+    pg = -torch.rand((batch, 4, h_v), device=dev, dtype=torch.float32) * 0.3
+    pb = torch.rand((batch, 4, h_v), device=dev, dtype=torch.float32) * 0.5
+    plen = torch.tensor([2, 1, 3], device=dev, dtype=torch.int32)
+
+    cs_gpu = conv_state_0.clone()
+    cs_ref = conv_state_0.clone()
+    with torch.inference_mode():
+        out_gpu = gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=None,
+            state_indices=state_indices,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=True,
+            conv_weight=conv_w,
+            conv_bias=conv_b,
+            conv_state=cs_gpu,
+            conv_state_pos=conv_pos,
+            workspace_bytes=workspace_bytes,
+        )
+        out_ref = gated_delta_net_reference(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=None,
+            state_indices=state_indices,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=plen,
+            commit=True,
+            conv_weight=conv_w,
+            conv_bias=conv_b,
+            conv_state=cs_ref,
+            conv_state_pos=conv_pos,
+        )
+    torch.testing.assert_close(out_gpu, out_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(cs_gpu, cs_ref, rtol=0, atol=0)
+    assert not torch.equal(cs_gpu, conv_state_0)

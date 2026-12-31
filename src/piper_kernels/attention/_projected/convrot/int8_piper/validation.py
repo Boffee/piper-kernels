@@ -9,7 +9,7 @@ import torch
 
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual import validate_residual_add as validate_residual_add_operands
-from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels._validation import validate_positive_finite_float, validate_workspace_bytes
 from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
 from piper_kernels.attention._piper.contracts import (
     TILE_ROWS,
@@ -478,7 +478,7 @@ def _validate_sparse_routing_and_coarse(
     return has_projected_gate
 
 
-def validate_sparse_output_operands(  # noqa: PLR0912
+def validate_sparse_output_operands(
     operands: SparseOutputOperands,
     *,
     head_slice_index: int = 0,
@@ -501,13 +501,7 @@ def validate_sparse_output_operands(  # noqa: PLR0912
         operands.logical_sequence_length, (int, torch.SymInt)
     ):
         raise TypeError("fused sparse Piper logical sequence length must be an integer")
-    if operands.query_chunk_rows is not None and (
-        isinstance(operands.query_chunk_rows, bool)
-        or not isinstance(operands.query_chunk_rows, int)
-        or operands.query_chunk_rows < TILE_ROWS
-        or operands.query_chunk_rows % TILE_ROWS
-    ):
-        raise ValueError("fused sparse Piper query chunk rows must be a positive multiple of 64")
+    validate_workspace_bytes(operands.workspace_bytes, operator="fused sparse Piper")
 
     dense_launch: DenseLaunchInputs | None = None
     if operands.is_dense:

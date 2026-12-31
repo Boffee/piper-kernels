@@ -28,7 +28,6 @@ from .validation import (
     build_convrot_int8_operands,
     cast_dtype,
     cast_optional_dtype,
-    default_chunk_rows,
     is_convrot_int8,
     validate_convrot_int8_ffn,
     validate_ffn,
@@ -47,7 +46,7 @@ def convrot_int8_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema
     down_bias: torch.Tensor | None,
     down_group_size: int,
     activation: str,
-    chunk_rows: int,
+    workspace_bytes: int | None = None,
     gate_up_input_scale: torch.Tensor | None = None,
     down_input_scale: torch.Tensor | None = None,
     up_first: bool = False,
@@ -76,7 +75,7 @@ def convrot_int8_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema
         gate_up,
         down,
         act,
-        chunk_rows,
+        workspace_bytes,
         prepared_scale=prepared_scale,
         logical_dtype=logical_dtype,
     )
@@ -94,7 +93,7 @@ def _convrot_int8_ffn_op_fake(  # noqa: PLR0913, PLR0917 - flat custom_op schema
     down_bias: torch.Tensor | None,
     down_group_size: int,
     activation: str,
-    chunk_rows: int,
+    workspace_bytes: int | None = None,
     gate_up_input_scale: torch.Tensor | None = None,
     down_input_scale: torch.Tensor | None = None,
     up_first: bool = False,
@@ -122,7 +121,7 @@ def _convrot_int8_ffn_op_fake(  # noqa: PLR0913, PLR0917 - flat custom_op schema
         gate_up,
         down,
         act,
-        chunk_rows,
+        workspace_bytes,
         prepared_scale=prepared_scale,
         logical_dtype=logical_dtype,
     )
@@ -148,7 +147,7 @@ def convrot_int8_ffn_update_op(  # noqa: PLR0913, PLR0917 - flat custom_op schem
     ffn_gate: torch.Tensor,
     gate_indices: torch.Tensor,
     python_indexing: bool,
-    chunk_rows: int,
+    workspace_bytes: int | None = None,
     base: torch.Tensor | None = None,
     update_gate: torch.Tensor | None = None,
     gate_up_input_scale: torch.Tensor | None = None,
@@ -188,7 +187,7 @@ def convrot_int8_ffn_update_op(  # noqa: PLR0913, PLR0917 - flat custom_op schem
         gate_up,
         down,
         act,
-        chunk_rows,
+        workspace_bytes,
         residual_add=residual_add,
         prepared_scale=prepared_scale,
         logical_dtype=logical_dtype,
@@ -211,7 +210,7 @@ def _convrot_int8_ffn_update_op_fake(  # noqa: PLR0913, PLR0917 - flat custom_op
     ffn_gate: torch.Tensor,
     gate_indices: torch.Tensor,
     python_indexing: bool,
-    chunk_rows: int,
+    workspace_bytes: int | None = None,
     base: torch.Tensor | None = None,
     update_gate: torch.Tensor | None = None,
     gate_up_input_scale: torch.Tensor | None = None,
@@ -241,7 +240,7 @@ def _convrot_int8_ffn_update_op_fake(  # noqa: PLR0913, PLR0917 - flat custom_op
         gate_up,
         down,
         act,
-        chunk_rows,
+        workspace_bytes,
         prepared_scale=prepared_scale,
         logical_dtype=logical_dtype,
     )
@@ -270,7 +269,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
     residual_gate_indices: torch.Tensor | None,
     python_indexing: bool,
     out: torch.Tensor | None,
-    chunk_rows: int | None,
+    workspace_bytes: int | None,
 ) -> torch.Tensor:
     """Execute a ConvRot INT8 FFN via custom_op (compiling) or eager bounded chunks."""
     act = spec.activation
@@ -284,18 +283,6 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
         prepared_scale = None
         op_logical_dtype = None
 
-    resolved_chunk_rows = (
-        default_chunk_rows(
-            contiguous_input,
-            gate_up.qdata,
-            down.qdata,
-            act,
-            adds_residual=residual is not None,
-            logical_dtype=spec.input_dtype,
-        )
-        if chunk_rows is None
-        else chunk_rows
-    )
     gu_operands = LinearOperands(
         gate_up.qdata,
         gate_up.scale,
@@ -345,7 +332,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             gu_operands,
             down_operands,
             act,
-            resolved_chunk_rows,
+            workspace_bytes,
             prepared_scale=prepared_scale,
             logical_dtype=spec.input_dtype,
         )
@@ -370,7 +357,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
                 fused_residual.gate,
                 fused_residual.gate_indices,
                 fused_residual.python_indexing,
-                resolved_chunk_rows,
+                workspace_bytes,
                 None,
                 None,
                 *shared_suffix,
@@ -381,7 +368,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
                 gu_operands,
                 down_operands,
                 act,
-                resolved_chunk_rows,
+                workspace_bytes,
                 residual_add=fused_residual,
                 prepared_scale=prepared_scale,
                 logical_dtype=op_logical_dtype,
@@ -390,14 +377,14 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
 
     direct_out = residual is None and not is_compiling and out is not None and out.is_contiguous()
     if is_compiling:
-        projected = convrot_int8_ffn_op(*shared_prefix, resolved_chunk_rows, *shared_suffix)
+        projected = convrot_int8_ffn_op(*shared_prefix, workspace_bytes, *shared_suffix)
     else:
         projected = dispatch.run_chunked_ffn(
             contiguous_input,
             gu_operands,
             down_operands,
             act,
-            resolved_chunk_rows,
+            workspace_bytes,
             out=out if direct_out else None,
             prepared_scale=prepared_scale,
             logical_dtype=op_logical_dtype,
@@ -427,7 +414,7 @@ def ffn(  # noqa: PLR0913
     residual_gate_indices: torch.Tensor | None = None,
     python_indexing: bool = True,
     out: torch.Tensor | None = None,
-    chunk_rows: int | None = None,
+    workspace_bytes: int | None = None,
 ) -> torch.Tensor:
     """Run an unquantized, quantized, or mixed-format feed-forward network with fused ``gate_up``.
 
@@ -451,6 +438,10 @@ def ffn(  # noqa: PLR0913
     ``residual + residual_gate * ffn(input)``, optionally indexed per flattened row
     via ``residual_gate_indices``). Pass ``out=residual`` to update ``residual`` in
     place without allocating a full output buffer.
+
+    ``workspace_bytes`` sets an optional positive soft byte cap on ephemeral per-chunk
+    scratch buffers (default 512 MiB; clamped to at least one row; excludes caller inputs
+    and the returned output tensor).
     """
     spec = validate_ffn(
         input,
@@ -464,7 +455,7 @@ def ffn(  # noqa: PLR0913
         residual_gate_indices=residual_gate_indices,
         python_indexing=python_indexing,
         out=out,
-        chunk_rows=chunk_rows,
+        workspace_bytes=workspace_bytes,
     )
     dispatch.require_quantized_ffn_backend(spec.device_tensor, gate_up_weight, down_weight)
 
@@ -523,7 +514,7 @@ def ffn(  # noqa: PLR0913
             residual_gate_indices=residual_gate_indices,
             python_indexing=python_indexing,
             out=out,
-            chunk_rows=chunk_rows,
+            workspace_bytes=workspace_bytes,
         )
 
     return dispatch.run_generic_ffn(
@@ -538,7 +529,7 @@ def ffn(  # noqa: PLR0913
         residual_gate_indices=residual_gate_indices,
         python_indexing=python_indexing,
         out=out,
-        chunk_rows=chunk_rows,
+        workspace_bytes=workspace_bytes,
     )
 
 

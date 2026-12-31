@@ -25,6 +25,7 @@ _MAX_FINITE_FLOAT_INT = (1 << 1024) - (1 << 970) - 1
 _INT64_MIN = -(1 << 63)
 INT64_MAX = (1 << 63) - 1
 _UINT64_MAX = (1 << 64) - 1
+DEFAULT_WORKSPACE_BYTES: int = 512 * 1024 * 1024
 SUPPORTED_LOGICAL_DTYPES: tuple[torch.dtype, ...] = (
     torch.float16,
     torch.bfloat16,
@@ -239,6 +240,45 @@ def require_int_in_range(
     if maximum is not None and value > maximum:
         raise ValueError(f"{name} must be <= {maximum}, got {value}")
     return value
+
+
+def validate_workspace_bytes(
+    value: int | None,
+    *,
+    operator: str,
+) -> int | None:
+    """Validate optional positive ``workspace_bytes`` scratch budget (``int`` or ``None``)."""
+    if value is None:
+        return None
+    return require_int_in_range(
+        value,
+        name=f"{operator} workspace_bytes",
+        minimum=1,
+        maximum=INT64_MAX,
+        allow_symint=True,
+    )
+
+
+def balance_chunk_size(total: int, max_chunk: int, *, alignment: int = 1) -> int:
+    """Return a balanced chunk size across ``ceil(total / max_chunk)`` aligned chunks.
+
+    When ``alignment > 1``, rounds up to multiples of ``alignment`` (at least one
+    aligned block, even if ``max_chunk < alignment``). Returns ``max(1, alignment)``
+    when ``total <= 0``.
+    """
+    align = max(1, alignment)
+    if total <= 0:
+        return align
+    cap = max(align, max_chunk)
+    if total <= cap:
+        return total
+    if align == 1:
+        num_chunks = (total + cap - 1) // cap
+        return (total + num_chunks - 1) // num_chunks
+    total_blocks = (total + align - 1) // align
+    max_blocks = max(1, cap // align)
+    num_chunks = (total_blocks + max_blocks - 1) // max_blocks
+    return ((total_blocks + num_chunks - 1) // num_chunks) * align
 
 
 def reject_autograd(*tensors: torch.Tensor | None, operator: str) -> None:
@@ -532,11 +572,13 @@ def tensors_may_overlap(
 
 
 __all__ = [
+    "DEFAULT_WORKSPACE_BYTES",
     "INT64_MAX",
     "SUPPORTED_LOGICAL_DTYPES",
     "PrevalidationSlot",
     "all_finite",
     "autocast_disabled",
+    "balance_chunk_size",
     "check_tensor_mutability",
     "decode_compile_float",
     "encode_compile_float",
@@ -557,4 +599,5 @@ __all__ = [
     "validate_nonnegative_int",
     "validate_positive_finite_float",
     "validate_seed_int64",
+    "validate_workspace_bytes",
 ]

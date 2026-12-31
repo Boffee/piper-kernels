@@ -16,7 +16,12 @@ from piper_kernels._input_activations import (
     parse_activation,
     validate_activation_op_args,
 )
-from piper_kernels._validation import in_fake_mode
+from piper_kernels._validation import (
+    DEFAULT_WORKSPACE_BYTES,
+    balance_chunk_size,
+    in_fake_mode,
+    validate_workspace_bytes,
+)
 from piper_kernels.ops._linear._common import (
     SUPPORTED_BIAS_DTYPES,
     autocast_effective_dtype,
@@ -38,7 +43,6 @@ from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._storage import require_untransposed
 
 DEFAULT_CHUNK_ROWS = 4_096
-_WORKSPACE_LIMIT_BYTES = 512 * 1_024 * 1_024
 _CHUNK_ROW_GRANULARITY = 128
 
 
@@ -82,21 +86,40 @@ def cast_optional_dtype(
     return tensor.to(dtype=dtype)
 
 
-def default_chunk_rows(
-    input: torch.Tensor,  # noqa: A002 - match linear terminology
+def _align_and_balance_chunk_rows(
+    raw_rows: int,
+    total_rows: int | torch.SymInt | None = None,
+) -> int:
+    fit_rows = max(1, raw_rows)
+    if isinstance(total_rows, int) and total_rows <= fit_rows:
+        return max(1, total_rows)
+    max_rows = (
+        (fit_rows // _CHUNK_ROW_GRANULARITY) * _CHUNK_ROW_GRANULARITY
+        if fit_rows >= _CHUNK_ROW_GRANULARITY
+        else fit_rows
+    )
+    if not isinstance(total_rows, int):
+        return max_rows
+    alignment = _CHUNK_ROW_GRANULARITY if max_rows >= _CHUNK_ROW_GRANULARITY else 1
+    return balance_chunk_size(total_rows, max_rows, alignment=alignment)
+
+
+def resolve_convrot_int8_chunk_rows(
     gate_up_weight_qdata: torch.Tensor,
     down_weight_qdata: torch.Tensor,
     activation: Activation,
     *,
     adds_residual: bool,
-    logical_dtype: torch.dtype | None = None,
+    logical_dtype: torch.dtype,
+    total_rows: int | torch.SymInt | None = None,
+    workspace_bytes: int | None = None,
 ) -> int:
-    """Return bounded row chunk size for ConvRot INT8 FFNs.
+    """Return bounded, balanced row chunk size for ConvRot INT8 FFNs fitting ``workspace_bytes``.
 
-    Bounds reusable workspace to 512 MiB across unary and gated activations
-    while amortizing per-chunk launches and accounting for standalone
-    residual scratch when the output is wider than the gate/up workspace.
-    Falls back to ``DEFAULT_CHUNK_ROWS`` when feature widths are symbolic.
+    Bounds reusable workspace to ``workspace_bytes`` (default 512 MiB) across unary and
+    gated activations while amortizing per-chunk launches and accounting for standalone
+    residual scratch when the output is wider than the gate/up workspace. Falls back to
+    ``DEFAULT_CHUNK_ROWS`` when feature widths or ``workspace_bytes`` are symbolic.
     """
     act_width = activation_width(activation)
     input_features = gate_up_weight_qdata.shape[1]
@@ -105,9 +128,9 @@ def default_chunk_rows(
     if not all(
         isinstance(features, int)
         for features in (input_features, projection_features, output_features)
-    ):
+    ) or (workspace_bytes is not None and not isinstance(workspace_bytes, int)):
         return DEFAULT_CHUNK_ROWS
-    elem_size = input.element_size() if logical_dtype is None else logical_dtype.itemsize
+    elem_size = logical_dtype.itemsize
     intermediate_features = projection_features // act_width
     projection_bytes = projection_features * elem_size
     preparation_bytes = max(input_features, intermediate_features) * torch.int8.itemsize
@@ -118,23 +141,29 @@ def default_chunk_rows(
         else 0
     )
     bytes_per_row = projection_bytes + preparation_bytes + scale_bytes + projected_output_bytes
-    rows = _WORKSPACE_LIMIT_BYTES // bytes_per_row
-    return max(_CHUNK_ROW_GRANULARITY, rows // _CHUNK_ROW_GRANULARITY * _CHUNK_ROW_GRANULARITY)
+    budget = DEFAULT_WORKSPACE_BYTES if workspace_bytes is None else workspace_bytes
+    return _align_and_balance_chunk_rows(budget // max(bytes_per_row, 1), total_rows)
 
 
-def generic_default_chunk_rows(
+def resolve_generic_chunk_rows(
     logical_dtype: torch.dtype,
     projection_features: int | torch.SymInt,
+    activation: Activation,
+    *,
+    total_rows: int | torch.SymInt | None = None,
+    workspace_bytes: int | None = None,
 ) -> int:
-    """Return bounded row chunk size for unquantized, Trellis, and mixed-format FFNs."""
-    if not isinstance(projection_features, int) or projection_features < 1:
+    """Return bounded, balanced row chunk size for unquantized, Trellis, and mixed-format FFNs."""
+    if (
+        not isinstance(projection_features, int)
+        or projection_features < 1
+        or (workspace_bytes is not None and not isinstance(workspace_bytes, int))
+    ):
         return DEFAULT_CHUNK_ROWS
-    bytes_per_row = projection_features * logical_dtype.itemsize
-    rows = _WORKSPACE_LIMIT_BYTES // max(bytes_per_row, 1)
-    return max(
-        _CHUNK_ROW_GRANULARITY,
-        rows // _CHUNK_ROW_GRANULARITY * _CHUNK_ROW_GRANULARITY,
-    )
+    intermediate_features = projection_features // activation_width(activation)
+    bytes_per_row = (projection_features + intermediate_features) * logical_dtype.itemsize
+    budget = DEFAULT_WORKSPACE_BYTES if workspace_bytes is None else workspace_bytes
+    return _align_and_balance_chunk_rows(budget // max(bytes_per_row, 1), total_rows)
 
 
 def _validate_chunked_bias(
@@ -229,7 +258,7 @@ def validate_convrot_int8_ffn(
     gate_up: LinearOperands,
     down: LinearOperands,
     activation: Activation,
-    chunk_rows: int,
+    workspace_bytes: int | None = None,
     *,
     prepared_scale: torch.Tensor | None = None,
     logical_dtype: torch.dtype | None = None,
@@ -240,12 +269,7 @@ def validate_convrot_int8_ffn(
     rows = math.prod(input.shape[:-1])
     if isinstance(rows, int) and rows < 1:
         raise ValueError("ConvRot INT8 FFN requires at least one input row")
-    if (
-        isinstance(chunk_rows, bool)
-        or not isinstance(chunk_rows, (int, torch.SymInt))
-        or chunk_rows < 1
-    ):
-        raise ValueError("ConvRot INT8 FFN chunk_rows must be a positive integer")
+    validate_workspace_bytes(workspace_bytes, operator="ConvRot INT8 FFN")
 
     resolved_dtype = _resolve_logical_dtype(
         input, logical_dtype, has_prepared=prepared_scale is not None
@@ -544,7 +568,7 @@ def validate_ffn(  # noqa: PLR0913
     residual_gate_indices: torch.Tensor | None,
     python_indexing: bool,
     out: torch.Tensor | None,
-    chunk_rows: int | None,
+    workspace_bytes: int | None,
 ) -> ValidatedFfn:
     """Validate metadata, storage, residual, and autograd contracts for :func:`ffn`."""
     input_tensors: tuple[torch.Tensor | None, ...] = (
@@ -580,10 +604,7 @@ def validate_ffn(  # noqa: PLR0913
     ) = _validate_ffn_input(input)
 
     validated_activation = parse_activation(activation, require_activation=True, name="FFN")
-    if chunk_rows is not None and (
-        isinstance(chunk_rows, bool) or not isinstance(chunk_rows, int) or chunk_rows < 1
-    ):
-        raise ValueError("FFN chunk_rows must be a positive integer")
+    validate_workspace_bytes(workspace_bytes, operator="FFN")
 
     gate_up_weight = _validate_supported_weight(gate_up_weight, "gate_up")
     down_weight = _validate_supported_weight(down_weight, "down")
@@ -727,10 +748,10 @@ __all__ = [
     "build_convrot_int8_operands",
     "cast_dtype",
     "cast_optional_dtype",
-    "default_chunk_rows",
-    "generic_default_chunk_rows",
     "is_convrot_int8",
     "is_convrot_trellis",
+    "resolve_convrot_int8_chunk_rows",
+    "resolve_generic_chunk_rows",
     "validate_convrot_int8_ffn",
     "validate_ffn",
 ]

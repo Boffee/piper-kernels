@@ -284,6 +284,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
     norm_before_gate: bool = True,
     decay_lower_bound: float | None = None,
     allow_neg_eigval: bool = False,
+    workspace_bytes: int | None = None,
 ) -> torch.Tensor:
     validated, _, target_checked = _validate_gdn_call(
         GdnOpArgs(
@@ -320,6 +321,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
             norm_before_gate=norm_before_gate,
             decay_lower_bound=decay_lower_bound,
             allow_neg_eigval=allow_neg_eigval,
+            workspace_bytes=workspace_bytes,
         ),
         consume_prevalidated=True,
     )
@@ -377,6 +379,7 @@ def _gated_delta_net_op(  # noqa: PLR0913, PLR0917 - PyTorch custom_op schema re
         conv_dilation=conv_dilation,
         conv_activation=conv_act,
         update_pending=update_pending,
+        workspace_bytes=workspace_bytes,
     )
 
 
@@ -415,6 +418,7 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
     norm_before_gate: bool = True,
     decay_lower_bound: float | None = None,
     allow_neg_eigval: bool = False,
+    workspace_bytes: int | None = None,
 ) -> torch.Tensor:
     _validate_gdn_call(
         GdnOpArgs(
@@ -451,6 +455,7 @@ def _gated_delta_net_fake(  # noqa: PLR0913, PLR0917 - mirrors custom_op schema
             norm_before_gate=norm_before_gate,
             decay_lower_bound=decay_lower_bound,
             allow_neg_eigval=allow_neg_eigval,
+            workspace_bytes=workspace_bytes,
         ),
     )
     return torch.empty(
@@ -490,6 +495,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
     conv_dilation: int = 1,
     conv_activation: Literal["silu"] | None = "silu",
     update_pending: bool = False,
+    workspace_bytes: int | None = None,
 ) -> torch.Tensor:
     """Apply Gated DeltaNet / Gated DeltaProduct recurrence across decode, MTP verify, and prefill.
 
@@ -607,6 +613,13 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
             pending prefix. Also commits all ``seq_len`` raw tokens into disjoint
             ``conv_state`` ring slots when ``conv_state`` is provided (requiring
             ``ring_size >= state_len + seq_len`` when ``state_len > 0``).
+        workspace_bytes: Optional positive soft byte cap on ephemeral per-window scratch
+            buffers during GPU chunked prefill (``seq_len >= 20``, ``d_k <= 128``); defaults
+            to 512 MiB. Sequences whose chunked WY (and optional fused conv1d / unfused
+            output norm) scratch exceeds ``workspace_bytes`` execute in balanced 64-token
+            aligned time windows carrying FP32 recurrent state across windows with identical
+            numerics. Always allocates at least one aligned 64-token window; excludes caller
+            inputs and the returned output tensor.
 
     Returns:
         Output activations of shape ``[batch, seq_len, h_v, d_v]`` in ``query.dtype``.
@@ -660,6 +673,7 @@ def gated_delta_net(  # noqa: PLR0913 - unified decode/prefill/MTP operator sign
         norm_before_gate=norm_before_gate,
         decay_lower_bound=decay_lower_bound,
         allow_neg_eigval=allow_neg_eigval,
+        workspace_bytes=workspace_bytes,
     )
     validated, tensors, _ = _validate_gdn_call(args)
     op_args = args._replace(

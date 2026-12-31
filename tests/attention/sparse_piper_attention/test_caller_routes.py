@@ -639,7 +639,7 @@ def test_gpu_fused_convrot_int8_projected_attention_zero_keep_routes(
                 residual_gate=res_gate,
                 residual_gate_indices=res_gate_idx,
                 out=res_fast,
-                chunk_rows=64,
+                workspace_bytes=1,
                 head_slices=head_slices,
             )
             torch.cuda.synchronize()
@@ -733,7 +733,7 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_compile_dynamic() -> None:
             sparse_key_blocks=5,
             force_block_indices=ids,
             force_block_counts=counts,
-            chunk_rows=128,
+            workspace_bytes=1,
         )
 
     try:
@@ -761,7 +761,7 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_compile_dynamic() -> None:
                     sparse_key_blocks=5,
                     force_block_indices=ids,
                     force_block_counts=counts,
-                    chunk_rows=128,
+                    workspace_bytes=1,
                 )
                 torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
     finally:
@@ -812,7 +812,7 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_with_coarse_residual() -> None:
                 coarse_gate=coarse_gate,
                 coarse_scale=head_dim**-0.5,
                 coarse_key_blocks=4,
-                chunk_rows=128,
+                workspace_bytes=1,
             )
             torch.cuda.synchronize()
 
@@ -909,7 +909,7 @@ def test_gpu_fused_convrot_int8_scalar_keep_ratio_head_slices_global_rounding() 
             sin=sin,
             sparse=sp_scalar,
             sparse_key_blocks=3,
-            chunk_rows=64,
+            workspace_bytes=1,
             head_slices=2,
         )
         out_vector_sliced = projected_attention(
@@ -925,7 +925,7 @@ def test_gpu_fused_convrot_int8_scalar_keep_ratio_head_slices_global_rounding() 
             sin=sin,
             sparse=sp_vector,
             sparse_key_blocks=3,
-            chunk_rows=64,
+            workspace_bytes=1,
             head_slices=2,
         )
         out_scalar_unsliced = projected_attention(
@@ -941,7 +941,7 @@ def test_gpu_fused_convrot_int8_scalar_keep_ratio_head_slices_global_rounding() 
             sin=sin,
             sparse=sp_scalar,
             sparse_key_blocks=3,
-            chunk_rows=64,
+            workspace_bytes=1,
             head_slices=1,
         )
     torch.testing.assert_close(out_scalar_sliced, out_vector_sliced, atol=0, rtol=0)

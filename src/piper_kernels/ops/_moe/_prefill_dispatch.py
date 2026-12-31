@@ -144,6 +144,8 @@ def _run_prefill_int8_proj(  # noqa: PLR0913 - executes one INT8/Trellis prefill
     scratch_bytes = default_w8a8_scratch_budget(
         target=ctx.target, last_level_cache_bytes=device_last_level_cache_bytes(x_q.device)
     )
+    if ctx.workspace_bytes is not None:
+        scratch_bytes = min(scratch_bytes, ctx.workspace_bytes)
     slot_decoded_bytes = out_features * in_features
     if slot_decoded_bytes <= scratch_bytes:
         max_chunk_slots = min(ctx.num_slots, scratch_bytes // max(1, slot_decoded_bytes))
@@ -151,10 +153,9 @@ def _run_prefill_int8_proj(  # noqa: PLR0913 - executes one INT8/Trellis prefill
     else:
         max_chunk_slots = 1
         raw_chunk_rows = max(1, scratch_bytes // max(1, in_features))
-        n_chunk = (
-            (raw_chunk_rows // schedule.block_n) * schedule.block_n
-            if raw_chunk_rows >= schedule.block_n
-            else raw_chunk_rows
+        n_chunk = min(
+            out_features,
+            max(schedule.block_n, (raw_chunk_rows // schedule.block_n) * schedule.block_n),
         )
 
     scratch = torch.empty(
@@ -489,7 +490,9 @@ def dispatch_unquantized_moe(
         logical_elem_bytes=out_2d.element_size(),
     )
     rows = input_2d.shape[0]
-    chunk_rows = select_prefill_chunk_rows(rows, ids_2d.shape[1], bytes_per_pair)
+    chunk_rows = select_prefill_chunk_rows(
+        rows, ids_2d.shape[1], bytes_per_pair, workspace_bytes=ctx.workspace_bytes
+    )
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
         _run_unquantized_chunk(

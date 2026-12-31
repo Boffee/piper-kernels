@@ -781,7 +781,7 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
         else torch.tensor([1.5, 20.0, -math.inf, 3.0], device="cuda", dtype=torch.float32)
     )
 
-    # Compare fused ConvRot INT8 dense fast path (chunk_rows=128, head_slices) against SDPA oracle.
+    # Compare fused ConvRot INT8 dense fast path (workspace_bytes=1, head_slices) vs SDPA oracle.
     with torch.inference_mode():
         with capture_triton_launches() as launches:
             fast_out = projected_attention(
@@ -795,7 +795,7 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
                 k_norm=Norm.rms(k_norm, eps=1e-5),
                 cos=cos,
                 sin=sin,
-                chunk_rows=128,
+                workspace_bytes=1,
                 head_slices=head_slices,
                 sinks=sinks,
             )
@@ -838,7 +838,7 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
                     residual_gate=gate,
                     residual_gate_indices=gate_idx,
                     out=res,
-                    chunk_rows=128,
+                    workspace_bytes=1,
                     head_slices=head_slices,
                     sinks=st,
                 )
@@ -900,7 +900,7 @@ def test_gpu_projected_attention_convrot_int8_sparse_sinks(
                 sparse_key_blocks=2,
                 coarse_gate_weight=cg_w,
                 coarse_scale=(head_dim**-0.5) if with_coarse else None,
-                chunk_rows=64,
+                workspace_bytes=1,
                 head_slices=head_slices,
                 sinks=sinks,
             )

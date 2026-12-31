@@ -43,6 +43,7 @@ from piper_kernels.ops._recurrent.kernels import (
     gdn_chunk_wy_kernel,
     gdn_prepare_qk_kernel,
     gdn_recurrent_kernel,
+    gdn_state_slot_transfer_kernel,
     softplus_decay_gates_kernel,
 )
 
@@ -72,6 +73,7 @@ _CONV_SIG = _sig(
         "stride_sc stride_cp stride_si stride_yb stride_yt stride_yc",
     ),
 )
+_CONV_PREFILL_SIG = {**_CONV_SIG, "t_start": "i32", "window_len": "i32"}
 _CONV_COMMIT_EXCLUDED = frozenset(
     {
         "w_ptr",
@@ -87,7 +89,10 @@ _CONV_COMMIT_EXCLUDED = frozenset(
         "stride_yc",
     }
 )
-_CONV_COMMIT_SIG = {k: v for k, v in _CONV_SIG.items() if k not in _CONV_COMMIT_EXCLUDED}
+_CONV_COMMIT_SIG = {
+    **{k: v for k, v in _CONV_SIG.items() if k not in _CONV_COMMIT_EXCLUDED},
+    "ring_offset": "i32",
+}
 
 _REC_SIG = _sig(
     ("*bf16", "q_ptr k_ptr v_ptr"),
@@ -159,6 +164,13 @@ _SCAN_SIG = _sig(
         "stride_uh stride_gcb stride_gct stride_gch stride_sb stride_sh stride_sk stride_sv "
         "stride_si stride_hbh stride_hc stride_hk stride_vnb stride_vnt stride_vnh",
     ),
+)
+_STATE_TRANSFER_SIG = _sig(
+    ("*bf16", "user_ptr"),
+    ("*fp32", "carry_ptr"),
+    ("*i32", "state_idx_ptr"),
+    ("i32", "num_slots h_v d_k d_v"),
+    ("i64", "stride_ub stride_uh stride_uk stride_uv stride_si"),
 )
 _OUT_SIG = _sig(
     ("*bf16", "q_ptr k_ptr h_ptr v_new_ptr"),
@@ -305,6 +317,17 @@ def _scan_spec(sched: GdnChunkPlan, slice_k: int, *, n_h: int = 1) -> _CompileSp
     )
 
 
+def _state_transfer_spec(*, to_carry: bool) -> _CompileSpec:
+    return _CompileSpec(
+        source=ASTSource(
+            gdn_state_slot_transfer_kernel,
+            _STATE_TRANSFER_SIG,
+            constexprs={"to_carry": to_carry, "block_n": 256},
+        ),
+        num_warps=4,
+    )
+
+
 def _out_spec(
     sig: dict[str, str],
     sched: GdnChunkPlan,
@@ -420,7 +443,7 @@ def test_causal_conv1d_kernels_compile_zero_spills(target: GPUTarget, smoke: boo
                 "block_t": plan.prefill_block_t,
                 "block_c": plan.prefill_block_c,
             }
-            _compile(causal_conv1d_prefill_kernel, _CONV_SIG, plan.prefill_warps, pref_cx)
+            _compile(causal_conv1d_prefill_kernel, _CONV_PREFILL_SIG, plan.prefill_warps, pref_cx)
     for pow2_ring in ring_modes:
         commit_cx: dict[str, object] = {
             "pow2_ring": pow2_ring,
@@ -558,6 +581,8 @@ def _gdn_zero_spill_spec_groups(target: GPUTarget) -> dict[str, list[_CompileSpe
     ]
     chunk_scan_out_specs = [
         _scan_spec(s_bf16, 128),
+        _state_transfer_spec(to_carry=True),
+        _state_transfer_spec(to_carry=False),
         _out_spec(_OUT_SIG, s_bf16, fused_norm=True),
         _out_spec(_OUT_SIG, s_bf16, fused_norm=True, norm_before_gate=False),
         _out_spec(_OUT_SIG, s_bf16, fused_norm=False, fuse_softplus=False),

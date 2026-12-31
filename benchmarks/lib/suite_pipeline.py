@@ -174,7 +174,7 @@ class CaptureFusion(CustomInferenceAwareGraphPass):
         self.output_target = f"{self.prefix}_projected_query_attention_output.default"
         self.calls = 0
         self.targets: list[str] = []
-        self.query_chunk_rows: int | None = None
+        self.workspace_bytes: int | None = None
         self._uuid = uuid.uuid4().bytes
 
     def __call__(self, graph: torch.fx.Graph, is_inference: bool) -> None:
@@ -189,15 +189,15 @@ class CaptureFusion(CustomInferenceAwareGraphPass):
             index = next(
                 i
                 for i, argument in enumerate(schema.arguments)
-                if argument.name == "query_chunk_rows"
+                if argument.name == "workspace_bytes"
             )
-            rows = (
+            budget = (
                 node.args[index]
                 if index < len(node.args)
-                else node.kwargs.get("query_chunk_rows", schema.arguments[index].default_value)
+                else node.kwargs.get("workspace_bytes", schema.arguments[index].default_value)
             )
-            assert rows is None or isinstance(rows, int)
-            self.query_chunk_rows = rows
+            assert budget is None or isinstance(budget, int)
+            self.workspace_bytes = budget
 
     def uuid(self) -> bytes:
         return self._uuid
@@ -282,7 +282,7 @@ def _build(case: PipelineCase, device: torch.device, *, fused: bool) -> Operatio
         configuration.update(
             graph_targets=capture.targets,
             compile_calls=capture.calls,
-            query_chunk_rows=capture.query_chunk_rows,
+            workspace_bytes=capture.workspace_bytes,
         )
     else:
         run = partial(model, hidden, cos, sin)

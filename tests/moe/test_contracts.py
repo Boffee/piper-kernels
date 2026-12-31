@@ -1540,7 +1540,13 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
         (20_000, 8, 4368, 10_000),
     ):
         assert sched.select_prefill_chunk_rows(rows, top_k, bpp) == exp_chunk
-    assert sched.max_prefill_pairs(bpp_narrow) > 65_535
+    assert (
+        sched.max_prefill_pairs(bpp_narrow) > 65_535,
+        sched.max_prefill_pairs(bpp_qwen4, workspace_bytes=bpp_qwen4 * 16),
+        sched.select_prefill_chunk_rows(32, 4, bpp_qwen4, workspace_bytes=bpp_qwen4 * 16),
+        sched.select_moe_execution_regime(32, 4, bpp_qwen4, workspace_bytes=bpp_qwen4 * 16),
+        sched.select_moe_execution_regime(32, 4, bpp_qwen4, workspace_bytes=1),
+    ) == (True, 16, 4, ("prefill", 4), ("m1", 1))
     assert sched.select_moe_execution_regime(8, max_pairs_qwen4 + 1, bpp_qwen4) == ("m1", 1)
     assert sched.select_moe_execution_regime(70_000, 1, bpp_narrow) == ("prefill", 70_000)
     assert sched.select_moe_execution_regime(35_000, 2, bpp_narrow) == ("prefill", 35_000)

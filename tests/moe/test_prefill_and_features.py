@@ -8,7 +8,10 @@ from typing import Any
 import pytest
 import torch
 from _accelerators import rdna4_available, sm80_plus_available
+from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounter
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels.ops import Activation, GraphWorkspace, moe_ffn
 
@@ -919,3 +922,140 @@ def test_gpu_moe_relu2_and_input_softcap_all_formats() -> None:
     assert out_graph is not None
     assert torch.equal(out_graph, expected_fresh)
     assert not torch.equal(expected_graph, expected_fresh)
+
+
+@REQUIRE_MOE_GPU
+def test_gpu_moe_workspace_bytes_validation_parity_compile_and_opcheck() -> None:
+    """Verify moe_ffn workspace_bytes validation, chunked parity, compile, and opcheck."""
+    torch.manual_seed(12700)
+    x, ids, wts = _batch(16, 256, 4, scale=0.5, softmax=True)
+    for fmt in ("unquantized", "convrot_int8", "convrot_trellis"):
+        weights = make_moe_weights(
+            4,
+            256,
+            256,
+            weight_format=fmt,
+            group_size=0 if fmt == "unquantized" else 64,
+            device="cuda",
+            seed=12710,
+        )
+        with torch.inference_mode():
+            default_out = moe_ffn(x, weights.gate_up, weights.down, ids, wts)
+            bounded_out = moe_ffn(x, weights.gate_up, weights.down, ids, wts, workspace_bytes=1)
+            mid_out = moe_ffn(x, weights.gate_up, weights.down, ids, wts, workspace_bytes=64 * 1024)
+        assert_matches_reference(bounded_out, default_out, weight_format=fmt, dtype=_BF16)
+        assert_matches_reference(mid_out, default_out, weight_format=fmt, dtype=_BF16)
+
+    w_i8 = _make_int8(4, 256, 256, seed=12720)
+    out_guard = torch.full_like(x, -9.0)
+    for bad in (0, -64):
+        with pytest.raises(ValueError, match="workspace_bytes"):
+            moe_ffn(x, w_i8.gate_up, w_i8.down, ids, wts, out=out_guard, workspace_bytes=bad)
+    with pytest.raises(TypeError, match="workspace_bytes"):
+        moe_ffn(x, w_i8.gate_up, w_i8.down, ids, wts, out=out_guard, workspace_bytes=True)  # type: ignore[arg-type]
+    assert torch.all(out_guard == -9.0)
+
+    assert_compile_dynamic(
+        lambda inp, r_ids, r_wts: moe_ffn(
+            inp, w_i8.gate_up, w_i8.down, r_ids, r_wts, workspace_bytes=64 * 1024
+        ),
+        frame_rows=(5, 17, 24),
+        extra_rows=(),
+        make_inputs=lambda rows: _batch(rows, 256, 4, scale=0.5, softmax=True),
+        exact=True,
+    )
+    _opcheck_moe(
+        (
+            x[:4],
+            ids[:4],
+            wts[:4],
+            w_i8.gate_up_qdata,
+            w_i8.gate_up_scale,
+            w_i8.down_qdata,
+            w_i8.down_scale,
+        ),
+        {"group_size": 64, "workspace_bytes": 64 * 1024},
+    )
+
+    x_buf, ids_buf, wts_buf = _batch(16, 256, 4, scale=0.5, softmax=True)
+    expected_graph = moe_ffn(
+        x_buf, w_i8.gate_up, w_i8.down, ids_buf, wts_buf, workspace_bytes=64 * 1024
+    )
+    x_fresh, ids_fresh, wts_fresh = _batch(16, 256, 4, scale=0.5, softmax=True)
+    expected_fresh = moe_ffn(
+        x_fresh, w_i8.gate_up, w_i8.down, ids_fresh, wts_fresh, workspace_bytes=64 * 1024
+    )
+    out_graph: torch.Tensor | None = None
+
+    def _capture() -> None:
+        nonlocal out_graph
+        out_graph = moe_ffn(
+            x_buf, w_i8.gate_up, w_i8.down, ids_buf, wts_buf, workspace_bytes=64 * 1024
+        )
+
+    assert_graph_replay(
+        _capture,
+        before_replay=lambda: (
+            x_buf.copy_(x_fresh),
+            ids_buf.copy_(ids_fresh),
+            wts_buf.copy_(wts_fresh),
+        ),
+    )
+    assert out_graph is not None
+    assert torch.equal(out_graph, expected_fresh)
+    assert not torch.equal(expected_graph, expected_fresh)
+
+
+@REQUIRE_MOE_GPU
+def test_gpu_moe_workspace_bytes_m1_bounds_input_prep_scratch() -> None:
+    """Tight workspace_bytes forcing m1 regime prepares inputs per chunk instead of full batch."""
+    torch.manual_seed(12730)
+    rows, hidden, inter = 4096, 1024, 2048
+    x, ids, wts = _batch(rows, hidden, 4, scale=0.5, softmax=True)
+    w_i8 = _make_int8(4, hidden, inter, seed=12731)
+    with torch.inference_mode():
+        _ = moe_ffn(x, w_i8.gate_up, w_i8.down, ids, wts, workspace_bytes=1)
+        torch.cuda.synchronize()
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        out = moe_ffn(x, w_i8.gate_up, w_i8.down, ids, wts, workspace_bytes=1)
+        torch.cuda.synchronize()
+        peak = torch.cuda.max_memory_allocated() - base
+    out_bytes = out.numel() * out.element_size()
+    # Full-batch INT8 input prep alone would add 4 MiB; per-chunk m1 keeps scratch tiny.
+    assert (peak - out_bytes) < 2 * 1024 * 1024
+
+
+def test_moe_symint_workspace_bytes_in_fake_tensor_mode() -> None:
+    """FakeTensorMode accepts symbolic workspace_bytes on moe_ffn."""
+    env = ShapeEnv()
+    with FakeTensorMode(shape_env=env):
+        wb = env.create_unbacked_symint()
+        x = torch.empty((8, 64), device="cuda", dtype=_BF16)
+        gu = torch.empty((4, 128, 64), device="cuda", dtype=_BF16)
+        dn = torch.empty((4, 64, 64), device="cuda", dtype=_BF16)
+        ids = torch.empty((8, 2), device="cuda", dtype=torch.int64)
+        wts = torch.empty((8, 2), device="cuda", dtype=torch.float32)
+        with torch.inference_mode():
+            out = moe_ffn(x, gu, dn, ids, wts, workspace_bytes=wb)
+        assert tuple(out.shape) == (8, 64)
+
+
+@REQUIRE_MOE_GPU
+def test_gpu_moe_trellis_dequant_fallback_clamps_to_aligned_tile_under_tight_workspace() -> None:
+    """Trellis prefill dequant fallback clamps to an aligned N-tile under tight workspace_bytes."""
+    torch.manual_seed(12740)
+    # block_size=32 forces the slot-windowed INT8 dequant fallback in prefill.
+    w_t32 = make_trellis_weights(4, 256, 256, up_bs=32, dn_bs=32, seed=12741)
+    x, ids, wts = _batch(8, 256, 4, scale=0.5, softmax=True)
+    # Tight prefill budget: >= 1 token's pairs so prefill runs, < block_n * in_features (32 KiB).
+    tight_budget = 16 * 1024
+    with torch.inference_mode():
+        ref = moe_ffn(x, w_t32.gate_up, w_t32.down, ids, wts)
+        with capture_triton_launches() as launched:
+            bounded = moe_ffn(x, w_t32.gate_up, w_t32.down, ids, wts, workspace_bytes=tight_budget)
+    assert_matches_reference(bounded, ref, weight_format="convrot_trellis", dtype=_BF16)
+    decode_launches = [name for name in launched if "decode_slots" in name]
+    assert decode_launches
+    # 1-row chunking would launch (512+256)*4 = 3072 decodes/chunk; aligned N-tile stays small.
+    assert len(decode_launches) < 256

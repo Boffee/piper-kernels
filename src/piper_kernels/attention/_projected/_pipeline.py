@@ -7,8 +7,9 @@ from dataclasses import dataclass
 
 import torch
 
+from piper_kernels._validation import DEFAULT_WORKSPACE_BYTES, balance_chunk_size
+
 DEFAULT_QUERY_CHUNK_ROWS = 8192
-DEFAULT_QUERY_CHUNK_WORKSPACE_BYTES = 256 * 1024 * 1024
 
 
 def select_workspace_query_chunk_rows(
@@ -21,7 +22,7 @@ def select_workspace_query_chunk_rows(
     overlap_streams: bool = False,
     balance: bool = False,
     max_chunk_rows: int = DEFAULT_QUERY_CHUNK_ROWS,
-    workspace_bytes: int = DEFAULT_QUERY_CHUNK_WORKSPACE_BYTES,
+    workspace_bytes: int | None = None,
 ) -> int:
     """Choose an aligned query-chunk row cap fitting ``workspace_bytes``.
 
@@ -30,6 +31,9 @@ def select_workspace_query_chunk_rows(
     non-reused attention or projected-auxiliary buffers (``[slots, B, rows, H, D]``
     in ``output_dtype``).
     """
+    budget = DEFAULT_WORKSPACE_BYTES if workspace_bytes is None else workspace_bytes
+    if not isinstance(budget, int):
+        return max_chunk_rows
     batch, sequence_length, heads, head_dim = attention_shape
     if batch < 1 or sequence_length < 1:
         return alignment
@@ -41,7 +45,7 @@ def select_workspace_query_chunk_rows(
     if has_projected_auxiliary:
         single_slot_bytes += batch * width * dtype_bytes
     # A single-chunk sequence never allocates ping-pong buffers.
-    if sequence_length <= max_chunk_rows and sequence_length * single_slot_bytes <= workspace_bytes:
+    if sequence_length <= max_chunk_rows and sequence_length * single_slot_bytes <= budget:
         return max_chunk_rows
     bytes_per_row = (batch + 1) * width
     slots = 2 if overlap_streams else 1
@@ -49,12 +53,10 @@ def select_workspace_query_chunk_rows(
         bytes_per_row += slots * batch * width * dtype_bytes
     if has_projected_auxiliary:
         bytes_per_row += slots * batch * width * dtype_bytes
-    raw_rows = max(alignment, workspace_bytes // max(1, bytes_per_row))
+    raw_rows = max(alignment, budget // max(1, bytes_per_row))
     cap = max(alignment, (min(max_chunk_rows, raw_rows) // alignment) * alignment)
     if balance and sequence_length > cap:
-        chunks = (sequence_length + cap - 1) // cap
-        rows = (sequence_length + chunks - 1) // chunks
-        return ((rows + alignment - 1) // alignment) * alignment
+        return balance_chunk_size(sequence_length, cap, alignment=alignment)
     return cap
 
 
@@ -301,7 +303,6 @@ def run_chunked_attention_output(  # noqa: PLR0912, PLR0913, PLR0915
 
 __all__ = [
     "DEFAULT_QUERY_CHUNK_ROWS",
-    "DEFAULT_QUERY_CHUNK_WORKSPACE_BYTES",
     "AttentionChunkLauncher",
     "AuxiliaryChunkProjector",
     "ChunkProjector",

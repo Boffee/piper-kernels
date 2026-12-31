@@ -429,7 +429,18 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
     sequence, width, heads, head_dim
 ):
     torch.manual_seed(733)
-    chunk_rows = 4096
+    alloc_attn = width < heads * head_dim
+    workspace_bytes = 4096 * 2 * heads * head_dim * (2 if alloc_attn else 1)
+    chunk_rows = dispatch.select_workspace_query_chunk_rows(
+        (1, sequence, heads, head_dim),
+        alignment=64,
+        output_dtype=torch.bfloat16,
+        allocates_attention_buffer=alloc_attn,
+        has_projected_auxiliary=False,
+        overlap_streams=False,
+        balance=True,
+        workspace_bytes=workspace_bytes,
+    )
     qdata = torch.randint(-128, 128, (1, sequence, width), device="cuda", dtype=torch.int8)
     scale = torch.rand((1, sequence), device="cuda") * 0.01 + 0.001
     weights = [
@@ -482,19 +493,18 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
     torch.cuda.reset_peak_memory_stats()
     with capture_triton_launches() as launched:
         with torch.cuda.stream(stream):
-            ops = torch.ops.piper_kernels
-            actual = ops.convrot_int8_piper_projected_query_attention_output.default(
-                *query_args, *attention_tail, *projection_args, chunk_rows
+            actual = (
+                torch.ops.piper_kernels.convrot_int8_piper_projected_query_attention_output.default(
+                    *query_args, *attention_tail, *projection_args, workspace_bytes
+                )
             )
         stream.synchronize()
-    query_launches = [name for name in launched if "query" in name]
-    attention_launches = [
-        name for name in launched if "query" not in name and "piper_attention" in name
-    ]
     peak = torch.cuda.max_memory_allocated() - before
     expected_windows = len(range(0, sequence, chunk_rows))
-    assert len(attention_launches) == expected_windows
-    assert len(query_launches) >= expected_windows
+    assert sum("query" not in name and "piper_attention" in name for name in launched) == (
+        expected_windows
+    )
+    assert sum("query" in name for name in launched) >= expected_windows
     assert actual.shape == expected.shape == (1, sequence, width)
     assert actual.is_contiguous()
     # Bound comparison workspace too; every output row participates in the check.

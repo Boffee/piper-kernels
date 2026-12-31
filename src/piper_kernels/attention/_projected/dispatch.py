@@ -207,12 +207,6 @@ def _iter_head_slices(plan: ProjectedAttentionPlan) -> Iterator[_SliceOperands]:
         )
 
 
-def _resolve_chunk_rows(chunk_rows: int | None, alignment: int) -> int | None:
-    if chunk_rows is None:
-        return None
-    return max(alignment, (chunk_rows // alignment) * alignment)
-
-
 def _prepare_int8_source(
     source: torch.Tensor | PreparedActivation,
     weight: ConvRotInt8Tensor,
@@ -296,15 +290,11 @@ def _run_dense_slices(
     fast: _FastInputs,
     *,
     fused_target: _FusedTarget | None,
-    resolved_chunk_rows: int | None,
 ) -> torch.Tensor:
     w = plan.weights
     assert isinstance(w.o, ConvRotInt8Tensor)
     q_norm, q_eps = _unpack_fast_norm(plan.transform.q_norm)
     k_norm, k_eps = _unpack_fast_norm(plan.transform.k_norm)
-    slice_chunk_rows = (
-        None if resolved_chunk_rows is None else resolved_chunk_rows * plan.head_slices
-    )
     key_length = cast(int, plan.seq_kv)
     window_left = -1 if plan.window_left is None else plan.window_left
     window_right = -1 if plan.window_right is None else plan.window_right
@@ -362,7 +352,7 @@ def _run_dense_slices(
                 w.o.scale,
                 s.ob,
                 w.o.group_size,
-                slice_chunk_rows,
+                plan.workspace_bytes,
                 query_bias=s.qb,
                 output_input_scale=w.o.act_per_tensor_scale,
                 sinks=s.sinks,
@@ -405,7 +395,7 @@ def _run_dense_slices(
             w.o.scale,
             s.ob,
             w.o.group_size,
-            slice_chunk_rows,
+            plan.workspace_bytes,
             query_bias=s.qb,
             output_input_scale=w.o.act_per_tensor_scale,
             sinks=s.sinks,
@@ -444,16 +434,10 @@ def _try_run_dense(
     k_cos_f32 = cos_f32 if t.k_cos is t.cos else _optional_rope_f32(t.k_cos)
     k_sin_f32 = sin_f32 if t.k_sin is t.sin else _optional_rope_f32(t.k_sin)
     fast = _FastInputs(q_in, k_in, v_in, cos_f32, sin_f32, k_cos_f32, k_sin_f32)
-    resolved_chunk_rows = _resolve_chunk_rows(plan.chunk_rows, 64)
     return _run_with_residual(
         ref_tensor,
         plan,
-        lambda fused_target: _run_dense_slices(
-            plan,
-            fast,
-            fused_target=fused_target,
-            resolved_chunk_rows=resolved_chunk_rows,
-        ),
+        lambda fused_target: _run_dense_slices(plan, fast, fused_target=fused_target),
     )
 
 
@@ -486,7 +470,6 @@ def _run_sparse_slices(
     fast: _FastInputs,
     *,
     fused_target: _FusedTarget | None,
-    resolved_chunk_rows: int | None,
 ) -> torch.Tensor:
     w = plan.weights
     sp = plan.sparse
@@ -593,7 +576,7 @@ def _run_sparse_slices(
                 w.o.scale,
                 s.ob,
                 w.o.group_size,
-                resolved_chunk_rows,
+                plan.workspace_bytes,
                 sp.block_lengths,
                 cg_slice,
                 sp.coarse_scale,
@@ -644,7 +627,7 @@ def _run_sparse_slices(
             w.o.scale,
             s.ob,
             w.o.group_size,
-            resolved_chunk_rows,
+            plan.workspace_bytes,
             sp.block_lengths,
             cg_slice,
             sp.coarse_scale,
@@ -696,16 +679,10 @@ def _try_run_sparse(
     cos_f32 = _optional_rope_f32(t.cos)
     sin_f32 = _optional_rope_f32(t.sin)
     fast = _FastInputs(q_in, k_in, v_in, cos_f32, sin_f32, cos_f32, sin_f32, gate_in=gate_in)
-    resolved_chunk_rows = _resolve_chunk_rows(plan.chunk_rows, 64)
     return _run_with_residual(
         ref_tensor,
         plan,
-        lambda fused_target: _run_sparse_slices(
-            plan,
-            fast,
-            fused_target=fused_target,
-            resolved_chunk_rows=resolved_chunk_rows,
-        ),
+        lambda fused_target: _run_sparse_slices(plan, fast, fused_target=fused_target),
     )
 
 
