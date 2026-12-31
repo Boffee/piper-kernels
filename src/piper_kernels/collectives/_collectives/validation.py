@@ -27,6 +27,7 @@ from piper_kernels._triton.targets import (
 from piper_kernels._validation import (
     INT64_MAX,
     check_tensor_mutability,
+    reject_autograd,
     require_int_in_range,
     spans_overlap,
     storage_byte_span,
@@ -334,10 +335,7 @@ def validate_tensor_arg(
         raise ValueError(f"{name} must use strided layout")
     if tensor.is_neg() or tensor.is_conj():
         raise ValueError(f"{name} must not use negated or conjugated views")
-    if torch.is_grad_enabled() and tensor.requires_grad:
-        raise RuntimeError(
-            "piper_kernels.collectives does not support autograd; wrap calls in inference_mode()"
-        )
+    reject_autograd(tensor, operator="piper_kernels.collectives")
     if tensor.device != device:
         raise ValueError(f"{name} must be on {device}, got {tensor.device}")
     if supported_dtypes is not None:
@@ -445,19 +443,19 @@ def _reject_collective_autograd_and_views(
     aux_tensors: tuple[tuple[str, torch.Tensor], ...],
     residual: torch.Tensor | None,
 ) -> None:
-    autograd_msg = (
-        "piper_kernels.collectives does not support autograd; wrap calls in inference_mode()"
-    )
     for name, tensor in aux_tensors:
         if tensor.is_neg() or tensor.is_conj():
             raise ValueError(f"{name} must not use negated or conjugated views")
-        if torch.is_grad_enabled() and tensor.requires_grad:
-            raise RuntimeError(autograd_msg)
     if residual is not None:
         if not isinstance(residual, torch.Tensor):
             raise TypeError(f"residual must be a torch.Tensor, got {type(residual).__name__}")
-        if torch.is_grad_enabled() and residual.requires_grad:
-            raise RuntimeError(autograd_msg)
+        if residual.is_neg() or residual.is_conj():
+            raise ValueError("residual must not use negated or conjugated views")
+    reject_autograd(
+        *(tensor for _, tensor in aux_tensors),
+        residual,
+        operator="piper_kernels.collectives",
+    )
 
 
 def _check_epilogue_spans(

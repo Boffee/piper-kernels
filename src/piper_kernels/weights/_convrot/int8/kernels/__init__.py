@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .dequantize import convrot_int8_dequantize_groups_kernel
 from .norm import (
     convrot_int8_all_reduce_norm_rotate_quantize_rows_kernel,
     convrot_int8_norm_rotate_quantize_rows_kernel,
@@ -30,6 +31,7 @@ __all__ = [
     "ADDMM_NUM_STAGES",
     "ADDMM_NUM_WARPS",
     "convrot_int8_all_reduce_norm_rotate_quantize_rows_kernel",
+    "convrot_int8_dequantize_groups_kernel",
     "convrot_int8_merge_lora_tiles_kernel",
     "convrot_int8_norm_rotate_quantize_rows_kernel",
     "convrot_int8_quantize_rows_kernel",
