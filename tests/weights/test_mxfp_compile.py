@@ -20,7 +20,9 @@ _TARGETS = [
     pytest.param(cuda_target(86), id="sm86"),
     pytest.param(cuda_target(89), id="sm89"),
     pytest.param(cuda_target(120), id="sm120"),
-    pytest.param(hip_target(), marks=REQUIRES_LINUX_HIP, id="gfx1201"),
+    pytest.param(cuda_target(121), id="sm121"),
+    pytest.param(hip_target("gfx1200"), marks=REQUIRES_LINUX_HIP, id="gfx1200"),
+    pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP, id="gfx1201"),
 ]
 
 _FORMATS = (MXFP_FORMAT_E2M1, MXFP_FORMAT_E4M3FN, MXFP_FORMAT_E5M2)

@@ -317,6 +317,24 @@ class ConvRotTrellisTensor(QuantizedWeight):
   field transposed: bool
   field variable_storage_slots: ClassVar[tuple[tuple[str, str], ...]]
   property capabilities -> WeightCapabilities
+class Fp8Tensor(QuantizedWeight):
+  attr block_shape: NoneType
+  attr optional_tensor_attribute_names: tuple
+  attr tensor_attribute_names: tuple
+  attr tensor_data_names: tuple
+  attr transposed: bool
+  classmethod from_quantized(cls, qdata: torch.Tensor, scale: torch.Tensor, *, block_shape: tuple[int, int] | None = None, logical_dtype: torch.dtype = torch.bfloat16) -> Fp8Tensor
+  def __init__(self, qdata: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype = torch.bfloat16, block_shape: tuple[int, int] | None = None, transposed: bool = False) -> None
+  def col_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
+  def row_slice_plan(self, start: int, end: int, *, cpu_slots: Mapping[str, torch.Tensor] | None = None) -> StoragePlan
+  field block_shape: tuple[int, int] | None
+  field optional_tensor_attribute_names: ClassVar[tuple[str, ...]]
+  field qdata: torch.Tensor
+  field scale: torch.Tensor
+  field tensor_attribute_names: ClassVar[tuple[str, ...]]
+  field tensor_data_names: ClassVar[tuple[str, ...]]
+  field transposed: bool
+  property capabilities -> WeightCapabilities
 class GatherSlotSpan:
   def __init__(self, offsets: torch.Tensor, lengths: torch.Tensor, shape: tuple[int, ...]) -> None
   field lengths: torch.Tensor

@@ -7,6 +7,7 @@ from ._convrot.int8.tensor import ConvRotInt8Tensor
 from ._convrot.trellis.tensor import ConvRotTrellisTensor
 from ._convrot.validation import SUPPORTED_GROUP_SIZES
 from ._dispatch import QuantizedWeight
+from ._fp8.tensor import Fp8Tensor
 from ._metadata import (
     SUPPORTED_WEIGHT_FORMATS,
     WeightFormatId,
@@ -34,6 +35,7 @@ __all__ = [
     "ConcatSlotSpan",
     "ConvRotInt8Tensor",
     "ConvRotTrellisTensor",
+    "Fp8Tensor",
     "GatherSlotSpan",
     "Mxfp4Tensor",
     "Mxfp8Tensor",

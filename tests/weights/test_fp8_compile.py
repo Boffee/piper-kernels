@@ -1,0 +1,68 @@
+"""Offline Triton compilation checks for FP8 dequantization kernel across SM80+ and RDNA4."""
+
+from __future__ import annotations
+
+import pytest
+import triton
+from _compile_resources import REQUIRES_LINUX_HIP, cuda_target, hip_target
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+from piper_kernels.weights._fp8.kernels import fp8_dequantize_kernel
+
+_TARGETS = [
+    pytest.param(cuda_target(80), id="sm80"),
+    pytest.param(cuda_target(86), id="sm86"),
+    pytest.param(cuda_target(89), id="sm89"),
+    pytest.param(cuda_target(120), id="sm120"),
+    pytest.param(cuda_target(121), id="sm121"),
+    pytest.param(hip_target("gfx1200"), marks=REQUIRES_LINUX_HIP, id="gfx1200"),
+    pytest.param(hip_target("gfx1201"), marks=REQUIRES_LINUX_HIP, id="gfx1201"),
+]
+
+_BASE_SIG = {
+    "qdata_ptr": "*u8",
+    "rows_per_slot": "i64",
+    "cols": "i64",
+    "tiles_per_row": "i64",
+    "q_slot_stride": "i64",
+    "s_slot_stride": "i64",
+    "s_row_stride": "i64",
+    "block_m": "i64",
+    "block_k": "i64",
+}
+
+
+def _assert_zero_spills(compiled: object, target: GPUTarget) -> None:
+    asm = getattr(compiled, "asm", {})
+    if target.backend == "hip":
+        gcn = asm.get("amdgcn", "")
+        assert ".sgpr_spill_count: 0" in gcn
+        assert ".vgpr_spill_count: 0" in gcn
+    else:
+        assert ".local" not in asm.get("ptx", "")
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("out_dtype", ["*bf16", "*fp16", "*fp32"])
+@pytest.mark.parametrize("scale_dtype", ["*fp32", "*bf16", "*fp16"])
+def test_fp8_dequantize_kernel_compiles_zero_spills(
+    target: GPUTarget, out_dtype: str, scale_dtype: str
+) -> None:
+    sig = {**_BASE_SIG, "scale_ptr": scale_dtype, "output_ptr": out_dtype}
+    for is_e5m2 in (False, True):
+        for unit_scale_k in (True, False):
+            compiled = triton.compile(
+                ASTSource(
+                    fp8_dequantize_kernel,
+                    sig,
+                    {
+                        "tile_cols": 256,
+                        "is_e5m2": is_e5m2,
+                        "unit_scale_k": unit_scale_k,
+                    },
+                ),
+                target=target,
+                options={"num_warps": 4},
+            )
+            _assert_zero_spills(compiled, target)

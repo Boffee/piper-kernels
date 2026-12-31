@@ -43,6 +43,8 @@ class WeightStorageLike(Protocol):
 
     def _export_metadata(self) -> dict[str, object]: ...
 
+    def _merge_compatible_metadata(self) -> dict[str, object]: ...
+
 
 class SlotSpan(NamedTuple):
     """Contiguous element span ``[offset, offset + prod(shape))`` inside a source storage slot."""
@@ -681,7 +683,7 @@ def validate_shared_merge_attrs(
     first = weights[0]
     device = first.device
     dtype = first.dtype
-    first_attrs = first._export_metadata()
+    first_attrs = first._merge_compatible_metadata()
     first_dtypes = {name: tensor.dtype for name, tensor in first._export_storage_tensors().items()}
     for weight in weights:
         weight._validate_storage_for_export()
@@ -693,7 +695,7 @@ def validate_shared_merge_attrs(
             raise ValueError(
                 f"{cls_name} {op_name} requires matching logical dtype {dtype}, got {weight.dtype}"
             )
-        attrs = weight._export_metadata()
+        attrs = weight._merge_compatible_metadata()
         if attrs != first_attrs:
             raise ValueError(
                 f"{cls_name} {op_name} requires matching quantization metadata: "

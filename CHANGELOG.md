@@ -7,6 +7,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights`: added read-only / transcode-on-load `Fp8Tensor` (`float8_e4m3fn` /
+  `float8_e5m2` with global scalar, per-slot scalar, per-row, 1-D column-block, and 2-D
+  blockwise `float16`/`bfloat16`/`float32` scales) supporting 2-D and 3-D (including
+  outer-strided slab) storage, zero-scratch GPU Triton dequantization
+  (`fp8_dequantize_kernel` sharing L0 `decode_fp8_f32` with MXFP8), zero-sync CUDA/HIP
+  Graph-safe `transcode(out=...)`, 1-sync finiteness checks on eager `dequantize()`, zero-I/O
+  `StoragePlan` operations including misaligned tiled `row_slice_plan` (`GatherSlotSpan`),
+  mixed-granularity `cat_plan`/`stack_plan`/`align_storage_layout_plan`, `shard_quantized_weight`,
+  `torch.cat`/`torch.stack`, and single-frame dynamic `torch.compile(fullgraph=True, dynamic=True)`.
 - `piper_kernels.weights`: added optional `device: torch.device | str | None = None` to
   `ConvRotInt8Tensor.from_hp` and `ConvRotTrellisTensor.from_hp` (matching
   `TrellisHessian.from_hessian`) so CPU and disk mmap-backed high-precision weights stream
