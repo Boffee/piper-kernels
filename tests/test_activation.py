@@ -52,6 +52,16 @@ def _oracle_swiglu(
     return _fn
 
 
+def _oracle_gelu(*, input_softcap: float | None = None) -> Callable[[torch.Tensor], torch.Tensor]:
+    def _fn(x: torch.Tensor) -> torch.Tensor:
+        vals = x.to(dtype=_calc_dtype(x))
+        if input_softcap is not None:
+            vals = input_softcap * torch.tanh(vals / input_softcap)
+        return F.gelu(vals, approximate="none").to(dtype=x.dtype)
+
+    return _fn
+
+
 def _oracle_gelu_tanh(
     *, input_softcap: float | None = None
 ) -> Callable[[torch.Tensor], torch.Tensor]:
@@ -90,6 +100,8 @@ _ACTIVATION_CASES: tuple[tuple[Activation, Callable[[torch.Tensor], torch.Tensor
         Activation.swiglu(up_bound=1.5, up_bias=0.5),
         _oracle_swiglu(up_bound=1.5, up_bias=0.5),
     ),
+    (Activation.gelu(), _oracle_gelu()),
+    (Activation.gelu(input_softcap=4.0), _oracle_gelu(input_softcap=4.0)),
     (Activation.gelu_tanh(), _oracle_gelu_tanh()),
     (Activation.gelu_tanh(input_softcap=4.0), _oracle_gelu_tanh(input_softcap=4.0)),
     (Activation.relu2(), _oracle_relu2()),
@@ -147,12 +159,14 @@ def test_activation_call_matches_unquantized_ffn_and_prepare_input(act: Activati
     activated = act(mid)
 
     # Confirm bounds/softcaps actively alter outputs vs plain baselines.
-    if act != Activation.swiglu() and act != Activation.gelu_tanh() and act != Activation.relu2():
-        plain = (
-            Activation.swiglu()
-            if act.name == "swiglu"
-            else (Activation.gelu_tanh() if act.name == "gelu_tanh" else Activation.relu2())
-        )
+    plain_map = {
+        "swiglu": Activation.swiglu(),
+        "gelu": Activation.gelu(),
+        "gelu_tanh": Activation.gelu_tanh(),
+        "relu2": Activation.relu2(),
+    }
+    plain = plain_map[act.name]
+    if act != plain:
         assert (activated.float() - plain(mid).float()).abs().max().item() > 0.1
 
     torch.testing.assert_close(
@@ -169,10 +183,11 @@ def test_activation_call_matches_unquantized_ffn_and_prepare_input(act: Activati
     ("act", "oracle"),
     [
         (Activation.swiglu(), _oracle_swiglu()),
+        (Activation.gelu(), _oracle_gelu()),
         (Activation.gelu_tanh(), _oracle_gelu_tanh()),
         (Activation.relu2(), _oracle_relu2()),
     ],
-    ids=["swiglu", "gelu_tanh", "relu2"],
+    ids=["swiglu", "gelu", "gelu_tanh", "relu2"],
 )
 def test_activation_call_shapes_views_empty_meta_and_fake(
     act: Activation,
@@ -216,6 +231,7 @@ def test_activation_call_shapes_views_empty_meta_and_fake(
     "act",
     [
         Activation.swiglu(gate_bound=2.0, up_bound=1.5, gate_alpha=1.702, up_bias=1.0),
+        Activation.gelu(input_softcap=4.0),
         Activation.gelu_tanh(input_softcap=4.0),
         Activation.relu2(input_softcap=4.0),
     ],
@@ -248,10 +264,11 @@ def test_activation_call_disables_autocast_and_supports_inference_mode(act: Acti
                 up_first=True, gate_bound=2.0, up_bound=1.5, gate_alpha=1.702, up_bias=1.0
             ),
         ),
+        (Activation.gelu(input_softcap=4.0), _oracle_gelu(input_softcap=4.0)),
         (Activation.gelu_tanh(input_softcap=4.0), _oracle_gelu_tanh(input_softcap=4.0)),
         (Activation.relu2(input_softcap=4.0), _oracle_relu2(input_softcap=4.0)),
     ],
-    ids=["swiglu", "swiglu_clamped_affine", "gelu_tanh_softcap", "relu2_softcap"],
+    ids=["swiglu", "swiglu_clamped_affine", "gelu_softcap", "gelu_tanh_softcap", "relu2_softcap"],
 )
 def test_activation_call_reverse_forward_and_gradcheck(
     act: Activation,
@@ -304,6 +321,7 @@ def test_activation_call_compiles_fullgraph_dynamic(act: Activation) -> None:
     "act",
     [
         Activation.swiglu(gate_bound=2.0, up_bound=1.5, gate_alpha=1.702, up_bias=1.0),
+        Activation.gelu(input_softcap=4.0),
         Activation.gelu_tanh(input_softcap=4.0),
         Activation.relu2(input_softcap=4.0),
     ],
@@ -338,7 +356,7 @@ def test_activation_call_dynamic_scalar_construction_compiles_one_frame() -> Non
         )
     assert counter.frame_count == 1
 
-    for factory in (Activation.gelu_tanh, Activation.relu2):
+    for factory in (Activation.gelu, Activation.gelu_tanh, Activation.relu2):
         softcap_counter = CompileCounterWithBackend("eager")
 
         def unary_fn(
@@ -401,6 +419,14 @@ def test_activation_call_validation_errors_eager_and_compiled() -> None:
         warm(torch.randn(2, 7))
 
 
+def test_activation_gelu_exact_differs_from_gelu_tanh() -> None:
+    x = torch.tensor([-2.0, -1.5, 1.5, 2.0], dtype=torch.float32)
+    exact = Activation.gelu()(x)
+    approx = Activation.gelu_tanh()(x)
+    torch.testing.assert_close(exact, F.gelu(x, approximate="none"), rtol=1e-6, atol=1e-6)
+    assert float((exact - approx).abs().max().item()) > 1e-4
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not _MOE_GPU_AVAILABLE, reason="requires NVIDIA SM80+ or AMD RDNA4 GPU")
 @pytest.mark.parametrize(
@@ -411,6 +437,8 @@ def test_activation_call_validation_errors_eager_and_compiled() -> None:
             up_first=True, gate_bound=2.0, up_bound=1.5, gate_alpha=1.702, up_bias=1.0
         ),
         Activation.relu2(input_softcap=4.0),
+        Activation.gelu(),
+        Activation.gelu(input_softcap=4.0),
         Activation.gelu_tanh(input_softcap=4.0),
     ],
     ids=repr,
@@ -431,12 +459,14 @@ def test_activation_call_gpu_matches_unquantized_moe_ffn(act: Activation) -> Non
     fused = moe_ffn(x, gu_w, dn_w, topk_ids.to(torch.int32), topk_weights, activation=act)
 
     # Confirm bounds/softcap are actively exercised against Triton moe_activate_kernel.
-    if act != Activation.swiglu():
-        plain = (
-            Activation.swiglu()
-            if act.name == "swiglu"
-            else (Activation.relu2() if act.name == "relu2" else Activation.gelu_tanh())
-        )
+    plain_map = {
+        "swiglu": Activation.swiglu(),
+        "gelu": Activation.gelu(),
+        "gelu_tanh": Activation.gelu_tanh(),
+        "relu2": Activation.relu2(),
+    }
+    plain = plain_map[act.name]
+    if act != plain:
         plain_fused = moe_ffn(
             x, gu_w, dn_w, topk_ids.to(torch.int32), topk_weights, activation=plain
         )

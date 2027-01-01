@@ -233,7 +233,7 @@ def moe_activate_kernel(
     has_affine: tl.constexpr = False,
     has_softcap: tl.constexpr = False,
 ):
-    """Apply parameterized SwiGLU, GeLU-tanh, or ReLU² for compacted unquantized MoE pairs."""
+    """Apply parameterized SwiGLU, GeLU, GeLU-tanh, or ReLU² for compacted unquantized MoE pairs."""
     n_tiles = tl.cdiv(intermediate_size, block_size)
     tile_idx, k_idx = _unpack_2d_tile_pid(n_tiles)
     if k_idx >= num_pairs:

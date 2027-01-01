@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Literal, NamedTuple
 
 import torch
@@ -137,14 +138,98 @@ class Norm:
         object.__setattr__(obj, "_mod_python_indexing", True)
         return obj
 
-    def _clone_base(self) -> Norm:
-        return Norm._create_base(
-            name=self._name,
+    def _copy_slots(
+        self,
+        *,
+        weight: torch.Tensor | None,
+        bias: torch.Tensor | None,
+        gate: torch.Tensor | None = None,
+        mod_scale: torch.Tensor | None = None,
+        mod_shift: torch.Tensor | None = None,
+        mod_indices: torch.Tensor | None = None,
+        mod_scale_offset: str | float | None = None,
+        mod_python_indexing: bool = True,
+    ) -> Norm:
+        obj = object.__new__(Norm)
+        object.__setattr__(obj, "_name", self._name)
+        object.__setattr__(obj, "_weight", weight)
+        object.__setattr__(obj, "_bias", bias)
+        object.__setattr__(obj, "_eps", self._eps)
+        object.__setattr__(obj, "_weight_offset", self._weight_offset)
+        object.__setattr__(obj, "_gate", gate)
+        object.__setattr__(obj, "_gate_type", self._gate_type)
+        object.__setattr__(obj, "_norm_before_gate", self._norm_before_gate)
+        object.__setattr__(obj, "_mod_scale", mod_scale)
+        object.__setattr__(obj, "_mod_shift", mod_shift)
+        object.__setattr__(obj, "_mod_indices", mod_indices)
+        object.__setattr__(obj, "_mod_scale_offset", mod_scale_offset)
+        object.__setattr__(obj, "_mod_python_indexing", mod_python_indexing)
+        return obj
+
+    def _with_gate(self, gate: torch.Tensor) -> Norm:
+        """Return a copy of this gated ``Norm`` with ``gate`` replaced."""
+        return self._copy_slots(weight=self._weight, bias=self._bias, gate=gate)
+
+    def _with_modulated(
+        self,
+        scale: torch.Tensor | None,
+        shift: torch.Tensor | None,
+        *,
+        indices: torch.Tensor | None = None,
+        python_indexing: bool | None = None,
+    ) -> Norm:
+        """Return a copy of this modulated ``Norm`` with modulation operands replaced."""
+        return self._copy_slots(
             weight=self._weight,
             bias=self._bias,
-            eps=self._eps_opt,
-            weight_offset=self._weight_offset_opt,
+            mod_scale=scale,
+            mod_shift=shift,
+            mod_indices=indices,
+            mod_scale_offset=self._mod_scale_offset,
+            mod_python_indexing=(
+                self._mod_python_indexing if python_indexing is None else python_indexing
+            ),
         )
+
+    def _map_tensors(
+        self,
+        fn: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        include_indices: bool = False,
+    ) -> Norm:
+        """Apply ``fn`` to each active tensor field, returning ``self`` if none change."""
+        weight = None if self._weight is None else fn(self._weight)
+        bias = None if self._bias is None else fn(self._bias)
+        gate = None if self._gate is None else fn(self._gate)
+        mod_scale = None if self._mod_scale is None else fn(self._mod_scale)
+        mod_shift = None if self._mod_shift is None else fn(self._mod_shift)
+        mod_indices = (
+            fn(self._mod_indices)
+            if include_indices and self._mod_indices is not None
+            else self._mod_indices
+        )
+        if (
+            weight is self._weight
+            and bias is self._bias
+            and gate is self._gate
+            and mod_scale is self._mod_scale
+            and mod_shift is self._mod_shift
+            and mod_indices is self._mod_indices
+        ):
+            return self
+        return self._copy_slots(
+            weight=weight,
+            bias=bias,
+            gate=gate,
+            mod_scale=mod_scale,
+            mod_shift=mod_shift,
+            mod_indices=mod_indices,
+            mod_scale_offset=self._mod_scale_offset,
+            mod_python_indexing=self._mod_python_indexing,
+        )
+
+    def _clone_base(self) -> Norm:
+        return self._copy_slots(weight=self._weight, bias=self._bias)
 
     @classmethod
     def _build_core(
@@ -570,13 +655,15 @@ def validate_norm_residual(
     residual: torch.Tensor,
     *,
     x: torch.Tensor,
+    dtype: torch.dtype | None = None,
 ) -> None:
     """Validate optional single-stream in-place ``residual`` operand metadata."""
     require_strided(residual, name="residual", allow_neg_conj=False)
     if residual.device != x.device:
         raise ValueError(f"residual must be on {x.device}, got {residual.device}")
-    if residual.dtype is not x.dtype:
-        raise ValueError(f"residual dtype must match x ({x.dtype}), got {residual.dtype}")
+    expected_dtype = x.dtype if dtype is None else dtype
+    if residual.dtype is not expected_dtype:
+        raise ValueError(f"residual dtype must match x ({expected_dtype}), got {residual.dtype}")
     if tuple(residual.shape) != tuple(x.shape):
         raise ValueError(
             f"residual shape {tuple(residual.shape)} must match x shape {tuple(x.shape)}"
@@ -814,18 +901,20 @@ def _validate_norm_tensors(
     spec: Norm | None,
     residual: torch.Tensor | None,
     input_norm: Norm | None,
+    *,
+    dtype: torch.dtype | None = None,
 ) -> None:
+    resolved_dtype = x.dtype if dtype is None else dtype
     if residual is not None:
-        validate_norm_residual(residual, x=x)
+        validate_norm_residual(residual, x=x, dtype=resolved_dtype)
 
     device = x.device
-    dtype = x.dtype
     if spec is not None:
         validate_norm_weight(
             spec._weight,
             norm_target=x,
             device=device,
-            dtype=dtype,
+            dtype=resolved_dtype,
             resolved_offset=spec._weight_offset_value,
         )
         _validate_norm_bias(
@@ -833,10 +922,10 @@ def _validate_norm_tensors(
             norm_target=x,
             weight=spec._weight,
             device=device,
-            dtype=dtype,
+            dtype=resolved_dtype,
         )
         if spec._gate is not None:
-            _require_norm_param_tensor(spec._gate, name="gate", device=device, dtype=dtype)
+            _require_norm_param_tensor(spec._gate, name="gate", device=device, dtype=resolved_dtype)
             if tuple(spec._gate.shape) != tuple(x.shape):
                 raise ValueError(
                     f"gate shape {tuple(spec._gate.shape)} must match x shape {tuple(x.shape)}"
@@ -846,14 +935,14 @@ def _validate_norm_tensors(
             leading_shape=tuple(x.shape[:-1]),
             hidden_dim=x.shape[-1],
             device=device,
-            dtype=dtype,
+            dtype=resolved_dtype,
         )
     if input_norm is not None:
         validate_norm_weight(
             input_norm._weight,
             norm_target=x,
             device=device,
-            dtype=dtype,
+            dtype=resolved_dtype,
             resolved_offset=input_norm._weight_offset_value,
             name="input_norm.weight",
             allow_grouped=False,
@@ -863,7 +952,7 @@ def _validate_norm_tensors(
             norm_target=x,
             weight=input_norm._weight,
             device=device,
-            dtype=dtype,
+            dtype=resolved_dtype,
             name="input_norm.bias",
             allow_grouped=False,
         )
@@ -884,14 +973,16 @@ def validate_norm(
     *,
     residual: torch.Tensor | None = None,
     input_norm: Norm | None = None,
+    dtype: torch.dtype | None = None,
     operator: str = "norm",
 ) -> tuple[Norm | None, Norm | None]:
     """Validate generalized single-stream norm metadata and return ``(spec, input_norm)``."""
     require_strided(x, name="x", allow_neg_conj=True)
     if x.ndim < 1:
         raise ValueError(f"x must have at least 1 dimension, got shape {tuple(x.shape)}")
-    if x.dtype not in _SUPPORTED_DTYPES:
-        raise ValueError(f"x dtype must be float16, bfloat16, or float32, got {x.dtype}")
+    resolved_dtype = x.dtype if dtype is None else dtype
+    if resolved_dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"x dtype must be float16, bfloat16, or float32, got {resolved_dtype}")
     if spec is None and residual is None:
         raise ValueError("norm requires a Norm spec or residual to be provided")
     resolved_spec = (
@@ -916,7 +1007,7 @@ def validate_norm(
         and resolved_spec._affine_ref.ndim == 2
     ):
         raise ValueError("input_norm cannot be combined with 2-D grouped norm weight or bias")
-    _validate_norm_tensors(x, resolved_spec, residual, resolved_in)
+    _validate_norm_tensors(x, resolved_spec, residual, resolved_in, dtype=resolved_dtype)
     if residual is not None:
         reject_autograd(
             x,
@@ -928,11 +1019,45 @@ def validate_norm(
     return resolved_spec, resolved_in
 
 
+def unflatten_grouped_in_row(
+    x: torch.Tensor,
+    norm: Norm,
+) -> tuple[torch.Tensor, Norm]:
+    """Unflatten a grouped-in-row ``[..., G * D]`` tensor (and optional gate) to ``[..., G, D]``."""
+    affine_ref = norm._affine_ref
+    assert affine_ref is not None
+    g, h = affine_ref.shape
+    norm_in = norm if norm._gate is None else norm._with_gate(norm._gate.unflatten(-1, (g, h)))
+    return x.unflatten(-1, (g, h)), norm_in
+
+
+def norm_per_group_dim(norm: Norm | None, *, grouped_in_row: bool) -> int | None:
+    """Return group count ``G`` for per-group 2-D norms (not grouped-in-row), else ``None``."""
+    if (
+        norm is not None
+        and not grouped_in_row
+        and norm._affine_ref is not None
+        and norm._affine_ref.ndim == 2
+        and isinstance(norm._affine_ref.shape[0], int)
+    ):
+        return norm._affine_ref.shape[0]
+    return None
+
+
+def norm_row_alignment(norm: Norm | None, *, grouped_in_row: bool) -> int:
+    """Return required chunk-row alignment (``G`` for per-group 2-D norms, else ``1``)."""
+    group_dim = norm_per_group_dim(norm, grouped_in_row=grouped_in_row)
+    return group_dim if group_dim is not None and group_dim > 1 else 1
+
+
 __all__ = [
     "InputNormLaunchArgs",
     "Norm",
     "NormGateType",
     "NormName",
+    "norm_per_group_dim",
+    "norm_row_alignment",
+    "unflatten_grouped_in_row",
     "unpack_input_norm_launch_args",
     "validate_input_norm",
     "validate_norm",

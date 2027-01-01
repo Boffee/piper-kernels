@@ -7,7 +7,7 @@ from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._validation import autocast_disabled
 
-from .validation import Norm, NormGateType
+from .validation import Norm, NormGateType, unflatten_grouped_in_row
 
 
 def apply_core_norm(x: torch.Tensor, spec: Norm) -> torch.Tensor:
@@ -136,8 +136,26 @@ def norm_reference(
         return out.to(x.dtype)
 
 
+def apply_grouped_norm_reference(
+    x: torch.Tensor,
+    spec: Norm | None,
+    *,
+    grouped_in_row: bool = False,
+    flatten_groups: bool = False,
+) -> torch.Tensor:
+    """Apply optional normalization (including grouped-in-row / flatten-groups) in pure PyTorch."""
+    if spec is None:
+        return x
+    if grouped_in_row and not flatten_groups:
+        x_unflat, norm_in = unflatten_grouped_in_row(x, spec)
+        return norm_reference(x_unflat, norm_in).flatten(-2)
+    normed = norm_reference(x, spec)
+    return normed.flatten(-2) if flatten_groups else normed
+
+
 __all__ = [
     "NormGateType",
     "apply_core_norm",
+    "apply_grouped_norm_reference",
     "norm_reference",
 ]

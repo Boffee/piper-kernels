@@ -27,10 +27,6 @@ from piper_kernels.weights._convrot.int8._norm import (
     all_reduce_norm_rotate_quantize_input,
     norm_rotate_quantize_input,
 )
-from piper_kernels.weights._convrot.int8.validation import (
-    FUSED_NORM_SINGLE_PASS_MAX_WIDTH,
-    can_fuse_grouped_in_row,
-)
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from ._common import cast_for_autocast
@@ -49,6 +45,7 @@ from .validation import (
     PreparedSpec,
     PrepDescriptor,
     ValidatedProjectionSpec,
+    can_fuse_convrot_norm_operands,
     is_convrot_int8,
     is_convrot_trellis,
 )
@@ -244,30 +241,24 @@ def _try_fused_convrot_int8_norm(
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and in_fake_mode((x,))
     flatten_groups = norm_spec.flatten_groups
-    grouped_ok = True
-    affine_ref = norm_spec.affine_ref
-    if affine_ref is not None and affine_ref.ndim == 2:
-        g_dim, h_dim = affine_ref.shape
-        if isinstance(g_dim, torch.SymInt) or isinstance(h_dim, torch.SymInt):
-            grouped_ok = False
-        elif norm_spec.grouped_in_row:
-            grouped_ok = can_fuse_grouped_in_row(g_dim, h_dim, group_size)
-        else:
-            grouped_ok = g_dim > 0 and h_dim > 0
     out_norm = norm_spec.norm
-    needs_single_pass = (
-        out_norm is not None and (out_norm.name == "layer" or out_norm.is_modulated)
-    ) or (norm_spec.input_norm is not None and norm_spec.input_norm.name == "layer")
-    width_ok = (not needs_single_pass) or (
-        not isinstance(in_features, torch.SymInt)
-        and int(in_features) <= FUSED_NORM_SINGLE_PASS_MAX_WIDTH
+    read_tensors = (
+        x,
+        *(t for _, t in norm_spec.iter_read_tensors()),
+        *((input_scale_source,) if input_scale_source is not None else ()),
     )
     triton_ok = (
-        grouped_ok
-        and width_ok
-        and x.device.type == "cuda"
+        x.device.type == "cuda"
         and not is_standalone_fake
-        and not isinstance(in_features, torch.SymInt)
+        and can_fuse_convrot_norm_operands(
+            in_features,
+            out_norm,
+            group_size,
+            grouped_in_row=norm_spec.grouped_in_row,
+            read_tensors=read_tensors,
+            input_norm=norm_spec.input_norm,
+            check_neg_conj=not is_compiling,
+        )
         and can_view_2d(x, flatten_groups=flatten_groups)
         and (
             norm_spec.residual is None
@@ -279,14 +270,6 @@ def _try_fused_convrot_int8_norm(
             or can_view_2d(norm_spec.norm_out, flatten_groups=flatten_groups)
         )
     )
-    if triton_ok and not is_compiling:
-        read_tensors = (
-            x,
-            *(t for _, t in norm_spec.iter_read_tensors()),
-            *((input_scale_source,) if input_scale_source is not None else ()),
-        )
-        if any(t.is_neg() or t.is_conj() for t in read_tensors):
-            triton_ok = False
     if not (triton_ok and (is_compiling or runtime.supports_device(x.device))):
         return None
     inp = torch.resolve_neg(torch.resolve_conj(x)) if is_compiling else x

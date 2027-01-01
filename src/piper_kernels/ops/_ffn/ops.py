@@ -11,6 +11,7 @@ from piper_kernels._input_activations import (
     Activation,
     PreparedActivation,
 )
+from piper_kernels._norm.validation import Norm
 from piper_kernels._residual import (
     ResidualAdd,
     apply_optional_residual,
@@ -19,6 +20,7 @@ from piper_kernels._residual import (
     prepare_residual_target,
     validate_residual_add,
 )
+from piper_kernels.ops._linear.ops import prepare_input
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from . import dispatch
@@ -54,7 +56,7 @@ def convrot_int8_ffn_op(  # noqa: PLR0913, PLR0917 - flat custom_op schema
     act_params: Sequence[float] | None = None,
     logical_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Run a bounded-workspace ConvRot INT8 GELU-tanh, ReLU², or SwiGLU FFN."""
+    """Run a bounded-workspace ConvRot INT8 GELU, GELU-tanh, ReLU², or SwiGLU FFN."""
     act, gate_up, down = build_convrot_int8_operands(
         gate_up_weight_qdata=gate_up_weight_qdata,
         gate_up_weight_scale=gate_up_weight_scale,
@@ -264,6 +266,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
     down_bias: torch.Tensor | None,
     *,
     spec: ValidatedFfn,
+    norm: Norm | None,
     residual: torch.Tensor | None,
     residual_gate: torch.Tensor | None,
     residual_gate_indices: torch.Tensor | None,
@@ -273,15 +276,28 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
 ) -> torch.Tensor:
     """Execute a ConvRot INT8 FFN via custom_op (compiling) or eager bounded chunks."""
     act = spec.activation
-    if isinstance(input, PreparedActivation):
-        assert input.scale is not None
-        contiguous_input = input.data.contiguous()
-        prepared_scale: torch.Tensor | None = input.scale
+    is_compiling = torch.compiler.is_compiling()
+    effective_input: torch.Tensor | PreparedActivation = input
+    effective_norm = norm
+    if is_compiling and effective_norm is not None:
+        assert not isinstance(effective_input, PreparedActivation)
+        effective_input = prepare_input(effective_input.contiguous(), gate_up, norm=effective_norm)
+        effective_norm = None
+
+    if isinstance(effective_input, PreparedActivation):
+        assert effective_input.scale is not None
+        contiguous_input = effective_input.data.contiguous()
+        prepared_scale: torch.Tensor | None = effective_input.scale
         op_logical_dtype: torch.dtype | None = spec.input_dtype
     else:
-        contiguous_input = input.contiguous()
+        contiguous_input = effective_input.contiguous()
+        if spec.flatten_groups:
+            contiguous_input = contiguous_input.flatten(-2)
+            if effective_norm is not None and effective_norm._gate is not None:
+                effective_norm = effective_norm._with_gate(effective_norm._gate.flatten(-2))
         prepared_scale = None
         op_logical_dtype = None
+    pre_norm = None if effective_norm is None else (effective_norm, spec.grouped_in_row)
 
     gu_operands = LinearOperands(
         gate_up.qdata,
@@ -317,7 +333,6 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
         act._pack_op_params(),
         op_logical_dtype,
     )
-    is_compiling = torch.compiler.is_compiling()
 
     if residual is not None and can_use_fused_residual(
         leading_shape=spec.leading_shape,
@@ -369,6 +384,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
                 down_operands,
                 act,
                 workspace_bytes,
+                pre_norm=pre_norm,
                 residual_add=fused_residual,
                 prepared_scale=prepared_scale,
                 logical_dtype=op_logical_dtype,
@@ -385,6 +401,7 @@ def _run_convrot_int8_fast_path(  # noqa: PLR0913
             down_operands,
             act,
             workspace_bytes,
+            pre_norm=pre_norm,
             out=out if direct_out else None,
             prepared_scale=prepared_scale,
             logical_dtype=op_logical_dtype,
@@ -409,6 +426,7 @@ def ffn(  # noqa: PLR0913
     gate_up_bias: torch.Tensor | None = None,
     down_bias: torch.Tensor | None = None,
     activation: Activation = DEFAULT_SWIGLU_ACTIVATION,
+    norm: Norm | None = None,
     residual: torch.Tensor | None = None,
     residual_gate: torch.Tensor | None = None,
     residual_gate_indices: torch.Tensor | None = None,
@@ -431,8 +449,16 @@ def ffn(  # noqa: PLR0913
     ``Activation.swiglu()``). For gated activations (``Activation.swiglu(...)``),
     ``gate_up_weight`` has shape ``[2 * I, H]`` ordered as ``[gate | up]`` by
     default or ``[up | gate]`` when ``up_first=True``. For non-gated activations
-    (``Activation.gelu_tanh(...)``, ``Activation.relu2(...)``), ``gate_up_weight``
-    has shape ``[I, H]``.
+    (``Activation.gelu(...)``, ``Activation.gelu_tanh(...)``, ``Activation.relu2(...)``),
+    ``gate_up_weight`` has shape ``[I, H]``.
+
+    Optional ``norm`` (:meth:`Norm.rms` or :meth:`Norm.layer`, including 2-D grouped
+    ``[G, D]`` parameters accepting ``[..., G, D]`` or flattened ``[..., G * D]``
+    inputs, :meth:`Norm.gated`, and :meth:`Norm.modulated` for AdaLN/FiLM; mutually
+    exclusive with :class:`PreparedActivation`) normalizes ``input`` before ``gate_up``.
+    On GPU, ``norm`` fuses directly into per-chunk ``ConvRot + INT8`` input preparation
+    so eager and CUDA-Graph execution never materializes a full-sequence normalized
+    activation buffer (under ``torch.compile``, fuses once via ``prepare_input``).
 
     When ``residual`` is provided, returns ``residual + ffn(input)`` (or
     ``residual + residual_gate * ffn(input)``, optionally indexed per flattened row
@@ -440,8 +466,8 @@ def ffn(  # noqa: PLR0913
     place without allocating a full output buffer.
 
     ``workspace_bytes`` sets an optional positive soft byte cap on ephemeral per-chunk
-    scratch buffers (default 512 MiB; clamped to at least one row; excludes caller inputs
-    and the returned output tensor).
+    scratch buffers (default 512 MiB; clamped to at least one row or per-group tuple;
+    excludes caller inputs and the returned output tensor).
     """
     spec = validate_ffn(
         input,
@@ -450,6 +476,7 @@ def ffn(  # noqa: PLR0913
         gate_up_bias=gate_up_bias,
         down_bias=down_bias,
         activation=activation,
+        norm=norm,
         residual=residual,
         residual_gate=residual_gate,
         residual_gate_indices=residual_gate_indices,
@@ -457,7 +484,13 @@ def ffn(  # noqa: PLR0913
         out=out,
         workspace_bytes=workspace_bytes,
     )
-    dispatch.require_quantized_ffn_backend(spec.device_tensor, gate_up_weight, down_weight)
+    dispatch.require_ffn_gpu_backend(
+        spec.device_tensor,
+        gate_up_weight,
+        down_weight,
+        has_norm=spec.norm is not None,
+        requires_grad=spec.requires_grad,
+    )
 
     is_empty = (isinstance(spec.rows, int) and spec.rows == 0) or (
         isinstance(spec.out_features, int) and spec.out_features == 0
@@ -481,6 +514,7 @@ def ffn(  # noqa: PLR0913
 
     (
         effective_input,
+        effective_norm,
         converted_gu_bias,
         converted_down_bias,
         residual,
@@ -489,6 +523,8 @@ def ffn(  # noqa: PLR0913
     ) = dispatch.protect_aliased_operands(
         out,
         input=effective_input,
+        norm=spec.norm,
+        flatten_groups=spec.flatten_groups,
         gate_up_bias=converted_gu_bias,
         down_bias=converted_down_bias,
         residual=residual,
@@ -509,6 +545,7 @@ def ffn(  # noqa: PLR0913
             converted_gu_bias,
             converted_down_bias,
             spec=spec,
+            norm=effective_norm,
             residual=residual,
             residual_gate=residual_gate,
             residual_gate_indices=residual_gate_indices,
@@ -524,6 +561,7 @@ def ffn(  # noqa: PLR0913
         converted_gu_bias,
         converted_down_bias,
         spec=spec,
+        norm=effective_norm,
         residual=residual,
         residual_gate=residual_gate,
         residual_gate_indices=residual_gate_indices,

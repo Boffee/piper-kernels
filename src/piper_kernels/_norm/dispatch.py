@@ -17,8 +17,13 @@ from piper_kernels._tuning import row_reduction_num_warps
 from piper_kernels._validation import in_fake_mode
 
 from .kernels import norm_kernel
-from .reference import norm_reference
-from .validation import Norm, unpack_input_norm_launch_args, validate_norm
+from .reference import apply_grouped_norm_reference, norm_reference
+from .validation import (
+    Norm,
+    unflatten_grouped_in_row,
+    unpack_input_norm_launch_args,
+    validate_norm,
+)
 
 _SINGLE_PASS_MAX_DIM = 8192
 _TWO_PASS_BLOCK_D = 1024
@@ -544,6 +549,12 @@ def _resolve_opt(tensor: torch.Tensor | None) -> torch.Tensor | None:
     return None if tensor is None else torch.resolve_neg(torch.resolve_conj(tensor))
 
 
+def require_norm_device(device: torch.device) -> None:
+    """Raise ``ValueError`` if ``device`` is not a supported CUDA or ROCm GPU for norm."""
+    if not supports_device(device):
+        raise ValueError(f"norm requires a supported CUDA or ROCm GPU, got {device}")
+
+
 def norm_impl(
     x: torch.Tensor,
     spec: Norm | None = None,
@@ -574,14 +585,8 @@ def norm_impl(
     in_place_only = (resolved_spec is None) and (out is not None) and (out is residual)
     is_compiling = torch.compiler.is_compiling()
     is_standalone_fake = (not is_compiling) and in_fake_mode(all_tensors)
-    if (
-        x.device.type == "cuda"
-        and not is_compiling
-        and not is_standalone_fake
-        and not needs_grad
-        and not supports_device(x.device)
-    ):
-        raise ValueError(f"norm requires a supported CUDA or ROCm GPU, got {x.device}")
+    if x.device.type == "cuda" and not is_compiling and not is_standalone_fake and not needs_grad:
+        require_norm_device(x.device)
     if (x.device.type == "meta" or x.numel() == 0) and not needs_grad:
         if in_place_only:
             assert residual is not None
@@ -679,8 +684,117 @@ def norm(
     return norm_impl(input, spec, residual=residual, input_norm=input_norm)
 
 
+def _slice_broadcast_mod_tensor(
+    tensor: torch.Tensor,
+    leading_shape: tuple[int, ...],
+    start: int,
+    stop: int,
+) -> torch.Tensor:
+    """Slice rows ``[start:stop]`` from an unindexed broadcast modulation tensor."""
+    hidden = tensor.shape[-1]
+    unexp = tensor
+    for axis in range(tensor.ndim - 1):
+        if unexp.shape[axis] > 1 and unexp.stride(axis) == 0:
+            unexp = unexp.narrow(axis, 0, 1)
+    plan = _plan_unindexed_mod_tensor(unexp, leading_shape)
+    if plan is not None:
+        row_stride, repeat, has_repeat, period, has_period = plan
+        if row_stride == 0:
+            return unexp if unexp.ndim == 1 else unexp[(0,) * (unexp.ndim - 1)]
+        flat = unexp.reshape(-1, hidden)
+        if not has_repeat and not has_period:
+            return flat[start:stop]
+        rep = int(repeat) if has_repeat else 1
+        per = int(period) if has_period else flat.shape[0]
+        if start // rep == (stop - 1) // rep:
+            return flat[(start // rep) % per]
+        flat_rows = torch.arange(start, stop, device=tensor.device, dtype=torch.int64)
+        return flat.index_select(0, (flat_rows // rep) % per)
+
+    mod_lead = tuple(unexp.shape[:-1])
+    padded = (1,) * (len(leading_shape) - len(mod_lead)) + mod_lead
+    flat_rows = torch.arange(start, stop, device=tensor.device, dtype=torch.int64)
+    flat_src = torch.zeros_like(flat_rows)
+    rem = flat_rows
+    src_stride = 1
+    for lead_dim, mod_dim in zip(reversed(leading_shape), reversed(padded), strict=True):
+        coord = rem % lead_dim
+        rem = rem // lead_dim
+        if mod_dim != 1:
+            flat_src = flat_src + coord * src_stride
+            src_stride *= mod_dim
+    return unexp.reshape(-1, hidden).index_select(0, flat_src)
+
+
+def slice_norm_rows(
+    spec: Norm,
+    leading_shape: tuple[int, ...],
+    start: int,
+    stop: int,
+    *,
+    gate_flat: torch.Tensor | None = None,
+    per_group_dim: int | None = None,
+) -> Norm:
+    """Slice row-dependent operands (gate or AdaLN modulation) of ``spec`` for ``[start:stop]``."""
+    if spec._gate is not None:
+        g_src = (
+            spec._gate.reshape(math.prod(leading_shape), *spec._gate.shape[len(leading_shape) :])
+            if gate_flat is None
+            else gate_flat
+        )
+        chunk_gate = g_src[start:stop]
+        if per_group_dim is not None:
+            chunk_gate = chunk_gate.reshape(-1, per_group_dim, chunk_gate.shape[-1])
+        return spec._with_gate(chunk_gate)
+    if not spec.is_modulated:
+        return spec
+    if spec._mod_indices is not None:
+        return spec._with_modulated(
+            spec._mod_scale,
+            spec._mod_shift,
+            indices=spec._mod_indices.reshape(-1)[start:stop],
+        )
+    chunk_scale = (
+        None
+        if spec._mod_scale is None
+        else _slice_broadcast_mod_tensor(spec._mod_scale, leading_shape, start, stop)
+    )
+    chunk_shift = (
+        None
+        if spec._mod_shift is None
+        else _slice_broadcast_mod_tensor(spec._mod_shift, leading_shape, start, stop)
+    )
+    return spec._with_modulated(chunk_scale, chunk_shift, python_indexing=True)
+
+
+def apply_grouped_norm(
+    x: torch.Tensor,
+    spec: Norm | None,
+    *,
+    grouped_in_row: bool = False,
+    flatten_groups: bool = False,
+    requires_grad: bool = False,
+) -> torch.Tensor:
+    """Apply optional normalization via Triton ``norm_impl`` (GPU inference) or reference."""
+    if spec is None:
+        return x
+    if x.device.type != "cuda" or requires_grad:
+        return apply_grouped_norm_reference(
+            x,
+            spec,
+            grouped_in_row=grouped_in_row,
+            flatten_groups=flatten_groups,
+        )
+    if grouped_in_row and not flatten_groups:
+        x_unflat, norm_in = unflatten_grouped_in_row(x, spec)
+        return norm_impl(x_unflat, norm_in).flatten(-2)
+    normed = norm_impl(x, spec)
+    return normed.flatten(-2) if flatten_groups else normed
+
+
 __all__ = [
     "ModLaunchPlan",
+    "apply_grouped_norm",
     "can_launch_norm",
     "collapse_1d_elem_stride",
     "collapse_2d_row_stride",
@@ -689,4 +803,6 @@ __all__ = [
     "norm_impl",
     "norm_triton",
     "plan_mod_launch",
+    "require_norm_device",
+    "slice_norm_rows",
 ]

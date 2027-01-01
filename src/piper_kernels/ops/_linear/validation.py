@@ -16,6 +16,7 @@ from piper_kernels._input_activations import (
 from piper_kernels._norm.validation import (
     Norm,
     NormGateType,
+    unflatten_grouped_in_row,
     validate_input_norm,
     validate_norm,
     validate_norm_instance,
@@ -30,6 +31,10 @@ from piper_kernels._validation import (
 )
 from piper_kernels._validation import reject_autograd as _reject_autograd
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8.validation import (
+    FUSED_NORM_SINGLE_PASS_MAX_WIDTH,
+    can_fuse_grouped_in_row,
+)
 from piper_kernels.weights._convrot.int8.validation import (
     validate_storage as validate_int8_storage,
 )
@@ -360,16 +365,8 @@ def parse_norm_spec(  # noqa: PLR0913 - bundles validated prepare_input norm kwa
                 )
         if residual is not None:
             validate_norm_residual(residual, x=input)
-        val_x = input.unflatten(-1, (g, h))
-        val_gate = None if norm_gate is None else norm_gate.unflatten(-1, (g, h))
+        val_x, val_norm = unflatten_grouped_in_row(input, norm)
         val_res = None if residual is None else residual.unflatten(-1, (g, h))
-        val_norm: Norm | None = (
-            norm
-            if val_gate is None
-            else norm._clone_base().gated(
-                val_gate, gate_type=norm._gate_type, norm_before_gate=norm._norm_before_gate
-            )
-        )
     else:
         val_x, val_res, val_norm = input, residual, norm
     gate_broadcast_width = 1
@@ -439,6 +436,33 @@ def validate_input_metadata(input: object, caller: str) -> torch.Tensor:  # noqa
     return input
 
 
+def resolve_grouped_norm_layout(
+    input: torch.Tensor,  # noqa: A002
+    affine_ref: torch.Tensor,
+    in_features: int | torch.SymInt,
+    *,
+    min_leading_dims: int = 0,
+    caller: str = "Linear",
+) -> tuple[tuple[int | torch.SymInt, ...], bool, bool]:
+    """Resolve ``(leading_shape, grouped_in_row, flatten_groups)`` for a 2-D grouped norm."""
+    num_groups, group_dim = affine_ref.shape
+    if input.ndim >= 2 and input.shape[-2] == num_groups and input.shape[-1] == group_dim:
+        if in_features == group_dim and len(input.shape[:-1]) >= min_leading_dims:
+            return tuple(input.shape[:-1]), False, False
+        if in_features == num_groups * group_dim and len(input.shape[:-2]) >= min_leading_dims:
+            return tuple(input.shape[:-2]), True, True
+    elif (
+        input.shape[-1] == num_groups * group_dim
+        and in_features == num_groups * group_dim
+        and len(input.shape[:-1]) >= min_leading_dims
+    ):
+        return tuple(input.shape[:-1]), True, False
+    raise ValueError(
+        f"{caller} input shape {tuple(input.shape)} with grouped norm affine "
+        f"{tuple(affine_ref.shape)} is incompatible with in_features {in_features}"
+    )
+
+
 def _resolve_input_layout(
     input: torch.Tensor,  # noqa: A002
     in_features: int | torch.SymInt,
@@ -449,21 +473,12 @@ def _resolve_input_layout(
 ) -> tuple[tuple[int | torch.SymInt, ...], bool, bool]:
     """Resolve ``(leading_shape, grouped_in_row, flatten_groups)`` for linear/MoE inputs."""
     if norm_weight is not None and norm_weight.ndim == 2:
-        num_groups, group_dim = norm_weight.shape
-        if input.ndim >= 2 and input.shape[-2] == num_groups and input.shape[-1] == group_dim:
-            if in_features == group_dim and len(input.shape[:-1]) >= min_leading_dims:
-                return tuple(input.shape[:-1]), False, False
-            if in_features == num_groups * group_dim and len(input.shape[:-2]) >= min_leading_dims:
-                return tuple(input.shape[:-2]), True, True
-        elif (
-            input.shape[-1] == num_groups * group_dim
-            and in_features == num_groups * group_dim
-            and len(input.shape[:-1]) >= min_leading_dims
-        ):
-            return tuple(input.shape[:-1]), True, False
-        raise ValueError(
-            f"Linear input shape {tuple(input.shape)} with grouped norm affine "
-            f"{tuple(norm_weight.shape)} is incompatible with in_features {in_features}"
+        return resolve_grouped_norm_layout(
+            input,
+            norm_weight,
+            in_features,
+            min_leading_dims=min_leading_dims,
+            caller="Linear",
         )
     expected_features = in_features * activation_width(activation)
     if input.shape[-1] != expected_features:
@@ -768,17 +783,50 @@ def validate_multi_linear(
             raise ValueError("linear_projections bias must be 1-D matching weight shape/dtype")
 
 
+def can_fuse_convrot_norm_operands(
+    in_features: int | torch.SymInt,
+    norm: Norm | None,
+    group_size: int,
+    *,
+    grouped_in_row: bool,
+    read_tensors: Sequence[torch.Tensor],
+    input_norm: Norm | None = None,
+    check_neg_conj: bool = True,
+) -> bool:
+    """Return whether ConvRot INT8 fused norm kernels support the shape and operand views."""
+    if isinstance(in_features, torch.SymInt):
+        return False
+    affine_ref = None if norm is None else norm._affine_ref
+    if affine_ref is not None and affine_ref.ndim == 2:
+        g_dim, h_dim = affine_ref.shape
+        if isinstance(g_dim, torch.SymInt) or isinstance(h_dim, torch.SymInt):
+            return False
+        if grouped_in_row:
+            if not can_fuse_grouped_in_row(g_dim, h_dim, group_size):
+                return False
+        elif g_dim <= 0 or h_dim <= 0:
+            return False
+    needs_single_pass = (norm is not None and (norm.name == "layer" or norm.is_modulated)) or (
+        input_norm is not None and input_norm.name == "layer"
+    )
+    if needs_single_pass and int(in_features) > FUSED_NORM_SINGLE_PASS_MAX_WIDTH:
+        return False
+    return not (check_neg_conj and any(t.is_neg() or t.is_conj() for t in read_tensors))
+
+
 __all__ = [
     "LinearProjectionSpec",
     "NormSpec",
     "PrepDescriptor",
     "PreparedSpec",
     "ValidatedProjectionSpec",
+    "can_fuse_convrot_norm_operands",
     "check_norm_options",
     "is_convrot_int8",
     "is_convrot_trellis",
     "normalize_projection",
     "parse_norm_spec",
+    "resolve_grouped_norm_layout",
     "validate_input_metadata",
     "validate_multi_linear",
     "validate_prepare_metadata",

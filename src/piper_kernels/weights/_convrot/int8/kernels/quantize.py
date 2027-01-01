@@ -202,7 +202,7 @@ def convrot_int8_rotate_quantize_rows_kernel(
     """Rotate and quantize one row across ``1..8`` register chunks (0 B rotation SMEM/LDS).
 
     Plain rows delegate directly to :func:`convrot_quantize_row_warp32`; activated
-    rows fuse ``gelu_tanh`` / ``relu2`` / ``swiglu`` with the same per-stage ``0.5`` H4
+    rows fuse ``gelu`` / ``gelu_tanh`` / ``relu2`` / ``swiglu`` with the same per-stage ``0.5`` H4
     normalization and single-pass register accumulation. Precondition: launched
     with ``num_warps == chunk_size // 256``, ``chunk_size`` a power of two in
     ``[256, 4096]``, ``1 <= num_chunks <= 8``, and ``group_size in (16, 64, 256)``
