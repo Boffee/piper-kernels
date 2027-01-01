@@ -130,6 +130,7 @@ def test_fused_norm_rotate_quantize_kernel_compiles_zero_spills(
         "in_sb": "i64",
         "in_eps": "fp32",
         "in_weight_offset": "fp32",
+        "mod_row_offset": "i64",
     }
     constexprs: dict[str, object] = {
         "group_size": 256 if has_rms_norm else 64,
@@ -274,6 +275,7 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
         "in_b_ptr": "*bf16",
         "in_eps": "fp32",
         "in_weight_offset": "fp32",
+        "mod_row_offset": "i32",
     }
     constexprs: dict[str, object] = {
         "num_groups": 1,
@@ -582,6 +584,7 @@ def test_two_pass_residual_streaming_and_inter_pass_barrier(
         "in_sb": "i32",
         "in_eps": "fp32",
         "in_weight_offset": "fp32",
+        "mod_row_offset": "i32",
     }
     constexprs: dict[str, object] = {
         "group_size": 256,

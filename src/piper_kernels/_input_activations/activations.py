@@ -18,7 +18,7 @@ from piper_kernels._validation import (
     validate_positive_finite_float,
 )
 
-type InputActivation = Literal["gelu_tanh", "relu2", "swiglu"]
+type InputActivation = Literal["gelu", "gelu_tanh", "relu2", "swiglu"]
 type PreparedActivationFormat = Literal["unquantized", "convrot_int8"]
 
 LOGICAL_DTYPE_KINDS: dict[torch.dtype, str] = {
@@ -33,7 +33,7 @@ _ACTIVATION_CALL_DTYPES: tuple[torch.dtype, ...] = (
     torch.float32,
     torch.float64,
 )
-_INPUT_ACTIVATIONS = ("gelu_tanh", "relu2", "swiglu")
+_INPUT_ACTIVATIONS = ("gelu", "gelu_tanh", "relu2", "swiglu")
 _SUPPORTED_INPUT_ACTIVATIONS = (None, *_INPUT_ACTIVATIONS)
 
 
@@ -68,15 +68,16 @@ class PreparedActivation:
 class Activation:
     """Immutable activation configuration for linear, FFN, and MoE operators.
 
-    Construct via classmethod factories: :meth:`swiglu`, :meth:`gelu_tanh`, or
-    :meth:`relu2`. Instances are directly callable (``activation(input)``) for
-    portable PyTorch evaluation matching the fused operators' FP32 intermediate
-    math. Modifier terms are consistent across activations: ``bound`` applies
-    hard clipping (``min``/``clamp``) and ``softcap`` applies smooth tanh
-    capping (``c * tanh(x / c)``), prefixed by the operand they cap.
+    Construct via classmethod factories: :meth:`swiglu`, :meth:`gelu`,
+    :meth:`gelu_tanh`, or :meth:`relu2`. Instances are directly callable
+    (``activation(input)``) for portable PyTorch evaluation matching the fused
+    operators' FP32 intermediate math. Modifier terms are consistent across
+    activations: ``bound`` applies hard clipping (``min``/``clamp``) and
+    ``softcap`` applies smooth tanh capping (``c * tanh(x / c)``), prefixed by
+    the operand they cap.
     """
 
-    _name: Literal["gelu_tanh", "relu2", "swiglu"]
+    _name: Literal["gelu", "gelu_tanh", "relu2", "swiglu"]
     _up_first: bool
     _gate_bound: str | float | None
     _up_bound: str | float | None
@@ -86,15 +87,15 @@ class Activation:
 
     def __init__(self) -> None:
         raise TypeError(
-            "Construct Activation via Activation.swiglu(), Activation.gelu_tanh(), "
-            "or Activation.relu2()"
+            "Construct Activation via Activation.swiglu(), Activation.gelu(), "
+            "Activation.gelu_tanh(), or Activation.relu2()"
         )
 
     @classmethod
     def _create(
         cls,
         *,
-        name: Literal["gelu_tanh", "relu2", "swiglu"],
+        name: Literal["gelu", "gelu_tanh", "relu2", "swiglu"],
         up_first: bool = False,
         gate_bound: float | None = None,
         up_bound: float | None = None,
@@ -140,6 +141,21 @@ class Activation:
         )
 
     @classmethod
+    def gelu(cls, *, input_softcap: float | None = None) -> Activation:
+        """Create an exact (erf-based) GELU activation with optional pre-activation softcap.
+
+        Matches ``torch.nn.functional.gelu(..., approximate="none")``. When
+        ``input_softcap`` is set, applies ``c * tanh(x / c)`` to the input
+        before GELU in FP32.
+        """
+        return validate_activation_args(
+            "gelu",
+            input_softcap=input_softcap,
+            require_activation=True,
+            name="Activation",
+        )
+
+    @classmethod
     def gelu_tanh(cls, *, input_softcap: float | None = None) -> Activation:
         """Create a tanh-approximate GELU activation with optional pre-activation softcap.
 
@@ -168,7 +184,7 @@ class Activation:
         )
 
     @property
-    def name(self) -> Literal["gelu_tanh", "relu2", "swiglu"]:
+    def name(self) -> Literal["gelu", "gelu_tanh", "relu2", "swiglu"]:
         """Return the canonical activation name."""
         return self._name
 
@@ -438,14 +454,14 @@ def _validate_activation_name(
     if require_activation:
         if activation_fn not in _INPUT_ACTIVATIONS:
             raise ValueError(
-                f"{name} activation must be 'gelu_tanh', 'relu2', or 'swiglu', "
+                f"{name} activation must be 'gelu', 'gelu_tanh', 'relu2', or 'swiglu', "
                 f"got {activation_fn!r}"
             )
         return activation_fn
     if activation_fn not in _SUPPORTED_INPUT_ACTIVATIONS:
         raise ValueError(
             f"unsupported input activation {activation_fn!r}; "
-            "expected 'gelu_tanh', 'relu2', 'swiglu', or None"
+            "expected 'gelu', 'gelu_tanh', 'relu2', 'swiglu', or None"
         )
     return activation_fn
 
@@ -646,11 +662,13 @@ def apply_activation(
     if activation is None:
         return input
     calc_dtype = torch.float64 if input.dtype is torch.float64 else torch.float32
-    if activation.name in ("gelu_tanh", "relu2"):
+    if activation.name in ("gelu", "gelu_tanh", "relu2"):
         values = input.to(dtype=calc_dtype)
         softcap = activation._input_softcap_opt
         if softcap is not None:
             values = softcap * torch.tanh(values / softcap)
+        if activation.name == "gelu":
+            return torch.nn.functional.gelu(values, approximate="none")
         if activation.name == "gelu_tanh":
             return torch.nn.functional.gelu(values, approximate="tanh")
         values = torch.nn.functional.relu(values)

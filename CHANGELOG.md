@@ -5,6 +5,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.ops`: added exact `erf`-based `Activation.gelu(*, input_softcap=None)`
+  (matching `F.gelu(..., approximate="none")`) across `Activation`, `ffn`, `moe_ffn`,
+  `prepare_input`, and `linear_projections`, and added optional pre-FFN `norm: Norm | None`
+  to `ffn` (supporting `Norm.rms`, `Norm.layer`, 2-D grouped `[G, D]` norms with `[..., G, D]`
+  or flattened `[..., G * D]` inputs, `.gated()`, and `.modulated()` AdaLN/FiLM) fusing
+  normalization directly into per-chunk `ConvRot + INT8` preparation without materializing a
+  full-sequence normalized activation buffer; updated `tests/public_api_snapshot.txt`.
+
 ### Changed
 
 - `piper_kernels.attention`: simplified internal `convrot_int8_piper` `custom_op` schemas

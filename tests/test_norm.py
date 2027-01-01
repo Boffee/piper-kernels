@@ -1445,3 +1445,74 @@ def test_norm_empty_tensor_rejects_unsupported_gpu(monkeypatch: pytest.MonkeyPat
         lambda: norm(x_empty, Norm.rms(weight), residual=res_empty),
     )
     assert res_empty._version == res_ver
+
+
+def test_norm_map_tensors_and_slice_norm_rows() -> None:
+    """Verify L0 Norm._map_tensors, norm_per_group_dim, and slice_norm_rows broadcast parity."""
+    torch.manual_seed(9510)
+    h = 16
+    w = torch.randn(h) * 0.2 + 1.0
+    ms = torch.randn(4, h) * 0.2
+    idx = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
+    spec_idx = Norm.rms(w, eps=1e-5, weight_offset=0.5).modulated(ms, indices=idx)
+    assert spec_idx._map_tensors(lambda t: t, include_indices=True) is spec_idx
+    mapped_no_idx = spec_idx._map_tensors(lambda t: t.clone(), include_indices=False)
+    assert mapped_no_idx._weight is not w
+    assert mapped_no_idx._mod_scale is not ms
+    assert mapped_no_idx._mod_indices is idx
+    mapped_all = spec_idx._map_tensors(lambda t: t.clone(), include_indices=True)
+    assert mapped_all._mod_indices is not idx
+
+    # norm_per_group_dim distinguishes G=1 per-group 2-D norms from 1-D norms.
+    n_g1 = Norm.rms(torch.ones(1, h))
+    n_g3 = Norm.rms(torch.ones(3, h))
+    assert norm_pkg.norm_per_group_dim(n_g1, grouped_in_row=False) == 1
+    assert norm_pkg.norm_row_alignment(n_g1, grouped_in_row=False) == 1
+    assert norm_pkg.norm_per_group_dim(n_g3, grouped_in_row=False) == 3
+    assert norm_pkg.norm_row_alignment(n_g3, grouped_in_row=False) == 3
+    assert norm_pkg.norm_per_group_dim(n_g3, grouped_in_row=True) is None
+
+    # slice_norm_rows matches full norm_reference across const, single-span, general 4-D, indexed.
+    lead = (2, 3, 4)
+    rows = 24
+    x = torch.randn(*lead, h) * 0.5
+    x_flat = x.reshape(rows, h)
+    specs = [
+        Norm.layer(w).modulated(torch.randn(h) * 0.2, torch.randn(h) * 0.2),
+        Norm.layer().modulated(torch.randn(*lead, h) * 0.2, torch.randn(*lead, h) * 0.2),
+        Norm.layer().modulated(torch.randn(2, 1, 1, h) * 0.2, torch.randn(1, 1, 4, h) * 0.2),
+        Norm.layer().modulated(torch.randn(1, 3, 1, h) * 0.2, torch.randn(2, 1, 4, h) * 0.2),
+        # Stride-0 expanded constant and partial-broadcast modulation tensors.
+        Norm.layer().modulated(
+            (torch.randn(1, 1, 1, h) * 0.2).expand(*lead, h),
+            (torch.randn(2, 1, 1, h) * 0.2).expand(*lead, h),
+        ),
+        Norm.layer().modulated((torch.randn(1, 1, h) * 0.2).expand(3, 4, h), None),
+        Norm.rms().modulated(
+            torch.randn(5, h) * 0.2,
+            torch.randn(5, h) * 0.2,
+            indices=torch.randint(-5, 5, lead, dtype=torch.int64),
+            python_indexing=True,
+        ),
+        Norm.rms(w).gated(torch.randn(*lead, h) * 0.5),
+    ]
+    for spec in specs:
+        expected = norm_reference(x, spec).reshape(rows, h)
+        for start, stop in ((0, 5), (5, 13), (13, 24)):
+            sliced = norm_pkg.slice_norm_rows(spec, lead, start, stop)
+            torch.testing.assert_close(
+                norm_reference(x_flat[start:stop], sliced),
+                expected[start:stop],
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+    # Per-group G=1 and G=3 gated norms preserve [chunk_batches, G, D] layout.
+    for g in (1, 3):
+        xg = torch.randn(4, g, h) * 0.5
+        gg = torch.randn(4, g, h) * 0.5
+        sg = Norm.rms(torch.randn(g, h) * 0.2 + 1.0).gated(gg)
+        exp_g = norm_reference(xg, sg).reshape(4 * g, h)
+        sliced_g = norm_pkg.slice_norm_rows(sg, (4, g), g, 3 * g, per_group_dim=g)
+        actual_g = norm_reference(xg.reshape(4 * g, h)[g : 3 * g].view(-1, g, h), sliced_g)
+        torch.testing.assert_close(actual_g.reshape(-1, h), exp_g[g : 3 * g], rtol=1e-5, atol=1e-5)

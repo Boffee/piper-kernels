@@ -60,11 +60,13 @@ def apply_activation(
     """Apply supported input activation functions in FP32 and cast to ``dtype`` if given."""
     if activation is None:
         return value if dtype is None else value.to(dtype)
-    if activation in ("gelu_tanh", "relu2"):
+    if activation in ("gelu", "gelu_tanh", "relu2"):
         x = value.float()
         if input_softcap is not None:
             x = input_softcap * torch.tanh(x / input_softcap)
-        if activation == "gelu_tanh":
+        if activation == "gelu":
+            result = F.gelu(x, approximate="none")
+        elif activation == "gelu_tanh":
             result = F.gelu(x, approximate="tanh")
         else:
             r = F.relu(x)

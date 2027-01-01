@@ -310,8 +310,11 @@ def test_nvidia_split_k_quantize_rows_compiles_without_spills(architecture: int)
     [
         pytest.param(120, "relu2", False, id="sm120-relu2"),
         pytest.param(120, "relu2", True, id="sm120-relu2-softcap"),
+        pytest.param(120, "gelu", False, id="sm120-gelu"),
+        pytest.param(120, "gelu", True, id="sm120-gelu-exact-softcap"),
         pytest.param(120, "gelu_tanh", True, id="sm120-gelu-softcap"),
         pytest.param(80, "relu2", True, id="sm80-relu2-softcap"),
+        pytest.param(80, "gelu", False, id="sm80-gelu"),
         pytest.param(89, "gelu_tanh", True, id="sm89-gelu-softcap"),
     ],
 )
@@ -1344,7 +1347,8 @@ def test_nvidia_warp32_fused_norm_prepare_compiles_without_spills_or_rotation_sm
             **_fill("scale_ptr static_scale_ptr", "*fp32"),
             **_fill(
                 "rows row_width num_groups group_dim num_cond sx_row sr_row sw_group sw sb_group "
-                "sb sg_row ms_row_stride mt_row_stride mod_repeat mod_period sn_row in_sw in_sb",
+                "sb sg_row ms_row_stride mt_row_stride mod_repeat mod_period sn_row in_sw in_sb "
+                "mod_row_offset",
                 "i32",
             ),
             **_fill("eps weight_offset mod_scale_offset in_eps in_weight_offset", "fp32"),

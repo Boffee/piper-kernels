@@ -16,10 +16,17 @@ from piper_kernels._input_activations import (
     parse_activation,
     validate_activation_op_args,
 )
+from piper_kernels._norm.validation import (
+    Norm,
+    unflatten_grouped_in_row,
+    validate_norm,
+    validate_norm_instance,
+)
 from piper_kernels._validation import (
     DEFAULT_WORKSPACE_BYTES,
     balance_chunk_size,
     in_fake_mode,
+    require_strided,
     validate_workspace_bytes,
 )
 from piper_kernels.ops._linear._common import (
@@ -32,6 +39,7 @@ from piper_kernels.ops._linear._common import cast_for_autocast as cast_dtype
 from piper_kernels.ops._linear.validation import (
     is_convrot_int8,
     is_convrot_trellis,
+    resolve_grouped_norm_layout,
     validate_prepared_compatibility,
 )
 from piper_kernels.weights._convrot.int8.validation import validate_storage
@@ -62,6 +70,9 @@ class ValidatedFfn:
     """Validated metadata, dtypes, and shape dimensions for :func:`ffn`."""
 
     activation: Activation
+    norm: Norm | None
+    grouped_in_row: bool
+    flatten_groups: bool
     input_dtype: torch.dtype
     device: torch.device
     device_tensor: torch.Tensor
@@ -86,21 +97,29 @@ def cast_optional_dtype(
     return tensor.to(dtype=dtype)
 
 
+def _aligned_default_chunk_rows(row_alignment: int) -> int:
+    min_align = max(1, row_alignment)
+    return max(min_align, (DEFAULT_CHUNK_ROWS // min_align) * min_align)
+
+
 def _align_and_balance_chunk_rows(
     raw_rows: int,
     total_rows: int | torch.SymInt | None = None,
+    *,
+    row_alignment: int = 1,
 ) -> int:
-    fit_rows = max(1, raw_rows)
+    min_align = max(1, row_alignment)
+    fit_rows = max(min_align, (max(1, raw_rows) // min_align) * min_align)
     if isinstance(total_rows, int) and total_rows <= fit_rows:
-        return max(1, total_rows)
-    max_rows = (
-        (fit_rows // _CHUNK_ROW_GRANULARITY) * _CHUNK_ROW_GRANULARITY
-        if fit_rows >= _CHUNK_ROW_GRANULARITY
-        else fit_rows
+        return max(min_align, total_rows)
+    alignment = (
+        _CHUNK_ROW_GRANULARITY
+        if (_CHUNK_ROW_GRANULARITY % min_align == 0 and fit_rows >= _CHUNK_ROW_GRANULARITY)
+        else min_align
     )
+    max_rows = (fit_rows // alignment) * alignment
     if not isinstance(total_rows, int):
         return max_rows
-    alignment = _CHUNK_ROW_GRANULARITY if max_rows >= _CHUNK_ROW_GRANULARITY else 1
     return balance_chunk_size(total_rows, max_rows, alignment=alignment)
 
 
@@ -113,13 +132,15 @@ def resolve_convrot_int8_chunk_rows(
     logical_dtype: torch.dtype,
     total_rows: int | torch.SymInt | None = None,
     workspace_bytes: int | None = None,
+    norm_workspace_bytes_per_row: int = 0,
+    row_alignment: int = 1,
 ) -> int:
     """Return bounded, balanced row chunk size for ConvRot INT8 FFNs fitting ``workspace_bytes``.
 
     Bounds reusable workspace to ``workspace_bytes`` (default 512 MiB) across unary and
     gated activations while amortizing per-chunk launches and accounting for standalone
     residual scratch when the output is wider than the gate/up workspace. Falls back to
-    ``DEFAULT_CHUNK_ROWS`` when feature widths or ``workspace_bytes`` are symbolic.
+    ``DEFAULT_CHUNK_ROWS`` (aligned to ``row_alignment``) when widths or budget are symbolic.
     """
     act_width = activation_width(activation)
     input_features = gate_up_weight_qdata.shape[1]
@@ -129,7 +150,7 @@ def resolve_convrot_int8_chunk_rows(
         isinstance(features, int)
         for features in (input_features, projection_features, output_features)
     ) or (workspace_bytes is not None and not isinstance(workspace_bytes, int)):
-        return DEFAULT_CHUNK_ROWS
+        return _aligned_default_chunk_rows(row_alignment)
     elem_size = logical_dtype.itemsize
     intermediate_features = projection_features // act_width
     projection_bytes = projection_features * elem_size
@@ -140,9 +161,19 @@ def resolve_convrot_int8_chunk_rows(
         if adds_residual and output_features > projection_features
         else 0
     )
-    bytes_per_row = projection_bytes + preparation_bytes + scale_bytes + projected_output_bytes
+    bytes_per_row = (
+        projection_bytes
+        + preparation_bytes
+        + scale_bytes
+        + projected_output_bytes
+        + norm_workspace_bytes_per_row
+    )
     budget = DEFAULT_WORKSPACE_BYTES if workspace_bytes is None else workspace_bytes
-    return _align_and_balance_chunk_rows(budget // max(bytes_per_row, 1), total_rows)
+    return _align_and_balance_chunk_rows(
+        budget // max(bytes_per_row, 1),
+        total_rows,
+        row_alignment=row_alignment,
+    )
 
 
 def resolve_generic_chunk_rows(
@@ -152,6 +183,8 @@ def resolve_generic_chunk_rows(
     *,
     total_rows: int | torch.SymInt | None = None,
     workspace_bytes: int | None = None,
+    norm_workspace_bytes_per_row: int = 0,
+    row_alignment: int = 1,
 ) -> int:
     """Return bounded, balanced row chunk size for unquantized, Trellis, and mixed-format FFNs."""
     if (
@@ -159,11 +192,17 @@ def resolve_generic_chunk_rows(
         or projection_features < 1
         or (workspace_bytes is not None and not isinstance(workspace_bytes, int))
     ):
-        return DEFAULT_CHUNK_ROWS
+        return _aligned_default_chunk_rows(row_alignment)
     intermediate_features = projection_features // activation_width(activation)
-    bytes_per_row = (projection_features + intermediate_features) * logical_dtype.itemsize
+    bytes_per_row = (
+        projection_features + intermediate_features
+    ) * logical_dtype.itemsize + norm_workspace_bytes_per_row
     budget = DEFAULT_WORKSPACE_BYTES if workspace_bytes is None else workspace_bytes
-    return _align_and_balance_chunk_rows(budget // max(bytes_per_row, 1), total_rows)
+    return _align_and_balance_chunk_rows(
+        budget // max(bytes_per_row, 1),
+        total_rows,
+        row_alignment=row_alignment,
+    )
 
 
 def _validate_chunked_bias(
@@ -555,6 +594,71 @@ def _validate_ffn_input(
     )
 
 
+def _validate_ffn_norm_layout(
+    device_tensor: torch.Tensor,
+    norm: Norm | None,
+    *,
+    in_features: int | torch.SymInt,
+    input_in_features: int | torch.SymInt,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    input_dtype: torch.dtype,
+) -> tuple[tuple[int | torch.SymInt, ...], bool, bool]:
+    """Resolve grouped norm layout and validate ``norm`` metadata against ``device_tensor``."""
+    if norm is None:
+        if input_in_features != in_features:
+            raise ValueError(f"FFN input has {input_in_features} features, expected {in_features}")
+        return leading_shape, False, False
+
+    affine_ref = norm._affine_ref
+    if affine_ref is not None and affine_ref.ndim == 2:
+        resolved_leading, grouped_in_row, flatten_groups = resolve_grouped_norm_layout(
+            device_tensor,
+            affine_ref,
+            in_features,
+            caller="FFN",
+        )
+    else:
+        if input_in_features != in_features:
+            raise ValueError(f"FFN input has {input_in_features} features, expected {in_features}")
+        resolved_leading, grouped_in_row, flatten_groups = leading_shape, False, False
+
+    if grouped_in_row and not flatten_groups:
+        norm_gate = norm._gate
+        if norm_gate is not None:
+            require_strided(norm_gate, name="gate", allow_neg_conj=True)
+            if tuple(norm_gate.shape) != tuple(device_tensor.shape):
+                raise ValueError(
+                    f"gate shape {tuple(norm_gate.shape)} must match x shape "
+                    f"{tuple(device_tensor.shape)}"
+                )
+        val_x, val_norm = unflatten_grouped_in_row(device_tensor, norm)
+    else:
+        val_x, val_norm = device_tensor, norm
+    validate_norm(val_x, val_norm, dtype=input_dtype, operator="FFN")
+    return resolved_leading, grouped_in_row, flatten_groups
+
+
+def _parse_ffn_norm(norm: Norm | None, *, has_prepared: bool) -> Norm | None:
+    if norm is None:
+        return None
+    if has_prepared:
+        raise ValueError("Cannot combine PreparedActivation input with norm")
+    resolved_norm = validate_norm_instance(
+        norm,
+        operator="FFN",
+        allowed_names=("rms", "layer"),
+        allow_gate=True,
+        allow_modulation=True,
+    )
+    for field_name, tensor in resolved_norm._iter_tensors(include_indices=True):
+        if not isinstance(tensor, torch.Tensor) or isinstance(tensor, QuantizedWeight):
+            raise TypeError(
+                f"FFN norm.{field_name} must be an unquantized torch.Tensor, "
+                f"got {type(tensor).__name__}"
+            )
+    return resolved_norm
+
+
 def validate_ffn(  # noqa: PLR0913
     input: torch.Tensor | PreparedActivation,  # noqa: A002 - match linear terminology
     gate_up_weight: torch.Tensor,
@@ -563,6 +667,7 @@ def validate_ffn(  # noqa: PLR0913
     gate_up_bias: torch.Tensor | None,
     down_bias: torch.Tensor | None,
     activation: Activation,
+    norm: Norm | None = None,
     residual: torch.Tensor | None,
     residual_gate: torch.Tensor | None,
     residual_gate_indices: torch.Tensor | None,
@@ -570,16 +675,22 @@ def validate_ffn(  # noqa: PLR0913
     out: torch.Tensor | None,
     workspace_bytes: int | None,
 ) -> ValidatedFfn:
-    """Validate metadata, storage, residual, and autograd contracts for :func:`ffn`."""
+    """Validate metadata, storage, norm, residual, and autograd contracts for :func:`ffn`."""
     input_tensors: tuple[torch.Tensor | None, ...] = (
         (input.data, input.scale)
         if isinstance(input, PreparedActivation)
         else ((input,) if isinstance(input, torch.Tensor) else ())
     )
+    norm_all_tensors: tuple[torch.Tensor, ...] = (
+        tuple(t for _, t in norm._iter_tensors(include_indices=True))
+        if isinstance(norm, Norm)
+        else ()
+    )
     if any(
         _is_dtensor(tensor)
         for tensor in (
             *input_tensors,
+            *norm_all_tensors,
             gate_up_weight,
             down_weight,
             gate_up_bias,
@@ -602,6 +713,8 @@ def validate_ffn(  # noqa: PLR0913
         leading_shape,
         input_requires_grad,
     ) = _validate_ffn_input(input)
+
+    resolved_norm = _parse_ffn_norm(norm, has_prepared=prepared is not None)
 
     validated_activation = parse_activation(activation, require_activation=True, name="FFN")
     validate_workspace_bytes(workspace_bytes, operator="FFN")
@@ -633,8 +746,14 @@ def validate_ffn(  # noqa: PLR0913
     intermediate_features = down_weight.shape[1]
     out_features = down_weight.shape[0]
     act_width = activation_width(validated_activation)
-    if input_in_features != in_features:
-        raise ValueError(f"FFN input has {input_in_features} features, expected {in_features}")
+    leading_shape, grouped_in_row, flatten_groups = _validate_ffn_norm_layout(
+        device_tensor,
+        resolved_norm,
+        in_features=in_features,
+        input_in_features=input_in_features,
+        leading_shape=leading_shape,
+        input_dtype=input_dtype,
+    )
     if gate_up_weight.shape[0] != act_width * intermediate_features:
         raise ValueError(
             f"FFN {validated_activation.name} gate_up_weight has {gate_up_weight.shape[0]} output "
@@ -668,6 +787,13 @@ def validate_ffn(  # noqa: PLR0913
         label="down",
     )
 
+    norm_diff_tensors = (
+        tuple(t for _, t in resolved_norm._iter_tensors()) if resolved_norm is not None else ()
+    )
+    effective_input_requires_grad = input_requires_grad or any(
+        t.requires_grad for t in norm_diff_tensors
+    )
+
     rows = math.prod(leading_shape)
     _validate_residual_and_out(
         leading_shape=leading_shape,
@@ -686,20 +812,21 @@ def validate_ffn(  # noqa: PLR0913
         gate_up_weight,
         gate_up_bias,
         weight_dtype=gu_dtype,
-        input_requires_grad=input_requires_grad,
+        input_requires_grad=effective_input_requires_grad,
     )
     _validate_quantized_weight_storage(
         input_device,
         down_weight,
         down_bias,
         weight_dtype=down_dtype,
-        input_requires_grad=input_requires_grad,
+        input_requires_grad=effective_input_requires_grad,
     )
 
     requires_grad = torch.is_grad_enabled() and any(
         tensor is not None and tensor.requires_grad
         for tensor in (
             *input_tensors,
+            *norm_diff_tensors,
             gate_up_weight,
             down_weight,
             gate_up_bias,
@@ -726,6 +853,9 @@ def validate_ffn(  # noqa: PLR0913
     )
     return ValidatedFfn(
         activation=validated_activation,
+        norm=resolved_norm,
+        grouped_in_row=grouped_in_row,
+        flatten_groups=flatten_groups,
         input_dtype=input_dtype,
         device=input_device,
         device_tensor=device_tensor,

@@ -211,9 +211,9 @@ def _assert_wide_k_prep(kind: str, arch: str, dtype: str, act: str | None, **kw:
         ASTSource(fn, sig, constexprs=ce), hip_target(arch), {"num_warps": warps}
     )
     assert "arith.truncf" not in compiled.asm["ttir"]
-    if softcap:
+    if softcap or act == "gelu":
         assert "s_swappc" not in compiled.asm["amdgcn"]
-    elif act in ("gelu_tanh", "relu2"):
+    if not softcap and act in ("gelu", "gelu_tanh", "relu2"):
         assert "ocml_tanh" not in compiled.asm["llir"]
     if kind == "split_k" and static:
         assert "tt.reduce" not in compiled.asm["ttir"]
@@ -240,7 +240,8 @@ def _compile_fused_norm(
         **_fill("scale_ptr static_scale_ptr", "*fp32"),
         **_fill(
             "rows row_width num_groups group_dim num_cond sx_row sr_row sw_group sw sb_group sb "
-            "sg_row ms_row_stride mt_row_stride mod_repeat mod_period sn_row in_sw in_sb",
+            "sg_row ms_row_stride mt_row_stride mod_repeat mod_period sn_row in_sw in_sb "
+            "mod_row_offset",
             "i32",
         ),
         **_fill("eps weight_offset mod_scale_offset in_eps in_weight_offset", "fp32"),
@@ -487,7 +488,8 @@ def test_amd_split_k_quantize_rows_compiles_without_spills(arch: str) -> None:
 
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
 @pytest.mark.parametrize(
-    ("act", "softcap"), [("relu2", False), ("relu2", True), ("gelu_tanh", True)]
+    ("act", "softcap"),
+    [("relu2", False), ("relu2", True), ("gelu", False), ("gelu", True), ("gelu_tanh", True)],
 )
 def test_amd_preparation_relu2_and_softcap_compile_without_spills(
     arch: str, act: str, softcap: bool
@@ -504,6 +506,8 @@ def test_amd_preparation_relu2_and_softcap_compile_without_spills(
         assert "s_swappc" not in compiled.asm["amdgcn"]
         assert "v_exp_f32" in compiled.asm["amdgcn"]
     else:
+        if act == "gelu":
+            assert "s_swappc" not in compiled.asm["amdgcn"]
         assert "ocml_tanh" not in compiled.asm["llir"]
     if arch == "gfx1201":
         for kind in ("split_k", "streaming"):

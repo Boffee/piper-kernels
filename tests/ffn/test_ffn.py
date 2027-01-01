@@ -16,6 +16,7 @@ from _accelerators import (
     forbid_device_probes,
     forbid_triton_driver,
     mock_cuda_target,
+    mock_triton_driver,
     rdna4_available,
     sm8x_available,
     sm12x_available,
@@ -34,21 +35,25 @@ from torch.nn import functional as F  # noqa: N812
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from piper_kernels._norm.validation import validate_norm
 from piper_kernels._validation import balance_chunk_size
 from piper_kernels.ops import (
     Activation,
+    Norm,
     PreparedActivation,
     ffn,
     linear,
     linear_projections,
+    moe_ffn,
     prepare_input,
 )
-from piper_kernels.ops._ffn.reference import apply_residual, ffn_slice
+from piper_kernels.ops._ffn.reference import apply_ffn_norm_reference, apply_residual, ffn_slice
 from piper_kernels.ops._ffn.validation import (
     resolve_convrot_int8_chunk_rows,
     resolve_generic_chunk_rows,
 )
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
+from piper_kernels.ops._linear.validation import resolve_grouped_norm_layout
 from piper_kernels.weights import ConvRotInt8Tensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
 
@@ -84,7 +89,7 @@ def _raises(
         fn(*args, **kw)
 
 
-def _reference_ffn(
+def _reference_ffn(  # noqa: PLR0913 - mirrors public ffn signature
     x: torch.Tensor,
     gu: torch.Tensor,
     down: torch.Tensor,
@@ -92,17 +97,30 @@ def _reference_ffn(
     gate_up_bias: torch.Tensor | None = None,
     down_bias: torch.Tensor | None = None,
     activation: Activation = _SWIGLU,
+    norm: Norm | None = None,
     residual: torch.Tensor | None = None,
     residual_gate: torch.Tensor | None = None,
     residual_gate_indices: torch.Tensor | None = None,
     python_indexing: bool = True,
 ) -> torch.Tensor:
     """Reference FFN delegating to canonical ``ops._ffn.reference`` and ``linear``."""
+    grouped_in_row = False
+    flatten_groups = False
+    if norm is not None and norm._affine_ref is not None and norm._affine_ref.ndim == 2:
+        _, grouped_in_row, flatten_groups = resolve_grouped_norm_layout(
+            x, norm._affine_ref, gu.shape[1], caller="FFN"
+        )
+    effective_x = apply_ffn_norm_reference(
+        x,
+        norm,
+        grouped_in_row=grouped_in_row,
+        flatten_groups=flatten_groups,
+    )
     if isinstance(gu, QuantizedWeight) or isinstance(down, QuantizedWeight):
-        proj = linear(prepare_input(x, gu), gu, gate_up_bias)
+        proj = linear(prepare_input(effective_x, gu), gu, gate_up_bias)
         output = linear(prepare_input(proj, down, activation=activation), down, down_bias)
     else:
-        output = ffn_slice(x, gu, down, gate_up_bias, down_bias, activation)
+        output = ffn_slice(effective_x, gu, down, gate_up_bias, down_bias, activation)
     return apply_residual(
         output,
         residual=residual,
@@ -436,15 +454,19 @@ def _assert_dense_autograd(
     [
         (_BF16, _SWIGLU, False, None),
         (_BF16, Activation.swiglu(up_first=True), True, 576),
+        (_BF16, Activation.gelu(), True, None),
         (_BF16, Activation.gelu_tanh(), True, None),
         (_BF16, Activation.relu2(input_softcap=16.0), False, 288),
         (torch.float16, _SWIGLU, True, 576),
+        (torch.float16, Activation.gelu(input_softcap=16.0), False, 576),
         (torch.float16, Activation.gelu_tanh(input_softcap=16.0), False, None),
         (torch.float16, Activation.relu2(), True, 288),
         (torch.float32, Activation.swiglu(up_first=True), False, None),
+        (torch.float32, Activation.gelu(input_softcap=16.0), True, 576),
         (torch.float32, Activation.gelu_tanh(input_softcap=16.0), True, 576),
         (torch.float32, Activation.relu2(input_softcap=16.0), True, None),
         (torch.float64, _SWIGLU, True, None),
+        (torch.float64, Activation.gelu(), False, 1152),
         (torch.float64, Activation.relu2(), False, 1152),
     ],
 )
@@ -525,6 +547,8 @@ def test_cpu_dense_ffn_autograd(workspace_bytes: int | None, with_res: bool) -> 
         ("swiglu", (None, None, 1.702, 1.0)),
         ("relu2", None),
         ("relu2", 16.0),
+        ("gelu", None),
+        ("gelu", 16.0),
         ("gelu_tanh", 16.0),
     ],
 )
@@ -543,7 +567,11 @@ def test_cpu_dense_ffn_parameterized_and_softcap_autograd(kind: str, params: Any
             for uf in (False, True)
         ]
     else:
-        fac = Activation.relu2 if kind == "relu2" else Activation.gelu_tanh
+        fac = {
+            "relu2": Activation.relu2,
+            "gelu": Activation.gelu,
+            "gelu_tanh": Activation.gelu_tanh,
+        }[kind]
         runs = [(fac(input_softcap=params), 8.0, 10.0, None if params is None else fac())]
 
     for act, x_scale, min_delta, plain_act in runs:
@@ -772,6 +800,7 @@ def test_validation_errors_no_mutation_and_no_backend_alloc_cpu(
         (ValueError, "2-D", (x, torch.randn(2, 128, 64, dtype=_BF16), dn), {}),
         (NotImplementedError, "transposed", (x, gu.t(), dn), {}),
         (ValueError, "features", (torch.randn(2, 32, dtype=_BF16), gu, dn), {}),
+        (ValueError, "gate_up_weight", (x, gu, dn), {"activation": Activation.gelu()}),
         (ValueError, "gate_up_weight", (x, gu, dn), {"activation": Activation.gelu_tanh()}),
         (ValueError, "gate_up_weight", (x, gu, dn), {"activation": Activation.relu2()}),
         (ValueError, "logical dtype", (x.float(), gu, dn), {}),
@@ -852,7 +881,9 @@ def test_ffn_rejects_dtensor_operands() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("act", [_SWIGLU, Activation.gelu_tanh(), Activation.relu2()])
+@pytest.mark.parametrize(
+    "act", [_SWIGLU, Activation.gelu(), Activation.gelu_tanh(), Activation.relu2()]
+)
 def test_ffn_prepared_input_dense_cpu_matches_direct(act: Activation) -> None:
     torch.manual_seed(985)
     gu, dn = _make_pair("dense", "dense", (64, 64, 64), act=act, device="cpu", seed=1)
@@ -1020,10 +1051,12 @@ def test_gpu_quantized_trellis_and_mixed_ffn_matches_reference(
     [
         (_BF16, _SWIGLU, None, None),
         (_BF16, Activation.swiglu(up_first=True), 0.05, 160 * 1024),
+        (_BF16, Activation.gelu(), None, 96 * 1024),
         (_BF16, Activation.gelu_tanh(), None, 96 * 1024),
         (_BF16, Activation.relu2(), 0.05, None),
         (torch.float16, _SWIGLU, 0.05, 160 * 1024),
         (torch.float16, Activation.swiglu(up_first=True), None, None),
+        (torch.float16, Activation.gelu(), 0.05, None),
         (torch.float16, Activation.gelu_tanh(), 0.05, None),
         (torch.float16, Activation.relu2(), None, 96 * 1024),
     ],
@@ -1550,7 +1583,13 @@ def test_gpu_relu2_and_input_softcap_ffn_linear_compile_opcheck_and_graph(
     dn_b = torch.randn(128, device="cuda", dtype=dtype) * 0.2
     x = torch.randn(19, 256, device="cuda", dtype=dtype) * 8.0
     res = torch.randn(19, 128, device="cuda", dtype=dtype) * 0.25
-    acts = (r2, Activation.relu2(input_softcap=16.0), Activation.gelu_tanh(input_softcap=16.0))
+    acts = (
+        r2,
+        Activation.relu2(input_softcap=16.0),
+        Activation.gelu(),
+        Activation.gelu(input_softcap=16.0),
+        Activation.gelu_tanh(input_softcap=16.0),
+    )
 
     with torch.inference_mode():
         proj_i = F.linear(x, gu_i, gu_b)
@@ -1577,7 +1616,7 @@ def test_gpu_relu2_and_input_softcap_ffn_linear_compile_opcheck_and_graph(
         assert float(diff.item()) > 1.0
         xu = torch.randn(16, 256, device="cuda", dtype=dtype)
         pu = F.linear(xu, gu_i, gu_b)
-        for fac in (Activation.relu2, Activation.gelu_tanh):
+        for fac in (Activation.relu2, Activation.gelu, Activation.gelu_tanh):
             a_big, a_raw = fac(input_softcap=1e8), fac()
             torch.testing.assert_close(
                 ffn(xu, gu_i, dn_i, activation=a_big),
@@ -1773,3 +1812,1101 @@ def test_ffn_balanced_workspace_chunk_sizing() -> None:
         )
         == 4
     )
+    assert (
+        resolve_generic_chunk_rows(
+            _BF16, 64, Activation.gelu(), total_rows=12, workspace_bytes=256 * 3, row_alignment=4
+        )
+        == 4
+    )
+    # Symbolic workspace_bytes must still respect row_alignment.
+    env = ShapeEnv()
+    with FakeTensorMode(shape_env=env):
+        sym_wb = env.create_unbacked_symint()
+        c_rows = resolve_convrot_int8_chunk_rows(
+            gu,
+            dn,
+            _SWIGLU,
+            adds_residual=False,
+            logical_dtype=_BF16,
+            total_rows=12,
+            workspace_bytes=sym_wb,
+            row_alignment=3,
+        )
+        g_rows = resolve_generic_chunk_rows(
+            _BF16,
+            64,
+            Activation.gelu(),
+            total_rows=12,
+            workspace_bytes=sym_wb,
+            row_alignment=3,
+        )
+    assert c_rows % 3 == 0
+    assert c_rows >= 3
+    assert g_rows % 3 == 0
+    assert g_rows >= 3
+
+
+# ---------------------------------------------------------------------------
+# Pre-FFN norm contracts (CPU dense/autograd, validation, aliasing, GPU fused)
+# ---------------------------------------------------------------------------
+
+
+def _build_mod_norm_case(
+    mode: str,
+    shape: tuple[int, ...],
+    *,
+    device: str | torch.device,
+    dtype: torch.dtype,
+    track: Callable[[torch.Tensor], torch.Tensor],
+) -> Norm:
+    h, lead = shape[-1], shape[:-1]
+    rows = 1
+    for d in lead:
+        rows *= d
+    bcast_shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...], bool, float | None]] = {
+        "adaln_const": ((h,), (h,), True, None),
+        "adaln_per_row": (shape, shape, False, 0.0),
+        "adaln_prefix_bcast": ((lead[0], 1, h), (lead[0], 1, h), False, None),
+        "adaln_suffix_bcast": ((1, lead[1], h), (1, lead[1], h), False, None),
+        "adaln_mismatched_bcast": ((lead[0], 1, h), (1, lead[1], h), False, None),
+    }
+    if mode in bcast_shapes:
+        s_shape, t_shape, has_weight, scale_offset = bcast_shapes[mode]
+        w = track(torch.randn(h, device=device, dtype=dtype) * 0.2 + 1.0) if has_weight else None
+        ms = track(torch.randn(s_shape, device=device, dtype=dtype) * 0.2)
+        mt = track(torch.randn(t_shape, device=device, dtype=dtype) * 0.2)
+        return Norm.layer(w).modulated(ms, mt, scale_offset=scale_offset)
+    ms = track(torch.randn(4, h, device=device, dtype=dtype) * 0.2)
+    mt = track(torch.randn(4, h, device=device, dtype=dtype) * 0.2)
+    if mode == "adaln_indexed_py":
+        idx = torch.randint(-4, 4, (rows,), device=device, dtype=torch.int64)
+        return Norm.layer().modulated(ms, mt, indices=idx, python_indexing=True)
+    idx = torch.randint(0, 4, lead, device=device, dtype=torch.int32)
+    return Norm.rms().modulated(ms, mt, indices=idx, python_indexing=False)
+
+
+def _build_norm_case(
+    mode: str,
+    shape: tuple[int, ...],
+    *,
+    device: str | torch.device,
+    dtype: torch.dtype,
+    requires_grad: bool = False,
+) -> tuple[Norm, list[torch.Tensor]]:
+    """Build a Norm variant and list of differentiable leaf parameter tensors."""
+    h = shape[-1]
+    params: list[torch.Tensor] = []
+
+    def _p(t: torch.Tensor) -> torch.Tensor:
+        if requires_grad:
+            t = t.detach().clone().requires_grad_(True)
+            params.append(t)
+        return t
+
+    if mode.startswith("adaln_"):
+        spec = _build_mod_norm_case(mode, shape, device=device, dtype=dtype, track=_p)
+    elif mode == "rms":
+        spec = Norm.rms(
+            _p(torch.randn(h, device=device, dtype=dtype) * 0.2 + 1.0), eps=1e-5, weight_offset=0.5
+        )
+    elif mode == "rms_noweight":
+        spec = Norm.rms(eps=1e-5)
+    elif mode in ("layer", "layer_fp32_params"):
+        p_dt = torch.float32 if mode == "layer_fp32_params" else dtype
+        w = _p(torch.randn(h, device=device, dtype=p_dt) * 0.2 + 1.0)
+        b = _p(torch.randn(h, device=device, dtype=p_dt) * 0.1)
+        spec = Norm.layer(w, b, eps=1e-5)
+    elif mode in ("gated_silu", "gated_sigmoid_pre"):
+        w = _p(torch.randn(h, device=device, dtype=dtype) * 0.2 + 1.0)
+        g_t = _p(torch.randn(shape, device=device, dtype=dtype) * 0.5)
+        if mode == "gated_silu":
+            spec = Norm.rms(w).gated(g_t, gate_type="silu", norm_before_gate=True)
+        else:
+            b = _p(torch.randn(h, device=device, dtype=dtype) * 0.1)
+            spec = Norm.layer(w, b).gated(g_t, gate_type="sigmoid", norm_before_gate=False)
+    else:
+        g, d = (4, h // 4) if mode == "grouped_in_row" else (shape[-2], shape[-1])
+        w = _p(torch.randn(g, d, device=device, dtype=dtype) * 0.2 + 1.0)
+        if mode == "grouped_per_group":
+            spec = Norm.rms(w, eps=1e-5)
+        else:
+            b = _p(torch.randn(g, d, device=device, dtype=dtype) * 0.1)
+            spec = Norm.layer(w, b, eps=1e-5)
+    return spec, params
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "rms",
+        "rms_noweight",
+        "layer",
+        "layer_fp32_params",
+        "gated_silu",
+        "gated_sigmoid_pre",
+        "adaln_const",
+        "adaln_per_row",
+        "adaln_prefix_bcast",
+        "adaln_suffix_bcast",
+        "adaln_mismatched_bcast",
+        "adaln_indexed_py",
+        "adaln_indexed_raw",
+        "grouped_flatten",
+        "grouped_in_row",
+        "grouped_per_group",
+    ],
+)
+@pytest.mark.parametrize("workspace_bytes", [None, 512])
+def test_cpu_dense_ffn_norm_variants_chunked_and_autograd(
+    mode: str, workspace_bytes: int | None
+) -> None:
+    torch.manual_seed(2600)
+    dtype = _BF16 if mode == "layer_fp32_params" else torch.float32
+    tol = 3e-2 if dtype is _BF16 else 1e-5
+    if mode == "grouped_flatten":
+        shape: tuple[int, ...] = (2, 5, 4, 8)
+        in_f = 32
+    elif mode == "grouped_per_group":
+        shape = (3, 4, 16)
+        in_f = 16
+    else:
+        shape = (2, 5, 32)
+        in_f = 32
+
+    x = (torch.randn(shape, dtype=dtype) * 0.5).requires_grad_(True)
+    gu = (torch.randn(24, in_f, dtype=dtype) * 0.2).requires_grad_(True)
+    dn = (torch.randn(16, 24, dtype=dtype) * 0.2).requires_grad_(True)
+    gu_b = (torch.randn(24, dtype=dtype) * 0.05).requires_grad_(True)
+    dn_b = (torch.randn(16, dtype=dtype) * 0.05).requires_grad_(True)
+    act = Activation.gelu()
+    norm_spec, norm_params = _build_norm_case(
+        mode, shape, device="cpu", dtype=dtype, requires_grad=True
+    )
+
+    actual = ffn(
+        x,
+        gu,
+        dn,
+        gate_up_bias=gu_b,
+        down_bias=dn_b,
+        activation=act,
+        norm=norm_spec,
+        workspace_bytes=workspace_bytes,
+    )
+    x_ref = x.detach().clone().requires_grad_(True)
+    gu_ref = gu.detach().clone().requires_grad_(True)
+    dn_ref = dn.detach().clone().requires_grad_(True)
+    gub_ref = gu_b.detach().clone().requires_grad_(True)
+    dnb_ref = dn_b.detach().clone().requires_grad_(True)
+    torch.manual_seed(2600)
+    ref_norm, ref_norm_params = _build_norm_case(
+        mode, shape, device="cpu", dtype=dtype, requires_grad=True
+    )
+    with torch.no_grad():
+        for dst, src in zip(ref_norm_params, norm_params, strict=True):
+            dst.copy_(src)
+        if norm_spec._mod_indices is not None:
+            ref_norm = ref_norm._with_modulated(
+                ref_norm._mod_scale,
+                ref_norm._mod_shift,
+                indices=norm_spec._mod_indices,
+            )
+    exp = _reference_ffn(
+        x_ref,
+        gu_ref,
+        dn_ref,
+        gate_up_bias=gub_ref,
+        down_bias=dnb_ref,
+        activation=act,
+        norm=ref_norm,
+    )
+    torch.testing.assert_close(actual, exp, rtol=tol, atol=tol)
+
+    go = torch.randn_like(actual)
+    actual.backward(go)
+    exp.backward(go)
+    for ta, tr in zip(
+        (x, gu, dn, gu_b, dn_b, *norm_params),
+        (x_ref, gu_ref, dn_ref, gub_ref, dnb_ref, *ref_norm_params),
+        strict=True,
+    ):
+        assert ta.grad is not None
+        assert tr.grad is not None
+        torch.testing.assert_close(ta.grad, tr.grad, rtol=tol, atol=tol)
+
+
+def test_ffn_norm_validation_and_autocast_no_cast_cpu() -> None:
+    torch.manual_seed(2610)
+    x = torch.randn(2, 4, 64, dtype=_BF16)
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (64, 64, 64), device="cpu", seed=2611)
+    dgu = torch.randn(128, 64, dtype=_BF16) * 0.1
+    ddn = torch.randn(64, 64, dtype=_BF16) * 0.1
+    n_layer = Norm.layer(torch.ones(64, dtype=_BF16), torch.zeros(64, dtype=_BF16))
+
+    _raises(
+        ValueError,
+        "Cannot combine PreparedActivation input with norm",
+        ffn,
+        prepare_input(x, dgu),
+        dgu,
+        ddn,
+        norm=n_layer,
+    )
+    _raises(TypeError, "must be a Norm or None", ffn, x, dgu, ddn, norm="layer")
+    _raises(
+        ValueError,
+        "float16, bfloat16, or float32",
+        ffn,
+        x.double(),
+        dgu.double(),
+        ddn.double(),
+        norm=Norm.rms(),
+    )
+    _raises(
+        ValueError,
+        r"weight must have shape \[64\]",
+        ffn,
+        x,
+        dgu,
+        ddn,
+        norm=Norm.rms(torch.ones(32, dtype=_BF16)),
+    )
+    _raises(
+        ValueError,
+        "incompatible with in_features",
+        ffn,
+        x,
+        dgu,
+        ddn,
+        norm=Norm.layer(torch.ones(4, 32, dtype=_BF16)),
+    )
+    _raises(TypeError, "must be an unquantized torch.Tensor", ffn, x, dgu, ddn, norm=Norm.rms(gu))
+
+    out_guard = torch.full((2, 4, 64), -5.0, dtype=_BF16)
+    nw_grad = torch.ones(64, dtype=_BF16, requires_grad=True)
+    _raises(RuntimeError, "inference-only", ffn, x, gu, dn, norm=Norm.rms(nw_grad), out=out_guard)
+    _raises(RuntimeError, "out=", ffn, x, dgu, ddn, norm=Norm.rms(nw_grad), out=out_guard)
+    assert torch.all(out_guard == -5.0)
+
+    xf = torch.randn(2, 4, 64, dtype=torch.float32)
+    # Explicit dtype override on validate_norm must govern residual dtype checking too.
+    validate_norm(xf, Norm.rms(), residual=xf.to(_BF16), dtype=_BF16)
+    _raises(
+        ValueError,
+        "residual dtype",
+        validate_norm,
+        xf,
+        Norm.rms(),
+        residual=xf,
+        dtype=_BF16,
+    )
+    with torch.autocast("cpu", dtype=_BF16), InputCastCounter(xf) as ctr:
+        _raises(
+            ValueError,
+            r"weight must have shape \[64\]",
+            ffn,
+            xf,
+            dgu,
+            ddn,
+            norm=Norm.rms(torch.ones(32, dtype=_BF16)),
+        )
+    assert ctr.count == 0
+
+
+def test_ffn_norm_aliasing_meta_and_fake(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(2615)
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (64, 64, 64), device="cpu", seed=2616)
+    g_w, d_w = torch.randn(32, 16) * 0.2, torch.randn(16, 16) * 0.2
+    w16, b16 = torch.randn(16) * 0.2 + 1.0, torch.randn(16) * 0.1
+    n16 = Norm.layer(w16, b16)
+    for wb in (None, 1):
+        h = torch.randn(4, 16)
+        hb = h.clone()
+        oh = ffn(hb, g_w, d_w, norm=n16, residual=hb, out=hb, workspace_bytes=wb)
+        assert oh is hb
+        torch.testing.assert_close(oh, _reference_ffn(h, g_w, d_w, norm=n16, residual=h))
+
+        x2, r2 = torch.randn(4, 16), torch.randn(4, 16)
+        x2b = x2.clone()
+        o2 = ffn(x2b, g_w, d_w, norm=n16, residual=r2, out=x2b, workspace_bytes=wb)
+        assert o2 is x2b
+        torch.testing.assert_close(o2, _reference_ffn(x2, g_w, d_w, norm=n16, residual=r2))
+
+        buf = torch.randn(6, 16)
+        e_shift = _reference_ffn(buf[:-1].clone(), g_w, d_w, norm=n16)
+        o_shift = ffn(buf[:-1], g_w, d_w, norm=n16, out=buf[1:], workspace_bytes=wb)
+        assert o_shift.data_ptr() == buf[1:].data_ptr()
+        torch.testing.assert_close(o_shift, e_shift)
+
+        x3, gate3 = torch.randn(4, 16), torch.randn(4, 16)
+        g3b = gate3.clone()
+        o_gate = ffn(x3, g_w, d_w, norm=Norm.rms(w16).gated(g3b), out=g3b, workspace_bytes=wb)
+        assert o_gate is g3b
+        torch.testing.assert_close(
+            o_gate, _reference_ffn(x3, g_w, d_w, norm=Norm.rms(w16).gated(gate3))
+        )
+
+    guard = forbid_device_probes(monkeypatch, "meta/FakeTensor ffn+norm probed device")
+    with forbid_triton_driver():
+        xm = torch.empty((2, 5, 4, 16), device="meta", dtype=_BF16)
+        wm = torch.empty((4, 16), device="meta", dtype=_BF16)
+        bm = torch.empty((4, 16), device="meta", dtype=_BF16)
+        om = ffn(xm, gu.to("meta"), dn.to("meta"), norm=Norm.layer(wm, bm))
+        assert (om.device.type, om.shape, om.dtype) == ("meta", (2, 5, 64), _BF16)
+
+        with FakeTensorMode() as fm:
+            xf_c = torch.empty((2, 5, 4, 16), device="cuda", dtype=_BF16)
+            wf_c = torch.empty((4, 16), device="cuda", dtype=_BF16)
+            bf_c = torch.empty((4, 16), device="cuda", dtype=_BF16)
+            of_c = ffn(
+                xf_c,
+                fm.from_tensor(gu).to("cuda"),
+                fm.from_tensor(dn).to("cuda"),
+                norm=Norm.layer(wf_c, bf_c),
+            )
+            assert (of_c.device.type, of_c.shape, of_c.dtype) == ("cuda", (2, 5, 64), _BF16)
+    assert guard.call_count == 0
+
+
+@_trellis_w8a8
+def test_gpu_convrot_int8_ffn_gelu_exact_parity_compile_opcheck_and_graph() -> None:
+    torch.manual_seed(2620)
+    act_gelu = Activation.gelu()
+    act_cap = Activation.gelu(input_softcap=16.0)
+    gu_i, dn_i = _make_pair(
+        "convrot_int8", "convrot_int8", (256, 256, 128), act=act_gelu, seed=2621
+    )
+    assert isinstance(gu_i, ConvRotInt8Tensor)
+    assert isinstance(dn_i, ConvRotInt8Tensor)
+    x = torch.randn(19, 256, device="cuda", dtype=_BF16) * 2.5
+
+    with torch.inference_mode():
+        # Exact gelu matches F.gelu(..., approximate="none") and differs from gelu_tanh.
+        y_exact = ffn(x, gu_i, dn_i, activation=act_gelu)
+        y_approx = ffn(x, gu_i, dn_i, activation=Activation.gelu_tanh())
+        y_ref = _reference_ffn(x, gu_i, dn_i, activation=act_gelu)
+        assert _rel_l2(y_exact, y_ref) < 1e-2
+        assert _rel_l2(y_exact, y_ref) < _rel_l2(y_approx, y_ref)
+
+        _assert_compile_1frame_ffn(gu_i, dn_i, act_gelu, (5, 19, 65), backend="inductor")
+        _assert_compile_1frame_ffn(gu_i, dn_i, act_cap, (5, 19, 65), backend="aot_eager")
+
+        x_op = torch.randn(8, 256, device="cuda", dtype=_BF16) * 2.0
+        _opcheck_int8_ffn(x_op, gu_i, dn_i, act_name="gelu")
+        _opcheck_int8_ffn(x_op, gu_i, dn_i, act_name="gelu", params=[16.0])
+        torch.library.opcheck(
+            torch.ops.piper_kernels.convrot_int8_prepare_input,
+            (x_op, 64, "gelu", None, False, [16.0]),
+        )
+
+        s_in = torch.randn(32, 256, device="cuda", dtype=_BF16) * 2.0
+        s_res = torch.randn(32, 128, device="cuda", dtype=_BF16) * 0.25
+        _assert_ffn_cudagraph(s_in, s_res, gu_i, dn_i, act=act_gelu, fresh_scale=2.0)
+
+
+@_int8_gpu
+@pytest.mark.parametrize("act", [Activation.gelu(), Activation.gelu(input_softcap=16.0)])
+def test_gpu_convrot_int8_gelu_wide_k_projections_and_moe_ffn(act: Activation) -> None:
+    """Verify wide-K (4608) linear_projections and quantized ConvRot INT8 moe_ffn exact GELU."""
+    torch.manual_seed(2625)
+    # 1) Wide K=4608 exercises multi-chunk ConvRot preparation with tl.math.erf.
+    x_wide = torch.randn(12, 4608, device="cuda", dtype=_BF16) * 2.5
+    w_wide = _make_weight("convrot_int8", 128, 4608, dtype=_BF16, device="cuda", seed=2626)
+    b_wide = torch.randn(128, device="cuda", dtype=_BF16) * 0.05
+    with torch.inference_mode():
+        lp_out = linear_projections(x_wide, [(w_wide, b_wide)], activation=act)[0]
+        lp_ref = linear(prepare_input(act(x_wide), w_wide), w_wide, b_wide)
+    assert _rel_l2(lp_out, lp_ref) < 2e-2
+
+    # 2) Quantized ConvRot INT8 moe_ffn with exact GELU / softcapped exact GELU.
+    rows, n_exp, top_k, hidden, inter = 24, 4, 2, 128, 128
+    x_moe = torch.randn(rows, hidden, device="cuda", dtype=_BF16) * 2.0
+    gu_hp = torch.randn(n_exp, inter, hidden, dtype=_BF16) * 0.1
+    dn_hp = torch.randn(n_exp, hidden, inter, dtype=_BF16) * 0.1
+    gu_q = ConvRotInt8Tensor.from_hp(gu_hp, group_size=64).to("cuda")
+    dn_q = ConvRotInt8Tensor.from_hp(dn_hp, group_size=64).to("cuda")
+    logits = torch.randn(rows, n_exp, device="cuda", dtype=torch.float32)
+    tk_vals, tk_ids = torch.topk(logits, top_k, dim=-1)
+    tk_w = torch.softmax(tk_vals, dim=-1)
+    with torch.inference_mode():
+        moe_out = moe_ffn(x_moe, gu_q, dn_q, tk_ids.to(torch.int32), tk_w, activation=act)
+        ref = torch.zeros((rows, hidden), device="cuda", dtype=torch.float32)
+        for slot in range(n_exp):
+            hits = torch.nonzero(tk_ids == slot, as_tuple=False)
+            if hits.shape[0] == 0:
+                continue
+            hr, hk = hits[:, 0], hits[:, 1]
+            gu_e = ConvRotInt8Tensor.from_hp(gu_hp[slot], group_size=64).to("cuda")
+            dn_e = ConvRotInt8Tensor.from_hp(dn_hp[slot], group_size=64).to("cuda")
+            e_out = _reference_ffn(x_moe.index_select(0, hr), gu_e, dn_e, activation=act)
+            ref.index_add_(0, hr, e_out.float() * tk_w[hr, hk, None])
+    assert _rel_l2(moe_out, ref.to(_BF16)) < 2e-2
+
+
+@_int8_gpu
+@pytest.mark.parametrize(
+    ("mode", "act", "chunked"),
+    [
+        ("layer", Activation.gelu(), False),
+        ("layer", Activation.gelu(), True),
+        ("layer_fp32_params", Activation.gelu(), True),
+        ("rms", _SWIGLU, True),
+        ("grouped_flatten", Activation.gelu(), False),
+        ("grouped_flatten", Activation.gelu(), True),
+        ("grouped_in_row", Activation.gelu(), True),
+        ("grouped_per_group", Activation.gelu(), True),
+        ("gated_silu", _SWIGLU, True),
+        ("adaln_const", Activation.gelu(), True),
+        ("adaln_prefix_bcast", Activation.gelu(), True),
+        ("adaln_suffix_bcast", Activation.gelu(), True),
+        ("adaln_mismatched_bcast", Activation.gelu(), True),
+        ("adaln_mismatched_bcast", Activation.gelu(), False),
+        ("adaln_indexed_py", Activation.gelu(), True),
+    ],
+)
+def test_gpu_convrot_int8_ffn_norm_fused_kernels_and_parity(
+    mode: str, act: Activation, chunked: bool
+) -> None:
+    """Verify fused norm+ConvRot+INT8 kernel runs per chunk (never standalone norm_kernel)."""
+    torch.manual_seed(2630)
+    if mode == "grouped_flatten":
+        shape: tuple[int, ...] = (2, 17, 4, 64)
+        in_f = 256
+    elif mode == "grouped_per_group":
+        shape = (8, 4, 64)
+        in_f = 64
+    else:
+        shape = (2, 17, 256)
+        in_f = 256
+
+    out_f = 256 if mode == "rms" else 128
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (in_f, 256, out_f), act=act, seed=2631)
+    x = torch.randn(shape, device="cuda", dtype=_BF16) * 0.5
+    gu_b = torch.randn(gu.shape[0], device="cuda", dtype=_BF16) * 0.02
+    dn_b = torch.randn(out_f, device="cuda", dtype=_BF16) * 0.02
+    norm_spec, _ = _build_norm_case(mode, shape, device="cuda", dtype=_BF16)
+
+    # For Qwen3-VL main patch merger (grouped_flatten), also test broadcast-expanded 1-D weight.
+    if mode == "grouped_flatten":
+        w1d = torch.randn(64, device="cuda", dtype=_BF16) * 0.2 + 1.0
+        b1d = torch.randn(64, device="cuda", dtype=_BF16) * 0.1
+        norm_spec = Norm.layer(w1d.expand(4, 64), b1d.expand(4, 64), eps=1e-5)
+
+    res = x.clone() if (mode == "rms") else None
+    wb = 8 * (gu.shape[0] * 2 + 256 + 4) if chunked else None
+
+    with torch.inference_mode():
+        exp = _reference_ffn(
+            x,
+            gu,
+            dn,
+            gate_up_bias=gu_b,
+            down_bias=dn_b,
+            activation=act,
+            norm=norm_spec,
+            residual=None if res is None else res.clone(),
+        )
+        with capture_triton_launches() as launched:
+            actual = ffn(
+                res if res is not None else x,
+                gu,
+                dn,
+                gate_up_bias=gu_b,
+                down_bias=dn_b,
+                activation=act,
+                norm=norm_spec,
+                residual=res,
+                out=res,
+                workspace_bytes=wb,
+            )
+
+    norm_rot_hits = [n for n in launched if "norm_rotate_quantize" in n]
+    assert len(norm_rot_hits) >= (2 if chunked else 1), launched
+    assert not any(n == "norm_kernel" for n in launched), launched
+    if res is not None:
+        assert actual.data_ptr() == res.data_ptr()
+    assert _rel_l2(actual, exp) < 2e-2
+
+
+@_int8_gpu
+def test_gpu_convrot_int8_ffn_norm_chunked_bounds_peak_vram() -> None:
+    """Chunked LayerNorm + exact GELU FFN bounds peak workspace well below unchunked spike."""
+    torch.manual_seed(2640)
+    rows, h, inter, out_f = 4096, 1024, 1024, 512
+    act = Activation.gelu()
+    gu, dn = _make_pair("convrot_int8", "convrot_int8", (h, inter, out_f), act=act, seed=2641)
+    x = torch.randn(rows, h, device="cuda", dtype=_BF16) * 0.3
+    nw = torch.randn(h, device="cuda", dtype=_BF16) * 0.2 + 1.0
+    nb = torch.randn(h, device="cuda", dtype=_BF16) * 0.05
+    n_layer = Norm.layer(nw, nb, eps=1e-5)
+    budget = 2 * 1024 * 1024
+
+    with torch.inference_mode():
+        unchunked = ffn(x, gu, dn, activation=act, norm=n_layer)
+        # Warm up kernels.
+        _ = ffn(x, gu, dn, activation=act, norm=n_layer, workspace_bytes=budget)
+        torch.cuda.synchronize()
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        with capture_triton_launches() as launched:
+            chunked = ffn(x, gu, dn, activation=act, norm=n_layer, workspace_bytes=budget)
+        torch.cuda.synchronize()
+        peak = torch.cuda.max_memory_allocated() - base
+
+    assert torch.equal(chunked, unchunked)
+    # Output [4096, 512] BF16 = 4 MiB; budget = 2 MiB; full norm buffer alone would add 8 MiB.
+    assert peak < 8 * 1024 * 1024, f"unexpected peak VRAM {peak / (1024 * 1024):.2f} MiB"
+    assert sum("norm_rotate_quantize" in n for n in launched) >= 4
+    assert not any(n == "norm_kernel" for n in launched)
+
+
+@_int8_gpu
+def test_gpu_convrot_int8_ffn_norm_unfused_fallback_and_noncontiguous() -> None:
+    """Wide LayerNorm (>8192) vs two-pass RMSNorm, incompatible group_size, and neg/noncontig."""
+    torch.manual_seed(2650)
+    act = Activation.gelu()
+    # 1) H = 8448 > FUSED_NORM_SINGLE_PASS_MAX_WIDTH (8192):
+    #    LayerNorm takes chunked unfused norm_kernel; RMSNorm takes two-pass fused ConvRot norm.
+    gu_w, dn_w = _make_pair("convrot_int8", "convrot_int8", (8448, 256, 128), act=act, seed=2651)
+    x_w = torch.randn(10, 8448, device="cuda", dtype=_BF16) * 0.2
+    nw_w = torch.randn(8448, device="cuda", dtype=_BF16) * 0.1 + 1.0
+    nb_w = torch.randn(8448, device="cuda", dtype=_BF16) * 0.05
+    n_wide_ln = Norm.layer(nw_w, nb_w)
+    n_wide_rms = Norm.rms(nw_w)
+    with torch.inference_mode():
+        with capture_triton_launches() as ln_launched:
+            out_w = ffn(x_w, gu_w, dn_w, activation=act, norm=n_wide_ln, workspace_bytes=64 * 1024)
+        exp_w = _reference_ffn(x_w, gu_w, dn_w, activation=act, norm=n_wide_ln)
+        with capture_triton_launches() as rms_launched:
+            out_rms = ffn(
+                x_w, gu_w, dn_w, activation=act, norm=n_wide_rms, workspace_bytes=64 * 1024
+            )
+        exp_rms = _reference_ffn(x_w, gu_w, dn_w, activation=act, norm=n_wide_rms)
+    assert any(n == "norm_kernel" for n in ln_launched), ln_launched
+    assert _rel_l2(out_w, exp_w) < 2e-2
+    assert any("norm_rotate_quantize" in n for n in rms_launched), rms_launched
+    assert not any(n == "norm_kernel" for n in rms_launched), rms_launched
+    assert _rel_l2(out_rms, exp_rms) < 2e-2
+
+    # 2) grouped_in_row where group_dim=192 does not divide group_size=256 (4*192=768 % 256 == 0).
+    gu_g, dn_g = _make_pair(
+        "convrot_int8", "convrot_int8", (768, 256, 128), act=act, seed=2653, gs=256
+    )
+    x_g = torch.randn(12, 4, 192, device="cuda", dtype=_BF16) * 0.3
+    nw_g = torch.randn(4, 192, device="cuda", dtype=_BF16) * 0.1 + 1.0
+    nb_g = torch.randn(4, 192, device="cuda", dtype=_BF16) * 0.05
+    n_grp = Norm.layer(nw_g, nb_g)
+    with torch.inference_mode():
+        out_g = ffn(x_g, gu_g, dn_g, activation=act, norm=n_grp, workspace_bytes=16 * 1024)
+        exp_g = _reference_ffn(x_g, gu_g, dn_g, activation=act, norm=n_grp)
+    assert _rel_l2(out_g, exp_g) < 2e-2
+
+    # 3) Contiguous negated views keep is_neg() after .contiguous() -> must take unfused fallback.
+    gu_s, dn_s = _make_pair("convrot_int8", "convrot_int8", (256, 256, 128), act=act, seed=2655)
+    x_c = torch.randn(8, 256, device="cuda", dtype=_BF16) * 0.3
+    x_neg = torch._neg_view(x_c)
+    w_neg = torch._neg_view(torch.randn(256, device="cuda", dtype=_BF16) * 0.1 + 1.0)
+    assert x_neg.is_contiguous()
+    assert x_neg.is_neg()
+    assert w_neg.is_neg()
+    n_neg = Norm.layer(w_neg)
+    with torch.inference_mode():
+        with capture_triton_launches() as neg_launched:
+            out_neg = ffn(x_neg, gu_s, dn_s, activation=act, norm=n_neg, workspace_bytes=16 * 1024)
+        exp_neg = _reference_ffn(x_neg, gu_s, dn_s, activation=act, norm=n_neg)
+        # Non-contiguous strided slice also preserves parity.
+        x_nc = torch.randn(8, 512, device="cuda", dtype=_BF16)[:, ::2] * 0.3
+        out_nc = ffn(x_nc, gu_s, dn_s, activation=act, norm=Norm.layer(w_neg.clone()))
+        exp_nc = _reference_ffn(x_nc, gu_s, dn_s, activation=act, norm=Norm.layer(w_neg.clone()))
+    assert not any("norm_rotate_quantize" in n for n in neg_launched), neg_launched
+    assert _rel_l2(out_neg, exp_neg) < 2e-2
+    assert _rel_l2(out_nc, exp_nc) < 2e-2
+
+
+@_int8_gpu
+def test_gpu_convrot_int8_ffn_norm_static_scale_gated_and_aliasing() -> None:
+    """Verify static activation scales + grouped gated norm and GPU out aliasing with norm."""
+    torch.manual_seed(2658)
+    act = Activation.gelu()
+    gu, dn = _make_pair(
+        "convrot_int8",
+        "convrot_int8",
+        (256, 256, 256),
+        act=act,
+        seed=2659,
+        scales=(0.02, 0.005),
+    )
+    x = torch.randn(16, 4, 64, device="cuda", dtype=_BF16) * 0.3
+    gw = torch.randn(4, 64, device="cuda", dtype=_BF16) * 0.1 + 1.0
+    gate = torch.randn(16, 4, 64, device="cuda", dtype=_BF16) * 0.5
+    n_gg = Norm.rms(gw).gated(gate, gate_type="silu", norm_before_gate=True)
+    wb = 8 * (256 * 2 + 256 + 4)
+
+    with torch.inference_mode():
+        with capture_triton_launches() as launched:
+            actual = ffn(x, gu, dn, activation=act, norm=n_gg, workspace_bytes=wb)
+        ref_fused = linear(
+            prepare_input(linear(prepare_input(x, gu, norm=n_gg), gu), dn, activation=act), dn
+        )
+        exp = _reference_ffn(x, gu, dn, activation=act, norm=n_gg)
+    assert any("norm_rotate_quantize" in n for n in launched), launched
+    assert not any(n == "norm_kernel" for n in launched), launched
+    torch.testing.assert_close(actual, ref_fused, rtol=0, atol=0)
+    assert _rel_l2(actual, exp) < 2e-2
+
+    # GPU aliasing: out overlapping norm._gate, and separate residual with out == input.
+    x2 = torch.randn(16, 256, device="cuda", dtype=_BF16) * 0.3
+    w2 = torch.randn(256, device="cuda", dtype=_BF16) * 0.1 + 1.0
+    g2 = torch.randn(16, 256, device="cuda", dtype=_BF16) * 0.5
+    r2 = torch.randn(16, 256, device="cuda", dtype=_BF16) * 0.3
+    with torch.inference_mode():
+        g2_buf = g2.clone()
+        exp_g = ffn(x2, gu, dn, activation=act, norm=Norm.rms(w2).gated(g2), workspace_bytes=wb)
+        out_g = ffn(
+            x2,
+            gu,
+            dn,
+            activation=act,
+            norm=Norm.rms(w2).gated(g2_buf),
+            out=g2_buf,
+            workspace_bytes=wb,
+        )
+        assert out_g.data_ptr() == g2_buf.data_ptr()
+        torch.testing.assert_close(out_g, exp_g, rtol=0, atol=0)
+
+        x2_buf = x2.clone()
+        exp_r = ffn(x2, gu, dn, activation=act, norm=Norm.rms(w2), residual=r2, workspace_bytes=wb)
+        out_r = ffn(
+            x2_buf,
+            gu,
+            dn,
+            activation=act,
+            norm=Norm.rms(w2),
+            residual=r2,
+            out=x2_buf,
+            workspace_bytes=wb,
+        )
+        assert out_r.data_ptr() == x2_buf.data_ptr()
+        torch.testing.assert_close(out_r, exp_r, rtol=0, atol=0)
+
+
+@_trellis_w8a8
+@pytest.mark.parametrize(
+    ("gu_kind", "dn_kind"),
+    [
+        ("convrot_trellis", "convrot_trellis"),
+        ("convrot_trellis", "convrot_int8"),
+        ("dense", "convrot_int8"),
+        ("convrot_int8", "dense"),
+        ("dense", "dense"),
+    ],
+)
+def test_gpu_trellis_mixed_dense_and_autocast_ffn_norm(gu_kind: str, dn_kind: str) -> None:
+    torch.manual_seed(2660)
+    act = Activation.gelu()
+    gu, dn = _make_pair(gu_kind, dn_kind, (256, 256, 128), act=act, seed=2661)
+    x = torch.randn(2, 17, 256, device="cuda", dtype=_BF16) * 0.3
+    nw = torch.randn(256, device="cuda", dtype=_BF16) * 0.2 + 1.0
+    nb = torch.randn(256, device="cuda", dtype=_BF16) * 0.05
+    n_layer = Norm.layer(nw, nb, eps=1e-5)
+
+    with torch.inference_mode():
+        exp = _reference_ffn(x, gu, dn, activation=act, norm=n_layer)
+        with capture_triton_launches() as launched:
+            actual = ffn(x, gu, dn, activation=act, norm=n_layer, workspace_bytes=16 * 1024)
+    assert _rel_l2(actual, exp) < 2e-2
+    if gu_kind != "dense":
+        assert any("norm_rotate_quantize" in n for n in launched), launched
+    else:
+        assert any(n == "norm_kernel" for n in launched), launched
+
+    if gu_kind == "convrot_trellis" and dn_kind == "convrot_trellis":
+        xf = torch.randn(16, 256, device="cuda", dtype=torch.float32) * 0.3
+        n_fp32 = Norm.layer(nw.float(), nb.float(), eps=1e-5)
+        with torch.inference_mode(), torch.autocast("cuda", dtype=_BF16), InputCastCounter(xf) as c:
+            out_ac = ffn(xf, gu, dn, activation=act, norm=n_fp32)
+        assert c.count == 1
+        assert out_ac.dtype is _BF16
+        with torch.inference_mode():
+            torch.testing.assert_close(
+                out_ac, ffn(xf.to(_BF16), gu, dn, activation=act, norm=n_fp32), rtol=0, atol=0
+            )
+
+
+@_trellis_w8a8
+def test_gpu_ffn_norm_fullgraph_dynamic_compile() -> None:
+    torch.manual_seed(2670)
+    act = Activation.gelu()
+    gu_i, dn_i = _make_pair("convrot_int8", "convrot_int8", (256, 256, 256), act=act, seed=2671)
+    gu_t, dn_t = _make_pair(
+        "convrot_trellis", "convrot_trellis", (256, 256, 256), act=act, seed=2673
+    )
+    nw = torch.randn(256, device="cuda", dtype=_BF16) * 0.2 + 1.0
+    nb = torch.randn(256, device="cuda", dtype=_BF16) * 0.05
+    n_layer = Norm.layer(nw, nb, eps=1e-5)
+
+    with torch.inference_mode():
+        # 1) ConvRot INT8 + LayerNorm + exact GELU + in-place residual=x, out=x in 1 frame.
+        ctr = CompileCounterWithBackend("inductor")
+        c_inplace = torch.compile(
+            lambda inp: ffn(inp, gu_i, dn_i, activation=act, norm=n_layer, residual=inp, out=inp),
+            backend=ctr,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for seq in (13, 65):
+            xi = torch.randn(1, seq, 256, device="cuda", dtype=_BF16) * 0.3
+            exp = ffn(xi.clone(), gu_i, dn_i, activation=act, norm=n_layer, residual=xi.clone())
+            out = c_inplace(xi)
+            assert out.data_ptr() == xi.data_ptr()
+            torch.testing.assert_close(out, exp, rtol=1e-2, atol=1e-2)
+        assert ctr.frame_count == 1
+
+        # 2) Grouped flatten_groups (Qwen3-VL main patch merger) in 1 frame.
+        w_grp = torch.randn(4, 64, device="cuda", dtype=_BF16) * 0.2 + 1.0
+        b_grp = torch.randn(4, 64, device="cuda", dtype=_BF16) * 0.05
+        n_grp = Norm.layer(w_grp, b_grp, eps=1e-5)
+        ctr_g = CompileCounterWithBackend("aot_eager")
+        c_grp = torch.compile(
+            lambda inp: ffn(inp, gu_i, dn_i, activation=act, norm=n_grp),
+            backend=ctr_g,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for n_tok in (9, 37):
+            xg = torch.randn(n_tok, 4, 64, device="cuda", dtype=_BF16) * 0.3
+            torch.testing.assert_close(
+                c_grp(xg), ffn(xg, gu_i, dn_i, activation=act, norm=n_grp), rtol=1e-2, atol=1e-2
+            )
+        assert ctr_g.frame_count == 1
+
+        # 3) AdaLN modulated norm + gated residual (DiT block) in 1 frame.
+        ms = torch.randn(4, 256, device="cuda", dtype=_BF16) * 0.2
+        mt = torch.randn(4, 256, device="cuda", dtype=_BF16) * 0.2
+        rg = torch.randn(4, 256, device="cuda", dtype=_BF16) * 0.2
+        ctr_a = CompileCounterWithBackend("aot_eager")
+        c_adaln = torch.compile(
+            lambda inp, idx: ffn(
+                inp,
+                gu_i,
+                dn_i,
+                activation=act,
+                norm=Norm.layer().modulated(ms, mt, indices=idx),
+                residual=inp,
+                residual_gate=rg,
+                residual_gate_indices=idx,
+            ),
+            backend=ctr_a,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for seq in (11, 29):
+            xa = torch.randn(1, seq, 256, device="cuda", dtype=_BF16) * 0.3
+            idx_a = torch.randint(0, 4, (seq,), device="cuda", dtype=torch.int32)
+            exp_a = ffn(
+                xa,
+                gu_i,
+                dn_i,
+                activation=act,
+                norm=Norm.layer().modulated(ms, mt, indices=idx_a),
+                residual=xa,
+                residual_gate=rg,
+                residual_gate_indices=idx_a,
+            )
+            torch.testing.assert_close(c_adaln(xa, idx_a), exp_a, rtol=1e-2, atol=1e-2)
+        assert ctr_a.frame_count == 1
+
+        # 4) Trellis + RMSNorm in 1 frame.
+        n_rms = Norm.rms(nw, eps=1e-5)
+        ctr_t = CompileCounterWithBackend("aot_eager")
+        c_trellis = torch.compile(
+            lambda inp: ffn(inp, gu_t, dn_t, activation=act, norm=n_rms),
+            backend=ctr_t,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for seq in (7, 23):
+            xt = torch.randn(1, seq, 256, device="cuda", dtype=_BF16) * 0.3
+            torch.testing.assert_close(
+                c_trellis(xt), ffn(xt, gu_t, dn_t, activation=act, norm=n_rms), rtol=1e-2, atol=1e-2
+            )
+        assert ctr_t.frame_count == 1
+
+        # 5) Per-group 2-D [G=3, D] norm + workspace_bytes in 1 frame.
+        gu_d = torch.randn(64, 64, device="cuda", dtype=_BF16) * 0.1
+        dn_d = torch.randn(64, 64, device="cuda", dtype=_BF16) * 0.1
+        gu_pg, dn_pg = _make_pair("convrot_int8", "convrot_int8", (64, 64, 64), act=act, seed=2675)
+        n_pg = Norm.rms(torch.randn(3, 64, device="cuda", dtype=_BF16) * 0.2 + 1.0, eps=1e-5)
+        for w_gu, w_dn in ((gu_d, dn_d), (gu_pg, dn_pg)):
+            ctr_pg = CompileCounterWithBackend("aot_eager")
+            c_pg = torch.compile(
+                lambda inp, _gu=w_gu, _dn=w_dn: ffn(
+                    inp, _gu, _dn, activation=act, norm=n_pg, workspace_bytes=4096
+                ),
+                backend=ctr_pg,
+                fullgraph=True,
+                dynamic=True,
+            )
+            for batch in (10, 23):
+                x_pg = torch.randn(batch, 3, 64, device="cuda", dtype=_BF16) * 0.3
+                torch.testing.assert_close(
+                    c_pg(x_pg),
+                    ffn(x_pg, w_gu, w_dn, activation=act, norm=n_pg, workspace_bytes=4096),
+                    rtol=1e-2,
+                    atol=1e-2,
+                )
+            assert ctr_pg.frame_count == 1
+
+
+@_int8_gpu
+def test_gpu_ffn_norm_chunked_cudagraph_replay() -> None:
+    torch.manual_seed(2680)
+    act = Activation.gelu()
+    gu_i, dn_i = _make_pair("convrot_int8", "convrot_int8", (256, 256, 256), act=act, seed=2681)
+    nw = torch.randn(256, device="cuda", dtype=_BF16) * 0.2 + 1.0
+    nb = torch.randn(256, device="cuda", dtype=_BF16) * 0.05
+    n_layer = Norm.layer(nw, nb, eps=1e-5)
+    s_in = torch.randn(1, 128, 256, device="cuda", dtype=_BF16) * 0.3
+    s_res = torch.randn(1, 128, 256, device="cuda", dtype=_BF16) * 0.3
+    wb = 32 * (256 * 2 + 256 + 4)
+
+    with torch.inference_mode():
+        ffn(
+            s_in,
+            gu_i,
+            dn_i,
+            activation=act,
+            norm=n_layer,
+            residual=s_res.clone(),
+            out=s_res.clone(),
+            workspace_bytes=wb,
+        )
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            s_out = ffn(
+                s_in,
+                gu_i,
+                dn_i,
+                activation=act,
+                norm=n_layer,
+                residual=s_res,
+                out=s_res,
+                workspace_bytes=wb,
+            )
+        fi = torch.randn_like(s_in) * 0.3
+        fr = torch.randn_like(s_res) * 0.3
+        exp_g = ffn(
+            fi, gu_i, dn_i, activation=act, norm=n_layer, residual=fr.clone(), workspace_bytes=wb
+        )
+        s_in.copy_(fi)
+        s_res.copy_(fr)
+        g.replay()
+        torch.cuda.synchronize()
+        assert s_out.data_ptr() == s_res.data_ptr()
+        torch.testing.assert_close(s_out, exp_g, rtol=0, atol=0)
+
+
+@_int8_gpu
+def test_gpu_ffn_norm_compiled_inplace_flatten_and_unsupported_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compiled view-aliased flatten_groups in-place + unsupported-GPU validate-before-mutate."""
+    torch.manual_seed(2685)
+    act = Activation.gelu()
+    gu_i, dn_i = _make_pair("convrot_int8", "convrot_int8", (256, 256, 256), act=act, seed=2686)
+    gu_d = torch.randn(256, 256, device="cuda", dtype=_BF16) * 0.05
+    dn_d = torch.randn(256, 256, device="cuda", dtype=_BF16) * 0.05
+    w_grp = torch.randn(4, 64, device="cuda", dtype=_BF16) * 0.2 + 1.0
+    b_grp = torch.randn(4, 64, device="cuda", dtype=_BF16) * 0.05
+    n_grp = Norm.layer(w_grp, b_grp, eps=1e-5)
+
+    with torch.inference_mode():
+        # 1) Compiled fullgraph=True, dynamic=True with view-aliased out=x.flatten(-2).
+        for w_gu, w_dn in ((gu_i, dn_i), (gu_d, dn_d)):
+            ctr = CompileCounterWithBackend("aot_eager")
+
+            def _inplace_flat(
+                inp: torch.Tensor, _gu: torch.Tensor = w_gu, _dn: torch.Tensor = w_dn
+            ) -> torch.Tensor:
+                out_view = inp.flatten(-2)
+                return ffn(
+                    inp,
+                    _gu,
+                    _dn,
+                    activation=act,
+                    norm=n_grp,
+                    residual=out_view,
+                    out=out_view,
+                )
+
+            compiled_flat = torch.compile(_inplace_flat, backend=ctr, fullgraph=True, dynamic=True)
+            for batch in (5, 13):
+                xf = torch.randn(batch, 4, 64, device="cuda", dtype=_BF16) * 0.3
+                exp_f = ffn(
+                    xf.clone(),
+                    w_gu,
+                    w_dn,
+                    activation=act,
+                    norm=n_grp,
+                    residual=xf.flatten(-2).clone(),
+                )
+                out_f = compiled_flat(xf)
+                assert out_f.data_ptr() == xf.data_ptr()
+                torch.testing.assert_close(out_f, exp_f, rtol=1e-2, atol=1e-2)
+            assert ctr.frame_count == 1
+
+    # 2) Unsupported GPU rejects dense ffn+norm BEFORE mutating out (including empty rows).
+    n_1d = Norm.layer(torch.ones(256, device="cuda", dtype=_BF16))
+    res_u = torch.randn(8, 256, device="cuda", dtype=_BF16)
+    out_guard = torch.full_like(res_u, -7.0)
+    ver_before = out_guard._version
+    mock_cuda_target(monkeypatch, (7, 5))
+    mock_triton_driver(monkeypatch, backend="cuda", arch=75, device_index=res_u.device.index or 0)
+    _raises(
+        ValueError,
+        "supported CUDA or ROCm GPU",
+        ffn,
+        res_u,
+        gu_d,
+        dn_d,
+        activation=act,
+        norm=n_1d,
+        residual=res_u,
+        out=out_guard,
+        workspace_bytes=512,
+    )
+    assert out_guard._version == ver_before
+    assert torch.all(out_guard == -7.0)
+    _raises(
+        ValueError,
+        "supported CUDA or ROCm GPU",
+        ffn,
+        torch.empty(0, 256, device="cuda", dtype=_BF16),
+        gu_d,
+        dn_d,
+        activation=act,
+        norm=n_1d,
+    )
+
+
+@_int8_gpu
+def test_gpu_ffn_norm_expanded_partial_adaln_shapes_and_autocast() -> None:
+    """Cover stride-0 expanded/partial AdaLN, G=1 per-group, 1-D/2-D leading=(), INT8 autocast."""
+    torch.manual_seed(2688)
+    act = Activation.gelu()
+    gu_i, dn_i = _make_pair("convrot_int8", "convrot_int8", (256, 256, 256), act=act, seed=2689)
+    gu_d = torch.randn(256, 256, device="cuda", dtype=_BF16) * 0.05
+    dn_d = torch.randn(256, 256, device="cuda", dtype=_BF16) * 0.05
+    w_grp = torch.randn(4, 64, device="cuda", dtype=_BF16) * 0.2 + 1.0
+    b_grp = torch.randn(4, 64, device="cuda", dtype=_BF16) * 0.05
+    n_grp = Norm.layer(w_grp, b_grp, eps=1e-5)
+
+    with torch.inference_mode():
+        x_b = torch.randn(2, 8, 256, device="cuda", dtype=_BF16) * 0.3
+        wb = 4 * (256 * 2 + 256 + 4)
+        for mod_norm in (
+            Norm.layer().modulated(
+                (torch.randn(1, 1, 256, device="cuda", dtype=_BF16) * 0.2).expand(2, 1, 256), None
+            ),
+            Norm.layer().modulated(None, torch.randn(2, 1, 256, device="cuda", dtype=_BF16) * 0.2),
+            Norm.layer().modulated(
+                (torch.randn(1, 1, 256, device="cuda", dtype=_BF16) * 0.2).expand(2, 8, 256),
+                torch.randn(1, 8, 256, device="cuda", dtype=_BF16) * 0.2,
+            ),
+        ):
+            for w_gu, w_dn in ((gu_i, dn_i), (gu_d, dn_d)):
+                actual = ffn(x_b, w_gu, w_dn, activation=act, norm=mod_norm, workspace_bytes=wb)
+                exp = _reference_ffn(x_b, w_gu, w_dn, activation=act, norm=mod_norm)
+                assert _rel_l2(actual, exp) < 2e-2
+
+        # G=1 per-group 2-D norm, 1-D [H], and 2-D [G, D] (leading_shape=()) inputs.
+        n_g1 = Norm.rms(torch.randn(1, 256, device="cuda", dtype=_BF16) * 0.2 + 1.0)
+        x_g1 = torch.randn(4, 1, 256, device="cuda", dtype=_BF16) * 0.3
+        out_g1 = ffn(x_g1, gu_i, dn_i, activation=act, norm=n_g1, workspace_bytes=wb)
+        assert out_g1.shape == (4, 1, 256)
+        assert _rel_l2(out_g1, _reference_ffn(x_g1, gu_i, dn_i, activation=act, norm=n_g1)) < 2e-2
+
+        x_1d = torch.randn(256, device="cuda", dtype=_BF16) * 0.3
+        n_1d = Norm.layer(torch.ones(256, device="cuda", dtype=_BF16))
+        out_1d = ffn(x_1d, gu_i, dn_i, activation=act, norm=n_1d)
+        assert _rel_l2(out_1d, _reference_ffn(x_1d, gu_i, dn_i, activation=act, norm=n_1d)) < 2e-2
+        x_2d_grp = torch.randn(4, 64, device="cuda", dtype=_BF16) * 0.3
+        out_2d_grp = ffn(x_2d_grp, gu_i, dn_i, activation=act, norm=n_grp)
+        assert out_2d_grp.shape == (256,)
+        exp_2d = _reference_ffn(x_2d_grp, gu_i, dn_i, activation=act, norm=n_grp)
+        assert _rel_l2(out_2d_grp, exp_2d) < 2e-2
+
+        # ConvRot INT8 autocast (FP32 input + FP32 norm) casts input once and matches BF16.
+        xf32 = torch.randn(8, 256, device="cuda", dtype=torch.float32) * 0.3
+        n_f32 = Norm.layer(
+            torch.randn(256, device="cuda", dtype=torch.float32) * 0.2 + 1.0,
+            torch.randn(256, device="cuda", dtype=torch.float32) * 0.05,
+        )
+        with torch.autocast("cuda", dtype=_BF16), InputCastCounter(xf32) as ctr_ac:
+            out_ac = ffn(xf32, gu_i, dn_i, activation=act, norm=n_f32)
+        assert ctr_ac.count == 1
+        assert out_ac.dtype is _BF16
+        torch.testing.assert_close(
+            out_ac, ffn(xf32.to(_BF16), gu_i, dn_i, activation=act, norm=n_f32), rtol=0, atol=0
+        )
+
+
+@_trellis_w8a8
+def test_gpu_compiled_static_generic_ffn_honors_workspace_bytes() -> None:
+    """Static compiled (dynamic=False) generic FFNs honor explicit workspace_bytes budgets."""
+    torch.manual_seed(2692)
+    act = Activation.gelu()
+    gu_d = torch.randn(128, 64, device="cuda", dtype=_BF16) * 0.1
+    dn_d = torch.randn(64, 128, device="cuda", dtype=_BF16) * 0.1
+    n_pg = Norm.rms(torch.randn(3, 64, device="cuda", dtype=_BF16) * 0.2 + 1.0, eps=1e-5)
+    gu_t, dn_t = _make_pair(
+        "convrot_trellis", "convrot_trellis", (256, 256, 256), act=act, seed=2693
+    )
+    n_rms = Norm.rms(torch.randn(256, device="cuda", dtype=_BF16) * 0.2 + 1.0, eps=1e-5)
+
+    with torch.inference_mode():
+        # 1) Dense + per-group 2-D norm + residual under dynamic=False chunks with workspace_bytes.
+        x_d = torch.randn(10, 3, 64, device="cuda", dtype=_BF16) * 0.3
+        ctr_un = CompileCounterWithBackend("aot_eager")
+        c_un = torch.compile(
+            lambda inp: ffn(inp, gu_d, dn_d, activation=act, norm=n_pg, residual=inp),
+            backend=ctr_un,
+            fullgraph=True,
+            dynamic=False,
+        )
+        _ = c_un(x_d)
+
+        ctr_ch = CompileCounterWithBackend("inductor")
+        c_ch = torch.compile(
+            lambda inp: ffn(
+                inp, gu_d, dn_d, activation=act, norm=n_pg, residual=inp, workspace_bytes=4096
+            ),
+            backend=ctr_ch,
+            fullgraph=True,
+            dynamic=False,
+        )
+        with capture_triton_launches() as dense_launched:
+            y_d = c_ch(x_d)
+        exp_d = ffn(x_d, gu_d, dn_d, activation=act, norm=n_pg, residual=x_d, workspace_bytes=4096)
+        torch.testing.assert_close(y_d, exp_d, rtol=1e-2, atol=1e-2)
+        assert ctr_ch.frame_count == 1
+        assert ctr_ch.op_count > ctr_un.op_count
+        assert sum(name == "norm_kernel" for name in dense_launched) >= 2
+
+        # 2) Trellis + RMSNorm under dynamic=False chunks with explicit workspace_bytes.
+        x_t = torch.randn(24, 256, device="cuda", dtype=_BF16) * 0.3
+        wb_t = 8 * (256 + 256) * 2
+        ctr_t = CompileCounterWithBackend("aot_eager")
+        c_t = torch.compile(
+            lambda inp: ffn(inp, gu_t, dn_t, activation=act, norm=n_rms, workspace_bytes=wb_t),
+            backend=ctr_t,
+            fullgraph=True,
+            dynamic=False,
+        )
+        with capture_triton_launches() as trellis_launched:
+            y_t = c_t(x_t)
+        exp_t = ffn(x_t, gu_t, dn_t, activation=act, norm=n_rms, workspace_bytes=wb_t)
+        torch.testing.assert_close(y_t, exp_t, rtol=1e-2, atol=1e-2)
+        assert ctr_t.frame_count == 1
+        assert sum("norm_rotate_quantize" in name for name in trellis_launched) >= 2

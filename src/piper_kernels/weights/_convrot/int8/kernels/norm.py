@@ -83,6 +83,7 @@ def _norm_rotate_quantize_tile(
     mt_row_stride,
     mod_repeat,
     mod_period,
+    mod_row,
     n_row_stride,
     offs,
     sw,
@@ -166,7 +167,7 @@ def _norm_rotate_quantize_tile(
         vals = vals * inv_std
     if has_norm or has_norm_gate:
         ms_row_off, mt_row_off = resolve_mod_row_offsets(
-            row,
+            mod_row,
             mod_idx_ptr,
             num_cond,
             ms_row_stride,
@@ -576,7 +577,7 @@ def _grouped_in_row_single_pass(
     tl.store(scale_ptr + row, scale)
 
 
-@triton.jit(do_not_specialize=("rows", "num_cond", "mod_repeat", "mod_period"))
+@triton.jit(do_not_specialize=("rows", "num_cond", "mod_repeat", "mod_period", "mod_row_offset"))
 def convrot_int8_norm_rotate_quantize_rows_kernel(
     x_ptr,
     res_ptr,
@@ -616,6 +617,7 @@ def convrot_int8_norm_rotate_quantize_rows_kernel(
     in_sb,
     in_eps,
     in_weight_offset,
+    mod_row_offset,
     group_size: tl.constexpr,
     has_residual: tl.constexpr,
     has_norm: tl.constexpr,
@@ -757,6 +759,7 @@ def convrot_int8_norm_rotate_quantize_rows_kernel(
                 mt_row_stride,
                 mod_repeat,
                 mod_period,
+                row + tl.cast(mod_row_offset, tl.int64),
                 n_row_stride,
                 offs,
                 sw,
@@ -1038,6 +1041,7 @@ def convrot_int8_all_reduce_norm_rotate_quantize_rows_kernel(
             mt_row_stride,
             mod_repeat,
             mod_period,
+            row,
             sn_row,
             offs,
             sw,

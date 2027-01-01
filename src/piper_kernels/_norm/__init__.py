@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from .dispatch import (
     ModLaunchPlan,
+    apply_grouped_norm,
     can_launch_norm,
     collapse_1d_elem_stride,
     collapse_2d_row_stride,
@@ -17,6 +18,8 @@ from .dispatch import (
     norm_impl,
     norm_triton,
     plan_mod_launch,
+    require_norm_device,
+    slice_norm_rows,
 )
 from .kernels import (
     apply_norm_affine_and_post,
@@ -29,11 +32,19 @@ from .kernels import (
     norm_kernel,
     resolve_mod_row_offsets,
 )
-from .reference import NormGateType, apply_core_norm, norm_reference
+from .reference import (
+    NormGateType,
+    apply_core_norm,
+    apply_grouped_norm_reference,
+    norm_reference,
+)
 from .validation import (
     InputNormLaunchArgs,
     Norm,
     NormName,
+    norm_per_group_dim,
+    norm_row_alignment,
+    unflatten_grouped_in_row,
     unpack_input_norm_launch_args,
     validate_input_norm,
     validate_norm,
@@ -49,6 +60,8 @@ __all__ = [
     "NormGateType",
     "NormName",
     "apply_core_norm",
+    "apply_grouped_norm",
+    "apply_grouped_norm_reference",
     "apply_norm_affine_and_post",
     "apply_norm_residual_tile",
     "apply_norm_weight",
@@ -63,10 +76,15 @@ __all__ = [
     "norm",
     "norm_impl",
     "norm_kernel",
+    "norm_per_group_dim",
     "norm_reference",
+    "norm_row_alignment",
     "norm_triton",
     "plan_mod_launch",
+    "require_norm_device",
     "resolve_mod_row_offsets",
+    "slice_norm_rows",
+    "unflatten_grouped_in_row",
     "unpack_input_norm_launch_args",
     "validate_input_norm",
     "validate_norm",

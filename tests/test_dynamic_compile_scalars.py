@@ -411,10 +411,10 @@ def test_weight_update_rejects_non_real_coefficients(bad_value: object) -> None:
         weight.add_(update, alpha=bad_value)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("factory_name", ["relu2", "gelu_tanh"])
+@pytest.mark.parametrize("factory_name", ["relu2", "gelu", "gelu_tanh"])
 @pytest.mark.parametrize("requires_grad", [False, True])
 def test_ffn_activation_input_softcap_compiles_dynamically_and_rejects_invalid(
-    factory_name: Literal["relu2", "gelu_tanh"],
+    factory_name: Literal["relu2", "gelu", "gelu_tanh"],
     requires_grad: bool,
 ) -> None:
     """Verify Activation.<factory>(input_softcap=cap) traces into 1 dynamic graph and validates."""

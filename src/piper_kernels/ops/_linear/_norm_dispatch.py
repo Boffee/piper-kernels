@@ -169,15 +169,7 @@ def apply_norm_or_residual_fallback(
                 if norm_spec.norm_out is not None and norm_spec.norm_out.is_contiguous()
                 else None
             )
-            norm_in = (
-                norm_spec.norm
-                if gate_in is None
-                else norm_spec.norm._clone_base().gated(
-                    gate_in,
-                    gate_type=norm_spec.norm._gate_type,
-                    norm_before_gate=norm_spec.norm._norm_before_gate,
-                )
-            )
+            norm_in = norm_spec.norm if gate_in is None else norm_spec.norm._with_gate(gate_in)
             with autocast_disabled(x.device):
                 out_unflat = norm_impl(
                     x.unflatten(-1, (g, h)), norm_in, residual=res_in, out=direct_out

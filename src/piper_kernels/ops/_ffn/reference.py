@@ -1,4 +1,4 @@
-"""Pure-PyTorch reference FFN and residual arithmetic (Triton-free)."""
+"""Pure-PyTorch reference FFN, pre-norm, and residual arithmetic (Triton-free)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import torch
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._input_activations import Activation
+from piper_kernels._norm.reference import apply_grouped_norm_reference as apply_ffn_norm_reference
 from piper_kernels._residual import apply_optional_residual as apply_residual
 
 
@@ -23,4 +24,8 @@ def ffn_slice(
     return F.linear(activated, down_weight, down_bias)
 
 
-__all__ = ["apply_residual", "ffn_slice"]
+__all__ = [
+    "apply_ffn_norm_reference",
+    "apply_residual",
+    "ffn_slice",
+]

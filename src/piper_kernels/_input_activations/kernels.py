@@ -11,6 +11,7 @@ from triton.language.extra import libdevice
 GELU_TANH_CUBIC_COEFFICIENT = 0.044715
 GELU_TANH_SCALE_COEFFICIENT = 0.7978845608028654
 
+_GELU_INV_SQRT2 = tl.constexpr(0.7071067811865476)
 _GELU_TANH_CUBIC_COEFFICIENT = tl.constexpr(GELU_TANH_CUBIC_COEFFICIENT)
 _GELU_TANH_SCALE_COEFFICIENT = tl.constexpr(GELU_TANH_SCALE_COEFFICIENT)
 _FALSE = tl.constexpr(False)
@@ -40,6 +41,19 @@ def apply_input_softcap(
     # FP32 small-argument cancellation (via a polynomial fast path for |u| <= 0.625).
     tanh_val = _tanh_approx(scaled) if accelerator_backend == "cuda" else libdevice.tanh(scaled)
     return input_softcap * tanh_val
+
+
+@triton.jit
+def gelu(
+    values,
+    accelerator_backend: tl.constexpr,
+    input_softcap=1.0,
+    has_softcap: tl.constexpr = _FALSE,
+):
+    """Apply exact (erf-based) GELU with optional pre-activation softcap."""
+    if has_softcap:
+        values = apply_input_softcap(values, input_softcap, accelerator_backend)
+    return 0.5 * values * (1.0 + tl.math.erf(values * _GELU_INV_SQRT2))
 
 
 @triton.jit
@@ -86,7 +100,14 @@ def apply_unary_activation(
     input_softcap=1.0,
     has_softcap: tl.constexpr = _FALSE,
 ):
-    """Apply a supported unary input activation (``gelu_tanh`` or ``relu2``) in FP32."""
+    """Apply a supported unary input activation (``gelu``, ``gelu_tanh``, or ``relu2``) in FP32."""
+    if activation_fn == "gelu":
+        return gelu(
+            values,
+            accelerator_backend,
+            input_softcap=input_softcap,
+            has_softcap=has_softcap,
+        )
     if activation_fn == "gelu_tanh":
         return gelu_tanh(
             values,
@@ -159,6 +180,7 @@ __all__ = [
     "GELU_TANH_SCALE_COEFFICIENT",
     "apply_input_softcap",
     "apply_unary_activation",
+    "gelu",
     "gelu_tanh",
     "gluon_swiglu",
     "relu2",
