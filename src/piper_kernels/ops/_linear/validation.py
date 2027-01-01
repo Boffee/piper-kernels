@@ -827,6 +827,7 @@ __all__ = [
     "normalize_projection",
     "parse_norm_spec",
     "resolve_grouped_norm_layout",
+    "same_tensor_storage",
     "validate_input_metadata",
     "validate_multi_linear",
     "validate_prepare_metadata",

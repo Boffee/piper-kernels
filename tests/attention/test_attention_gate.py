@@ -11,7 +11,7 @@ from _accelerators import (
     convrot_int8_sparse_output_available,
     piper_attention_native_available,
 )
-from _oracles import make_rope
+from _oracles import make_rope, projected_attention_sdpa_oracle
 from _triton_inspection import capture_triton_launches
 
 from piper_kernels.attention import SparsePiperConfig, projected_attention
@@ -84,153 +84,36 @@ def test_attn_gate_validation_meta_autograd_and_aliasing() -> None:
             xm, wm, wm, wm, wm, head_dim=64, attn_gate=torch.zeros(2, 64, 2, 1, dtype=torch.float32)
         )
 
-    # 2) Autograd rejection on inference-only paths & out != None.
-    x = torch.randn(1, 8, 64, dtype=torch.float32)
-    w = torch.randn(64, 64, dtype=torch.float32)
-    g_grad = torch.randn(1, 8, 4, 1, dtype=torch.float32, requires_grad=True)
+    # 2) Autograd & CPU rejection before mutating out.
     gm_grad = torch.empty(2, 64, 2, 1, device="meta", dtype=torch.float32, requires_grad=True)
     with pytest.raises(RuntimeError, match="inference-only"):
         projected_attention(xm, wm, wm, wm, wm, head_dim=64, attn_gate=gm_grad)
-    out_buf = torch.empty_like(x)
-    with pytest.raises(RuntimeError, match="out"):
+    out_m = torch.empty_like(xm)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        projected_attention(xm, wm, wm, wm, wm, head_dim=64, attn_gate=gm_grad, out=out_m)
+
+    x_cpu = torch.randn(1, 8, 128, dtype=torch.bfloat16)
+    w_cpu = torch.randn(128, 128, dtype=torch.bfloat16)
+    out_cpu = torch.full_like(x_cpu, 3.0)
+    with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
         projected_attention(
-            x, w, w, w, w, head_dim=16, attention="sdpa", attn_gate=g_grad, out=out_buf
+            x_cpu,
+            w_cpu,
+            w_cpu,
+            w_cpu,
+            w_cpu,
+            head_dim=64,
+            attn_gate=torch.zeros(1, 8, 2, 1, dtype=torch.float32),
+            out=out_cpu,
         )
-
-    # 3) Out-aliasing overlap with attn_gate stays safe (no mid-op clobber).
-    buf = torch.randn(1, 8, 64, dtype=torch.float32)
-    aliased_gate = buf.view(1, 8, 4, 16)
-    expected = projected_attention(
-        x, w, w, w, w, head_dim=16, attention="sdpa", attn_gate=aliased_gate.clone()
-    )
-    actual = projected_attention(
-        x, w, w, w, w, head_dim=16, attention="sdpa", attn_gate=aliased_gate, out=buf
-    )
-    assert actual is buf
-    torch.testing.assert_close(buf, expected, atol=1e-6, rtol=1e-6)
-
-
-@pytest.mark.parametrize("gate_last_dim", [1, 16])
-@pytest.mark.parametrize("with_sinks", [False, True])
-def test_projected_attention_sdpa_attn_gate_parity_extremes_and_gradcheck(
-    gate_last_dim: int,
-    with_sinks: bool,
-) -> None:
-    """Verify SDPA attn_gate exact math, head slicing, extreme values, and FP64 gradcheck."""
-    torch.manual_seed(1100 + gate_last_dim + int(with_sinks))
-    batch, seq, d_model, head_dim = 2, 10, 64, 16
-    hq, hkv = 4, 2
-    x = torch.randn(batch, seq, d_model, dtype=torch.float64) * 0.3
-    wq = torch.randn(hq * head_dim, d_model, dtype=torch.float64) * 0.3
-    wk = torch.randn(hkv * head_dim, d_model, dtype=torch.float64) * 0.3
-    wv = torch.randn(hkv * head_dim, d_model, dtype=torch.float64) * 0.3
-    wo = torch.randn(d_model, hq * head_dim, dtype=torch.float64) * 0.3
-    ob = torch.randn(d_model, dtype=torch.float64) * 0.1
-    gate = (torch.randn(batch, hq, seq, gate_last_dim, dtype=torch.float64) * 2.0).transpose(1, 2)
-    sinks = torch.tensor([1.0, 5.0, -math.inf, -1.5], dtype=torch.float64) if with_sinks else None
-
-    actual = projected_attention(
-        x,
-        wq,
-        wk,
-        wv,
-        wo,
-        head_dim=head_dim,
-        o_bias=ob,
-        attention="sdpa",
-        is_causal=True,
-        sinks=sinks,
-        attn_gate=gate,
-    )
-
-    q = (x @ wq.T).view(batch, seq, hq, head_dim).transpose(1, 2)
-    k = (x @ wk.T).view(batch, seq, hkv, head_dim).transpose(1, 2).repeat_interleave(2, dim=1)
-    v = (x @ wv.T).view(batch, seq, hkv, head_dim).transpose(1, 2).repeat_interleave(2, dim=1)
-    scores = torch.matmul(q, k.transpose(-2, -1)) * (head_dim**-0.5)
-    causal_mask = torch.triu(torch.ones(seq, seq, dtype=torch.bool), diagonal=1)
-    scores = scores.masked_fill(causal_mask, -math.inf)
-    if sinks is not None:
-        scores_aug = torch.cat((scores, sinks.view(1, hq, 1, 1).expand(batch, hq, seq, 1)), dim=-1)
-        v_aug = torch.cat((v, torch.zeros(batch, hq, 1, head_dim, dtype=torch.float64)), dim=-2)
-        attn_out = torch.matmul(scores_aug.softmax(dim=-1), v_aug).transpose(1, 2)
-    else:
-        attn_out = torch.matmul(scores.softmax(dim=-1), v).transpose(1, 2)
-    expected = (attn_out * torch.sigmoid(gate)).reshape(batch, seq, hq * head_dim) @ wo.T + ob
-    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
-
-    mute_out = projected_attention(
-        x,
-        wq,
-        wk,
-        wv,
-        wo,
-        head_dim=head_dim,
-        o_bias=ob,
-        attention="sdpa",
-        is_causal=True,
-        sinks=sinks,
-        attn_gate=torch.full((batch, seq, hq, gate_last_dim), -1000.0, dtype=torch.float64),
-    )
-    torch.testing.assert_close(
-        mute_out, ob.view(1, 1, -1).expand_as(mute_out), atol=1e-12, rtol=1e-12
-    )
-    open_out = projected_attention(
-        x,
-        wq,
-        wk,
-        wv,
-        wo,
-        head_dim=head_dim,
-        o_bias=ob,
-        attention="sdpa",
-        is_causal=True,
-        sinks=sinks,
-        attn_gate=torch.full((batch, seq, hq, gate_last_dim), 1000.0, dtype=torch.float64),
-    )
-    no_gate_out = projected_attention(
-        x,
-        wq,
-        wk,
-        wv,
-        wo,
-        head_dim=head_dim,
-        o_bias=ob,
-        attention="sdpa",
-        is_causal=True,
-        sinks=sinks,
-    )
-    torch.testing.assert_close(open_out, no_gate_out, atol=1e-12, rtol=1e-12)
-
-    xg = (torch.randn(1, 5, 32, dtype=torch.float64) * 0.3).requires_grad_(True)
-    w_g = torch.randn(32, 32, dtype=torch.float64) * 0.3
-    gg = (
-        torch.randn(1, 5, 2, 1 if gate_last_dim == 1 else 16, dtype=torch.float64) * 0.5
-    ).requires_grad_(True)
-    sg = torch.tensor([0.5, -1.0], dtype=torch.float64) if with_sinks else None
-    assert torch.autograd.gradcheck(
-        lambda xt, gt: projected_attention(
-            xt,
-            w_g,
-            w_g,
-            w_g,
-            w_g,
-            head_dim=16,
-            attention="sdpa",
-            is_causal=True,
-            sinks=sg,
-            attn_gate=gt,
-        ),
-        (xg, gg),
-        eps=1e-6,
-        atol=1e-4,
-    )
+    assert torch.equal(out_cpu, torch.full_like(x_cpu, 3.0))
 
 
 @pytest.mark.gpu
 @_REQUIRES_NATIVE_DENSE
 @pytest.mark.parametrize("gate_last_dim", [1, 128])
 def test_gpu_projected_attention_general_piper_attn_gate(gate_last_dim: int) -> None:
-    """Verify general GPU projected_attention (attention='piper') applies attn_gate cleanly."""
+    """Verify general GPU projected_attention applies attn_gate, extremes, and aliasing cleanly."""
     torch.manual_seed(1300 + gate_last_dim)
     batch, seq, head_dim, hq, hkv = 2, 130, 128, 4, 2
     d_in = hq * head_dim
@@ -239,6 +122,7 @@ def test_gpu_projected_attention_general_piper_attn_gate(gate_last_dim: int) -> 
     wk = torch.randn(hkv * head_dim, d_in, device="cuda", dtype=torch.bfloat16) * 0.1
     wv = torch.randn(hkv * head_dim, d_in, device="cuda", dtype=torch.bfloat16) * 0.1
     wo = torch.randn(d_in, hq * head_dim, device="cuda", dtype=torch.bfloat16) * 0.1
+    ob = torch.randn(d_in, device="cuda", dtype=torch.bfloat16) * 0.1
     gate = torch.randn(batch, seq, hq, gate_last_dim, device="cuda", dtype=torch.float32) * 2.0
     sinks = torch.tensor([1.0, 15.0, -math.inf, 2.5], device="cuda", dtype=torch.float32)
 
@@ -250,23 +134,70 @@ def test_gpu_projected_attention_general_piper_attn_gate(gate_last_dim: int) -> 
             wv,
             wo,
             head_dim=head_dim,
+            o_bias=ob,
             is_causal=True,
             sinks=sinks,
             attn_gate=gate,
         )
-        out_sdpa = projected_attention(
+        out_sdpa = projected_attention_sdpa_oracle(
             x,
             wq,
             wk,
             wv,
             wo,
             head_dim=head_dim,
-            attention="sdpa",
+            o_bias=ob,
             is_causal=True,
             sinks=sinks,
             attn_gate=gate,
         )
+        mute_out = projected_attention(
+            x,
+            wq,
+            wk,
+            wv,
+            wo,
+            head_dim=head_dim,
+            o_bias=ob,
+            is_causal=True,
+            sinks=sinks,
+            attn_gate=torch.full(
+                (batch, seq, hq, gate_last_dim), -1000.0, device="cuda", dtype=torch.float32
+            ),
+        )
+        open_out = projected_attention(
+            x,
+            wq,
+            wk,
+            wv,
+            wo,
+            head_dim=head_dim,
+            o_bias=ob,
+            is_causal=True,
+            sinks=sinks,
+            attn_gate=torch.full(
+                (batch, seq, hq, gate_last_dim), 1000.0, device="cuda", dtype=torch.float32
+            ),
+        )
+        no_gate_out = projected_attention(
+            x, wq, wk, wv, wo, head_dim=head_dim, o_bias=ob, is_causal=True, sinks=sinks
+        )
+        if gate_last_dim == 128:
+            buf = torch.randn(batch, seq, d_in, device="cuda", dtype=torch.bfloat16) * 2.0
+            aliased_gate = buf.view(batch, seq, hq, head_dim)
+            exp_alias = projected_attention(
+                x, wq, wk, wv, wo, head_dim=head_dim, o_bias=ob, attn_gate=aliased_gate.clone()
+            )
+            act_alias = projected_attention(
+                x, wq, wk, wv, wo, head_dim=head_dim, o_bias=ob, attn_gate=aliased_gate, out=buf
+            )
+            assert act_alias is buf
+            torch.testing.assert_close(buf, exp_alias, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(out_piper, out_sdpa, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(
+        mute_out, ob.view(1, 1, -1).expand_as(mute_out), atol=1e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(open_out, no_gate_out, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.gpu
@@ -319,7 +250,7 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
         assert any("convrot_int8_norm_rotate_quantize_rows_kernel" in name for name in launches)
         assert any("piper" in name for name in launches)
 
-        sdpa_ref = projected_attention(
+        sdpa_ref = projected_attention_sdpa_oracle(
             x,
             wq_hp,
             wk_hp,
@@ -330,7 +261,6 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
             k_norm=Norm.rms(k_norm, eps=1e-5),
             cos=cos,
             sin=sin,
-            attention="sdpa",
             sinks=sinks,
             attn_gate=attn_gate,
         )
@@ -377,7 +307,7 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
             g_idx = torch.zeros((batch * test_seq,), device="cuda", dtype=torch.int64)
             ag = attn_gate[:, :test_seq].contiguous()
             out_c = compiled(xt, res_buf, ct, st, g_idx, ag)
-            exp_c = projected_attention(
+            exp_c = projected_attention_sdpa_oracle(
                 xt,
                 wq_hp,
                 wk_hp,
@@ -388,7 +318,6 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
                 k_norm=Norm.rms(k_norm, eps=1e-5),
                 cos=ct,
                 sin=st,
-                attention="sdpa",
                 sinks=sinks,
                 attn_gate=ag,
             )
@@ -469,7 +398,7 @@ def test_gpu_convrot_int8_dense_attn_gate_dtypes_broadcast_extremes_and_aliasing
             sin=sin,
             attn_gate=expanded_gate,
         )
-        sdpa_ref = projected_attention(
+        sdpa_ref = projected_attention_sdpa_oracle(
             x,
             wq_hp,
             wk_hp,
@@ -481,7 +410,6 @@ def test_gpu_convrot_int8_dense_attn_gate_dtypes_broadcast_extremes_and_aliasing
             k_norm=Norm.rms(kn, eps=1e-5),
             cos=cos,
             sin=sin,
-            attention="sdpa",
             attn_gate=base_g,
         )
         # Rows 0 (-inf) and 2 (-1000) mute attention completely -> output equals o_bias.
@@ -568,7 +496,7 @@ def test_gpu_convrot_int8_dense_attn_gate_two_pass_wide_row(gate_last_dim: int) 
             sin=sin,
             attn_gate=gate,
         )
-        sdpa_ref = projected_attention(
+        sdpa_ref = projected_attention_sdpa_oracle(
             x,
             wq_hp,
             wk_hp,
@@ -579,7 +507,6 @@ def test_gpu_convrot_int8_dense_attn_gate_two_pass_wide_row(gate_last_dim: int) 
             k_norm=Norm.rms(kn, eps=1e-5),
             cos=cos,
             sin=sin,
-            attention="sdpa",
             attn_gate=gate,
         )
     torch.testing.assert_close(fast_out, sdpa_ref, atol=8e-2, rtol=8e-2)

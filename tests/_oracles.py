@@ -11,6 +11,9 @@ from torch.nn import functional as F  # noqa: N812
 from torch.profiler import ProfilerActivity, profile
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from piper_kernels._norm import apply_core_norm, apply_grouped_norm_reference
+from piper_kernels.ops import Norm
+
 _T = TypeVar("_T")
 
 
@@ -153,3 +156,183 @@ def profile_allocations(fn: Callable[[], torch.Tensor]) -> tuple[torch.Tensor, i
         for event in events
     )
     return result, int(max_alloc), int(total_alloc)
+
+
+def _oracle_qk_transform(
+    tensor: torch.Tensor,
+    spec: Norm | None,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+) -> torch.Tensor:
+    out = tensor.float()
+    if spec is not None:
+        out = apply_core_norm(out, spec)
+    if cos is not None:
+        assert sin is not None
+        rd = cos.shape[1]
+        rot = out[..., :rd]
+        first, second = rot.chunk(2, dim=-1)
+        applied = (
+            rot * cos.float()[None, :, None, :]
+            + torch.cat((-second, first), dim=-1) * sin.float()[None, :, None, :]
+        )
+        out = applied if rd == tensor.shape[-1] else torch.cat((applied, out[..., rd:]), dim=-1)
+    return out
+
+
+def _oracle_fold_sink(output: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
+    sink = sinks.float()[None, :, None].broadcast_to(lse.shape)
+    is_nan = torch.isnan(lse) | torch.isposinf(lse) | torch.isnan(sink) | torch.isposinf(sink)
+    kv_ok = (lse != -math.inf) & (~is_nan)
+    both = kv_ok & (sink != -math.inf)
+    skv, ss = torch.where(both, lse, 0.0), torch.where(both, sink, 0.0)
+    m = torch.maximum(skv, ss)
+    w_kv = torch.exp(skv - m)
+    scale = torch.where(
+        is_nan,
+        float("nan"),
+        torch.where(both, w_kv / (w_kv + torch.exp(ss - m)), torch.where(kv_ok, 1.0, 0.0)),
+    )
+    return torch.where(
+        is_nan.unsqueeze(-1),
+        float("nan"),
+        torch.where(kv_ok.unsqueeze(-1), output * scale.unsqueeze(-1), 0.0),
+    )
+
+
+def _oracle_sdpa_core(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    scale: float,
+    is_causal: bool,
+    window_left: int | None,
+    window_right: int | None,
+    sinks: torch.Tensor | None,
+) -> torch.Tensor:
+    sq, sk = q.shape[1], k.shape[1]
+    if q.shape[2] != k.shape[2]:
+        rep = q.shape[2] // k.shape[2]
+        k, v = k.repeat_interleave(rep, dim=2), v.repeat_interleave(rep, dim=2)
+    scores = torch.einsum("bshd,bthd->bhst", q, k) * scale
+    eff_r = 0 if is_causal else window_right
+    all_masked = None
+    if window_left is not None or eff_r is not None:
+        qp = torch.arange(sq, device=q.device)[:, None]
+        kp = torch.arange(sk, device=q.device)[None, :]
+        mask = torch.ones((sq, sk), dtype=torch.bool, device=q.device)
+        if window_left is not None:
+            mask &= kp >= qp - window_left
+        if eff_r is not None:
+            mask &= kp <= qp + eff_r
+        scores = scores.masked_fill(~mask[None, None], -math.inf)
+        all_masked = ~mask.any(dim=-1, keepdim=True)[None, None]
+        safe_scores = scores.masked_fill(all_masked, 0.0)
+        probs = torch.where(all_masked, 0.0, safe_scores.softmax(dim=-1))
+    else:
+        safe_scores = scores
+        probs = scores.softmax(dim=-1)
+    attended = torch.einsum("bhst,bthd->bhsd", probs, v)
+    if sinks is not None:
+        lse = (
+            torch.where(
+                all_masked.squeeze(-1),
+                torch.full(scores.shape[:-1], -math.inf, device=q.device, dtype=torch.float32),
+                torch.logsumexp(safe_scores, dim=-1),
+            )
+            if all_masked is not None
+            else torch.logsumexp(safe_scores, dim=-1)
+        )
+        attended = _oracle_fold_sink(attended, lse, sinks)
+    return attended.transpose(1, 2)
+
+
+def projected_attention_sdpa_oracle(  # noqa: PLR0913
+    x: torch.Tensor,
+    q_w: torch.Tensor,
+    k_w: torch.Tensor,
+    v_w: torch.Tensor,
+    o_w: torch.Tensor,
+    *,
+    head_dim: int,
+    kv_input: torch.Tensor | None = None,
+    norm: Norm | None = None,
+    q_bias: torch.Tensor | None = None,
+    k_bias: torch.Tensor | None = None,
+    v_bias: torch.Tensor | None = None,
+    o_bias: torch.Tensor | None = None,
+    q_norm: Norm | None = None,
+    k_norm: Norm | None = None,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
+    kv_cos: torch.Tensor | None = None,
+    kv_sin: torch.Tensor | None = None,
+    scale: float | None = None,
+    is_causal: bool = False,
+    window_left: int | None = None,
+    window_right: int | None = None,
+    sinks: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
+    attn_gate_weight: torch.Tensor | None = None,
+    attn_gate_bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    residual_gate: torch.Tensor | None = None,
+    residual_gate_indices: torch.Tensor | None = None,
+    python_indexing: bool = True,
+) -> torch.Tensor:
+    """Independent FP32 SDPA oracle for ``projected_attention`` parity tests."""
+
+    def _f(t: torch.Tensor | None) -> torch.Tensor | None:
+        return None if t is None else t.float()
+
+    if norm is not None:
+        grouped = norm._affine_ref is not None and norm._affine_ref.ndim == 2
+        x_in = apply_grouped_norm_reference(x, norm, grouped_in_row=grouped).float()
+    else:
+        x_in = x.float()
+    kv_src = x_in if kv_input is None else kv_input.float()
+    k_cos = (cos if kv_cos is None else kv_cos) if kv_input is None else kv_cos
+    k_sin = (sin if kv_sin is None else kv_sin) if kv_input is None else kv_sin
+    b, sq, _ = x.shape
+    sk, qh, kvh = kv_src.shape[1], q_w.shape[0] // head_dim, k_w.shape[0] // head_dim
+
+    q = _oracle_qk_transform(
+        F.linear(x_in, q_w.float(), _f(q_bias)).view(b, sq, qh, head_dim), q_norm, cos, sin
+    )
+    k = _oracle_qk_transform(
+        F.linear(kv_src, k_w.float(), _f(k_bias)).view(b, sk, kvh, head_dim), k_norm, k_cos, k_sin
+    )
+    v = F.linear(kv_src, v_w.float(), _f(v_bias)).view(b, sk, kvh, head_dim)
+    attended = _oracle_sdpa_core(
+        q,
+        k,
+        v,
+        scale=head_dim**-0.5 if scale is None else scale,
+        is_causal=is_causal,
+        window_left=window_left,
+        window_right=window_right,
+        sinks=sinks,
+    )
+    eff_gate = (
+        F.linear(x_in, attn_gate_weight.float(), _f(attn_gate_bias)).view(
+            b, sq, qh, attn_gate_weight.shape[0] // qh
+        )
+        if attn_gate_weight is not None
+        else _f(attn_gate)
+    )
+    if eff_gate is not None:
+        attended = attended * torch.sigmoid(eff_gate)
+
+    out = F.linear(attended.reshape(b, sq, qh * head_dim), o_w.float(), _f(o_bias))
+    if residual is not None:
+        if residual_gate is None:
+            out = residual.float() + out
+        elif residual_gate_indices is not None:
+            idx = residual_gate_indices.long()
+            if not python_indexing:
+                assert (idx >= 0).all()
+            out = residual.float() + out * residual_gate.float()[idx].view_as(out)
+        else:
+            out = residual.float() + out * residual_gate.float()
+    return out.to(dtype=x.dtype)

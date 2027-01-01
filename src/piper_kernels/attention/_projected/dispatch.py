@@ -18,32 +18,30 @@ from piper_kernels._residual import (
     validate_residual_add,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._validation import in_fake_mode
+from piper_kernels._validation import DEFAULT_WORKSPACE_BYTES, autocast_disabled
 from piper_kernels.attention._piper import dispatch as dense_attn_dispatch
+from piper_kernels.ops._linear import ops as linear_ops
 from piper_kernels.ops._linear.convrot.int8 import ops as int8_linear_ops
+from piper_kernels.ops._linear.validation import is_convrot_int8, same_tensor_storage
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from . import reference
+from ._specs import QUANTIZED_PARAM_DTYPES, is_static_int, optional_contiguous, resolve_neg_conj
 from .convrot.int8_piper import dispatch as sparse_fusion_backend
 from .convrot.int8_piper import ops as sparse_ops
-from .validation import ACTIVATION_DTYPES, ProjectedAttentionPlan, is_convrot_int8
-
-_FAST_NORM_AND_BIAS_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+from .validation import ProjectedAttentionPlan
 
 type _Int8SourceCacheEntry = tuple[
     torch.Tensor,
+    Norm | None,
     int,
     torch.Tensor | None,
     tuple[torch.Tensor, torch.Tensor],
 ]
 
 
-def _optional_contiguous(tensor: torch.Tensor | None) -> torch.Tensor | None:
-    return None if tensor is None else tensor.contiguous()
-
-
 def _optional_rope_f32(tensor: torch.Tensor | None) -> torch.Tensor | None:
-    return None if tensor is None else tensor.to(dtype=torch.float32).contiguous()
+    return None if tensor is None else resolve_neg_conj(tensor).to(dtype=torch.float32).contiguous()
 
 
 def _unpack_fast_norm(spec: Norm | None) -> tuple[torch.Tensor | None, float | None]:
@@ -52,6 +50,7 @@ def _unpack_fast_norm(spec: Norm | None) -> tuple[torch.Tensor | None, float | N
     weight = spec._weight
     if weight is None:
         return None, spec._eps_value
+    weight = resolve_neg_conj(weight)
     raw_offset = spec._weight_offset
     if raw_offset is None:
         return weight.contiguous(), spec._eps_value
@@ -86,7 +85,7 @@ def _can_use_fused_residual(plan: ProjectedAttentionPlan) -> bool:
         residual_gate=res.gate,
         residual_gate_indices=res.gate_indices,
         out=res.out,
-        out_aliases_operand=res.out_aliases_operand,
+        out_aliases_operand=res.out_aliases_operand or res.out_aliases_residual,
     )
 
 
@@ -119,9 +118,11 @@ def _prepare_int8_source(
     source: torch.Tensor | PreparedActivation,
     weight: ConvRotInt8Tensor,
     *,
+    norm: Norm | None = None,
     cache: list[_Int8SourceCacheEntry],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if isinstance(source, PreparedActivation):
+        assert norm is None
         assert source.format == "convrot_int8"
         assert source.scale is not None
         b, s = source.leading_shape
@@ -132,19 +133,31 @@ def _prepare_int8_source(
     # Match entries by object identity (`is`) rather than `id(...)` dict keys so
     # TorchDynamo does not install per-activation ID_MATCH guards that recompile
     # on every newly allocated input tensor.
-    for cached_source, cached_group_size, cached_scale, cached_pair in cache:
+    for cached_source, cached_norm, cached_group_size, cached_scale, cached_pair in cache:
         if (
             cached_source is source
+            and cached_norm is norm
             and cached_group_size == weight.group_size
-            and cached_scale is weight.act_per_tensor_scale
+            and same_tensor_storage(cached_scale, weight.act_per_tensor_scale)
         ):
             return cached_pair
-    pair = int8_linear_ops.prepare_input(
-        source.contiguous(),
-        weight.group_size,
-        input_scale=weight.act_per_tensor_scale,
-    )
-    cache.append((source, weight.group_size, weight.act_per_tensor_scale, pair))
+    if norm is None:
+        pair = int8_linear_ops.prepare_input(
+            resolve_neg_conj(source).contiguous(),
+            weight.group_size,
+            input_scale=weight.act_per_tensor_scale,
+        )
+    else:
+        prep_in = reference.contiguous_for_convrot_norm(source)
+        with autocast_disabled(source.device):
+            prepared = linear_ops.prepare_input(prep_in, weight, norm=norm)
+        assert prepared.scale is not None
+        b, s = prepared.leading_shape
+        pair = (
+            prepared.data.view(b, s, prepared.in_features),
+            prepared.scale.view(b, s),
+        )
+    cache.append((source, norm, weight.group_size, weight.act_per_tensor_scale, pair))
     return pair
 
 
@@ -157,38 +170,44 @@ def _is_fast_qk_norm(spec: Norm | None) -> bool:
     return (
         not isinstance(eps, torch.SymFloat)
         and eps > 0.0
-        and (spec._weight is None or spec._weight.dtype in _FAST_NORM_AND_BIAS_DTYPES)
+        and (spec._weight is None or spec._weight.dtype in QUANTIZED_PARAM_DTYPES)
     )
 
 
 def _can_use_convrot_int8_fast_path(
-    ref_tensor: torch.Tensor,
     plan: ProjectedAttentionPlan,
+    target: AcceleratorTarget,
 ) -> bool:
     w = plan.weights
     t = plan.transform
     sp = plan.sparse
-    optional_biases = (w.q_bias, w.k_bias, w.v_bias, w.o_bias, sp.coarse_gate_bias)
     if (
         plan.device.type != "cuda"
-        or (sp.config is None and plan.attention != "piper")
         or not (
             is_convrot_int8(w.q)
             and is_convrot_int8(w.k)
             and is_convrot_int8(w.v)
             and is_convrot_int8(w.o)
+            and (w.attn_gate is None or is_convrot_int8(w.attn_gate))
             and (sp.coarse_gate_weight is None or is_convrot_int8(sp.coarse_gate_weight))
         )
-        or plan.dtype not in ACTIVATION_DTYPES
         or not _is_fast_qk_norm(t.q_norm)
         or not _is_fast_qk_norm(t.k_norm)
-        or not all(
-            tensor is None or tensor.dtype in _FAST_NORM_AND_BIAS_DTYPES
-            for tensor in optional_biases
-        )
     ):
         return False
-    target = AcceleratorTarget.from_device(ref_tensor.device)
+    # Dense projected attn_gate_weight: route to the Q-chunked general path whenever a
+    # full-sequence materialized gate would exceed workspace_bytes (eager / static shapes).
+    if (
+        sp.config is None
+        and w.attn_gate is not None
+        and is_static_int(plan.batch)
+        and is_static_int(plan.seq_q)
+        and (plan.workspace_bytes is None or is_static_int(plan.workspace_bytes))
+    ):
+        budget = DEFAULT_WORKSPACE_BYTES if plan.workspace_bytes is None else plan.workspace_bytes
+        gate_bytes = plan.batch * plan.seq_q * w.attn_gate.shape[0] * plan.dtype.itemsize
+        if gate_bytes > budget:
+            return False
     return sparse_fusion_backend.supports_projection_target(
         target, head_dim=plan.head_dim
     ) and sparse_fusion_backend.supports_output_target(target)
@@ -218,17 +237,31 @@ def _run_convrot_int8(
     assert isinstance(w.k, ConvRotInt8Tensor)
     assert isinstance(w.v, ConvRotInt8Tensor)
     assert isinstance(w.o, ConvRotInt8Tensor)
+    assert w.attn_gate is None or isinstance(w.attn_gate, ConvRotInt8Tensor)
     assert sp.coarse_gate_weight is None or isinstance(sp.coarse_gate_weight, ConvRotInt8Tensor)
 
     prep_cache: list[_Int8SourceCacheEntry] = []
-    q_in = _prepare_int8_source(input, w.q, cache=prep_cache)
-    k_in = _prepare_int8_source(plan.kv_source, w.k, cache=prep_cache)
-    v_in = _prepare_int8_source(plan.kv_source, w.v, cache=prep_cache)
+    kv_norm = plan.norm if plan.kv_is_primary else None
+    q_in = _prepare_int8_source(input, w.q, norm=plan.norm, cache=prep_cache)
+    k_in = _prepare_int8_source(plan.kv_source, w.k, norm=kv_norm, cache=prep_cache)
+    v_in = _prepare_int8_source(plan.kv_source, w.v, norm=kv_norm, cache=prep_cache)
     gate_in = (
         None
         if sp.coarse_gate_weight is None
-        else _prepare_int8_source(input, sp.coarse_gate_weight, cache=prep_cache)
+        else _prepare_int8_source(input, sp.coarse_gate_weight, norm=plan.norm, cache=prep_cache)
     )
+    attn_gate = plan.attn_gate
+    if w.attn_gate is not None:
+        ag_in = _prepare_int8_source(input, w.attn_gate, norm=plan.norm, cache=prep_cache)
+        attn_gate = int8_linear_ops.linear_prepared(
+            ag_in[0],
+            ag_in[1],
+            w.attn_gate.qdata,
+            w.attn_gate.scale,
+            optional_contiguous(w.attn_gate_bias),
+            plan.dtype,
+        ).view(plan.batch, plan.seq_q, plan.q_heads, w.attn_gate.shape[0] // plan.q_heads)
+
     cos_f32 = _optional_rope_f32(t.cos)
     sin_f32 = _optional_rope_f32(t.sin)
     k_cos_f32 = cos_f32 if t.k_cos is t.cos else _optional_rope_f32(t.k_cos)
@@ -249,7 +282,7 @@ def _run_convrot_int8(
         sparse_key_blocks = sp.key_blocks
         coarse_key_blocks = _resolve_coarse_key_blocks(plan)
 
-    fused_res = _resolve_fused_residual(ref_tensor, plan) if _can_use_fused_residual(plan) else None
+    use_fused_res = _can_use_fused_residual(plan)
     key_config = sparse_ops.KeyProjectionConfig(
         norm_epsilon=_concrete_float(k_eps),
         routing_mode=routing_mode,
@@ -267,7 +300,11 @@ def _run_convrot_int8(
         is_causal=plan.is_causal,
         window_left=-1 if plan.window_left is None else _concrete_int(plan.window_left),
         window_right=-1 if plan.window_right is None else _concrete_int(plan.window_right),
-        python_indexing=False if fused_res is None else fused_res.python_indexing,
+        python_indexing=(
+            plan.residual.python_indexing and plan.residual.gate_indices is not None
+            if use_fused_res
+            else False
+        ),
     )
 
     key_q, key_s, key_c, key_cs, key_sum, key_aux = sparse_ops.project_key_op(
@@ -280,7 +317,7 @@ def _run_convrot_int8(
         cos=k_cos_f32,
         sin=k_sin_f32,
         block_lengths=sp.block_lengths,
-        bias=_optional_contiguous(w.k_bias),
+        bias=optional_contiguous(w.k_bias),
     )
     val_q, val_m, val_mean = sparse_ops.project_value_op(
         v_in[0],
@@ -289,7 +326,7 @@ def _run_convrot_int8(
         w.v.scale,
         sp.block_lengths,
         plan.head_dim,
-        _optional_contiguous(w.v_bias),
+        optional_contiguous(w.v_bias),
     )
     common_args = (
         q_in[0],
@@ -313,26 +350,27 @@ def _run_convrot_int8(
         sp.query_blocks,
         coarse_key_blocks,
         q_norm,
-        _optional_contiguous(w.q_bias),
+        optional_contiguous(w.q_bias),
         cos_f32,
         sin_f32,
         None if is_dense else key_sum,
         None if is_dense else key_aux,
-        _optional_contiguous(w.o_bias),
+        optional_contiguous(w.o_bias),
         w.o.act_per_tensor_scale,
         sp.block_lengths,
         None if is_dense else sp.force_block_indices,
         None if is_dense else sp.force_block_counts,
-        _optional_contiguous(sp.coarse_gate),
+        optional_contiguous(sp.coarse_gate),
         None if gate_in is None else gate_in[0],
         None if gate_in is None else gate_in[1],
         None if sp.coarse_gate_weight is None else sp.coarse_gate_weight.qdata,
         None if sp.coarse_gate_weight is None else sp.coarse_gate_weight.scale,
-        _optional_contiguous(sp.coarse_gate_bias),
+        optional_contiguous(sp.coarse_gate_bias),
         plan.sinks,
-        plan.attn_gate,
+        attn_gate,
     )
-    if fused_res is not None:
+    if use_fused_res:
+        fused_res = _resolve_fused_residual(ref_tensor, plan)
         sparse_ops.projected_query_attention_residual_add_op(
             fused_res.base, fused_res.gate, fused_res.gate_indices, *common_args
         )
@@ -354,19 +392,15 @@ def dispatch_projected_attention(
 ) -> torch.Tensor:
     """Route a validated plan to fused ConvRot INT8 fast paths or general execution."""
     ref_tensor = input.data if isinstance(input, PreparedActivation) else input
-    if (
-        plan.sparse.config is None
-        and plan.attention == "piper"
-        and ref_tensor.device.type != "meta"
-        and (torch.compiler.is_compiling() or not in_fake_mode((ref_tensor,)))
-    ):
+    target: AcceleratorTarget | None = None
+    if not plan.is_meta_or_fake:
         target = AcceleratorTarget.from_device(ref_tensor.device)
         if not dense_attn_dispatch.supports_target(target):
             raise ValueError(
-                "projected_attention(..., attention='piper') requires a supported "
-                f"NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {ref_tensor.device}"
+                "projected_attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
+                f"got {ref_tensor.device}"
             )
-    if _can_use_convrot_int8_fast_path(ref_tensor, plan):
+    if target is not None and _can_use_convrot_int8_fast_path(plan, target):
         return _run_convrot_int8(input, ref_tensor, plan)
     return reference.run_general_projected_attention(input, plan)
 

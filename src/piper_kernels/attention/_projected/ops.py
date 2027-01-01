@@ -1,9 +1,10 @@
 """Direct format-polymorphic projected attention for stateless DiT and encoder blocks.
 
-Unifies dense and sparse attention projections (Q/K/V/O, optional per-head Q/K norm
-and split-half RoPE, optional coarse sparse residual, optional gated/indexed in-place
-residual updates, and bounded query-window chunking) behind one direct operator without
-FX graph pattern matching.
+Unifies dense and sparse attention projections (optional pre-attention norm, Q/K/V/O,
+optional projected attention gate, optional per-head Q/K norm and split-half RoPE,
+optional coarse sparse residual, optional gated/indexed in-place residual updates, and
+bounded query-window chunking) behind one direct operator without FX graph pattern
+matching.
 """
 
 from __future__ import annotations
@@ -15,12 +16,7 @@ from piper_kernels._norm.validation import Norm
 from piper_kernels.attention._piper import SparsePiperConfig
 
 from .dispatch import dispatch_projected_attention
-from .validation import (
-    ProjectedAttentionBackend,
-    SparseSpec,
-    WeightsSpec,
-    validate_projected_attention,
-)
+from .validation import SparseSpec, WeightsSpec, validate_projected_attention
 
 
 def projected_attention(  # noqa: PLR0913
@@ -36,6 +32,7 @@ def projected_attention(  # noqa: PLR0913
     k_bias: torch.Tensor | None = None,
     v_bias: torch.Tensor | None = None,
     o_bias: torch.Tensor | None = None,
+    norm: Norm | None = None,
     q_norm: Norm | None = None,
     k_norm: Norm | None = None,
     cos: torch.Tensor | None = None,
@@ -43,7 +40,6 @@ def projected_attention(  # noqa: PLR0913
     kv_cos: torch.Tensor | None = None,
     kv_sin: torch.Tensor | None = None,
     scale: float | None = None,
-    attention: ProjectedAttentionBackend = "piper",
     is_causal: bool = False,
     window_left: int | None = None,
     window_right: int | None = None,
@@ -66,55 +62,65 @@ def projected_attention(  # noqa: PLR0913
     workspace_bytes: int | None = None,
     sinks: torch.Tensor | None = None,
     attn_gate: torch.Tensor | None = None,
+    attn_gate_weight: torch.Tensor | None = None,
+    attn_gate_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run stateless projected attention (Q/K/V/O, QK-Norm, RoPE, attention, residual).
+    """Run inference-only GPU projected Piper Attention (pre-norm, QKVO, QK-Norm, RoPE, residual).
 
-    ``input`` may be a 3-D strided floating-point tensor ``[B, S, H]`` or a
-    :class:`~piper_kernels.ops.PreparedActivation` (from ``prepare_input`` or a
-    ``prepare_for=`` producer) compatible with the primary projection weights.
+    Requires FP16 or BF16 activations, ``head_dim`` 64, 128, or 256, and a supported
+    NVIDIA SM8x/SM12x or AMD RDNA4 GPU (``meta`` and CUDA ``FakeTensorMode`` tracing are
+    supported; CPU, unsupported GPUs, FP32/FP64, and autograd raise before mutating
+    ``out``). ``input`` may be a 3-D strided tensor ``[B, S, H]`` or a compatible
+    :class:`~piper_kernels.ops.PreparedActivation`. Supports unquantized weights,
+    ``ConvRotInt8Tensor``, ``ConvRotTrellisTensor``, and mixed weight combinations.
 
-    Supports unquantized floating-point ``torch.Tensor`` weights (with autograd when
-    ``attention="sdpa"``, ``sparse=None``, and ``out=None``), ``ConvRotInt8Tensor``,
-    and ``ConvRotTrellisTensor``, including mixed weight combinations.
+    Optional pre-attention ``norm`` (:meth:`Norm.rms` or :meth:`Norm.layer`, including
+    ``weight_offset``, 2-D grouped ``[G, D]`` with ``G * D == H``, :meth:`Norm.gated`,
+    and :meth:`Norm.modulated` AdaLN/FiLM; mutually exclusive with
+    :class:`PreparedActivation`) normalizes ``input`` before projecting Q (and K/V when
+    ``kv_input is None``, plus optional ``attn_gate_weight`` and ``coarse_gate_weight``),
+    fusing directly into ConvRot INT8 input preparation on quantized weights.
 
-    Selects the dense attention backend explicitly via ``attention``:
+    When all weights are eligible ``ConvRotInt8Tensor`` (``head_dim`` 64 or 128) with
+    optional per-head Q/K :meth:`Norm.rms` (positive ``eps``, including ``weight_offset``)
+    and split-half RoPE, dispatches to the fused direct-to-INT8 Q/K/V + bounded
+    ``workspace_bytes`` attention-to-output fast path (with fused gated residual updates,
+    zero-copy in place when ``out is residual``; eager/static dense calls with
+    ``attn_gate_weight`` whose full-sequence gate exceeds ``workspace_bytes`` route to the
+    Q-chunked general path). Multi-chunk fused paths and ``SparsePiperConfig`` disable
+    automatic Inductor CUDA graph capture (``cudagraph_unsafe``); use explicit CUDA graphs
+    for fixed shapes.
 
-    - ``"piper"`` (default): runs quantized :func:`piper_attention` across unquantized,
-      quantized, and mixed weights (FP16/BF16, ``head_dim`` 64, 128, or 256, inference-only,
-      supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU; ``meta`` and CUDA ``FakeTensorMode``
-      tracing supported). When all weights are eligible ``ConvRotInt8Tensor`` (``head_dim``
-      64 or 128) on supported NVIDIA (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``) or
-      AMD RDNA4 GPUs with optional per-head Q/K :meth:`Norm.rms` (positive ``eps``,
-      including non-zero ``weight_offset``) and optional split-half RoPE, dispatches
-      directly to fused direct-to-INT8 Q/K/V projection, bounded ``workspace_bytes``
-      query-window attention-to-output projection (soft cap on ephemeral per-chunk
-      query-window scratch; default 512 MiB; clamped to at least one aligned query tile and
-      capped at 8192 query rows; excludes caller inputs, full-sequence K/V, and the returned
-      output tensor; validated and otherwise ignored on non-ConvRot-INT8, general, and
-      ``"sdpa"`` paths), and fused in-place gated residual updates (when ``out is residual``).
-      Ungated, unmodulated :meth:`Norm.layer` or zero ``eps`` run on the general path.
-      Multi-chunk fused paths and ``SparsePiperConfig`` disable automatic Inductor CUDA
-      graph capture (``cudagraph_unsafe``); use explicit CUDA graphs when shapes/profiles
-      are fixed.
-    - ``"sdpa"``: runs floating-point PyTorch SDPA (unquantized, quantized, or mixed weights;
-      CPU/GPU, FP16/BF16/FP32/FP64, arbitrary ``head_dim``, and autograd for unquantized
-      weights with ``out=None``). Bypasses the fused ConvRot INT8 attention path and
-      cannot be combined with ``sparse``.
+    On the general path (``head_dim=256``, unquantized, ``ConvRotTrellisTensor``, mixed
+    weights, or ``Norm.layer`` / ``eps=0`` Q/K norms), fuses per-head QK-RMSNorm and
+    split-half RoPE via :func:`prepare_attention_qkv`, fuses ``attn_gate`` /
+    ``attn_gate_weight`` into ConvRot ``o_proj`` preparation, and honors
+    ``workspace_bytes`` (default 512 MiB soft cap on ephemeral per-chunk query scratch)
+    via K/V-once, Q-chunked execution over :func:`piper_attention`.
 
-    Pass ``sparse=SparsePiperConfig(...)`` (with ``sparse_key_blocks``) for
-    block-sparse DiT attention with optional coarse residual (``coarse_gate`` or
-    fused ``coarse_gate_weight``); omit ``sparse`` for dense attention (self or
-    cross-attention via ``kv_input``, with optional ``is_causal`` and sliding window).
-    Optional ``sinks`` (strided 1-D ``[q_heads]``) folds natural-log attention
-    sinks across dense, sparse, SDPA, and fused ConvRot INT8 paths (including
-    bounded ``workspace_bytes``). Optional ``attn_gate`` (strided
-    4-D ``[batch, seq_q, q_heads, 1]`` or ``[batch, seq_q, q_heads, head_dim]``)
-    applies ``attn_out * sigmoid(attn_gate)`` in FP32 (or FP64 under ``"sdpa"``)
-    immediately before ``o_proj`` across general and chunked ConvRot INT8 paths.
+    Pass ``sparse=SparsePiperConfig(...)`` (with ``sparse_key_blocks``) for block-sparse
+    self-attention with optional coarse residual (``coarse_gate`` or
+    ``coarse_gate_weight``); omit ``sparse`` for dense self/cross-attention (with optional
+    ``is_causal``, ``window_left``, ``window_right``). Optional ``sinks`` (1-D ``[q_heads]``)
+    folds natural-log sinks, and mutually exclusive ``attn_gate`` (``[B, S, q_heads, 1|D]``)
+    or projected ``attn_gate_weight`` (``[q_heads, H]`` or ``[q_heads * D, H]`` with
+    optional ``attn_gate_bias``) applies ``attn_out * sigmoid(gate)`` in FP32 before
+    ``o_proj``.
     """
     plan = validate_projected_attention(
         input,
-        WeightsSpec(q_weight, k_weight, v_weight, o_weight, q_bias, k_bias, v_bias, o_bias),
+        WeightsSpec(
+            q_weight,
+            k_weight,
+            v_weight,
+            o_weight,
+            q_bias,
+            k_bias,
+            v_bias,
+            o_bias,
+            attn_gate_weight,
+            attn_gate_bias,
+        ),
         SparseSpec(
             config=sparse,
             key_blocks=sparse_key_blocks,
@@ -130,6 +136,7 @@ def projected_attention(  # noqa: PLR0913
         ),
         head_dim=head_dim,
         kv_input=kv_input,
+        norm=norm,
         q_norm=q_norm,
         k_norm=k_norm,
         cos=cos,
@@ -137,7 +144,6 @@ def projected_attention(  # noqa: PLR0913
         kv_cos=kv_cos,
         kv_sin=kv_sin,
         scale=scale,
-        attention=attention,
         is_causal=is_causal,
         window_left=window_left,
         window_right=window_right,
@@ -153,4 +159,4 @@ def projected_attention(  # noqa: PLR0913
     return dispatch_projected_attention(input, plan)
 
 
-__all__ = ["ProjectedAttentionBackend", "projected_attention"]
+__all__ = ["projected_attention"]

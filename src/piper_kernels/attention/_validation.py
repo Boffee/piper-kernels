@@ -246,20 +246,6 @@ def validate_attention_gate(
         )
 
 
-def apply_attention_gate(
-    attended: torch.Tensor,
-    attn_gate: torch.Tensor,
-) -> torch.Tensor:
-    """Apply ``attended * sigmoid(attn_gate)`` in FP32 (or FP64) and cast back."""
-    calc_dtype = (
-        torch.float64
-        if attended.dtype is torch.float64 or attn_gate.dtype is torch.float64
-        else torch.float32
-    )
-    gated = attended.to(dtype=calc_dtype) * torch.sigmoid(attn_gate.to(dtype=calc_dtype))
-    return gated.to(dtype=attended.dtype)
-
-
 _INT64_MAX = (1 << 63) - 1
 
 
