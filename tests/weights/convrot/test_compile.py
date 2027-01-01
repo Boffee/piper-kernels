@@ -144,7 +144,7 @@ def test_generic_primitives_compile(target, dtype, operation):
         signature = {
             "input_ptr": f"*{dtype}",
             "output_ptr": f"*{dtype}",
-            "row_width": "i32",
+            "row_width": "i64",
             "tiles_per_row": "i64",
         }
         constants = {
@@ -244,7 +244,7 @@ def test_convrot_int8_dequantize_compiles_zero_spills_zero_lds(
                     "qdata_ptr": "*i8",
                     "scale_ptr": "*fp32",
                     "output_ptr": out_dtype,
-                    "row_width": "i32",
+                    "row_width": "i64",
                     "rows_per_slot": "i64",
                     "tiles_per_row": "i64",
                     "q_slot_stride": "i64",

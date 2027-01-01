@@ -16,7 +16,7 @@ def convrot_int8_dequantize_groups_kernel(
     qdata_ptr,
     scale_ptr,
     output_ptr,
-    row_width,
+    row_width: tl.int64,
     rows_per_slot: tl.int64,
     tiles_per_row: tl.int64,
     q_slot_stride: tl.int64,
@@ -31,19 +31,18 @@ def convrot_int8_dequantize_groups_kernel(
     pid = tl.program_id(0).to(tl.uint32)
     tiles_u32 = tiles_per_row.to(tl.uint32)
     flat_row_u32 = pid // tiles_u32
-    pid_tile = (pid - flat_row_u32 * tiles_u32).to(tl.int32)
+    tile_in_row = (pid - flat_row_u32 * tiles_u32).to(tl.int64)
     flat_row = flat_row_u32.to(tl.int64)
 
-    aligned_width = tl.cast((tl.cast(row_width, tl.uint32) // group_size) * group_size, tl.int32)
-    width_i64 = aligned_width.to(tl.int64)
-    offs = pid_tile * tile_cols + tl.arange(0, tile_cols)
-    col_mask = offs < aligned_width
+    col_base = tile_in_row * tile_cols
+    offs = tl.arange(0, tile_cols)
+    col_mask = col_base + offs < row_width
 
     if spatial_size == 1:
         rows_u32 = rows_per_slot.to(tl.uint32)
         slot_u32 = flat_row_u32 // rows_u32
         row_in_slot = (flat_row_u32 - slot_u32 * rows_u32).to(tl.int64)
-        q_row_off = slot_u32.to(tl.int64) * q_slot_stride + row_in_slot * width_i64
+        q_row_off = slot_u32.to(tl.int64) * q_slot_stride + row_in_slot * row_width
         s_off = slot_u32.to(tl.int64) * s_slot_stride + row_in_slot
         out_ch = flat_row
         sp = flat_row
@@ -51,10 +50,10 @@ def convrot_int8_dequantize_groups_kernel(
         out_ch_u32 = flat_row_u32 // spatial_size
         sp = (flat_row_u32 - out_ch_u32 * spatial_size).to(tl.int64)
         out_ch = out_ch_u32.to(tl.int64)
-        q_row_off = flat_row * width_i64
+        q_row_off = flat_row * row_width
         s_off = out_ch
 
-    q_vals = tl.load(qdata_ptr + q_row_off + offs, mask=col_mask, other=0).to(tl.float32)
+    q_vals = tl.load(qdata_ptr + q_row_off + col_base + offs, mask=col_mask, other=0).to(tl.float32)
     scale_val = tl.load(scale_ptr + s_off).to(tl.float32)
     values = rotate_hadamard_groups(
         q_vals * scale_val,
@@ -67,9 +66,9 @@ def convrot_int8_dequantize_groups_kernel(
     out_vals = values.to(output_ptr.dtype.element_ty)
 
     if spatial_size == 1:
-        tl.store(output_ptr + flat_row * width_i64 + offs, out_vals, mask=col_mask)
+        tl.store(output_ptr + flat_row * row_width + col_base + offs, out_vals, mask=col_mask)
     else:
-        out_base = output_ptr + (out_ch * width_i64) * spatial_size + sp
+        out_base = output_ptr + (out_ch * row_width + col_base) * spatial_size + sp
         tl.store(out_base + offs.to(tl.int64) * spatial_size, out_vals, mask=col_mask)
 
 
