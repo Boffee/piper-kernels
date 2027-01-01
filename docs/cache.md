@@ -62,8 +62,9 @@ between GPU kernels and the caller's host polling worker:
   (`16`), `tag: int32` (`20`), `flags: int32` (`24`); bytes `28..63` are reserved padding.
 - **Cacheline 1 (CPU → GPU):** `ack_seq: int64` (offset `64`, release-store after populating
   `src_ptrs`/`dst_ptrs` and `status`), `status: int32` (`72`; `0` = OK, nonzero = error
-  sentinel). On nonzero `status`, the GPU latches `mailbox.status` and short-circuits without
-  executing copies or signaling `done_seq`—host workers must not wait for `done_seq` on error.
+  sentinel). On nonzero `status`, the GPU latches the poison/fault state and short-circuits
+  without executing copies or signaling `done_seq`—host workers must not wait for `done_seq` on
+  error.
 - **Cacheline 2 (GPU → CPU):** `done_seq: int64` (offset `128`, release-store after all GPU
   blocks finish reading `src_ptrs` and flushing D2H writes to `dst_ptrs`, allowing the host
   worker to drop read/write pins or drain bounce buffers).
@@ -78,6 +79,18 @@ between GPU kernels and the caller's host polling worker:
   `dst_ptrs: uint64[max_slabs, max_items]` (`specs.off_dst_ptrs`). Pointers are GPU-accessible
   device addresses (`0` skips that item/direction); the host worker returns direct mapped
   pinned pointers for zero-copy hits or bounce-buffer pointers for pageable/storage fallback.
+- **Ring-trailer fault cacheline (GPU → CPU, offset `specs.off_fault = num_slots * slot_bytes`):**
+  A dedicated 64-byte cacheline at the end of the ring (`specs.ring_bytes = specs.off_fault + 64`)
+  holding a single zero-initialized `int64` fault latch (`0` when healthy, never written on the
+  happy path so CPU threads read it from L1-Shared cache with zero false sharing). On any GPU
+  fault, the doorbell release-stores `(seq << 8) | fault_code` once (`1` = `ack_seq` timeout,
+  `2` = `free_gen` timeout, `3` = nonzero host `status`, `4` = submit while non-blocking
+  exchange pending, `5` = invalid `complete_()` pending state). Host status checks can poll this
+  word lock-free with zero GPU syncs (even while the worker thread is stalled); workers should
+  poll it in both the `req_seq` idle loop (aborting before staging a poisoned request) and the
+  `done_seq` wait loop, re-checking `done_seq == expected_seq` once after observing a nonzero
+  fault word (Acquire) so a completed request `N` commits cleanly if request `N + 1` immediately
+  faulted.
 - **128-bit vector transfer alignment:** For any slab whose `slot_bytes`, `slab.data_ptr()`,
   and (for 2-D slabs) `slab.stride(0)` are multiples of 16 bytes, `cache_exchange_slabs_`
   issues 128-bit (`v4`/`b128`) streaming loads/stores on NVIDIA and AMD RDNA4 and **requires
@@ -89,11 +102,14 @@ between GPU kernels and the caller's host polling worker:
 - **Zero-work fast paths:** `cache_exchange_slabs_` exits on GPU without signaling the host
   worker when `slice_start >= num_ops[0]`, all slice item IDs are `< 0`, or a GPU-source `put`
   has zero evictions.
-- **Fault / timeout poison latch:** On poll timeout or nonzero host `status`, `HostMailbox`
-  latches the failing step into `mailbox.status` (`state[2:3]` of `int64[4]`). All subsequent
-  launches short-circuit immediately so captured CUDA/HIP Graphs never hang or trip Windows
-  WDDM TDR. Never clear `status` alone—synchronize both GPU and host worker, then recreate or
-  zero both the ring and `mailbox.state`.
+- **Fault / timeout poison latch:** On any poll timeout, nonzero host `status`, or split-phase
+  misuse, `HostMailbox` poisons GPU `state[2]` (`active_seq = -2` in
+  `int64[3] = [seq, arrive, active_seq]`) and release-stores packed `(seq << 8) | fault_code`
+  once into mapped host `ring[specs.off_fault]`. All subsequent launches short-circuit
+  immediately (preserving the first fault and never hanging captured CUDA/HIP Graphs or
+  tripping Windows WDDM TDR), while the host observes the fault immediately with zero GPU
+  synchronizations. Never clear the latch alone—synchronize both GPU and host worker, then
+  recreate or zero both the ring and `mailbox.state`.
 - **Deadlock-free 2-launch design, single-stream split & auto-chunking:** Every synchronous
   exchange runs a 1-CTA doorbell followed by bounded multi-CTA copy launches (PDL-overlapped on
   `sm120`/`sm121`, stream-ordered on `sm80`–`sm89` and `gfx1200`/`gfx1201`), avoiding
@@ -108,10 +124,11 @@ between GPU kernels and the caller's host polling worker:
   `pending.complete_()` (polls `ack_seq`, runs D2H/H2D slab copies, and rings `done_seq`) on the
   same GPU stream. `PendingExchange` is single-use—calling `complete_()` twice raises
   `RuntimeError` and drops references on completion. Strict single-in-flight ordering is enforced
-  on GPU via `mailbox.state[3]` for host-backed plans (`fetch_items` or `evict_items` present with
-  a non-empty slice): starting another exchange while a non-blocking submission is pending latches
-  `mailbox.status` cleanly instead of deadlocking (host-less VRAM-only `put_sources` plans bypass
-  the doorbell and run their copy in `complete_()`).
+  on GPU via `mailbox.state[2]` (`active_seq`) for host-backed plans (`fetch_items` or
+  `evict_items` present with a non-empty slice): starting another exchange while a non-blocking
+  submission is pending poisons `active_seq = -2` and publishes the fault to
+  `ring[specs.off_fault]` cleanly instead of deadlocking (host-less VRAM-only `put_sources` plans
+  bypass the doorbell and run their copy in `complete_()`).
 - **Exclusive resident vs. scratch handoff (`promoted_flags`):** Promoted items land in local
   slots `< directory.num_resident` while temporary scratch spills land in `>= num_resident`
   (always reporting `evict_items[i] == -1`). `ExchangePlan` carries `num_resident` into

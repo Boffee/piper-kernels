@@ -1214,7 +1214,8 @@ def cache_exchange_slabs_(  # noqa: PLR0913 - public bidirectional HostMailbox e
     ``done_seq``. Referenced tensors must remain unmodified until ``complete_()`` finishes.
     Handles are single-use (calling ``complete_()`` twice raises ``RuntimeError``); for
     host-backed plans, starting another exchange while a non-blocking submission is pending
-    latches ``mailbox.status`` cleanly on GPU instead of deadlocking.
+    poisons the mailbox (``state[2] = -2`` and ``ring[specs.off_fault]``) cleanly on GPU
+    instead of deadlocking.
     """
     operator = "cache_exchange_slabs_"
     require_bool(non_blocking, name="non_blocking")

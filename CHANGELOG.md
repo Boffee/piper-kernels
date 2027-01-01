@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking (`HostMailbox`):** unified `HostMailbox` fault signaling onto a dedicated 64-byte
+  ring-trailer cacheline (`HostMailboxSpecs.off_fault = num_slots * slot_bytes`,
+  `ring_bytes = off_fault + 64`, packed `(seq << 8) | fault_code`) so host workers and
+  zero-sync status checks immediately observe all GPU timeouts, host NACKs, and split-phase
+  misuse faults; collapsed GPU `HostMailbox.state` from `int64[4]` to `int64[3]`
+  (`[seq, arrive, active_seq]` with `-2` as the poison sentinel) and removed the VRAM-only
+  `HostMailbox.status` property, saving one VRAM state load per doorbell and copy CTA; updated
+  `tests/public_api_snapshot.txt`.
 - **Breaking (`projected_attention`):** removed `attention` (`"piper"` / `"sdpa"`) and
   `ProjectedAttentionBackend` from `piper_kernels.attention.projected_attention`; the operator is
   now strictly GPU FP16/BF16 inference-only Piper Attention (`head_dim` 64, 128, or 256 on
