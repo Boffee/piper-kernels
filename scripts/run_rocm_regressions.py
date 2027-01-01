@@ -11,60 +11,11 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[1]
 _MIN_TRITON_VERSION = (3, 9)
 
-# Use this checkout even when the environment has another Piper wheel installed.
-sys.path.insert(0, str(_ROOT / "src"))
-
-_SUITE = (
-    "tests/attention/piper_attention/test_parity.py",
-    "tests/attention/piper_attention/test_amd.py",
-    "tests/attention/trellis_kv",
-    "tests/attention/test_attention_gate.py",
-    "tests/attention/test_attention_sinks.py",
-    "tests/attention/test_gqa.py",
-    "tests/attention/test_prepare_attention_qkv.py",
-    "tests/attention/test_projected_attention.py",
-    "tests/attention/test_qk_quantization.py",
-    "tests/attention/ring_kv",
-    "tests/attention/test_sparse_indexer.py",
-    "tests/candidate_selector",
-    "tests/cache",
-    "tests/conv3d",
-    "tests/dynamic_conv",
-    "tests/linear/convrot/int8/test_amd.py",
-    "tests/linear/convrot/int8/test_residual.py",
-    "tests/linear/convrot/int8/test_paired_projection.py",
-    "tests/linear/convrot/int8/test_splitk.py",
-    "tests/linear/convrot/int8/test_generic.py",
-    "tests/linear/convrot/trellis",
-    "tests/linear/test_input_gate.py",
-    "tests/linear/test_multi_projections.py",
-    "tests/linear/test_sandwich_norm.py",
-    "tests/moe/test_contracts.py",
-    "tests/moe/test_unquantized.py",
-    "tests/moe/test_int8.py",
-    "tests/moe/test_prefill_and_features.py",
-    "tests/moe/test_trellis.py",
-    "tests/moe/test_trellis_amd.py",
-    "tests/moe/test_trellis_nvidia.py",
-    "tests/moe/test_moe_router.py",
-    "tests/trellis_format/test_decode.py",
-    "tests/trellis_format/test_encode.py",
-    "tests/weights/convrot/test_rotation.py",
-    "tests/weights/convrot/int8/test_trellis.py",
-    "tests/weights/test_fp8.py",
-    "tests/weights/test_mxfp.py",
-    "tests/ffn",
-    "tests/hyper_connections",
-    "tests/recurrent",
-    "tests/sampling",
-    "tests/test_activation.py",
-    "tests/test_norm.py",
-    "tests/test_stochastic_quantization.py",
-    "tests/triton/test_last_cta_gpu.py",
-    "tests/attention/sparse_piper_attention/test_dispatch.py",
-    "tests/attention/sparse_piper_attention/test_amd_attention.py",
-    "tests/attention/convrot_int8_piper/test_amd.py",
-    "tests/attention/convrot_int8_piper/test_output.py",
+# Use this checkout (including child processes) even when another Piper wheel is installed.
+_SRC = str(_ROOT / "src")
+sys.path.insert(0, _SRC)
+os.environ["PYTHONPATH"] = (
+    f"{_SRC}{os.pathsep}{os.environ['PYTHONPATH']}" if os.environ.get("PYTHONPATH") else _SRC
 )
 
 
@@ -137,7 +88,7 @@ def main() -> int:
     os.chdir(_ROOT)
     # Serial execution bounds VRAM and isolates tests that count compiled kernels.
     # Clearing addopts also works in provisioned environments without pytest-xdist.
-    return int(pytest.main(["-o", "addopts=", "-m", "gpu", "-ra", *_SUITE, *sys.argv[1:]]))
+    return int(pytest.main(["-o", "addopts=", "-m", "gpu", "-ra", *sys.argv[1:]]))
 
 
 if __name__ == "__main__":

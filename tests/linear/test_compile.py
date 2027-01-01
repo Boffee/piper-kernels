@@ -15,6 +15,9 @@ from _compile_resources import (
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from piper_kernels._triton.grid import supports_warp32_rotation, warp32_num_warps
+from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels._tuning import row_reduction_num_warps
 from piper_kernels.weights._convrot.int8.validation import can_fuse_grouped_in_row
 
 
@@ -342,17 +345,17 @@ def test_fused_norm_rotate_quantize_dynamic_matches_eager_codegen(
 
 
 _ALL_REDUCE_NORM_CASES = [
-    ("p2p-w2-k2048", ("p2p_push", 2, 2048, 8, True, False)),
-    ("host-w4-k4096", ("host_mapped", 4, 4096, 8, True, False)),
-    ("p2p-w2-k8192", ("p2p_push", 2, 8192, 16, True, False)),
-    ("host-w2-k2048-unaligned", ("host_mapped", 2, 2048, 8, False, False)),
-    ("p2p-w2-k8192-adaln-inln", ("p2p_push", 2, 8192, 16, True, True)),
-    ("host-w4-k8192-adaln-inln", ("host_mapped", 4, 8192, 16, True, True)),
+    ("p2p-w2-k2048", ("p2p_push", 2, 2048, True, False)),
+    ("host-w4-k4096", ("host_mapped", 4, 4096, True, False)),
+    ("p2p-w2-k8192", ("p2p_push", 2, 8192, True, False)),
+    ("host-w2-k2048-unaligned", ("host_mapped", 2, 2048, False, False)),
+    ("p2p-w2-k8192-adaln-inln", ("p2p_push", 2, 8192, True, True)),
+    ("host-w4-k8192-adaln-inln", ("host_mapped", 4, 8192, True, True)),
 ]
 
 
 @pytest.mark.parametrize(
-    ("target", "transport", "world_size", "block_k", "num_warps", "is_vec16", "adaln_inln"),
+    ("target", "transport", "world_size", "block_k", "is_vec16", "adaln_inln"),
     [
         *(
             pytest.param(
@@ -365,6 +368,12 @@ _ALL_REDUCE_NORM_CASES = [
             for cid, case in _ALL_REDUCE_NORM_CASES
         ),
         pytest.param(
+            hip_target("gfx1200"),
+            *_ALL_REDUCE_NORM_CASES[1][1],
+            marks=REQUIRES_LINUX_HIP,
+            id="hip-gfx1200-host-w4-k4096",
+        ),
+        pytest.param(
             cuda_target(80),
             *_ALL_REDUCE_NORM_CASES[0][1],
             id="cuda-80-p2p-w2-k2048",
@@ -374,7 +383,6 @@ _ALL_REDUCE_NORM_CASES = [
             "host_mapped",
             4,
             4096,
-            8,
             True,
             True,
             id="cuda-80-host-w4-k4096-adaln-inln",
@@ -384,7 +392,6 @@ _ALL_REDUCE_NORM_CASES = [
             "host_mapped",
             4,
             4096,
-            8,
             True,
             True,
             id="cuda-89-host-w4-k4096-adaln-inln",
@@ -396,11 +403,13 @@ def test_all_reduce_norm_rotate_quantize_kernel_compiles_zero_spills(
     transport: str,
     world_size: int,
     block_k: int,
-    num_warps: int,
     is_vec16: bool,
     adaln_inln: bool,
 ) -> None:
     int8_kernels = _load_int8_kernels()
+    accel = AcceleratorTarget.from_compiler_target(target)
+    use_warp32 = supports_warp32_rotation(accel, block_k, 256)
+    num_warps = warp32_num_warps(block_k) if use_warp32 else row_reduction_num_warps(block_k)
     sig = {
         "x_ptr": "*bf16",
         "res_ptr": "*bf16",
@@ -470,7 +479,7 @@ def test_all_reduce_norm_rotate_quantize_kernel_compiles_zero_spills(
         "has_static_scale": False,
         "accelerator_backend": target.backend,
         "reciprocal_scale": target.backend == "hip",
-        "use_warp32": block_k <= 4096,
+        "use_warp32": use_warp32,
         "pdl_launch_dependents": target.backend == "cuda" and target.arch >= 120,
         "has_input_norm": True,
         "input_norm_is_layer": adaln_inln,

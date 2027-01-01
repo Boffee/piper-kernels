@@ -14,7 +14,11 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from piper_kernels._norm import ModLaunchPlan, plan_mod_launch
 from piper_kernels._norm.validation import InputNormLaunchArgs, Norm, unpack_input_norm_launch_args
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.grid import warp32_launch_config
+from piper_kernels._triton.grid import (
+    supports_warp32_rotation,
+    warp32_launch_config,
+    warp32_num_warps,
+)
 from piper_kernels._triton.runtime import cdiv as _cdiv
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.runtime import launch_serialized_kernel as _launch_kernel
@@ -412,18 +416,9 @@ def all_reduce_norm_rotate_quantize_input(  # noqa: PLR0913 - fused collective+p
     slot_elems = slot_bytes // elem_bytes
     row_slot_units = _cdiv(row_width_int, vec_elems)
     block_k = max(group_size, triton.next_power_of_2(row_width_int))
-    default_warps = row_reduction_num_warps(block_k)
-    # Keep grid=(rows,) for _advance_step; only enable warp32 when launch preserves 1 CTA/row.
-    use_warp32, num_warps, grid_x = warp32_launch_config(
-        resolved,
-        rows,
-        block_k,
-        group_size,
-        default_num_warps=default_warps,
-        num_wgps=device_multiprocessor_count(input_2d.device),
-    )
-    if grid_x != rows:
-        use_warp32, num_warps = False, default_warps
+    # Collective mailboxes bind block_id == row_idx (grid_x == rows), so never pad or drop warp32.
+    use_warp32 = supports_warp32_rotation(resolved, block_k, group_size)
+    num_warps = warp32_num_warps(block_k) if use_warp32 else row_reduction_num_warps(block_k)
     backend = select_vendor_backend(resolved)
     is_vec16 = (input_2d.data_ptr() % 16 == 0) and (row_width_int % vec_elems == 0)
     row_units = row_width_int // vec_elems if is_vec16 else row_width_int

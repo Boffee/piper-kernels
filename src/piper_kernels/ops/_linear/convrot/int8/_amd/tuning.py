@@ -98,9 +98,10 @@ def _is_rdna4_residual_tile(cfg: TileConfig) -> bool:
 
 
 def _check_amd_table(tuning: AmdArchTuning, arch: str | None) -> None:
-    if arch == "gfx1201" and not any(_is_rdna4_residual_tile(e.config) for e in tuning.gemm.tiles):
+    if not any(_is_rdna4_residual_tile(e.config) for e in tuning.gemm.tiles):
+        label = arch or "amd"
         raise ValueError(
-            "gfx1201: gemm WaveSchedule must include at least one 128m RDNA4 residual tile "
+            f"{label}: gemm WaveSchedule must include at least one 128m RDNA4 residual tile "
             "(128x128x128 or 128x256x64, num_warps=8, num_stages=2)"
         )
 

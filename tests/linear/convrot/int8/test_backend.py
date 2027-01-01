@@ -750,13 +750,14 @@ def test_nvidia_supports_prepared_swiglu_covers_sm8x_and_sm120_alignment() -> No
 def test_amd_supports_prepared_swiglu_enforces_rdna4_row_and_srd_bounds() -> None:
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     gfx1200 = AcceleratorTarget("hip", "gfx1200")
+    gfx1100 = AcceleratorTarget("hip", "gfx1100")
     weight = torch.empty((14_336, 5_376), device="meta", dtype=torch.int8)
     ffn_weight = torch.empty((2_560, 256), device="meta", dtype=torch.int8)
 
     assert amd.supports_prepared_swiglu(
         ffn_weight, ffn_weight, torch.bfloat16, rows=1_029, target=gfx1201
     )
-    assert not amd.supports_prepared_swiglu(
+    assert amd.supports_prepared_swiglu(
         ffn_weight, ffn_weight, torch.bfloat16, rows=1_029, target=gfx1200
     )
 
@@ -769,8 +770,9 @@ def test_amd_supports_prepared_swiglu_enforces_rdna4_row_and_srd_bounds() -> Non
     assert not amd.supports_prepared_swiglu(
         weight, weight, torch.float32, rows=4_096, target=gfx1201
     )
+    assert amd.supports_prepared_swiglu(weight, weight, torch.bfloat16, rows=4_096, target=gfx1200)
     assert not amd.supports_prepared_swiglu(
-        weight, weight, torch.bfloat16, rows=4_096, target=gfx1200
+        weight, weight, torch.bfloat16, rows=4_096, target=gfx1100
     )
 
     paired_plan = amd.default_execution_plan(weight, target=gfx1201, rows=4_096)

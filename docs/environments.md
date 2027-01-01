@@ -51,7 +51,7 @@ performance. Run regressions before relying on unmeasured targets.
 
 ### ROCm regressions
 
-Run the focused RDNA4 suite serially with the ROCm environment's Python (on
+Run the RDNA4 GPU regression suite serially with the ROCm environment's Python (on
 Windows, use `Scripts/python.exe`):
 
 ```shell

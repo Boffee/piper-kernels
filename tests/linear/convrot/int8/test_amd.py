@@ -11,10 +11,10 @@ import pytest
 import torch
 from _accelerators import (
     ensure_convrot_int8_linear_ops,
-    exact_gfx1201_available,
     forbid_triton_driver,
     mock_rocm_target,
     mock_triton_driver,
+    rdna4_available,
 )
 from _compile_capture import TargetCapturePass
 from _oracles import apply_activation, dynamic_quantize_rows, rotate_groups
@@ -221,7 +221,7 @@ def test_rdna4_preparation_matmul_and_seed_policies() -> None:
     ) == (0, seed, 0, 0)
 
 
-def test_gfx1201_paired_and_swiglu_selection_boundaries() -> None:
+def test_rdna4_paired_and_swiglu_selection_boundaries() -> None:
     sel = amd_backend.select_execution_plan
     for arch, dt, r, n, k, stride, override_plan, exp in (
         ("gfx1201", _BF16, 4096, 14336, 5376, 28672, None, True),
@@ -232,7 +232,7 @@ def test_gfx1201_paired_and_swiglu_selection_boundaries() -> None:
         ("gfx1201", _BF16, 4096, 14336, 5376, 28672, {"gemm_block_n": 128}, True),
         ("gfx1201", _BF16, 40960, 14336, 5376, 28672, None, False),
         ("gfx1201", _FP32, 20480, 14336, 5376, 28672, None, False),
-        ("gfx1200", _BF16, 4096, 14336, 5376, 28672, None, False),
+        ("gfx1200", _BF16, 4096, 14336, 5376, 28672, None, True),
         ("gfx1201", _BF16, 4096, 320, 512, 640, None, False),
         ("gfx1201", _BF16, 4096, 512, 224, 1024, None, False),
         ("gfx1201", _BF16, 100000, 14336, 5376, 28672, None, False),
@@ -274,7 +274,7 @@ def test_gfx1201_paired_and_swiglu_selection_boundaries() -> None:
         ("gfx1201", _FP16, None, 16384, 6144, True),
         ("gfx1201", _BF16, 200000, 14336, 5376, False),
         ("gfx1201", _FP32, None, 14336, 5376, False),
-        ("gfx1200", _BF16, None, 14336, 5376, False),
+        ("gfx1200", _BF16, None, 14336, 5376, True),
         ("gfx1201", _BF16, 4096, 320, 512, False),
         ("gfx1201", _BF16, 4096, 512, 224, False),
     )
@@ -483,7 +483,7 @@ def test_amd_short_batch_projections_match_reference(rows: int, paired: bool) ->
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not exact_gfx1201_available(), reason="requires ROCm gfx1201")
+@pytest.mark.skipif(not rdna4_available(), reason="requires AMD RDNA4 GPU")
 @pytest.mark.parametrize(
     "spec",
     [
@@ -493,7 +493,7 @@ def test_amd_short_batch_projections_match_reference(rows: int, paired: bool) ->
         (1024, 256, 320, False),
     ],
 )
-def test_gfx1201_swiglu_fallback_boundaries_match_reference(
+def test_rdna4_swiglu_fallback_boundaries_match_reference(
     spec: tuple[int, int, int, bool],
 ) -> None:
     rows, width, cols, exp_fused = spec

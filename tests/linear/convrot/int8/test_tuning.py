@@ -622,6 +622,15 @@ def test_amd_validate_gemm_config_rejects_physical_overflows(
         _validate_amd_tile(bad_cfg, arch="gfx1201")
 
 
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+def test_amd_validate_tuning_requires_rdna4_residual_tile(arch: str) -> None:
+    tuning = amd_tuning.ARCH_TUNINGS[arch]
+    small_only = tuple(e for e in tuning.gemm.tiles if e.config.block_m < 128)
+    assert small_only
+    with pytest.raises(ValueError, match="128m RDNA4 residual tile"):
+        amd_tuning.validate_tuning(replace(tuning, gemm=WaveSchedule(tiles=small_only)), arch=arch)
+
+
 def test_allow_dp4a_gemv_decoupled_from_entry_gemm_tile() -> None:
     """Verify dp4a GEMV eligibility tracks dp4a_gemv_max_rows regardless of GEMM tile shape."""
     sm89 = AcceleratorTarget("cuda", "sm89")

@@ -8,8 +8,8 @@ from dataclasses import replace
 import pytest
 import torch
 from _accelerators import (
-    exact_gfx1201_available,
     exact_sm120_available,
+    rdna4_available,
     sm8x_available,
 )
 from _triton_inspection import capture_triton_launches
@@ -28,7 +28,7 @@ from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuni
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights import ConvRotInt8Tensor
 
-_TUNED_SPLITK_AVAILABLE = exact_gfx1201_available() or exact_sm120_available() or sm8x_available()
+_TUNED_SPLITK_AVAILABLE = rdna4_available() or exact_sm120_available() or sm8x_available()
 
 
 def _amd_single_tile_backend(bm: int, bn: int, bk: int) -> amd_backend_mod.AmdBackend:
