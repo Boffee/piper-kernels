@@ -22,7 +22,6 @@ from ._routing import (
     _compute_coarse_blocks_unchecked,
     _packed_routes_and_coarse_from_summaries,
     build_force_block_bitmask,
-    packed_routes_from_sequences,
     packed_routes_from_summaries,
     select_minmax_scores,
     select_route_selector,
@@ -38,14 +37,11 @@ from .contracts import (
     PreparedQueryOperands,
     PreparedSparseOperands,
     PreparedValueOperands,
-    PrepInputs,
-    QKPrepInputs,
     SparsePiperBackend,
     WindowMode,
     validate_routing_mode,
 )
 from .validation import (
-    SUPPORTED_DTYPES,
     normalize_per_query_routes,
     validate_coarse_key_blocks,
     validate_coarse_scale,
@@ -99,40 +95,6 @@ def require_attention_backend(query: torch.Tensor) -> SparsePiperBackend:
     return backend
 
 
-def use_fused_operand_preparation(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    routing_mode: int,
-    *,
-    target: AcceleratorTarget | None = None,
-    backend: SparsePiperBackend | None = None,
-) -> bool:
-    """Fuse min/max summaries into Q/K quantization on native attention backends."""
-    if routing_mode == MEAN_ROUTING:
-        return False
-    if not (
-        query.device == key.device
-        and query.shape[-1] in SUPPORTED_HEAD_DIMS
-        and key.shape[-1] == query.shape[-1]
-        and query.stride(-1) == 1
-        and key.stride(-1) == 1
-        and query.dtype in SUPPORTED_DTYPES
-        and key.dtype == query.dtype
-    ):
-        return False
-    resolved = AcceleratorTarget.from_device(query.device) if target is None else target
-    resolved_backend = _select_vendor_backend(resolved) if backend is None else backend
-    if resolved_backend is None:
-        return False
-    return resolved_backend.plan_prep(
-        resolved,
-        PrepInputs(
-            head_dim=query.shape[-1],
-            routing_mode=routing_mode,
-        ),
-    ).use_fused_prep
-
-
 def run_coarse_blocks(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -171,8 +133,6 @@ def run_sparse_piper_attention(  # noqa: PLR0913
     force_block_indices: torch.Tensor | None = None,
     force_block_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
-    query_transform: QKPrepInputs | None = None,
-    key_transform: QKPrepInputs | None = None,
     backend: SparsePiperBackend | None = None,
 ) -> torch.Tensor:
     """Execute validated sparse routing and native attention outside Dynamo tracing."""
@@ -207,43 +167,13 @@ def run_sparse_piper_attention(  # noqa: PLR0913
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=False,
-            query_transform=query_transform,
-            key_transform=key_transform,
         ).with_per_query_routes(routes_4d, counts_3d, backend=resolved_backend)
         resolved_backend.launch_attention(
             prepared.context, prepared.query, output.transpose(1, 2), sinks=sinks
         )
         return output
     full_keep = layout.keeps_all_blocks(sparse_key_blocks)
-    sparse_key_rows = sparse_key_blocks * TILE_ROWS
-    sparse_key = key_bhsd[:, :, :sparse_key_rows]
-    force_block_mask = None
-    if force_block_indices is not None and not full_keep:
-        assert force_block_counts is not None
-        force_block_mask = build_force_block_bitmask(
-            force_block_indices, force_block_counts, sparse_key_blocks
-        )
-    fuse_summaries = not full_keep and use_fused_operand_preparation(
-        query_bhsd,
-        key_bhsd,
-        routing_mode,
-        backend=resolved_backend,
-    )
-    if not fuse_summaries:
-        if not full_keep and (query_transform is not None or key_transform is not None):
-            raise ValueError(
-                "Fused Q/K transforms in sparse Piper require fused summaries or full keep"
-            )
-        routes = packed_routes_from_sequences(
-            query_bhsd,
-            sparse_key,
-            layout,
-            routing_mode,
-            block_lengths,
-            force_block_mask=force_block_mask,
-            validate=False,
-            backend=resolved_backend,
-        )
+    if full_keep:
         output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
         prepared = resolved_backend.prepare(
             query_bhsd,
@@ -253,15 +183,14 @@ def run_sparse_piper_attention(  # noqa: PLR0913
             combined_value=value_bhsd,
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
-            query_transform=query_transform,
-            key_transform=key_transform,
-        ).with_routes(
-            routes.indices,
-            routes.head_keep_blocks,
-            routes.route_head_offsets,
-            backend=resolved_backend,
-        )
+        ).as_dense(backend=resolved_backend)
     else:
+        force_block_mask = None
+        if force_block_indices is not None:
+            assert force_block_counts is not None
+            force_block_mask = build_force_block_bitmask(
+                force_block_indices, force_block_counts, sparse_key_blocks
+            )
         operands = resolved_backend.prepare(
             query_bhsd,
             scale,
@@ -271,8 +200,7 @@ def run_sparse_piper_attention(  # noqa: PLR0913
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=True,
-            query_transform=query_transform,
-            key_transform=key_transform,
+            mean_pool_summary=(routing_mode == MEAN_ROUTING),
         )
         assert operands.query_summary is not None
         assert operands.key_summary is not None
@@ -332,8 +260,8 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
     key_scale: torch.Tensor,
     key_center: torch.Tensor,
     key_center_scale: torch.Tensor,
-    key_summary: torch.Tensor,
-    key_aux: torch.Tensor,
+    key_summary: torch.Tensor | None,
+    key_aux: torch.Tensor | None,
     value: torch.Tensor,
     value_scale_multiplier: torch.Tensor,
     value_mean: torch.Tensor,
@@ -407,6 +335,7 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
             key_summary,
             key_aux,
             routing_mode,
+            required=not ratio_profile.is_zero or coarse_scale is not None,
             batch=batch,
             kv_heads=kv_heads,
             head_dim=head_dim,
@@ -463,8 +392,8 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
     )
     return PreparedQuantizedSparsePiperContext(
         route_layout=layout,
-        key_summary=key_summary[:, :, :route_key_blocks],
-        key_aux=key_aux[:, :, :route_key_blocks],
+        key_summary=None if key_summary is None else key_summary[:, :, :route_key_blocks],
+        key_aux=None if key_aux is None else key_aux[:, :, :route_key_blocks],
         routing_mode=routing_mode,
         kernel_context=kernel_context,
         backend=resolved_backend,
@@ -513,9 +442,6 @@ def prepare_quantized_sparse_piper_query(
         )
     route_counts: torch.Tensor | None = None
     coarse_output: torch.Tensor | None = None
-    assert context.key_summary is not None
-    assert context.key_aux is not None
-    assert context.routing_mode is not None
     batch, heads, storage_rows, head_dim = query.shape
     query_blocks = storage_rows // TILE_ROWS
     resolved_summary = query_summary
@@ -537,6 +463,9 @@ def prepare_quantized_sparse_piper_query(
         route_indices = context.per_query_route_indices[:, :, chunk_slice]
         route_counts = context.per_query_route_counts[:, :, chunk_slice]
         if context.pooled_value is not None:
+            assert context.key_summary is not None
+            assert context.key_aux is not None
+            assert context.routing_mode is not None
             assert resolved_summary is not None
             assert context.coarse_scale is not None
             coarse_output = _coarse_blocks_from_summaries(
@@ -550,6 +479,9 @@ def prepare_quantized_sparse_piper_query(
             )
     else:
         assert context.route_layout is not None
+        assert context.key_summary is not None
+        assert context.key_aux is not None
+        assert context.routing_mode is not None
         assert resolved_summary is not None
         force_block_mask = context.force_block_mask
         if force_block_mask is not None:
@@ -884,5 +816,4 @@ __all__ = [
     "select_route_selector",
     "select_sequence_summaries",
     "supports_target",
-    "use_fused_operand_preparation",
 ]

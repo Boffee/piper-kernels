@@ -26,6 +26,7 @@ from piper_kernels.attention._piper.contracts import (
     DenseLaunchInputs,
     PreparedContextOperands,
     PreparedQueryOperands,
+    QKPrepInputs,
     SparsePiperBackend,
     WindowMode,
 )
@@ -111,13 +112,18 @@ class PreparedAttentionFixture:
 
 @dataclass(frozen=True, slots=True)
 class PrepWorkloadFixture:
-    """Deterministic BF16 Q/K/V tensors for fused Q/K preparation benchmarking."""
+    """Deterministic BHSD BF16 tensors and optional QK transform for prep benchmarking."""
 
     query_bhsd: torch.Tensor
     key_bhsd: torch.Tensor
-    value_bhsd: torch.Tensor
     sparse_key_blocks: int
     scale: float
+    emit_summaries: bool = True
+    mean_pool_summary: bool = False
+    query_transform: QKPrepInputs | None = None
+    key_transform: QKPrepInputs | None = None
+    block_lengths: torch.Tensor | None = None
+    check_key: bool = False
 
 
 def make_minmax_score_fixture(
@@ -331,7 +337,7 @@ def launch_prepared_attention_fixture(
     return fix.output_bshd
 
 
-def make_prep_workload_fixture(
+def make_prep_workload_fixture(  # noqa: PLR0913
     dev: torch.device,
     *,
     heads: int,
@@ -339,21 +345,53 @@ def make_prep_workload_fixture(
     seq: int,
     head_dim: int,
     seed: int,
+    emit_summaries: bool = True,
+    mean_pool_summary: bool = False,
+    fused_qk: bool = False,
+    partial_rope: bool = False,
+    rope_dtype: torch.dtype = torch.bfloat16,
+    padded: bool = False,
+    check_key: bool = False,
 ) -> PrepWorkloadFixture:
-    """Allocate deterministic BHSD BF16 tensors for fused Q/K preparation benchmarking."""
+    """Allocate deterministic sequence-major BHSD BF16 tensors and optional QK transforms."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
+    query_bhsd = (
+        torch.randn((1, seq, heads, head_dim), generator=gen, dtype=torch.bfloat16)
+        .to(dev)
+        .transpose(1, 2)
+    )
+    key_bhsd = (
+        torch.randn((1, seq, kv_heads, head_dim), generator=gen, dtype=torch.bfloat16)
+        .to(dev)
+        .transpose(1, 2)
+    )
+    q_transform: QKPrepInputs | None = None
+    k_transform: QKPrepInputs | None = None
+    if fused_qk:
+        rotary_dim = (head_dim // 4) * 3 if partial_rope else head_dim
+        q_nw = (torch.randn(head_dim, generator=gen, dtype=torch.float32) * 0.1 + 1.0).to(dev)
+        k_nw = (torch.randn(head_dim, generator=gen, dtype=torch.float32) * 0.1 + 1.0).to(dev)
+        angles = torch.randn((seq, rotary_dim), generator=gen, dtype=torch.float32) * 0.7
+        cos = torch.cos(angles).to(device=dev, dtype=rope_dtype).contiguous()
+        sin = torch.sin(angles).to(device=dev, dtype=rope_dtype).contiguous()
+        q_transform = QKPrepInputs(norm_weight=q_nw, norm_eps=1e-6, cos=cos, sin=sin)
+        k_transform = QKPrepInputs(norm_weight=k_nw, norm_eps=1e-6, cos=cos, sin=sin)
+    block_lengths = (
+        torch.full((seq // _BLOCK_ROWS,), _BLOCK_ROWS - 5, dtype=torch.int32, device=dev)
+        if padded
+        else None
+    )
     return PrepWorkloadFixture(
-        query_bhsd=torch.randn((1, heads, seq, head_dim), generator=gen, dtype=torch.bfloat16).to(
-            dev
-        ),
-        key_bhsd=torch.randn((1, kv_heads, seq, head_dim), generator=gen, dtype=torch.bfloat16).to(
-            dev
-        ),
-        value_bhsd=torch.randn(
-            (1, kv_heads, seq, head_dim), generator=gen, dtype=torch.bfloat16
-        ).to(dev),
-        sparse_key_blocks=seq // _BLOCK_ROWS,
+        query_bhsd=query_bhsd,
+        key_bhsd=key_bhsd,
+        sparse_key_blocks=seq // _BLOCK_ROWS if emit_summaries else 0,
         scale=float(head_dim) ** -0.5,
+        emit_summaries=emit_summaries,
+        mean_pool_summary=mean_pool_summary,
+        query_transform=q_transform,
+        key_transform=k_transform,
+        block_lengths=block_lengths,
+        check_key=check_key,
     )
 
 
@@ -361,17 +399,30 @@ def run_prep_workload_fixture(
     fix: PrepWorkloadFixture,
     backend: SparsePiperBackend,
 ) -> torch.Tensor:
-    """Execute fused Q/K quantization + min/max summary preparation through ``backend``."""
-    ops = backend.prepare(
+    """Execute Q and K preparation (plain or fused RMSNorm+RoPE, dense or sparse) on ``backend``."""
+    q_ops = backend.prepare_query(
         fix.query_bhsd,
         fix.scale,
-        sparse_key_blocks=fix.sparse_key_blocks,
-        combined_key=fix.key_bhsd,
-        combined_value=fix.value_bhsd,
-        emit_summaries=True,
+        block_lengths=fix.block_lengths,
+        emit_summaries=fix.emit_summaries,
+        mean_pool_summary=fix.mean_pool_summary,
+        transform=fix.query_transform,
     )
-    assert ops.query_summary is not None
-    return ops.query_summary
+    k_ops = backend.prepare_key(
+        fix.key_bhsd,
+        sparse_key_blocks=fix.sparse_key_blocks,
+        block_lengths=fix.block_lengths,
+        emit_summaries=fix.emit_summaries,
+        mean_pool_summary=fix.mean_pool_summary,
+        transform=fix.key_transform,
+    )
+    if fix.emit_summaries:
+        if fix.check_key:
+            assert k_ops.key_summary is not None
+            return k_ops.key_summary
+        assert q_ops.query_summary is not None
+        return q_ops.query_summary
+    return k_ops.key_scale if fix.check_key else q_ops.scale
 
 
 def compute_reference_attention(fix: AttentionFixture) -> torch.Tensor:
@@ -571,31 +622,83 @@ def build_prep_trait_harness(
     dev: torch.device,
     target: AcceleratorTarget,
     *,
-    seqs: Sequence[int] = (1024, 4096, 16384),
     make_be: Callable[[tuple[TraitValue, ...], BlockConfig], SparsePiperBackend],
     seed_base: int = 300,
 ) -> StageHarness[tuple[TraitValue, ...], BlockConfig]:
-    """Build a V2 TraitTable harness timing fused Q/K preparation per ``head_dim``."""
+    """Build a V2 TraitTable harness timing plain & fused Q/K prep (dense & sparse) per head_dim."""
+    # Timed matrix covers plain and fused QK-RMSNorm+RoPE across both dense and sparse Q/K.
+    timed_specs: tuple[tuple[int, bool, bool, bool], ...] = (
+        (4096, False, False, False),  # plain dense Q+K (checks Q scale)
+        (8192, True, False, True),  # plain sparse Q+K (checks K summary)
+        (8192, False, True, False),  # fused RMSNorm+RoPE dense Q+K (checks Q scale)
+        (8192, True, True, False),  # fused RMSNorm+RoPE sparse Q+K (checks Q summary)
+    )
+    # Spill probes cover dense/sparse (minmax & mean), full/partial FP32 RoPE, and block_lengths.
+    spill_specs: tuple[tuple[bool, bool, bool, bool, torch.dtype, bool], ...] = (
+        (False, False, False, False, torch.bfloat16, False),
+        (True, False, False, False, torch.bfloat16, True),
+        (False, False, True, False, torch.float32, False),
+        (True, False, True, False, torch.float32, True),
+        (False, False, True, True, torch.float32, False),
+        (True, False, True, True, torch.float32, True),
+        (True, True, True, True, torch.float32, True),
+    )
 
     @cache
-    def _fixture(head_dim: int, seq: int) -> PrepWorkloadFixture:
+    def _fixture(
+        head_dim: int,
+        seq: int,
+        emit_summaries: bool,
+        mean_pool_summary: bool,
+        fused_qk: bool,
+        partial_rope: bool,
+        rope_dtype: torch.dtype,
+        padded: bool,
+        check_key: bool,
+    ) -> PrepWorkloadFixture:
+        heads = 16 if head_dim == 256 else 32
+        kv_heads = 16
         return make_prep_workload_fixture(
-            dev, heads=8, kv_heads=4, seq=seq, head_dim=head_dim, seed=seed_base + head_dim + seq
+            dev,
+            heads=heads,
+            kv_heads=kv_heads,
+            seq=seq,
+            head_dim=head_dim,
+            emit_summaries=emit_summaries,
+            mean_pool_summary=mean_pool_summary,
+            fused_qk=fused_qk,
+            partial_rope=partial_rope,
+            rope_dtype=rope_dtype,
+            padded=padded,
+            check_key=check_key,
+            seed=(
+                seed_base
+                + head_dim
+                + seq
+                + int(emit_summaries) * 3
+                + int(mean_pool_summary) * 5
+                + int(fused_qk) * 7
+                + int(partial_rope) * 13
+            ),
         )
 
     def spills(trait_key: tuple[TraitValue, ...], cfg: BlockConfig) -> int:
         head_dim = int(trait_key[0])
         be = make_be(trait_key, cfg)
-        fix = _fixture(head_dim, seqs[0])
-        return all_launched_spills(
-            target, lambda _fix=fix, _be=be: run_prep_workload_fixture(_fix, _be)
-        )
+        probes: list[Callable[[], object]] = [
+            (lambda _fix=fix, _be=be: run_prep_workload_fixture(_fix, _be))
+            for emit, mean_pool, fused, partial, rdt, pad in spill_specs
+            for fix in (_fixture(head_dim, 256, emit, mean_pool, fused, partial, rdt, pad, False),)
+        ]
+        return all_launched_spills(target, probes)
 
     def runners(trait_key: tuple[TraitValue, ...]) -> list[Callable[[BlockConfig], torch.Tensor]]:
         head_dim = int(trait_key[0])
         out: list[Callable[[BlockConfig], torch.Tensor]] = []
-        for seq in seqs:
-            fix = _fixture(head_dim, seq)
+        for seq, emit, fused, check_key in timed_specs:
+            fix = _fixture(
+                head_dim, seq, emit, False, fused, False, torch.bfloat16, False, check_key
+            )
 
             def _run(
                 cfg: BlockConfig,

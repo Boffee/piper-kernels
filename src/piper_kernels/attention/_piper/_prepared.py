@@ -174,6 +174,15 @@ def validate_attention_launch(  # noqa: PLR0912, PLR0915
         heads=heads,
         device=query.device,
     )
+    resolved_sinks = (
+        None
+        if sinks is None
+        else (
+            torch.resolve_neg(torch.resolve_conj(sinks))
+            if (sinks.is_neg() or sinks.is_conj())
+            else sinks
+        )
+    )
     has_dense_query_suffix = context.sparse_query_blocks is not None
     sparse_query_blocks = (
         storage_sequence_length // TILE_ROWS
@@ -186,7 +195,12 @@ def validate_attention_launch(  # noqa: PLR0912, PLR0915
         and logical_sequence_length != storage_sequence_length
     )
     resolved_coarse_output = context.key_scale if coarse_output is None else coarse_output
-    resolved_coarse_gate = output if coarse_gate is None else coarse_gate
+    if coarse_gate is None:
+        resolved_coarse_gate = output
+    elif coarse_gate.is_neg() or coarse_gate.is_conj():
+        resolved_coarse_gate = torch.resolve_neg(torch.resolve_conj(coarse_gate))
+    else:
+        resolved_coarse_gate = coarse_gate
     if context.per_query_routes:
         route_counts = query_state.route_counts
         if route_counts is None or query_state.routes is None:
@@ -275,13 +289,17 @@ def validate_attention_launch(  # noqa: PLR0912, PLR0915
         gate_strides=(
             (0, 0, 0)
             if coarse_gate is None
-            else (coarse_gate.stride(0), coarse_gate.stride(2), coarse_gate.stride(1))
+            else (
+                resolved_coarse_gate.stride(0),
+                resolved_coarse_gate.stride(2),
+                resolved_coarse_gate.stride(1),
+            )
         ),
-        sink_stride=0 if sinks is None else sinks.stride(0),
+        sink_stride=0 if resolved_sinks is None else resolved_sinks.stride(0),
         lse_strides=(0, 0, 1) if lse is None else (lse.stride(0), lse.stride(1), lse.stride(2)),
         coarse_output=resolved_coarse_output,
         coarse_gate=resolved_coarse_gate,
-        sinks=sinks,
+        sinks=resolved_sinks,
         lse=lse,
         block_lengths=block_lengths_operand,
         mask_block_lengths=has_block_lengths,

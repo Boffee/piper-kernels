@@ -310,6 +310,7 @@ def _compile_preparation(  # noqa: PLR0913
     head_dim=128,
     input_dtype="bf16",
     emit_summaries=False,
+    mean_pool_summary=False,
     mask_block_lengths=False,
     mask_rows=False,
     mask_heads=False,
@@ -335,6 +336,8 @@ def _compile_preparation(  # noqa: PLR0913
     }
     if "emit_summaries" in kernel.arg_names:
         constants["emit_summaries"] = emit_summaries
+    if "mean_pool_summary" in kernel.arg_names:
+        constants["mean_pool_summary"] = emit_summaries and mean_pool_summary
     if "has_norm" in kernel.arg_names:
         constants["has_norm"] = has_norm
         constants["has_norm_weight"] = has_norm_weight
@@ -537,6 +540,50 @@ def test_vectorized_fused_qk_d256_fp32_rope_zero_spills_rdna4(
         has_norm=True,
         has_norm_weight=True,
         has_rope=True,
+        partial_rope=partial_rope,
+    )
+    assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
+
+
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize("kind", ["query", "key"])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize(
+    ("has_norm", "has_rope", "partial_rope", "mask_block_lengths", "input_dtype", "rope_dtype"),
+    [
+        pytest.param(False, False, False, False, "bf16", "bf16", id="plain-bf16"),
+        pytest.param(True, False, False, True, "fp32", "fp32", id="norm-fp32-blklen"),
+        pytest.param(True, True, False, True, "bf16", "fp32", id="full-rope-fp32rope"),
+        pytest.param(True, True, True, True, "fp16", "fp16", id="partial-rope-fp16"),
+    ],
+)
+def test_vectorized_fused_mean_pool_summary_prep_compiles_zero_spills_rdna4(
+    architecture,
+    kind,
+    head_dim,
+    has_norm,
+    has_rope,
+    partial_rope,
+    mask_block_lengths,
+    input_dtype,
+    rope_dtype,
+):
+    """Verify fused mean_pool_summary=True Q/K prep compiles zero-spill across RDNA4."""
+    _kernel, compiled = _compile_preparation(
+        architecture,
+        kind,
+        head_dim=head_dim,
+        input_dtype=input_dtype,
+        rope_dtype=rope_dtype,
+        emit_summaries=True,
+        mean_pool_summary=True,
+        mask_block_lengths=mask_block_lengths,
+        mask_rows=True,
+        mask_heads=(head_dim == 64),
+        aligned_16b=True,
+        has_norm=has_norm,
+        has_norm_weight=has_norm,
+        has_rope=has_rope,
         partial_rope=partial_rope,
     )
     assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)

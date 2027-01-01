@@ -26,7 +26,13 @@ from piper_kernels.ops._linear.validation import is_convrot_int8, same_tensor_st
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from . import reference
-from ._specs import QUANTIZED_PARAM_DTYPES, is_static_int, optional_contiguous, resolve_neg_conj
+from ._specs import (
+    QUANTIZED_PARAM_DTYPES,
+    is_static_int,
+    optional_contiguous,
+    resolve_coarse_key_blocks,
+    resolve_neg_conj,
+)
 from .convrot.int8_piper import dispatch as sparse_fusion_backend
 from .convrot.int8_piper import ops as sparse_ops
 from .validation import ProjectedAttentionPlan
@@ -213,17 +219,6 @@ def _can_use_convrot_int8_fast_path(
     ) and sparse_fusion_backend.supports_output_target(target)
 
 
-def _resolve_coarse_key_blocks(plan: ProjectedAttentionPlan) -> int | None:
-    sp = plan.sparse
-    if sp.coarse_gate is None and sp.coarse_gate_weight is None:
-        return None
-    if sp.coarse_key_blocks is not None:
-        return sp.coarse_key_blocks
-    if sp.block_lengths is not None:
-        return sp.block_lengths.numel()
-    return cast(int, (plan.seq_q + 63) // 64)
-
-
 def _run_convrot_int8(
     input: torch.Tensor | PreparedActivation,  # noqa: A002
     ref_tensor: torch.Tensor,
@@ -280,7 +275,7 @@ def _run_convrot_int8(
         routing_mode = _concrete_int(sp.config._routing_mode)
         ratio_profile = sp.config._ratio_profile
         sparse_key_blocks = sp.key_blocks
-        coarse_key_blocks = _resolve_coarse_key_blocks(plan)
+        coarse_key_blocks = resolve_coarse_key_blocks(plan)
 
     use_fused_res = _can_use_fused_residual(plan)
     key_config = sparse_ops.KeyProjectionConfig(

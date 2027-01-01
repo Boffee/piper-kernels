@@ -1817,9 +1817,11 @@ def test_gpu_sparse_d256_projected_attention_parity_and_dynamic_compile(
         "coarse_scale": 256**-0.5,
         "sinks": sinks,
     }
-    with torch.inference_mode(), _CapturePiperOps() as cap:
+    with torch.inference_mode(), _CapturePiperOps() as cap, capture_triton_launches() as launched:
         actual = fix.call(x, **sp_kw)
-    assert any(op.endswith("sparse_piper_attention.default") for op in cap.ops), cap.ops
+        torch.cuda.synchronize()
+    assert any("piper_attention_" in name for name in launched), launched
+    assert not any("qkv_prepare" in name for name in launched), launched
     assert not any("convrot_int8_piper_projected_query" in op for op in cap.ops), cap.ops
     with torch.inference_mode():
         expected = fix.call(x, dense=True, **sp_kw)

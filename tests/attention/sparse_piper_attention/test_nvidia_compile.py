@@ -379,6 +379,7 @@ def _compile_nvidia_prep(  # noqa: PLR0913
     *,
     head_dim: int,
     emit_summaries: bool = False,
+    mean_pool_summary: bool = False,
     mask_block_lengths: bool = False,
     has_norm: bool = False,
     has_norm_weight: bool = False,
@@ -388,17 +389,18 @@ def _compile_nvidia_prep(  # noqa: PLR0913
     rope_dtype: str | None = None,
 ) -> None:
     """Compile one NVIDIA unified Q/K/V preparation kernel at production warp counts."""
-    prep_warps = nv_tuning.ARCH_TUNINGS[f"sm{arch}"].prep.select(head_dim=head_dim).num_warps
+    prep_cfg = nv_tuning.ARCH_TUNINGS[f"sm{arch}"].prep.select(head_dim=head_dim)
     resolved_rope_dtype = input_dtype if rope_dtype is None else rope_dtype
     if kind == "query":
         kernel = piper_prepare_query_kernel
-        q_block_m = 64 if emit_summaries else (16 if head_dim == 256 else 32)
-        warps = prep_warps if emit_summaries else 2
+        q_block_m = 64 if emit_summaries else prep_cfg.block_size
+        warps = prep_cfg.num_warps
         constants: dict[str, object] = {
             "head_dim": head_dim,
             "block_m": q_block_m,
             "tile_rows": 64,
             "emit_summaries": emit_summaries,
+            "mean_pool_summary": emit_summaries and mean_pool_summary,
             "mask_block_lengths": mask_block_lengths,
             "has_norm": has_norm,
             "has_norm_weight": has_norm_weight,
@@ -427,11 +429,12 @@ def _compile_nvidia_prep(  # noqa: PLR0913
         }
     elif kind == "key":
         kernel = piper_prepare_key_kernel
-        warps = prep_warps
+        warps = prep_cfg.num_warps
         constants = {
             "head_dim": head_dim,
             "block_n": 64,
             "emit_summaries": emit_summaries,
+            "mean_pool_summary": emit_summaries and mean_pool_summary,
             "mask_block_lengths": mask_block_lengths,
             "has_norm": has_norm,
             "has_norm_weight": has_norm_weight,
@@ -612,5 +615,242 @@ def test_nvidia_fused_qk_norm_rope_compact_and_fp32_rope_zero_spills_sm120(
         has_rope=True,
         partial_rope=partial_rope,
         input_dtype="bf16",
+        rope_dtype=rope_dtype,
+    )
+
+
+@pytest.mark.parametrize(
+    ("arch", "kind", "head_dim", "has_norm_weight", "input_dtype"),
+    [
+        pytest.param(86, "query", 256, False, "bf16", id="sm86-q-d256-norm-only-weightless"),
+        pytest.param(89, "query", 256, False, "bf16", id="sm89-q-d256-norm-only-weightless"),
+        pytest.param(120, "key", 64, True, "fp32", id="sm120-k-d64-norm-only-fp32"),
+        pytest.param(121, "key", 64, True, "fp32", id="sm121-k-d64-norm-only-fp32"),
+    ],
+)
+def test_nvidia_norm_only_sparse_prep_zero_spills(
+    arch: int,
+    kind: str,
+    head_dim: int,
+    has_norm_weight: bool,
+    input_dtype: str,
+) -> None:
+    """Regression: norm-only (no RoPE) sparse Q/K prep must compile zero-spill across archs."""
+    _compile_nvidia_prep(
+        arch,
+        kind,
+        head_dim=head_dim,
+        emit_summaries=True,
+        mask_block_lengths=False,
+        has_norm=True,
+        has_norm_weight=has_norm_weight,
+        has_rope=False,
+        partial_rope=False,
+        input_dtype=input_dtype,
+    )
+
+
+@pytest.mark.parametrize(
+    ("arch", "head_dim"),
+    [
+        *(
+            pytest.param(arch, hd, id=f"sm{arch}-d{hd}")
+            for arch in (80, 86, 89, 120, 121)
+            for hd in (64, 128, 256)
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("has_norm", "has_rope", "partial_rope", "mask_block_lengths", "input_dtype", "rope_dtype"),
+    [
+        pytest.param(False, False, False, False, "bf16", "bf16", id="plain-bf16"),
+        pytest.param(True, False, False, True, "fp32", "fp32", id="norm-fp32-blklen"),
+        pytest.param(True, True, False, True, "bf16", "fp32", id="full-rope-fp32rope"),
+        pytest.param(True, True, True, True, "fp16", "fp16", id="partial-rope-fp16"),
+    ],
+)
+def test_nvidia_fused_mean_pool_summary_prep_compiles_zero_spills(
+    arch: int,
+    head_dim: int,
+    has_norm: bool,
+    has_rope: bool,
+    partial_rope: bool,
+    mask_block_lengths: bool,
+    input_dtype: str,
+    rope_dtype: str,
+) -> None:
+    """Verify fused mean_pool_summary=True Q/K prep compiles zero-spill across SM80-SM121."""
+    for kind in ("query", "key"):
+        _compile_nvidia_prep(
+            arch,
+            kind,
+            head_dim=head_dim,
+            emit_summaries=True,
+            mean_pool_summary=True,
+            mask_block_lengths=mask_block_lengths,
+            has_norm=has_norm,
+            has_norm_weight=has_norm,
+            has_rope=has_rope,
+            partial_rope=partial_rope,
+            input_dtype=input_dtype,
+            rope_dtype=rope_dtype,
+        )
+
+
+@pytest.mark.parametrize(
+    (
+        "arch",
+        "kind",
+        "head_dim",
+        "emit_summaries",
+        "mean_pool_summary",
+        "mask_block_lengths",
+        "has_norm",
+        "has_norm_weight",
+        "partial_rope",
+        "input_dtype",
+        "rope_dtype",
+    ),
+    [
+        pytest.param(
+            120,
+            "key",
+            128,
+            True,
+            True,
+            False,
+            True,
+            True,
+            True,
+            "fp32",
+            "fp32",
+            id="sm120-k-d128-mean-partial-fp32",
+        ),
+        pytest.param(
+            120,
+            "key",
+            64,
+            True,
+            False,
+            True,
+            True,
+            True,
+            False,
+            "fp32",
+            "fp32",
+            id="sm120-k-d64-minmax-norm-rope-fp32",
+        ),
+        pytest.param(
+            89,
+            "key",
+            64,
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            "bf16",
+            "fp32",
+            id="sm89-k-d64-minmax-rope-only-fp32rope",
+        ),
+        pytest.param(
+            89,
+            "query",
+            256,
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            "bf16",
+            "fp32",
+            id="sm89-q-d256-minmax-rope-only-fp32rope",
+        ),
+        pytest.param(
+            89,
+            "key",
+            256,
+            True,
+            True,
+            True,
+            True,
+            False,
+            False,
+            "bf16",
+            "fp32",
+            id="sm89-k-d256-mean-weightless-norm-fp32rope",
+        ),
+        pytest.param(
+            89,
+            "key",
+            64,
+            True,
+            True,
+            True,
+            True,
+            True,
+            False,
+            "fp32",
+            "fp32",
+            id="sm89-k-d64-mean-norm-rope-fp32",
+        ),
+        pytest.param(
+            89,
+            "query",
+            256,
+            False,
+            False,
+            True,
+            True,
+            False,
+            False,
+            "fp32",
+            "fp32",
+            id="sm89-q-d256-dense-weightless-norm-rope-fp32",
+        ),
+        pytest.param(
+            120,
+            "key",
+            256,
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            "bf16",
+            "fp32",
+            id="sm120-k-d256-minmax-rope-only-fp32rope",
+        ),
+    ],
+)
+def test_nvidia_fp32_rope_and_partial_rope_prep_zero_spills(  # noqa: PLR0913, PLR0917
+    arch: int,
+    kind: str,
+    head_dim: int,
+    emit_summaries: bool,
+    mean_pool_summary: bool,
+    mask_block_lengths: bool,
+    has_norm: bool,
+    has_norm_weight: bool,
+    partial_rope: bool,
+    input_dtype: str,
+    rope_dtype: str,
+) -> None:
+    """Regression: FP32/partial-RoPE Q/K prep edge cases must compile zero-spill on SM8x/SM12x."""
+    _compile_nvidia_prep(
+        arch,
+        kind,
+        head_dim=head_dim,
+        emit_summaries=emit_summaries,
+        mean_pool_summary=mean_pool_summary,
+        mask_block_lengths=mask_block_lengths,
+        has_norm=has_norm,
+        has_norm_weight=has_norm_weight,
+        has_rope=True,
+        partial_rope=partial_rope,
+        input_dtype=input_dtype,
         rope_dtype=rope_dtype,
     )

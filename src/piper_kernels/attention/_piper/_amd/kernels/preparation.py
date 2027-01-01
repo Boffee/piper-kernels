@@ -262,6 +262,7 @@ def piper_prepare_query_amd_kernel(
     has_norm_weight: gl.constexpr = False,
     has_rope: gl.constexpr = False,
     partial_rope: gl.constexpr = False,
+    mean_pool_summary: gl.constexpr = False,
 ):
     """Per-token quantize Q with optional RMSNorm, RoPE, signed Hadamard, and summaries."""
     batch_index, tile_index, head_base, batch_head_index = amd_quantization.resolve_vec_tile_ids(
@@ -273,9 +274,13 @@ def piper_prepare_query_amd_kernel(
     sequence_first_row = tile_index_64 * amd_quantization.GL_TILE_ROWS
     storage_rows = storage_tiles_64 * amd_quantization.GL_TILE_ROWS
     n_halves: gl.constexpr = 2 if head_dim == 256 else 1
+    summary_layout_256: gl.constexpr = gl.SliceLayout(0, amd_quantization.VEC_TILE_256_LAYOUT)
 
     col_max_acc = None
     col_min_acc = None
+    summary_sum_acc = None
+    summary_mean = None
+    valid_total = gl.zeros((), gl.int32)
     for half_idx in gl.static_range(n_halves):
         row_start = sequence_first_row + half_idx * 32
         values, row_valid = amd_quantization.load_and_transform_tile_vec(
@@ -307,19 +312,39 @@ def piper_prepare_query_amd_kernel(
         )
 
         if emit_summaries:
-            cmax, cmin = amd_quantization.reduce_column_minmax_vec(
-                values,
-                row_valid,
-                mask_rows=mask_rows,
-                broadcast_to_tile=False,
-                head_dim=head_dim,
-            )
-            if half_idx == 0:
-                col_max_acc = cmax
-                col_min_acc = cmin
+            if mean_pool_summary:
+                if head_dim == 256:
+                    half_sum = gl.convert_layout(
+                        gl.sum(gl.sum(gl.reshape(values, [8, 4, 256]), axis=1), axis=0),
+                        summary_layout_256,
+                    )
+                    summary_sum_acc = half_sum if half_idx == 0 else (summary_sum_acc + half_sum)
+                    if mask_rows:
+                        half_valid = gl.sum(row_valid.to(gl.int32), axis=0)
+                        valid_total = half_valid if half_idx == 0 else (valid_total + half_valid)
+                else:
+                    valid_count_f32 = (
+                        gl.maximum(gl.sum(row_valid.to(gl.int32), axis=0), 1).to(gl.float32)
+                        if mask_rows
+                        else amd_quantization.GL_TILE_ROWS_F32
+                    )
+                    summary_mean = amd_quantization.reduce_column_mean_vec(
+                        values, valid_count_f32, head_dim
+                    )
             else:
-                col_max_acc = gl.maximum(col_max_acc, cmax)
-                col_min_acc = gl.minimum(col_min_acc, cmin)
+                cmax, cmin = amd_quantization.reduce_column_minmax_vec(
+                    values,
+                    row_valid,
+                    mask_rows=mask_rows,
+                    broadcast_to_tile=False,
+                    head_dim=head_dim,
+                )
+                if half_idx == 0:
+                    col_max_acc = cmax
+                    col_min_acc = cmin
+                else:
+                    col_max_acc = gl.maximum(col_max_acc, cmax)
+                    col_min_acc = gl.minimum(col_min_acc, cmin)
 
         rotated = amd_quantization.apply_signed_hadamard_vec(values, head_dim)
         query_codes, raw_scale = amd_quantization.quantize_per_token_int8_vec(rotated, head_dim)
@@ -360,9 +385,21 @@ def piper_prepare_query_amd_kernel(
         )
 
     if emit_summaries:
+        if mean_pool_summary:
+            if head_dim == 256:
+                valid_count_f32 = (
+                    gl.maximum(valid_total, 1).to(gl.float32)
+                    if mask_rows
+                    else amd_quantization.GL_TILE_ROWS_F32
+                )
+                summary_out = gl.div_rn(summary_sum_acc, valid_count_f32)
+            else:
+                summary_out = summary_mean
+        else:
+            summary_out = col_max_acc + col_min_acc
         amd_quantization.store_summary_vec(
             query_summary_ptr,
-            col_max_acc + col_min_acc,
+            summary_out,
             batch_head_index,
             tile_index,
             storage_tiles,
@@ -406,6 +443,7 @@ def piper_prepare_key_amd_kernel(
     has_norm_weight: gl.constexpr = False,
     has_rope: gl.constexpr = False,
     partial_rope: gl.constexpr = False,
+    mean_pool_summary: gl.constexpr = False,
 ):
     """K64-mean-center and per-token quantize K in Gluon with optional norm, RoPE, and summaries."""
     batch_index, tile_index, head_base, batch_head_index = amd_quantization.resolve_vec_tile_ids(
@@ -453,7 +491,7 @@ def piper_prepare_key_amd_kernel(
                 partial_rope,
                 half_idx,
             )
-            if emit_summaries:  # noqa: SIM102
+            if emit_summaries and not mean_pool_summary:  # noqa: SIM102
                 if tile_index < sparse_key_blocks:
                     cmax, cmin = amd_quantization.reduce_column_minmax_vec(
                         values,
@@ -472,7 +510,7 @@ def piper_prepare_key_amd_kernel(
             if mask_rows:
                 valid_total = valid_total + gl.sum(row_valid.to(gl.int32), axis=0)
 
-        if emit_summaries:  # noqa: SIM102
+        if emit_summaries and not mean_pool_summary:  # noqa: SIM102
             if tile_index < sparse_key_blocks:
                 _store_key_minmax_summaries(
                     key_summary_ptr,
@@ -494,6 +532,19 @@ def piper_prepare_key_amd_kernel(
             else amd_quantization.GL_TILE_ROWS_F32
         )
         raw_mean = gl.div_rn(raw_sum, valid_count_f32)
+        if emit_summaries and mean_pool_summary:  # noqa: SIM102
+            if tile_index < sparse_key_blocks:
+                amd_quantization.store_summary_vec(
+                    key_summary_ptr,
+                    raw_mean,
+                    batch_head_index,
+                    tile_index,
+                    sparse_key_blocks,
+                    head_base,
+                    heads,
+                    head_dim=256,
+                    mask_heads=False,
+                )
         center = amd_quantization.apply_signed_hadamard_vec_1d_256(raw_mean)
         _store_key_centers(
             center,
@@ -586,37 +637,50 @@ def piper_prepare_key_amd_kernel(
         partial_rope,
         0,
     )
-    if emit_summaries:  # noqa: SIM102
-        if tile_index < sparse_key_blocks:
-            cmax, cmin = amd_quantization.reduce_column_minmax_vec(
-                values,
-                row_valid,
-                mask_rows=mask_rows,
-                broadcast_to_tile=False,
-                head_dim=head_dim,
-            )
-            _store_key_minmax_summaries(
-                key_summary_ptr,
-                key_aux_ptr,
-                cmax,
-                cmin,
-                batch_head_index,
-                tile_index,
-                sparse_key_blocks,
-                head_base,
-                heads,
-                head_dim,
-                eff_mask_heads,
-            )
-
-    rotated = amd_quantization.apply_signed_hadamard_vec(values, head_dim)
-    if mask_rows:
-        rotated = gl.where(row_valid[:, None], rotated, 0.0)
     valid_count_f32 = (
         gl.maximum(gl.sum(row_valid.to(gl.int32), axis=0), 1).to(gl.float32)
         if mask_rows
         else amd_quantization.GL_TILE_ROWS_F32
     )
+    if emit_summaries:  # noqa: SIM102
+        if tile_index < sparse_key_blocks:
+            if mean_pool_summary:
+                amd_quantization.store_summary_vec(
+                    key_summary_ptr,
+                    amd_quantization.reduce_column_mean_vec(values, valid_count_f32, head_dim),
+                    batch_head_index,
+                    tile_index,
+                    sparse_key_blocks,
+                    head_base,
+                    heads,
+                    head_dim=head_dim,
+                    mask_heads=eff_mask_heads,
+                )
+            else:
+                cmax, cmin = amd_quantization.reduce_column_minmax_vec(
+                    values,
+                    row_valid,
+                    mask_rows=mask_rows,
+                    broadcast_to_tile=False,
+                    head_dim=head_dim,
+                )
+                _store_key_minmax_summaries(
+                    key_summary_ptr,
+                    key_aux_ptr,
+                    cmax,
+                    cmin,
+                    batch_head_index,
+                    tile_index,
+                    sparse_key_blocks,
+                    head_base,
+                    heads,
+                    head_dim,
+                    eff_mask_heads,
+                )
+
+    rotated = amd_quantization.apply_signed_hadamard_vec(values, head_dim)
+    if mask_rows:
+        rotated = gl.where(row_valid[:, None], rotated, 0.0)
     center = gl.convert_layout(
         amd_quantization.reduce_column_mean_vec(rotated, valid_count_f32, head_dim),
         gl.SliceLayout(0, rotated.type.layout),

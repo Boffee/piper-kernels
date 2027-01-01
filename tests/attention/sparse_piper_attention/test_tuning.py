@@ -28,17 +28,9 @@ def test_nvidia_sm8x_production_plans_match_reference_policy(arch: str) -> None:
     score = nv_backend.BACKEND.plan_minmax_score(target, contracts.MinmaxScoreInputs(64))
     assert score is not None
     for head_dim in (64, 128, 256):
-        prep_mm = nv_backend.BACKEND.plan_prep(
-            target, contracts.PrepInputs(head_dim, contracts.MINMAX_ROUTING)
-        )
-        assert prep_mm.use_fused_prep is True
-        assert prep_mm.num_warps in nv_tuning.PREP_NUM_WARPS_VALUES
-        assert (
-            nv_backend.BACKEND.plan_prep(
-                target, contracts.PrepInputs(head_dim, contracts.MEAN_ROUTING)
-            ).use_fused_prep
-            is False
-        )
+        prep = nv_backend.BACKEND.plan_prep(target, contracts.PrepInputs(head_dim))
+        assert prep.num_warps in nv_tuning.PREP_NUM_WARPS_VALUES
+        assert prep.block_size in nv_tuning.PREP_BLOCK_SIZE_VALUES
 
     assert nv_backend.BACKEND.plan_attention(
         target, contracts.AttentionInputs(64)
@@ -71,11 +63,9 @@ def test_nvidia_sm12x_production_plans_match_reference_policy(arch: str) -> None
     assert small.block_m * small.block_n <= large.block_m * large.block_n
 
     for head_dim in (64, 128, 256):
-        prep = nv_backend.BACKEND.plan_prep(
-            target, contracts.PrepInputs(head_dim, contracts.MINMAX_ROUTING)
-        )
-        assert prep.use_fused_prep is True
+        prep = nv_backend.BACKEND.plan_prep(target, contracts.PrepInputs(head_dim))
         assert prep.num_warps in nv_tuning.PREP_NUM_WARPS_VALUES
+        assert prep.block_size in nv_tuning.PREP_BLOCK_SIZE_VALUES
 
     assert nv_backend.BACKEND.plan_attention(
         target, contracts.AttentionInputs(64)
@@ -119,10 +109,8 @@ def test_amd_rdna4_production_plans_match_reference_policy(arch: str) -> None:
         ),
     }
     for head_dim, expected_plan in expected_amd_plans.items():
-        prep = amd_backend.BACKEND.plan_prep(
-            target, contracts.PrepInputs(head_dim, contracts.MINMAX_ROUTING)
-        )
-        assert prep == contracts.PrepPlan(use_fused_prep=True)
+        prep = amd_backend.BACKEND.plan_prep(target, contracts.PrepInputs(head_dim))
+        assert prep == contracts.PrepPlan(block_size=contracts.TILE_ROWS, num_warps=8)
         plan = amd_backend.BACKEND.plan_attention(target, contracts.AttentionInputs(head_dim))
         assert plan == expected_plan
 
@@ -170,6 +158,20 @@ def test_nvidia_validate_tuning_rejects_illegal_configs() -> None:
                 prep=TraitTable(
                     traits=("head_dim",),
                     entries={**sm120.prep.entries, (64,): BlockConfig(block_size=64, num_warps=16)},
+                ),
+            ),
+            arch="sm120",
+        )
+    with pytest.raises(ValueError, match="block_size"):
+        nv_tuning.validate_tuning(
+            replace(
+                sm120,
+                prep=TraitTable(
+                    traits=("head_dim",),
+                    entries={
+                        **sm120.prep.entries,
+                        (128,): BlockConfig(block_size=128, num_warps=2),
+                    },
                 ),
             ),
             arch="sm120",
@@ -258,15 +260,15 @@ def test_make_backend_pins_candidate_arch_tuning() -> None:
         prep=TraitTable(
             traits=("head_dim",),
             entries={
-                (64,): BlockConfig(64, 8),
+                (64,): BlockConfig(32, 8),
                 (128,): BlockConfig(64, 8),
-                (256,): BlockConfig(64, 2),
+                (256,): BlockConfig(16, 2),
             },
         ),
     )
     be_nv = nv_backend.make_backend(custom_nv)
-    assert be_nv.plan_prep(sm120, contracts.PrepInputs(64, contracts.MINMAX_ROUTING)) == (
-        contracts.PrepPlan(use_fused_prep=True, num_warps=8)
+    assert be_nv.plan_prep(sm120, contracts.PrepInputs(64)) == (
+        contracts.PrepPlan(block_size=32, num_warps=8)
     )
     assert be_nv.plan_attention(sm120, contracts.AttentionInputs(64)).paired_k128 is True
     assert be_nv.plan_attention(sm120, contracts.AttentionInputs(128)).paired_k128 is False

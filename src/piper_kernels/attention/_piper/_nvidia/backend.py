@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-from piper_kernels._triton.targets import AcceleratorTarget
-
 from .._launch import (
     prepare_key_operand,
     prepare_query_operand,
@@ -13,7 +9,6 @@ from .._launch import (
 )
 from .._planning import PiperBackendBase
 from ..contracts import (
-    MEAN_ROUTING,
     TILE_ROWS,
     AttentionInputs,
     AttentionPlan,
@@ -22,9 +17,6 @@ from ..contracts import (
 )
 from .launch import launch_attention as _launch_attention
 from .tuning import NvidiaArchTuning, resolve_arch_tuning
-
-if TYPE_CHECKING:
-    import torch
 
 
 class NvidiaBackend(PiperBackendBase[NvidiaArchTuning]):
@@ -42,20 +34,14 @@ class NvidiaBackend(PiperBackendBase[NvidiaArchTuning]):
             launch_attention_fn=_launch_attention,
         )
 
-    def _prep_num_warps(self, device: torch.device, head_dim: int) -> int:
-        arch = self._arch_for_device(device)
-        return arch.prep.select(head_dim=head_dim).num_warps
-
-    def plan_prep(
+    def _plan_prep_for_arch(
         self,
-        target: AcceleratorTarget,
+        arch: NvidiaArchTuning,
         inputs: PrepInputs,
     ) -> PrepPlan:
-        """Resolve NVIDIA fused Q/K summary preparation and warp count."""
-        arch = self._arch_for_target(target)
         prep_cfg = arch.prep.select(head_dim=inputs.head_dim)
         return PrepPlan(
-            use_fused_prep=inputs.routing_mode != MEAN_ROUTING,
+            block_size=prep_cfg.block_size,
             num_warps=prep_cfg.num_warps,
         )
 

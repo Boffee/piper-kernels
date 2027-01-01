@@ -29,6 +29,7 @@ MINMAX_BLOCK_N_VALUES: tuple[int, ...] = (32, 64)
 MINMAX_BLOCK_K_VALUES: tuple[int, ...] = (16, 32)
 MINMAX_NUM_WARPS_VALUES: tuple[int, ...] = (4, 8)
 MINMAX_NUM_STAGES_VALUES: tuple[int, ...] = (1, 2)
+PREP_BLOCK_SIZE_VALUES: tuple[int, ...] = (16, 32, 64)
 PREP_NUM_WARPS_VALUES: tuple[int, ...] = (2, 4, 8)
 _ATTENTION_MAXNREG_BY_DIM: Mapping[int, tuple[int | None, ...]] = {
     64: (None, 128, 168),
@@ -91,7 +92,7 @@ SCHEMA: TuningSchema[NvidiaArchTuning] = TuningSchema(
             traits=("head_dim",),
             keys=tuple((d,) for d in SUPPORTED_HEAD_DIMS),
             leaf=BlockSpec(
-                block_size_values=(TILE_ROWS,),
+                block_size_values=PREP_BLOCK_SIZE_VALUES,
                 num_warps_values=PREP_NUM_WARPS_VALUES,
             ),
         ),
@@ -121,6 +122,7 @@ __all__ = [
     "MINMAX_BLOCK_N_VALUES",
     "MINMAX_NUM_STAGES_VALUES",
     "MINMAX_NUM_WARPS_VALUES",
+    "PREP_BLOCK_SIZE_VALUES",
     "PREP_NUM_WARPS_VALUES",
     "SCHEMA",
     "TUNING_DATA_PATH",

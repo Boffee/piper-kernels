@@ -93,11 +93,13 @@ def projected_attention(  # noqa: PLR0913
 
     On the general path (``head_dim=256``, unquantized, ``ConvRotTrellisTensor``, mixed
     weights, or ``Norm.layer`` / ``eps=0`` Q/K norms), fuses per-head QK-RMSNorm and
-    split-half RoPE via :func:`prepare_attention_qkv`, fuses ``attn_gate`` /
-    ``attn_gate_weight`` into ConvRot ``o_proj`` preparation, and on eager dense GPU
-    calls streams K and V once into Piper INT8 with an 8,192-row query-chunk cap and
+    split-half RoPE directly into Piper Q/K preparation (falling back to
+    :func:`prepare_attention_qkv` / FP32 ops when required), fuses ``attn_gate`` /
+    ``attn_gate_weight`` into ConvRot ``o_proj`` preparation, and on eager dense and
+    sparse GPU calls streams K and V once into Piper INT8 with an 8,192-row query-chunk
+    cap, per-chunk projected ``coarse_gate_weight`` with fused coarse residual, and
     direct output-buffer reuse under ``workspace_bytes`` (default 512 MiB soft cap on
-    ephemeral per-chunk query scratch; compiled, ``meta``, sparse, and tiny-batch calls
+    ephemeral per-chunk query scratch; compiled, ``meta``, and tiny-batch dense calls
     route through :func:`piper_attention` / :func:`sparse_piper_attention`).
 
     Pass ``sparse=SparsePiperConfig(...)`` (with ``sparse_key_blocks``) for block-sparse

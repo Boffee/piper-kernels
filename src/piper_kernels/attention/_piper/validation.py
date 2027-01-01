@@ -303,10 +303,11 @@ def validate_coarse_key_blocks(
 
 
 def validate_key_summaries(
-    key_primary: torch.Tensor,
-    key_aux: torch.Tensor,
+    key_primary: torch.Tensor | None,
+    key_aux: torch.Tensor | None,
     routing_mode: int,
     *,
+    required: bool = True,
     batch: int | None = None,
     kv_heads: int | None = None,
     head_dim: int | None = None,
@@ -314,6 +315,15 @@ def validate_key_summaries(
     device: torch.device | None = None,
 ) -> None:
     """Validate primary and auxiliary key routing summaries for ``routing_mode``."""
+    if (key_primary is None) != (key_aux is None):
+        raise ValueError("key_summary and key_aux must both be provided or both None")
+    if key_primary is None:
+        if required:
+            raise ValueError(
+                "quantized sparse Piper routing or coarse residual requires key_summary and key_aux"
+            )
+        return
+    assert key_aux is not None
     if key_primary.ndim != 4:
         raise ValueError("routing summaries must use rank-four Q/K tensors")
     expected_device = key_primary.device if device is None else device

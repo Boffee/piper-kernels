@@ -7,6 +7,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`: extended streaming K/V-once, Q-chunked INT8 execution on the general
+  `projected_attention` GPU path to block-sparse attention (both `routing="minmax"` and
+  `routing="mean"` with fused QK-RMSNorm+RoPE and fused block summaries directly in NVIDIA
+  Triton and AMD RDNA4 Gluon preparation kernels, per-chunk projected `coarse_gate_weight` /
+  sliced `coarse_gate` fused inside `piper_attention`, `block_lengths`, `force_block_indices`
+  including zero-ratio routes, and direct `out` reuse), enabled fused `routing="mean"`
+  preparation in `sparse_piper_attention`, trimmed single-projection `PreparedActivation` host
+  overhead, added per-operand summary emission to `prepare_key` / `prepare_query`, and subtiled
+  `head_dim=128` NVIDIA prep kernels for zero-spill `num_warps=2` execution with re-tuned
+  `sm120` `piper_attention.prep` configs.
 - `piper_kernels.attention`: fused optional per-head FP32 RMSNorm (weighted, `weight_offset`,
   or weightless) and full/partial split-half RoPE directly into NVIDIA Triton and AMD RDNA4
   Gluon unified Piper Q/K preparation kernels (`0 B` register spills across `sm80`–`sm121` and

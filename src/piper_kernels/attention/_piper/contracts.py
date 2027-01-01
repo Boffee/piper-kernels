@@ -97,17 +97,16 @@ class MinmaxScorePlan:
 
 @dataclass(frozen=True, slots=True)
 class PrepInputs:
-    """Trait and routing-mode inputs for operand preparation planning."""
+    """Trait inputs for operand preparation planning."""
 
     head_dim: int
-    routing_mode: int
 
 
 @dataclass(frozen=True, slots=True)
 class PrepPlan:
-    """Resolved fused Q/K summary preparation choice and warp count."""
+    """Resolved Q/K operand preparation dense Q tile rows and warp count."""
 
-    use_fused_prep: bool
+    block_size: int = TILE_ROWS
     num_warps: int = 4
 
 
@@ -263,7 +262,7 @@ class PreparedValueOperands:
 
 @dataclass(frozen=True, slots=True)
 class PreparedQueryOperands:
-    """Quantized storage and optional routes validated against one context and global offset."""
+    """Quantized storage and optional routes/summaries validated against one context and offset."""
 
     data: torch.Tensor
     scale: torch.Tensor
@@ -271,6 +270,7 @@ class PreparedQueryOperands:
     global_block_offset: int = 0
     route_counts: torch.Tensor | None = None
     logical_sequence_length: int | None = None
+    query_summary: torch.Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,8 +343,8 @@ class PreparedSparseOperands:
 class PreparedAttentionOperands:
     """Quantized Q/K/V operands before routes are known.
 
-    ``query_summary``/``key_summary``/``key_aux`` are the min/max routing
-    summaries, present only when preparation was asked to emit them.
+    ``query_summary``/``key_summary``/``key_aux`` are the routing summaries
+    (min/max or mean-pool), present only when preparation was asked to emit them.
     Key summaries cover only the sparse prefix; query summaries cover all blocks.
     """
 
@@ -477,7 +477,10 @@ class SparsePiperBackend(Protocol):
         self,
         key: torch.Tensor,
         *,
+        sparse_key_blocks: int = 0,
         block_lengths: torch.Tensor | None = None,
+        emit_summaries: bool = False,
+        mean_pool_summary: bool = False,
         transform: QKPrepInputs | None = None,
     ) -> PreparedKeyOperands: ...
 
@@ -495,10 +498,12 @@ class SparsePiperBackend(Protocol):
         *,
         global_block_offset: int = 0,
         block_lengths: torch.Tensor | None = None,
+        emit_summaries: bool = False,
+        mean_pool_summary: bool = False,
         transform: QKPrepInputs | None = None,
     ) -> PreparedQueryOperands: ...
 
-    def prepare(
+    def prepare(  # noqa: PLR0913
         self,
         query: torch.Tensor,
         scale: float,
@@ -509,6 +514,7 @@ class SparsePiperBackend(Protocol):
         block_lengths: torch.Tensor | None = None,
         sparse_query_blocks: int | None = None,
         emit_summaries: bool = False,
+        mean_pool_summary: bool = False,
         query_transform: QKPrepInputs | None = None,
         key_transform: QKPrepInputs | None = None,
     ) -> PreparedAttentionOperands: ...

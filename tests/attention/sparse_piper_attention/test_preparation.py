@@ -348,7 +348,8 @@ def test_prepare_query_slices_block_lengths_and_dense_context_rejects_block_leng
 @pytest.mark.gpu
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("padded", [False, True])
-def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
+@pytest.mark.parametrize("routing", ["minmax", "mean"])
+def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded, routing):
     if not sparse_piper_native_available():
         pytest.skip("requires native sparse attention")
 
@@ -360,7 +361,7 @@ def test_public_fused_preparation_runs_and_matches_graph(head_dim, padded):
         torch.tensor([64, 17, 1, 64] * 8, device="cuda", dtype=torch.int32) if padded else None
     )
     # Mix per-head budgets and route a small prefix before a long dense suffix.
-    config = SparsePiperConfig((0.25, 0.5, 1.0, 0.25))
+    config = SparsePiperConfig((0.25, 0.5, 1.0, 0.25), routing=routing)
     options = {"sparse_key_blocks": 4, "block_lengths": lengths, "sparse_query_blocks": 16}
 
     with capture_triton_launches() as launched:
@@ -902,3 +903,171 @@ def test_fused_qk_prep_edge_cases_non_pow2_rope_odd_heads_and_oversized_fp32_rop
         lengths=None,
         valid_rows=None,
     )
+
+
+def _assert_mean_pool_summary_parity(
+    backend: contracts.SparsePiperBackend,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    masked_q: torch.Tensor,
+    masked_k: torch.Tensor,
+    full: contracts.PreparedAttentionOperands,
+    *,
+    q_tr: contracts.QKPrepInputs,
+    k_tr: contracts.QKPrepInputs,
+    lengths: torch.Tensor | None,
+    sparse_key_blocks: int,
+) -> None:
+    rows, head_dim = q.shape[2], q.shape[3]
+    assert full.query_summary is not None
+    assert full.key_summary is not None
+    assert full.key_aux is not None
+    assert full.key_aux.shape == (2, 2, 0, head_dim)
+    ref_q = _apply_qk_transform_reference(masked_q, q_tr)
+    ref_k = _apply_qk_transform_reference(masked_k, k_tr)
+    if lengths is not None:
+        valid = (torch.arange(64, device="cuda")[None, :] < lengths[:, None]).reshape(1, 1, rows, 1)
+        ref_q = torch.where(valid, ref_q, 0.0)
+        ref_k = torch.where(valid, ref_k, 0.0)
+    key_prefix = ref_k[:, :, : sparse_key_blocks * 64]
+    summarize = dispatch.select_sequence_summaries(ref_q, key_prefix, lengths)
+    assert summarize is not None
+    exp_q_sum, exp_k_sum, exp_k_aux = summarize(ref_q, key_prefix, contracts.MEAN_ROUTING, lengths)
+    torch.testing.assert_close(full.query_summary, exp_q_sum, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(full.key_summary, exp_k_sum, atol=1e-4, rtol=1e-4)
+    assert full.key_aux.shape == exp_k_aux.shape
+
+    plain_q = backend.prepare_query(
+        q, head_dim**-0.5, block_lengths=lengths, emit_summaries=True, mean_pool_summary=True
+    )
+    plain_k = backend.prepare_key(
+        k,
+        sparse_key_blocks=sparse_key_blocks,
+        block_lengths=lengths,
+        emit_summaries=True,
+        mean_pool_summary=True,
+    )
+    assert plain_q.query_summary is not None
+    assert plain_k.key_summary is not None
+    torch.testing.assert_close(
+        plain_q.query_summary, mean_pool_block_values(masked_q, lengths), atol=1e-4, rtol=1e-4
+    )
+    k_bl = None if lengths is None else lengths[:sparse_key_blocks]
+    torch.testing.assert_close(
+        plain_k.key_summary,
+        mean_pool_block_values(masked_k[:, :, : sparse_key_blocks * 64], k_bl),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("mean_pool", [False, True], ids=["minmax", "mean"])
+def test_per_operand_sparse_summaries_and_mean_pool_match_full(
+    head_dim: int, padded: bool, mean_pool: bool
+):
+    """Verify per-operand prepare_key/prepare_query emit_summaries (minmax & mean) match full."""
+    if not sparse_piper_native_available():
+        pytest.skip("requires native Piper attention")
+    torch.manual_seed(995 + head_dim + int(padded) + int(mean_pool) * 17)
+    rows = 3 * 64 if padded else 3 * 64 + 7
+    sparse_key_blocks = 2
+    q = torch.randn(2, rows, 4, head_dim, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    k = torch.randn(2, rows, 2, head_dim, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    v = torch.randn_like(k)
+    lengths = torch.tensor([64, 19, 7], device="cuda", dtype=torch.int32) if padded else None
+    masked_q, masked_k = q, k
+    if lengths is not None:
+        valid = (torch.arange(64, device="cuda")[None, :] < lengths[:, None]).reshape(1, 1, rows, 1)
+        q, k = torch.where(valid, q, float("nan")), torch.where(valid, k, float("nan"))
+        masked_q, masked_k = torch.where(valid, q, 0.0), torch.where(valid, k, 0.0)
+    rotary_dim = 48 if head_dim == 64 else 96
+    qw = (torch.randn(head_dim, device="cuda", dtype=torch.float32) * 0.1 + 1.0).contiguous()
+    kw = (torch.randn(head_dim, device="cuda", dtype=torch.float32) * 0.1 + 1.0).contiguous()
+    cos, sin = _make_rope_pair(rows, rotary_dim, device="cuda", dtype=torch.bfloat16, seed=31)
+    q_tr = contracts.QKPrepInputs(norm_weight=qw, norm_eps=1e-6, cos=cos, sin=sin)
+    k_tr = contracts.QKPrepInputs(norm_weight=kw, norm_eps=1e-5, cos=cos, sin=sin)
+
+    backend = dispatch.select_attention_backend(q)
+    assert backend is not None
+    full = backend.prepare(
+        q,
+        head_dim**-0.5,
+        sparse_key_blocks=sparse_key_blocks,
+        combined_key=k,
+        combined_value=v,
+        block_lengths=lengths,
+        emit_summaries=True,
+        mean_pool_summary=mean_pool,
+        query_transform=q_tr,
+        key_transform=k_tr,
+    )
+    k_only = backend.prepare_key(
+        k,
+        sparse_key_blocks=sparse_key_blocks,
+        block_lengths=lengths,
+        emit_summaries=True,
+        mean_pool_summary=mean_pool,
+        transform=k_tr,
+    )
+    for lhs, rhs in (
+        (k_only.key, full.key),
+        (k_only.key_scale, full.key_scale),
+        (k_only.key_center, full.key_center),
+        (k_only.key_center_scale, full.key_center_scale),
+        (k_only.key_summary, full.key_summary),
+        (k_only.key_aux, full.key_aux),
+    ):
+        assert lhs is not None
+        assert rhs is not None
+        torch.testing.assert_close(lhs, rhs, atol=0, rtol=0)
+    if mean_pool:
+        _assert_mean_pool_summary_parity(
+            backend,
+            q,
+            k,
+            masked_q,
+            masked_k,
+            full,
+            q_tr=q_tr,
+            k_tr=k_tr,
+            lengths=lengths,
+            sparse_key_blocks=sparse_key_blocks,
+        )
+
+    for q_start in range(0, rows, 64):
+        q_end = min(q_start + 64, rows)
+        blk = q_start // 64
+        chunk_tr = contracts.QKPrepInputs(
+            norm_weight=qw, norm_eps=1e-6, cos=cos[q_start:q_end], sin=sin[q_start:q_end]
+        )
+        q_chunk = backend.prepare_query(
+            q[:, :, q_start:q_end],
+            head_dim**-0.5,
+            global_block_offset=blk,
+            block_lengths=lengths,
+            emit_summaries=True,
+            mean_pool_summary=mean_pool,
+            transform=chunk_tr,
+        )
+        assert q_chunk.query_summary is not None
+        assert full.query_summary is not None
+        torch.testing.assert_close(
+            q_chunk.data, full.query[:, :, q_start : q_start + 64], atol=0, rtol=0
+        )
+        torch.testing.assert_close(
+            q_chunk.scale, full.query_scale[:, :, q_start : q_start + 64], atol=0, rtol=0
+        )
+        torch.testing.assert_close(
+            q_chunk.query_summary, full.query_summary[:, :, blk : blk + 1], atol=0, rtol=0
+        )
+
+    with pytest.raises(ValueError, match="sparse_key_blocks must be a non-negative integer"):
+        backend.prepare_key(k, sparse_key_blocks=-1)
+    with pytest.raises(ValueError, match="cannot exceed key tile count"):
+        backend.prepare_key(k, sparse_key_blocks=10, emit_summaries=True)
+    if lengths is not None:
+        with pytest.raises(ValueError, match="block_lengths must cover key tile count"):
+            backend.prepare_key(k, block_lengths=lengths[:-1])

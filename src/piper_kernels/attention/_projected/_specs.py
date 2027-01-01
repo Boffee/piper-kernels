@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TypeGuard
+from typing import TypeGuard, cast
 
 import torch
 from torch.fx.experimental.symbolic_shapes import has_static_value
@@ -231,6 +231,18 @@ def validate_weight(
     return out_features
 
 
+def resolve_coarse_key_blocks(plan: ProjectedAttentionPlan) -> int | None:
+    """Resolve the active coarse-residual key-block count, or ``None`` if coarse is disabled."""
+    sp = plan.sparse
+    if sp.coarse_gate is None and sp.coarse_gate_weight is None:
+        return None
+    if sp.coarse_key_blocks is not None:
+        return sp.coarse_key_blocks
+    if sp.block_lengths is not None:
+        return sp.block_lengths.numel()
+    return cast(int, (plan.seq_q + 63) // 64)
+
+
 __all__ = [
     "ACTIVATION_DTYPES",
     "QUANTIZED_PARAM_DTYPES",
@@ -243,6 +255,7 @@ __all__ = [
     "is_static_int",
     "is_strided_float",
     "optional_contiguous",
+    "resolve_coarse_key_blocks",
     "resolve_neg_conj",
     "validate_weight",
 ]
