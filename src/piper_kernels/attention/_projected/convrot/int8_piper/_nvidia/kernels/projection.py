@@ -23,7 +23,7 @@ from triton.experimental.gluon.language.nvidia.hopper import tma
 from piper_kernels._triton.primitives import round_to_int8
 from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
 
-from ...._nvidia import _fragments as fragments
+from . import _fragments as fragments
 
 _HEAD_DIM = fragments.HEAD_DIM
 _TILE_ROWS = 64

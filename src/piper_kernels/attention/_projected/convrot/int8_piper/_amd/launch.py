@@ -5,26 +5,36 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+
+import torch
 
 from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
-from piper_kernels.attention._piper.contracts import TILE_ROWS
+from piper_kernels._validation import is_fake_tensor
 
-from ..._amd import _gluon_host as gluon_host
 from ..contracts import (
+    HEAD_DIM_VALUES,
+    TILE_ROWS,
     SparseKeyOperands,
     SparseQueryOperands,
     SparseValueOperands,
+    resolve_row_block_launches,
+)
+from ..contracts import (
+    MEAN_ROUTING as _MEAN_ROUTING,
 )
 from .kernels import (
     int8_piper_project_key_amd_kernel,
     int8_piper_project_query_amd_kernel,
     int8_piper_project_value_amd_kernel,
 )
+
+GLUON_BLOCK_M = 2 * TILE_ROWS
+GLUON_BLOCK_N = 128
+_BUFFER_OFFSET_LIMIT = 1 << 31
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +48,66 @@ class AmdProjectionLaunch:
     tail_options: Mapping[str, object] | None = None
 
 
-check_operands_aligned = gluon_host.operands_aligned
+def _is_16byte_aligned(tensor: torch.Tensor) -> bool:
+    if is_fake_tensor(tensor):
+        return bool((tensor.storage_offset() * tensor.element_size()) % 16 == 0)
+    return tensor.data_ptr() % 16 == 0
+
+
+def check_operands_aligned(
+    input_qdata: torch.Tensor,
+    weight_qdata: torch.Tensor,
+    *,
+    storage_sequence_length: int,
+    rotary_dim: int = 0,
+    head_dim: int = 128,
+) -> bool:
+    """Return whether operands are contiguous, 16-byte aligned, and fit 32-bit SRD offsets."""
+    if not (
+        input_qdata.is_contiguous()
+        and weight_qdata.is_contiguous()
+        and _is_16byte_aligned(input_qdata)
+        and _is_16byte_aligned(weight_qdata)
+    ):
+        return False
+    if head_dim not in HEAD_DIM_VALUES:
+        return False
+    _batch, sequence_length, input_features = input_qdata.shape
+    output_features = weight_qdata.shape[0]
+    heads_per_program = GLUON_BLOCK_N // head_dim
+    # Per-batch / per-head-block buffer_{load,store} uses signed 32-bit byte/element offsets.
+    return (
+        sequence_length * input_features < _BUFFER_OFFSET_LIMIT
+        and GLUON_BLOCK_M * input_features < _BUFFER_OFFSET_LIMIT
+        and output_features < _BUFFER_OFFSET_LIMIT
+        and (sequence_length * max(rotary_dim, 1) + head_dim) * 4 < _BUFFER_OFFSET_LIMIT
+        and heads_per_program * storage_sequence_length * head_dim < _BUFFER_OFFSET_LIMIT
+    )
+
+
+def _iter_row_block_launches(
+    sequence_rows: int,
+    heads: int,
+    head_dim: int,
+    *,
+    mask_full_tiles: bool = False,
+    start_row_block: int = 0,
+    num_row_blocks: int | None = None,
+) -> Iterator[tuple[int, int, int, bool]]:
+    """Yield ``(grid_x, row_blocks, row_block_offset, mask_rows)`` for RDNA4 128-col grids."""
+    col_blocks = (heads * head_dim) // GLUON_BLOCK_N
+    for row_blocks, row_block_offset, aligned_rows in resolve_row_block_launches(
+        sequence_rows,
+        GLUON_BLOCK_M,
+        start_row_block=start_row_block,
+        num_row_blocks=num_row_blocks,
+    ):
+        yield (
+            row_blocks * col_blocks,
+            row_blocks,
+            row_block_offset,
+            mask_full_tiles or not aligned_rows,
+        )
 
 
 def launch_query(
@@ -54,7 +123,7 @@ def launch_query(
     rotary_dim = 0 if operands.cos is None else operands.cos.shape[1]
 
     with device_context(operands.input_qdata.device):
-        for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
+        for grid_x, row_blocks, row_block_offset, mask_rows in _iter_row_block_launches(
             operands.chunk_rows, heads, head_dim, mask_full_tiles=mask_block_lengths
         ):
             int8_piper_project_query_amd_kernel[(grid_x, batch)](
@@ -111,7 +180,7 @@ def launch_key(
     tail_options = launch.options if launch.tail_options is None else launch.tail_options
 
     with device_context(operands.input_qdata.device):
-        for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
+        for grid_x, row_blocks, row_block_offset, mask_rows in _iter_row_block_launches(
             sequence_length,
             heads,
             head_dim,
@@ -171,7 +240,7 @@ def launch_value(
     mask_block_lengths = operands.block_lengths is not None
 
     with device_context(operands.input_qdata.device):
-        for grid_x, row_blocks, row_block_offset, mask_rows in gluon_host.iter_row_block_launches(
+        for grid_x, row_blocks, row_block_offset, mask_rows in _iter_row_block_launches(
             sequence_length,
             heads,
             head_dim,
@@ -208,6 +277,8 @@ def launch_value(
 
 
 __all__ = [
+    "GLUON_BLOCK_M",
+    "GLUON_BLOCK_N",
     "AmdProjectionLaunch",
     "check_operands_aligned",
     "launch_key",

@@ -3,21 +3,54 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
 from piper_kernels.attention._piper.contracts import MEAN_ROUTING
 
-from .._launch import ProjectionOperation, resolve_row_block_launches
-
 if TYPE_CHECKING:
     import torch
+
+type ProjectionOperation = Literal["query", "key", "value"]
 
 SHARED_STAGES: frozenset[str] = frozenset({"query", "key", "value"})
 HEAD_DIM_VALUES: tuple[int, ...] = (64, 128)
 TILE_ROWS = 64
 DENSE_RATIO_PROFILE = _SparsePiperRatioProfile(())
+
+
+def resolve_row_block_launches(
+    sequence_rows: int,
+    block_m: int,
+    *,
+    start_row_block: int = 0,
+    num_row_blocks: int | None = None,
+) -> tuple[tuple[int, int, bool], ...]:
+    """Return ``(row_blocks, row_block_offset, aligned_rows)`` launches for full or partial runs."""
+    full_row_blocks = sequence_rows // block_m
+    if start_row_block != 0 or num_row_blocks is not None:
+        if start_row_block < 0:
+            raise ValueError("start_row_block must be non-negative")
+        if num_row_blocks is None:
+            if sequence_rows % block_m != 0:
+                raise ValueError("partial row-block launches require full block_m alignment")
+            block_count = full_row_blocks - start_row_block
+        else:
+            block_count = num_row_blocks
+        if block_count < 0 or start_row_block + block_count > full_row_blocks:
+            raise ValueError(
+                "partial row-block range must stay within full block_m blocks of sequence_length"
+            )
+        return ((block_count, start_row_block, True),) if block_count > 0 else ()
+
+    launches: list[tuple[int, int, bool]] = []
+    if full_row_blocks:
+        launches.append((full_row_blocks, 0, True))
+    if sequence_rows % block_m:
+        launches.append((1, full_row_blocks, False))
+    return tuple(launches)
+
 
 type QueryOutput = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 type KeyOutput = tuple[
@@ -220,4 +253,5 @@ __all__ = [
     "SparseQueryOperands",
     "SparseValueOperands",
     "ValueOutput",
+    "resolve_row_block_launches",
 ]

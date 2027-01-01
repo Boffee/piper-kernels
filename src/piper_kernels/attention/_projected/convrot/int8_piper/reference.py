@@ -15,11 +15,6 @@ from piper_kernels.attention._piper.contracts import (
     padded_sequence_length,
 )
 
-from .._reference import (
-    reference_convrot_linear,
-    reference_qk_rmsnorm_rope,
-    round_symmetric_int8,
-)
 from .contracts import KeyOutput, QueryOutput, ValueOutput
 
 _INT8_MAX = 127.0
@@ -27,6 +22,64 @@ _SCALE_EPS = 1e-7
 _VALUE_MEAN_SCALE_FLOOR = 2.0**-80
 _P_UINT8_RANGE = 255.0
 _LOG2_E = math.log2(math.e)
+
+
+def _round_symmetric_int8(values: torch.Tensor) -> torch.Tensor:
+    """Round floating-point values to nearest-even and clamp to symmetric INT8."""
+    return values.round().clamp(-_INT8_MAX, _INT8_MAX).to(torch.int8)
+
+
+def _reference_convrot_linear(
+    input_qdata: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_qdata: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    compute_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Compute dequantized ConvRot INT8 linear projection in ``compute_dtype``."""
+    projected = (
+        torch.matmul(input_qdata.to(compute_dtype), weight_qdata.to(compute_dtype).T)
+        * input_scale.to(compute_dtype)[..., None]
+        * weight_scale.to(compute_dtype)[:, 0]
+    )
+    if bias is not None:
+        projected = projected + bias.to(compute_dtype)
+    return projected
+
+
+def _reference_qk_rmsnorm_rope(
+    projected: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    *,
+    heads: int,
+    head_dim: int,
+    norm_epsilon: float | None,
+) -> torch.Tensor:
+    """Apply optional per-head RMSNorm and split-half RoPE, returning FP32 BHSD."""
+    batch, sequence_length, _ = projected.shape
+    compute_dtype = projected.dtype
+    values = projected.reshape(batch, sequence_length, heads, head_dim)
+    if norm_epsilon is not None:
+        values = values * torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + norm_epsilon)
+        if norm_weight is not None:
+            values = values * norm_weight.to(compute_dtype)
+    if cos is not None:
+        assert sin is not None
+        rotary_dim = cos.shape[1]
+        if rotary_dim > 0:
+            rotary = values[..., :rotary_dim]
+            first, second = rotary.chunk(2, dim=-1)
+            rotated = torch.cat((-second, first), dim=-1)
+            rotary = (
+                rotary * cos.to(compute_dtype)[None, :, None, :]
+                + rotated * sin.to(compute_dtype)[None, :, None, :]
+            )
+            values = torch.cat((rotary, values[..., rotary_dim:]), dim=-1)
+    return values.transpose(1, 2).float().contiguous()
 
 
 def _padded_blocks_and_mask(
@@ -108,7 +161,7 @@ def reference_project_query(  # noqa: PLR0913
     window_cos = None if cos is None else cos[chunk_start : chunk_start + rows]
     window_sin = None if sin is None else sin[chunk_start : chunk_start + rows]
 
-    projected = reference_convrot_linear(
+    projected = _reference_convrot_linear(
         window_input,
         window_scale,
         weight_qdata,
@@ -116,7 +169,7 @@ def reference_project_query(  # noqa: PLR0913
         bias,
         compute_dtype=torch.float32,
     )
-    transformed = reference_qk_rmsnorm_rope(
+    transformed = _reference_qk_rmsnorm_rope(
         projected,
         norm_weight,
         window_cos,
@@ -152,7 +205,7 @@ def reference_project_query(  # noqa: PLR0913
         raw_scale * (softmax_scale * _LOG2_E),
         0.0,
     )
-    query_codes = round_symmetric_int8(rotated / raw_scale[..., None]).contiguous()
+    query_codes = _round_symmetric_int8(rotated / raw_scale[..., None]).contiguous()
     return query_codes, stored_scale.contiguous(), query_summary.contiguous()
 
 
@@ -175,7 +228,7 @@ def reference_project_key(  # noqa: PLR0913
     """Portable FP32 reference for sparse ConvRot INT8 tile-centered key projection."""
     batch = input_qdata.shape[0]
     heads = weight_qdata.shape[0] // head_dim
-    projected = reference_convrot_linear(
+    projected = _reference_convrot_linear(
         input_qdata,
         input_scale,
         weight_qdata,
@@ -183,7 +236,7 @@ def reference_project_key(  # noqa: PLR0913
         bias,
         compute_dtype=torch.float32,
     )
-    transformed = reference_qk_rmsnorm_rope(
+    transformed = _reference_qk_rmsnorm_rope(
         projected,
         norm_weight,
         cos,
@@ -213,14 +266,14 @@ def reference_project_key(  # noqa: PLR0913
 
     centered = (rotated - center[:, :, :, None, :]).masked_fill(~valid_4d, 0.0)
     key_scale = centered.abs().amax(dim=-1) / _INT8_MAX + _SCALE_EPS
-    key_codes = round_symmetric_int8(centered / key_scale[..., None]).flatten(2, 3).contiguous()
+    key_codes = _round_symmetric_int8(centered / key_scale[..., None]).flatten(2, 3).contiguous()
     key_scale_flat = key_scale.flatten(2, 3).contiguous()
 
     center_scale_0 = center.abs().amax(dim=-1) / _INT8_MAX + _SCALE_EPS
-    center_0 = round_symmetric_int8(center / center_scale_0[..., None])
+    center_0 = _round_symmetric_int8(center / center_scale_0[..., None])
     residual = center - center_0.float() * center_scale_0[..., None]
     center_scale_1 = residual.abs().amax(dim=-1) / _INT8_MAX + _SCALE_EPS
-    center_1 = round_symmetric_int8(residual / center_scale_1[..., None])
+    center_1 = _round_symmetric_int8(residual / center_scale_1[..., None])
     key_center = torch.stack((center_0, center_1), dim=-2).contiguous()
     key_center_scale = torch.stack((center_scale_0, center_scale_1), dim=-1).contiguous()
     return (
@@ -247,7 +300,7 @@ def reference_project_value(
     """Portable FP32 reference for sparse ConvRot INT8 tile-centered value projection."""
     batch, sequence_length, _ = input_qdata.shape
     heads = weight_qdata.shape[0] // head_dim
-    projected = reference_convrot_linear(
+    projected = _reference_convrot_linear(
         input_qdata,
         input_scale,
         weight_qdata,
@@ -265,7 +318,7 @@ def reference_project_value(
         centered.abs().amax(dim=-1) / _INT8_MAX + _SCALE_EPS,
         value_mean.float().abs().amax(dim=-1)[..., None] * _VALUE_MEAN_SCALE_FLOOR,
     )
-    quantized = round_symmetric_int8(centered / value_scale[..., None]).flatten(2, 3)
+    quantized = _round_symmetric_int8(centered / value_scale[..., None]).flatten(2, 3)
     packed = pack_value_storage(quantized, packed_amd=packed_amd)
     return (
         packed,

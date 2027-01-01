@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning import TileConfig, TraitTable
 
-from ..._nvidia import _isa as nvidia_isa
 from .._launch import launch_triton_key, launch_triton_query, launch_triton_value
 from ..contracts import (
     HEAD_DIM_VALUES,
@@ -19,6 +18,8 @@ from ..contracts import (
     SparseValueOperands,
 )
 from .launch import (
+    GLUON_BLOCK_M,
+    GLUON_HEAD_DIM,
     NvidiaProjectionLaunch,
     check_operands_aligned,
     launch_key,
@@ -32,6 +33,32 @@ from .tuning import (
 
 if TYPE_CHECKING:
     import torch
+
+_GLUON_BLOCK_K = 64
+_GLUON_NUM_WARPS = 4
+_GLUON_NUM_STAGES = 3
+
+
+def _supports_gluon(
+    operation: ProjectionOperation,
+    *,
+    input_features: int,
+    head_dim: int,
+    rotary_dim: int,
+    operands_aligned: bool,
+) -> bool:
+    """Return whether NVIDIA's D128 Gluon projection fragments cover these operands.
+
+    Gluon's Q/K epilogue pairs RoPE features within registers, so Q/K need rotary widths
+    in multiples of 32 (including 0 for no RoPE); V has no RoPE. Whole K64 slices and
+    16-byte-aligned contiguous operands keep ``cp.async`` and TMA loads valid.
+    """
+    return (
+        head_dim == GLUON_HEAD_DIM
+        and input_features % _GLUON_BLOCK_K == 0
+        and (operation == "value" or rotary_dim % 32 == 0)
+        and operands_aligned
+    )
 
 
 def _stage_table(
@@ -76,7 +103,7 @@ class NvidiaSparseProjectionBackend:
                 f"Unsupported NVIDIA sparse projection head_dim={inputs.head_dim} "
                 f"(expected one of {HEAD_DIM_VALUES})"
             )
-        if nvidia_isa.supports_gluon(
+        if _supports_gluon(
             inputs.operation,
             input_features=inputs.input_features,
             head_dim=inputs.head_dim,
@@ -85,11 +112,11 @@ class NvidiaSparseProjectionBackend:
         ):
             return SparseProjectionPlan(
                 kernel="gluon_tma" if target.supports_tma else "gluon_async_copy",
-                block_m=nvidia_isa.GLUON_BLOCK_M,
-                block_k=nvidia_isa.GLUON_BLOCK_K,
+                block_m=GLUON_BLOCK_M,
+                block_k=_GLUON_BLOCK_K,
                 heads_per_program=1,
-                num_warps=nvidia_isa.GLUON_NUM_WARPS,
-                num_stages=nvidia_isa.GLUON_NUM_STAGES,
+                num_warps=_GLUON_NUM_WARPS,
+                num_stages=_GLUON_NUM_STAGES,
                 group_m=0,
                 round_rsqrt_to_nearest=True,
                 lds_only_fences=False,

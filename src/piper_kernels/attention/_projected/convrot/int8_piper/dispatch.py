@@ -20,10 +20,19 @@ from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 from piper_kernels.weights._convrot.int8._norm import norm_rotate_quantize_input
 
 from ... import _pipeline as output_pipeline
-from .._validation import resolve_head_dim
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
 from ._config import SparseOutputOperands
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
+from ._projection_validation import (
+    allocate_key_storage,
+    allocate_query_storage,
+    allocate_value_storage,
+    validate_key_projection,
+    validate_optional_block_lengths,
+    validate_query_inputs,
+    validate_query_range,
+    validate_value_projection,
+)
 from .contracts import (
     HEAD_DIM_VALUES,
     KeyOutput,
@@ -36,16 +45,8 @@ from .contracts import (
 )
 from .validation import (
     ValidatedSparseOutput,
-    allocate_key_storage,
-    allocate_query_storage,
-    allocate_value_storage,
-    validate_key_projection,
-    validate_optional_block_lengths,
-    validate_query_inputs,
-    validate_query_range,
     validate_sparse_output_operands,
     validate_sparse_output_residual_add,
-    validate_value_projection,
 )
 
 select_workspace_query_chunk_rows = output_pipeline.select_workspace_query_chunk_rows
@@ -188,7 +189,7 @@ def launch_query_projection_range(  # noqa: PLR0913, PLR0917
             validate_routing_mode(routing_mode)
         elif block_lengths is not None:
             raise ValueError("dense Q projection does not accept block_lengths")
-        batch, sequence_length, heads = validate_query_inputs(
+        batch, sequence_length, heads, head_dim = validate_query_inputs(
             input_qdata,
             input_scale,
             weight_qdata,
@@ -201,7 +202,6 @@ def launch_query_projection_range(  # noqa: PLR0913, PLR0917
             head_dim=head_dim,
             bias=bias,
         )
-        head_dim = resolve_head_dim(norm_weight, head_dim)
         validate_optional_block_lengths(
             block_lengths, sequence_length, input_qdata.device, "Q projection"
         )

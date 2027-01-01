@@ -18,7 +18,7 @@ from triton.experimental.gluon.language.amd import cdna3
 from piper_kernels._triton.primitives import round_to_int8
 from piper_kernels.attention._kernels.piper.kernels import piper_int8_scale
 
-from ...._amd import _fragments as fragments
+from . import _fragments as fragments
 
 # One-barrier cross-M-warp column reduction layouts (distributes 128 columns across warps/lanes).
 _MINMAX_REDUCE_LAYOUT = gl.constexpr(

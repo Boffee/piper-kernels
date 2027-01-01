@@ -8,11 +8,11 @@ from piper_kernels._triton.amd_compiler_workarounds import LDS_ONLY_FENCE_ATTRS
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning import TileConfig, TraitTable
 
-from ..._amd import _isa as amd_isa
 from .._launch import launch_triton_key, launch_triton_query, launch_triton_value
 from ..contracts import (
     HEAD_DIM_VALUES,
     MEAN_ROUTING,
+    TILE_ROWS,
     ProjectionOperation,
     SparseKeyOperands,
     SparseProjectionInputs,
@@ -21,6 +21,8 @@ from ..contracts import (
     SparseValueOperands,
 )
 from .launch import (
+    GLUON_BLOCK_M,
+    GLUON_BLOCK_N,
     AmdProjectionLaunch,
     check_operands_aligned,
     launch_key,
@@ -36,6 +38,37 @@ from .tuning import (
 
 if TYPE_CHECKING:
     import torch
+
+_GLUON_BLOCK_K = 64
+_GLUON_NUM_WARPS = 8
+_GLUON_NUM_STAGES = 2
+_GLUON_GROUP_M = 8
+_GLUON_ROTARY_DIMS: dict[int, tuple[int, ...]] = {
+    64: (0, 32, 48, 64),
+    128: (0, 32, 64, 96, 128),
+}
+
+
+def _supports_gluon(
+    operation: ProjectionOperation,
+    *,
+    head_dim: int,
+    input_features: int,
+    heads: int,
+    rotary_dim: int = 0,
+    operands_aligned: bool = True,
+) -> bool:
+    """Return whether RDNA4's 128x128 4x2 Gluon kernels cover these operands."""
+    if not operands_aligned or head_dim not in HEAD_DIM_VALUES:
+        return False
+    if input_features < _GLUON_BLOCK_K or input_features % _GLUON_BLOCK_K != 0:
+        return False
+    heads_per_program = GLUON_BLOCK_N // head_dim
+    if heads <= 0 or heads % heads_per_program != 0:
+        return False
+    if operation == "value":
+        return True
+    return rotary_dim in _GLUON_ROTARY_DIMS[head_dim]
 
 
 def _stage_table(
@@ -132,7 +165,7 @@ class AmdSparseProjectionBackend:
                 f"Unsupported AMD sparse projection head_dim={inputs.head_dim} "
                 f"(expected one of {HEAD_DIM_VALUES})"
             )
-        if amd_isa.supports_gluon(
+        if _supports_gluon(
             inputs.operation,
             head_dim=inputs.head_dim,
             input_features=inputs.input_features,
@@ -142,12 +175,12 @@ class AmdSparseProjectionBackend:
         ):
             return SparseProjectionPlan(
                 kernel="gluon",
-                block_m=amd_isa.GLUON_BLOCK_M,
-                block_k=amd_isa.GLUON_BLOCK_K,
-                heads_per_program=amd_isa.GLUON_BLOCK_N // inputs.head_dim,
-                num_warps=amd_isa.GLUON_NUM_WARPS,
-                num_stages=amd_isa.GLUON_NUM_STAGES,
-                group_m=amd_isa.GLUON_GROUP_M,
+                block_m=GLUON_BLOCK_M,
+                block_k=_GLUON_BLOCK_K,
+                heads_per_program=GLUON_BLOCK_N // inputs.head_dim,
+                num_warps=_GLUON_NUM_WARPS,
+                num_stages=_GLUON_NUM_STAGES,
+                group_m=_GLUON_GROUP_M,
                 round_rsqrt_to_nearest=False,
                 lds_only_fences=True,
                 packed_value_layout=True,
@@ -180,8 +213,7 @@ class AmdSparseProjectionBackend:
         storage_sequence_length: int | None = None,
     ) -> SparseProjectionPlan:
         resolved_storage = (
-            ((input_qdata.shape[1] + amd_isa.TILE_ROWS - 1) // amd_isa.TILE_ROWS)
-            * amd_isa.TILE_ROWS
+            ((input_qdata.shape[1] + TILE_ROWS - 1) // TILE_ROWS) * TILE_ROWS
             if storage_sequence_length is None
             else storage_sequence_length
         )
@@ -298,7 +330,7 @@ class AmdSparseProjectionBackend:
                 operands.weight_qdata,
                 operation="value",
                 head_dim=value_mean.shape[-1],
-                storage_sequence_length=value_mean.shape[2] * amd_isa.TILE_ROWS,
+                storage_sequence_length=value_mean.shape[2] * TILE_ROWS,
                 target=resolved_target,
             )
             if plan is None
