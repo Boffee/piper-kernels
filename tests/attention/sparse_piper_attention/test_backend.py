@@ -303,34 +303,17 @@ def test_auxiliary_selection_is_independent_of_attention(
         assert summaries_selector is None
 
 
-def test_fused_operand_preparation_follows_summary_support():
-    sm89 = AcceleratorTarget("cuda", "sm89")
-    query = torch.empty(1, 1, 128, 128, dtype=torch.bfloat16)
-    selected = dispatch.use_fused_operand_preparation(
-        query, query, contracts.MINMAX_ROUTING, target=sm89
-    )
-    assert selected is (dispatch.select_sequence_summaries(query, query, target=sm89) is not None)
-    unsupported = torch.empty(1, 1, 128, 32, dtype=torch.bfloat16)
-    assert (
-        dispatch.use_fused_operand_preparation(
-            unsupported, unsupported, contracts.MINMAX_ROUTING, target=sm89
-        )
-        is False
-    )
-
-
-def test_mean_pool_routing_keeps_the_separate_summary_pass():
-    """Only min/max summaries reduce order-independently, so only they may fuse."""
-    sm89 = AcceleratorTarget("cuda", "sm89")
-    query = torch.empty(1, 1, 128, 128, dtype=torch.bfloat16)
-    assert (
-        dispatch.use_fused_operand_preparation(query, query, contracts.MEAN_ROUTING, target=sm89)
-        is False
-    )
-    assert (
-        dispatch.use_fused_operand_preparation(query, query, contracts.MINMAX_ROUTING, target=sm89)
-        is True
-    )
+def test_both_routing_modes_plan_fused_prep_across_vendors():
+    """Both NVIDIA and AMD backends resolve PrepPlan directly per head_dim."""
+    for target, backend, expected_warps in (
+        (AcceleratorTarget("cuda", "sm89"), nv_backend.BACKEND, None),
+        (AcceleratorTarget("hip", "gfx1201"), amd_backend.BACKEND, 8),
+    ):
+        for head_dim in contracts.SUPPORTED_HEAD_DIMS:
+            plan = backend.plan_prep(target, contracts.PrepInputs(head_dim))
+            assert plan.block_size in (16, 32, 64)
+            if expected_warps is not None:
+                assert plan.num_warps == expected_warps
 
 
 @pytest.mark.parametrize(
@@ -936,6 +919,50 @@ def test_quantized_context_and_query_prep_validation_contracts(monkeypatch) -> N
             prepare_reference_sparse_attention(
                 qkv, qkv, qkv, head_keep_ratios=(0.5, 0.5), sparse_key_blocks=2, scale=128**-0.5
             )
+
+
+def test_quantized_context_allows_none_summaries_only_for_zero_ratio_without_coarse() -> None:
+    """Zero-ratio per-query-routes without coarse residual accept None key summaries."""
+    base_args = _quantized_context_arguments()
+    pqr_args = {**base_args, "ratio_profile": SparsePiperConfig((0.0,))._ratio_profile}
+    force_kw = {
+        "force_block_indices": torch.zeros((2, 1), dtype=torch.int32),
+        "force_block_counts": torch.ones((2,), dtype=torch.int32),
+    }
+    ctx = dispatch.prepare_quantized_sparse_piper_context(
+        **{**pqr_args, "key_summary": None, "key_aux": None},
+        backend=nv_backend.BACKEND,
+        **force_kw,
+    )
+    assert ctx.key_summary is None
+    assert ctx.key_aux is None
+    q = torch.zeros(1, 1, 128, 128, dtype=torch.int8)
+    q_scale = torch.ones(1, 1, 128)
+    prepared, coarse = dispatch.prepare_quantized_sparse_piper_query(
+        ctx, q, q_scale, None, global_block_offset=0
+    )
+    assert coarse is None
+    assert prepared.query.route_counts is not None
+
+    with pytest.raises(ValueError, match="both be provided or both None"):
+        dispatch.prepare_quantized_sparse_piper_context(
+            **{**pqr_args, "key_summary": None},
+            backend=nv_backend.BACKEND,
+            **force_kw,
+        )
+    with pytest.raises(ValueError, match="requires key_summary and key_aux"):
+        dispatch.prepare_quantized_sparse_piper_context(
+            **{**base_args, "key_summary": None, "key_aux": None},
+            backend=nv_backend.BACKEND,
+        )
+    with pytest.raises(ValueError, match="requires key_summary and key_aux"):
+        dispatch.prepare_quantized_sparse_piper_context(
+            **{**pqr_args, "key_summary": None, "key_aux": None},
+            coarse_scale=0.125,
+            coarse_key_blocks=2,
+            backend=nv_backend.BACKEND,
+            **force_kw,
+        )
 
 
 @pytest.mark.parametrize("is_amd", [False, True])

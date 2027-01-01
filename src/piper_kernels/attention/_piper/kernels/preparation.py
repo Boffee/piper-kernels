@@ -22,6 +22,7 @@ PREP_QUERY_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "heads_inner",
     "softmax_scale",
     "norm_eps",
+    "rotary_dim",
 )
 PREP_KEY_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "logical_sequence_length",
@@ -34,6 +35,7 @@ PREP_KEY_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "heads",
     "heads_inner",
     "norm_eps",
+    "rotary_dim",
 )
 PREP_VALUE_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "logical_sequence_length",
@@ -251,6 +253,7 @@ def piper_prepare_query_kernel(
     block_m: tl.constexpr,
     tile_rows: tl.constexpr,
     emit_summaries: tl.constexpr = False,
+    mean_pool_summary: tl.constexpr = False,
     mask_block_lengths: tl.constexpr = False,
     has_norm: tl.constexpr = False,
     has_norm_weight: tl.constexpr = False,
@@ -279,15 +282,26 @@ def piper_prepare_query_kernel(
     scale_factor = softmax_scale * piper_storage.LOG2_E
 
     sub_rows: tl.constexpr = (
-        tl.constexpr(4)
-        if (partial_rope and head_dim == 256)
+        tl.constexpr(2)
+        if (head_dim == 256 and has_norm and has_rope and query_ptr.dtype.element_ty == tl.float32)
         else (
-            tl.constexpr(16)
-            if partial_rope
+            tl.constexpr(4)
+            if (
+                head_dim == 256
+                and has_rope
+                and (partial_rope or cos_ptr.dtype.element_ty == tl.float32)
+            )
             else (
                 tl.constexpr(8)
-                if (has_rope and head_dim == 256)
-                else (tl.constexpr(16) if (head_dim == 256 and block_m > 16) else block_m)
+                if (
+                    (partial_rope and head_dim == 128)
+                    or ((has_norm or has_rope) and head_dim == 256)
+                )
+                else (
+                    tl.constexpr(16)
+                    if (partial_rope or (head_dim == 256 and block_m > 16))
+                    else (tl.constexpr(32) if (head_dim == 128 and block_m > 32) else block_m)
+                )
             )
         )
     )
@@ -297,6 +311,8 @@ def piper_prepare_query_kernel(
     summary_offsets = (
         head_block * (storage_sequence_length // tile_rows) + query_block
     ) * head_dim + features
+    summary_sum = tl.zeros((head_dim,), dtype=tl.float32)
+    valid_total = tl.zeros((), dtype=tl.float32)
     summary_max = tl.full((head_dim,), -float("inf"), dtype=tl.float32)
     summary_min = tl.full((head_dim,), float("inf"), dtype=tl.float32)
     # Use a runtime loop (not static_range) so D=256 4x16 subtiling does not unroll and spill.
@@ -324,14 +340,27 @@ def piper_prepare_query_kernel(
             partial_rope,
         )
         if emit_summaries:
-            cur_max = tl.max(tl.where(valid_rows[:, None], vals, -float("inf")), axis=0)
-            cur_min = tl.min(tl.where(valid_rows[:, None], vals, float("inf")), axis=0)
-            if num_subs == 1:
-                # Store summaries before Hadamard so sm80 D=64 keeps 0 B register spills.
-                tl.store(query_summary_ptr + summary_offsets, cur_max + cur_min)
+            if mean_pool_summary:
+                cur_sum = tl.sum(vals, axis=0)
+                cur_valid = tl.sum(valid_rows.to(tl.float32), axis=0)
+                if num_subs == 1:
+                    # Store summaries before Hadamard so sm80 D=64 keeps 0 B register spills.
+                    tl.store(
+                        query_summary_ptr + summary_offsets,
+                        cur_sum / tl.maximum(cur_valid, 1.0),
+                    )
+                else:
+                    summary_sum += cur_sum
+                    valid_total += cur_valid
             else:
-                summary_max = tl.maximum(summary_max, cur_max)
-                summary_min = tl.minimum(summary_min, cur_min)
+                cur_max = tl.max(tl.where(valid_rows[:, None], vals, -float("inf")), axis=0)
+                cur_min = tl.min(tl.where(valid_rows[:, None], vals, float("inf")), axis=0)
+                if num_subs == 1:
+                    # Store summaries before Hadamard so sm80 D=64 keeps 0 B register spills.
+                    tl.store(query_summary_ptr + summary_offsets, cur_max + cur_min)
+                else:
+                    summary_max = tl.maximum(summary_max, cur_max)
+                    summary_min = tl.minimum(summary_min, cur_min)
         rot = piper_storage.rotate_signed_hadamard_heads(vals, head_dim)
         raw_scale = piper_int8_scale(tl.max(tl.abs(rot), axis=1))
         quantized = round_to_int8(rot / raw_scale[:, None], symmetric=tl.constexpr(True))
@@ -342,7 +371,12 @@ def piper_prepare_query_kernel(
         )
         tl.store(query_scale_ptr + scale_base + offsets_n, stored_scale)
     if emit_summaries and num_subs > 1:
-        tl.store(query_summary_ptr + summary_offsets, summary_max + summary_min)
+        summary = (
+            summary_sum / tl.maximum(valid_total, 1.0)
+            if mean_pool_summary
+            else summary_max + summary_min
+        )
+        tl.store(query_summary_ptr + summary_offsets, summary)
 
 
 @triton.jit(do_not_specialize=PREP_KEY_DO_NOT_SPECIALIZE)
@@ -372,6 +406,7 @@ def piper_prepare_key_kernel(
     head_dim: tl.constexpr,
     block_n: tl.constexpr,
     emit_summaries: tl.constexpr = False,
+    mean_pool_summary: tl.constexpr = False,
     mask_block_lengths: tl.constexpr = False,
     has_norm: tl.constexpr = False,
     has_norm_weight: tl.constexpr = False,
@@ -392,13 +427,40 @@ def piper_prepare_key_kernel(
     if mask_block_lengths:
         block_length = tl.load(block_lengths_ptr + key_block)
 
-    use_two_pass: tl.constexpr = (head_dim == 256) or partial_rope
+    use_two_pass: tl.constexpr = (
+        (head_dim >= 128)
+        or partial_rope
+        or (
+            head_dim == 64
+            and (
+                (has_norm and key_ptr.dtype.element_ty == tl.float32)
+                or (has_rope and cos_ptr.dtype.element_ty == tl.float32)
+            )
+        )
+    )
     if use_two_pass:
-        # Subtile K64 so D=256 and partial-RoPE gather stay zero-spill across SM80-SM121.
-        # Signed Hadamard is linear and invalid rows load as zero, so summing transformed rows
-        # before one Hadamard computes the exact rotated sum at half the butterfly cost.
+        # Subtile K64 so D=64/128/256, FP32 RoPE, and partial-RoPE gather stay zero-spill across
+        # SM80-SM121 even at num_warps=2. Signed Hadamard is linear and invalid rows load as zero,
+        # so summing transformed rows before one Hadamard computes the exact rotated sum at half
+        # the butterfly cost.
         sub_rows: tl.constexpr = (
-            tl.constexpr(4) if (head_dim == 256 and has_rope) else tl.constexpr(16)
+            tl.constexpr(2)
+            if (
+                head_dim == 256 and has_norm and has_rope and cos_ptr.dtype.element_ty == tl.float32
+            )
+            else (
+                tl.constexpr(4)
+                if ((head_dim == 256 and has_rope) or (partial_rope and head_dim == 128))
+                else (
+                    tl.constexpr(8)
+                    if (head_dim == 64 and has_rope and cos_ptr.dtype.element_ty == tl.float32)
+                    else (
+                        tl.constexpr(16)
+                        if (head_dim == 256 or partial_rope or has_rope)
+                        else tl.constexpr(32)
+                    )
+                )
+            )
         )
         sub_idx = tl.arange(0, sub_rows)
         raw_sum = tl.zeros((head_dim,), dtype=tl.float32)
@@ -428,7 +490,7 @@ def piper_prepare_key_kernel(
                 has_rope,
                 partial_rope,
             )
-            if emit_summaries:  # noqa: SIM102
+            if emit_summaries and not mean_pool_summary:  # noqa: SIM102
                 if key_block < sparse_key_blocks:
                     summary_max = tl.maximum(
                         summary_max,
@@ -446,8 +508,14 @@ def piper_prepare_key_kernel(
                 summary_offsets = (
                     head_block * sparse_key_blocks + key_block
                 ) * head_dim + offsets_d
-                tl.store(key_summary_ptr + summary_offsets, summary_max)
-                tl.store(key_aux_ptr + summary_offsets, summary_min)
+                if mean_pool_summary:
+                    tl.store(
+                        key_summary_ptr + summary_offsets,
+                        raw_sum / tl.maximum(valid_total, 1.0),
+                    )
+                else:
+                    tl.store(key_summary_ptr + summary_offsets, summary_max)
+                    tl.store(key_aux_ptr + summary_offsets, summary_min)
 
         rotated_sum = tl.reshape(
             piper_storage.rotate_signed_hadamard_heads(
@@ -537,11 +605,15 @@ def piper_prepare_key_kernel(
         # Only the sparse prefix needs routing summaries; the dense suffix still
         # needs quantization, but every query attends to it without routing.
         if key_block < sparse_key_blocks:
-            summary_max = tl.max(tl.where(valid_rows[:, None], values, -float("inf")), axis=0)
-            summary_min = tl.min(tl.where(valid_rows[:, None], values, float("inf")), axis=0)
             summary_offsets = (head_block * sparse_key_blocks + key_block) * head_dim + offsets_d
-            tl.store(key_summary_ptr + summary_offsets, summary_max)
-            tl.store(key_aux_ptr + summary_offsets, summary_min)
+            if mean_pool_summary:
+                valid_count = tl.maximum(tl.sum(valid_rows.to(tl.float32), axis=0), 1.0)
+                tl.store(key_summary_ptr + summary_offsets, tl.sum(values, axis=0) / valid_count)
+            else:
+                summary_max = tl.max(tl.where(valid_rows[:, None], values, -float("inf")), axis=0)
+                summary_min = tl.min(tl.where(valid_rows[:, None], values, float("inf")), axis=0)
+                tl.store(key_summary_ptr + summary_offsets, summary_max)
+                tl.store(key_aux_ptr + summary_offsets, summary_min)
     # Store quantized rows and scales before encoding the 1-D center so the full 2-D tile dies
     # before center_0/1 live ranges start (keeps D=64 num_warps=2 zero-spill on SM80-SM121).
     rot = piper_storage.rotate_signed_hadamard_heads(values, head_dim)

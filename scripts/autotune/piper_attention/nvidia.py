@@ -105,8 +105,8 @@ PREP = register_trait_stage(
     stage_id="piper_attention.prep",
     backends=("cuda",),
     description=(
-        "Tune NVIDIA fused Q/K summary preparation TraitTable[BlockConfig] warps across "
-        "D=64/128/256."
+        "Tune NVIDIA plain and fused QK-RMSNorm+RoPE Q/K preparation TraitTable[BlockConfig] "
+        "(dense Q block_size and shared num_warps) across D=64/128/256."
     ),
     tuning=nv_tuning,
     stage_field="prep",

@@ -58,8 +58,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "b47dfa2b",
-        "src_hash": "39f0cdf353c9",
+        "git": "968975e8",
+        "src_hash": "4c8558f9a180",
         "zero_spill": true
       }
     },
@@ -82,7 +82,7 @@
     },
     "prep": {
       "traits": ["head_dim"],
-      "entries": {"head_dim=64": {"block_size": 64, "num_warps": 2}, "head_dim=128": {"block_size": 64, "num_warps": 4}, "head_dim=256": {"block_size": 64, "num_warps": 2}}
+      "entries": {"head_dim=64": {"block_size": 16, "num_warps": 2}, "head_dim=128": {"block_size": 32, "num_warps": 2}, "head_dim=256": {"block_size": 32, "num_warps": 2}}
     }
   },
   "sm121": {

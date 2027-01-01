@@ -813,7 +813,7 @@ def test_gpu_fused_piper_qk_norm_rope_edge_fallbacks_and_block_lengths() -> None
         )
         torch.testing.assert_close(out_eps0, ref_eps0, rtol=9e-2, atol=9e-2)
 
-        # 2) Sparse coarse_gate must stay unfused so coarse_residual receives normed Q/K.
+        # 2) Sparse coarse_gate fuses QK-Norm+RoPE + coarse residual directly into streaming Piper.
         qn_ok = Norm.rms(_rand(head_dim, scale=0.1) + 1.0, eps=1e-6)
         kn_ok = Norm.rms(_rand(head_dim, scale=0.1) + 1.0, eps=1e-6)
         coarse_gate = _rand(b, s, q_heads, head_dim, scale=0.5)
@@ -834,7 +834,7 @@ def test_gpu_fused_piper_qk_norm_rope_edge_fallbacks_and_block_lengths() -> None
                 **biases,
             )
             torch.cuda.synchronize()
-        assert any("qkv_prepare_kernel" in n for n in launched_cg), launched_cg
+        assert not any("qkv_prepare_kernel" in n for n in launched_cg), launched_cg
         # Compare against explicit unfused sparse + coarse residual.
         q_r = _oracle_qk_transform(
             torch.nn.functional.linear(x, refs[0], biases["q_bias"]).view(b, s, q_heads, head_dim),
@@ -861,6 +861,38 @@ def test_gpu_fused_piper_qk_norm_rope_edge_fallbacks_and_block_lengths() -> None
             biases["o_bias"],
         )
         torch.testing.assert_close(out_cg, exp_cg, rtol=9e-2, atol=9e-2)
+
+        # Explicit coarse_key_blocks < sparse_key_blocks falls back cleanly to unfused coarse.
+        out_cg_small = projected_attention(
+            x,
+            *ws,
+            head_dim=head_dim,
+            q_norm=qn_ok,
+            k_norm=kn_ok,
+            cos=cos,
+            sin=sin,
+            sparse=sp_cfg,
+            sparse_key_blocks=2,
+            coarse_gate=coarse_gate,
+            coarse_scale=head_dim**-0.5,
+            coarse_key_blocks=1,
+            **biases,
+        )
+        att_cg_small = sparse_piper_coarse_residual(
+            q_r,
+            k_r,
+            v_r,
+            coarse_gate,
+            routing="minmax",
+            coarse_scale=head_dim**-0.5,
+            coarse_key_blocks=1,
+        )
+        exp_cg_small = torch.nn.functional.linear(
+            (att_sp.float() + att_cg_small.float()).to(dtype=x.dtype).reshape(b, s, dim),
+            refs[3],
+            biases["o_bias"],
+        )
+        torch.testing.assert_close(out_cg_small, exp_cg_small, rtol=9e-2, atol=9e-2)
 
         # 3) Sparse block_lengths with fused QK-Norm + partial FP32 RoPE skips qkv_prepare_kernel.
         block_lengths = torch.tensor([64, 17, 9], device="cuda", dtype=torch.int32)
@@ -1356,3 +1388,591 @@ def test_gpu_neg_views_noncollapsible_input_and_shared_scale_views() -> None:
                 torch.testing.assert_close(compiled(xi, ci, si), exp_real, rtol=2e-2, atol=2e-2)
         finally:
             torch._dynamo.reset()
+
+
+# ---------------------------------------------------------------------------
+# 6. Streaming Sparse projected_attention (minmax & mean, coarse_gate/weight,
+#    force_blocks/zero-ratio, block_lengths, out/aliasing, compile, CUDA Graph)
+# ---------------------------------------------------------------------------
+
+
+def _sparse_oracle(
+    x: torch.Tensor,
+    refs: tuple[torch.Tensor, ...],
+    biases: dict[str, Any],
+    kw: dict[str, Any],
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    coarse_gate_ref: torch.Tensor | None = None,
+    coarse_gate_bias: torch.Tensor | None = None,
+    attn_gate_ref: torch.Tensor | None = None,
+) -> torch.Tensor:
+    b, s, dim = x.shape
+    h = x
+    if kw.get("norm") is not None:
+        from piper_kernels._norm.reference import apply_core_norm  # noqa: PLC0415
+
+        h = apply_core_norm(h.float(), kw["norm"]).to(dtype=x.dtype)
+    q = _oracle_qk_transform(
+        torch.nn.functional.linear(h, refs[0], biases.get("q_bias")).view(b, s, q_heads, head_dim),
+        kw.get("q_norm"),
+        kw.get("cos"),
+        kw.get("sin"),
+    ).to(dtype=x.dtype)
+    k = _oracle_qk_transform(
+        torch.nn.functional.linear(h, refs[1], biases.get("k_bias")).view(b, s, kv_heads, head_dim),
+        kw.get("k_norm"),
+        kw.get("cos"),
+        kw.get("sin"),
+    ).to(dtype=x.dtype)
+    v = torch.nn.functional.linear(h, refs[2], biases.get("v_bias")).view(b, s, kv_heads, head_dim)
+    att = sparse_piper_attention(
+        q,
+        k,
+        v,
+        kw["sparse"],
+        sparse_key_blocks=kw["sparse_key_blocks"],
+        sparse_query_blocks=kw.get("sparse_query_blocks"),
+        block_lengths=kw.get("block_lengths"),
+        force_block_indices=kw.get("force_block_indices"),
+        force_block_counts=kw.get("force_block_counts"),
+        sinks=kw.get("sinks"),
+    )
+    cg = kw.get("coarse_gate")
+    if coarse_gate_ref is not None:
+        cg = torch.nn.functional.linear(h, coarse_gate_ref, coarse_gate_bias).view(
+            b, s, q_heads, head_dim
+        )
+    if cg is not None:
+        coarse = sparse_piper_coarse_residual(
+            q,
+            k,
+            v,
+            cg,
+            routing=kw["sparse"].routing,
+            coarse_scale=kw["coarse_scale"],
+            coarse_key_blocks=kw.get("coarse_key_blocks"),
+            block_lengths=kw.get("block_lengths"),
+        )
+        att = (att.float() + coarse.float()).to(dtype=x.dtype)
+    ag = kw.get("attn_gate")
+    if attn_gate_ref is not None:
+        ag_raw = torch.nn.functional.linear(h, attn_gate_ref, biases.get("attn_gate_bias"))
+        ag = ag_raw.view(b, s, q_heads, ag_raw.shape[-1] // q_heads)
+    if ag is not None:
+        att = (att.float() * torch.sigmoid(ag.float())).to(dtype=x.dtype)
+    out = torch.nn.functional.linear(att.reshape(b, s, dim), refs[3], biases.get("o_bias"))
+    res = kw.get("residual")
+    if res is not None:
+        rg = kw.get("residual_gate")
+        rgi = kw.get("residual_gate_indices")
+        if rg is not None and rgi is not None:
+            g = rg.index_select(0, rgi.long()).view(b, s, dim)
+            out = (res.float() + g.float() * out.float()).to(dtype=x.dtype)
+        elif rg is not None:
+            out = (res.float() + rg.float() * out.float()).to(dtype=x.dtype)
+        else:
+            out = (res.float() + out.float()).to(dtype=x.dtype)
+    return out
+
+
+def _build_sparse_case_kwargs(
+    *,
+    b: int,
+    s: int,
+    head_dim: int,
+    q_heads: int,
+    kind: Literal["dense", "int8", "trellis"],
+    routing: Literal["minmax", "mean"],
+    coarse_mode: Literal["none", "gate", "weight"],
+    use_block_lengths: bool,
+    ag_w: torch.Tensor | None,
+    biases: dict[str, Any],
+) -> tuple[dict[str, Any], torch.Tensor | None, torch.Tensor | None]:
+    dim = q_heads * head_dim
+    num_blocks = (s + 63) // 64
+    cos, sin = make_rope(s, head_dim // 2 if head_dim == 256 else head_dim, device="cuda")
+    kw: dict[str, Any] = {
+        "head_dim": head_dim,
+        "norm": _make_norm("rms_offset", b, s, dim),
+        "q_norm": _qk_rms_offset(head_dim),
+        "k_norm": _qk_rms_offset(head_dim),
+        "cos": cos,
+        "sin": sin,
+        "sparse": SparsePiperConfig((0.5, 0.5, 1.0, 0.5), routing=routing),
+        "sparse_key_blocks": 2,
+        "sparse_query_blocks": num_blocks - 1,
+        "sinks": torch.tensor([0.5, -1.0, 1.5, -math.inf], device="cuda", dtype=torch.float32),
+        **biases,
+    }
+    if use_block_lengths:
+        kw["block_lengths"] = torch.tensor([64, 33, 64, 17], device="cuda", dtype=torch.int32)
+    if coarse_mode == "none":
+        kw["force_block_indices"] = torch.tensor(
+            [[0, 1], [1, 0], [0, 1], [1, 0]][:num_blocks], device="cuda", dtype=torch.int32
+        )
+        kw["force_block_counts"] = torch.tensor(
+            [1, 1, 2, 1][:num_blocks], device="cuda", dtype=torch.int32
+        )
+    if ag_w is not None:
+        kw["attn_gate_weight"] = ag_w
+    elif coarse_mode == "gate":
+        kw["attn_gate"] = _rand(b, s, q_heads, 1, scale=1.0)
+    if coarse_mode == "weight":
+        cg_hp = _rand(dim, dim, scale=0.2 / math.sqrt(dim))
+        if kind == "int8":
+            cg_w: torch.Tensor = ConvRotInt8Tensor.from_hp(cg_hp, group_size=64)
+            cg_r: torch.Tensor | None = cg_hp
+        elif kind == "trellis":
+            cg_w, cg_r = _make_trellis(cg_hp, seed=1199)
+        else:
+            cg_w = cg_r = cg_hp
+        cg_bias: torch.Tensor | None = _rand(dim, scale=0.03)
+        kw["coarse_gate_weight"] = cg_w
+        kw["coarse_gate_bias"] = cg_bias
+        kw["coarse_scale"] = head_dim**-0.5
+        if use_block_lengths:
+            kw["coarse_key_blocks"] = 3
+        kw["residual"] = _rand(b, s, dim, scale=0.2)
+        kw["residual_gate"] = _rand(3, dim, scale=0.5)
+        kw["residual_gate_indices"] = torch.arange(b * s, device="cuda", dtype=torch.int32) % 3
+        return kw, cg_r, cg_bias
+    if coarse_mode == "gate":
+        kw["coarse_gate"] = _rand(b, s, q_heads, head_dim, scale=0.4)
+        kw["coarse_scale"] = head_dim**-0.5
+        kw["coarse_key_blocks"] = 3
+    return kw, None, None
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+@pytest.mark.parametrize(
+    ("head_dim", "kind", "routing", "coarse_mode", "use_block_lengths"),
+    [
+        pytest.param(64, "dense", "minmax", "weight", False, id="d64-bf16-minmax-cgw"),
+        pytest.param(128, "dense", "minmax", "weight", True, id="d128-bf16-minmax-cgw-bl"),
+        pytest.param(128, "trellis", "minmax", "gate", False, id="d128-trellis-minmax-cg"),
+        pytest.param(128, "dense", "mean", "weight", True, id="d128-bf16-mean-cgw-bl"),
+        pytest.param(256, "int8", "minmax", "weight", False, id="d256-int8-minmax-cgw"),
+        pytest.param(256, "trellis", "mean", "gate", False, id="d256-trellis-mean-cg"),
+        pytest.param(256, "dense", "minmax", "none", True, id="d256-bf16-minmax-force-bl"),
+    ],
+)
+def test_gpu_streaming_sparse_parity_routing_coarse_and_chunking(
+    head_dim: int,
+    kind: Literal["dense", "int8", "trellis"],
+    routing: Literal["minmax", "mean"],
+    coarse_mode: Literal["none", "gate", "weight"],
+    use_block_lengths: bool,
+) -> None:
+    """Verify streaming sparse projected_attention across D=64/128/256, formats, routing, coarse."""
+    torch.manual_seed(1100 + head_dim + int(routing == "mean") * 7 + int(use_block_lengths) * 13)
+    b, s, q_heads, kv_heads = 2, (256 if use_block_lengths else 197), 4, 2
+    num_blocks = (s + 63) // 64
+    x = _rand(b, s, q_heads * head_dim, scale=0.25)
+    gate_dim = q_heads if coarse_mode == "weight" else None
+    ws_all, refs_all, biases = _make_block(
+        head_dim, q_heads=q_heads, kv_heads=kv_heads, kind=kind, seed=1111, gate_dim=gate_dim
+    )
+    ws, refs = ws_all[:4], refs_all[:4]
+    ag_w, ag_r = (ws_all[4], refs_all[4]) if gate_dim is not None else (None, None)
+    kw, cg_r, cg_bias = _build_sparse_case_kwargs(
+        b=b,
+        s=s,
+        head_dim=head_dim,
+        q_heads=q_heads,
+        kind=kind,
+        routing=routing,
+        coarse_mode=coarse_mode,
+        use_block_lengths=use_block_lengths,
+        ag_w=ag_w,
+        biases=biases,
+    )
+
+    with torch.inference_mode():
+        with capture_triton_launches() as launched_full:
+            out_full = projected_attention(x, *ws, **kw)
+            torch.cuda.synchronize()
+        with capture_triton_launches() as launched_tight:
+            out_tight = projected_attention(x, *ws, workspace_bytes=1, **kw)
+            torch.cuda.synchronize()
+        assert not any("qkv_prepare_kernel" in n for n in launched_full), launched_full
+        assert not any("qkv_prepare_kernel" in n for n in launched_tight), launched_tight
+        assert not any("sparse_piper_block_summary_kernel" in n for n in launched_full), (
+            launched_full
+        )
+        assert not any("sparse_piper_block_summary_kernel" in n for n in launched_tight), (
+            launched_tight
+        )
+        assert sum("piper_prepare_key" in n for n in launched_tight) == 1, launched_tight
+        assert sum("piper_prepare_value" in n for n in launched_tight) == 1, launched_tight
+        assert sum("piper_prepare_query" in n for n in launched_tight) == num_blocks, launched_tight
+        assert sum("piper_attention_" in n for n in launched_tight) == num_blocks, launched_tight
+
+        ref = _sparse_oracle(
+            x,
+            refs,
+            biases,
+            kw,
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            coarse_gate_ref=cg_r,
+            coarse_gate_bias=cg_bias,
+            attn_gate_ref=ag_r,
+        )
+        if use_block_lengths:
+            bl = kw["block_lengths"]
+            valid_rows = (torch.arange(64, device="cuda")[None, :] < bl[:, None]).reshape(-1)
+            torch.testing.assert_close(
+                out_full[:, valid_rows], ref[:, valid_rows], rtol=9e-2, atol=9e-2
+            )
+            torch.testing.assert_close(
+                out_tight[:, valid_rows], out_full[:, valid_rows], rtol=2e-2, atol=2e-2
+            )
+        else:
+            torch.testing.assert_close(out_full, ref, rtol=9e-2, atol=9e-2)
+            torch.testing.assert_close(out_tight, out_full, rtol=2e-2, atol=2e-2)
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+def test_gpu_streaming_sparse_zero_ratio_routes() -> None:
+    """Verify ratio=0 per-query routes (with and without coarse_gate_weight) under tight budget."""
+    torch.manual_seed(1201)
+    b, s, head_dim, q_heads, kv_heads = 2, 195, 256, 4, 2
+    dim = q_heads * head_dim
+    num_blocks = (s + 63) // 64
+    x = _rand(b, s, dim, scale=0.25)
+    (*ws, ag_w), (*refs, ag_r), biases = _make_block(
+        head_dim, q_heads=q_heads, kv_heads=kv_heads, kind="int8", seed=1203, gate_dim=q_heads
+    )
+    cg_hp = _rand(dim, dim, scale=0.2 / math.sqrt(dim))
+    cg_w = ConvRotInt8Tensor.from_hp(cg_hp, group_size=64)
+    cos, sin = make_rope(s, 192, device="cuda")
+    force_idx = torch.tensor([[0, 1], [1, 2], [0, 2], [2, 1]], device="cuda", dtype=torch.int32)
+    force_cnt = torch.tensor([2, 1, 2, 1], device="cuda", dtype=torch.int32)
+
+    for with_coarse in (False, True):
+        z_kw: dict[str, Any] = {
+            "head_dim": head_dim,
+            "q_norm": _qk_rms_offset(head_dim),
+            "k_norm": _qk_rms_offset(head_dim),
+            "cos": cos,
+            "sin": sin,
+            "sparse": SparsePiperConfig(0.0),
+            "sparse_key_blocks": 3,
+            "force_block_indices": force_idx,
+            "force_block_counts": force_cnt,
+            "attn_gate_weight": ag_w,
+            **biases,
+        }
+        if with_coarse:
+            z_kw["coarse_gate_weight"] = cg_w
+            z_kw["coarse_scale"] = head_dim**-0.5
+        with torch.inference_mode():
+            with capture_triton_launches() as launched_z:
+                out_z = projected_attention(x, *ws, workspace_bytes=1, **z_kw)
+                torch.cuda.synchronize()
+            assert not any("qkv_prepare_kernel" in n for n in launched_z), launched_z
+            assert sum("piper_prepare_query" in n for n in launched_z) == num_blocks, launched_z
+            ref_z = _sparse_oracle(
+                x,
+                refs,
+                biases,
+                z_kw,
+                q_heads=q_heads,
+                kv_heads=kv_heads,
+                head_dim=head_dim,
+                coarse_gate_ref=cg_hp if with_coarse else None,
+                attn_gate_ref=ag_r,
+            )
+            torch.testing.assert_close(out_z, ref_z, rtol=9e-2, atol=9e-2)
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+def test_gpu_streaming_sparse_out_aliasing_and_version() -> None:
+    """Verify out/guard/alias/residual/version contracts and PreparedActivation on sparse stream."""
+    torch.manual_seed(1211)
+    b, s, head_dim, q_heads, kv_heads = 2, 195, 256, 4, 2
+    dim = q_heads * head_dim
+    x = _rand(b, s, dim, scale=0.25)
+    (*ws, ag_w), _, biases = _make_block(
+        head_dim, q_heads=q_heads, kv_heads=kv_heads, kind="int8", seed=1213, gate_dim=q_heads
+    )
+    cg_w = ConvRotInt8Tensor.from_hp(_rand(dim, dim, scale=0.2 / math.sqrt(dim)), group_size=64)
+    cos, sin = make_rope(s, 192, device="cuda")
+    sp_kw: dict[str, Any] = {
+        "head_dim": head_dim,
+        "q_norm": _qk_rms_offset(head_dim),
+        "k_norm": _qk_rms_offset(head_dim),
+        "cos": cos,
+        "sin": sin,
+        "sparse": SparsePiperConfig((0.5, 0.5, 1.0, 1.0), routing="minmax"),
+        "sparse_key_blocks": 2,
+        "coarse_gate_weight": cg_w,
+        "coarse_scale": head_dim**-0.5,
+        "attn_gate_weight": ag_w,
+        **biases,
+    }
+    with torch.inference_mode():
+        expected = projected_attention(x, *ws, **sp_kw)
+        prep_x = prepare_input(x, ws[0])
+        torch.testing.assert_close(
+            projected_attention(prep_x, *ws, workspace_bytes=1, **sp_kw),
+            expected,
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        backing_c = torch.full((3, b, s, dim), -7.0, device="cuda", dtype=torch.bfloat16)
+        out_c = backing_c[1]
+        got_c = projected_attention(x, *ws, out=out_c, workspace_bytes=1, **sp_kw)
+        assert got_c is out_c
+        assert bool((backing_c[0] == -7.0).all())
+        assert bool((backing_c[2] == -7.0).all())
+        torch.testing.assert_close(got_c, expected, rtol=2e-2, atol=2e-2)
+
+        backing_s = torch.full((b, s * 2, dim), -3.0, device="cuda", dtype=torch.bfloat16)
+        got_s = projected_attention(x, *ws, out=backing_s[:, ::2, :], workspace_bytes=1, **sp_kw)
+        assert bool((backing_s[:, 1::2, :] == -3.0).all())
+        torch.testing.assert_close(got_s, expected, rtol=2e-2, atol=2e-2)
+
+        x_alias = x.clone()
+        got_a = projected_attention(x_alias, *ws, out=x_alias, workspace_bytes=1, **sp_kw)
+        assert got_a is x_alias
+        torch.testing.assert_close(got_a, expected, rtol=2e-2, atol=2e-2)
+
+        res_base = _rand(b, s, dim, scale=0.2)
+        exp_res = projected_attention(x, *ws, residual=res_base, **sp_kw)
+        res_c = res_base.clone()
+        got_rc = projected_attention(x, *ws, residual=res_c, out=res_c, workspace_bytes=1, **sp_kw)
+        assert got_rc is res_c
+        torch.testing.assert_close(got_rc, exp_res, rtol=2e-2, atol=2e-2)
+        backing_r = torch.full((b, s * 2, dim), -5.0, device="cuda", dtype=torch.bfloat16)
+        backing_r[:, ::2, :].copy_(res_base)
+        res_s = backing_r[:, ::2, :]
+        got_rs = projected_attention(x, *ws, residual=res_s, out=res_s, workspace_bytes=1, **sp_kw)
+        assert got_rs is res_s
+        assert bool((backing_r[:, 1::2, :] == -5.0).all())
+        torch.testing.assert_close(got_rs, exp_res, rtol=2e-2, atol=2e-2)
+
+    buf = torch.randn(b, s, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    loss = (buf * buf).sum()
+    v0 = buf._version
+    with torch.no_grad():
+        got_v = projected_attention(x, *ws, out=buf.detach(), workspace_bytes=1, **sp_kw)
+    assert got_v.data_ptr() == buf.data_ptr()
+    assert buf._version > v0
+    with pytest.raises(RuntimeError, match="inplace operation"):
+        loss.backward()
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+def test_gpu_streaming_sparse_compile_and_cudagraph() -> None:
+    """Verify 1-frame dynamic compile and CUDA Graph capture/replay on streaming sparse."""
+    torch.manual_seed(1231)
+    head_dim, q_heads, kv_heads = 256, 4, 2
+    dim = q_heads * head_dim
+    (*ws, ag_w), _, biases = _make_block(
+        head_dim, q_heads=q_heads, kv_heads=kv_heads, kind="int8", seed=1233, gate_dim=q_heads
+    )
+    cg_w = ConvRotInt8Tensor.from_hp(_rand(dim, dim, scale=0.2 / math.sqrt(dim)), group_size=64)
+    qn, kn = _qk_rms_offset(head_dim), _qk_rms_offset(head_dim)
+    sp_cfg = SparsePiperConfig((0.5, 0.5, 1.0, 1.0), routing="minmax")
+
+    _assert_one_frame_compile(
+        lambda inp, c, sn, bl: projected_attention(
+            inp,
+            *ws,
+            head_dim=head_dim,
+            q_norm=qn,
+            k_norm=kn,
+            cos=c,
+            sin=sn,
+            sparse=sp_cfg,
+            sparse_key_blocks=2,
+            block_lengths=bl,
+            coarse_gate_weight=cg_w,
+            coarse_scale=head_dim**-0.5,
+            attn_gate_weight=ag_w,
+            **biases,
+        ),
+        [
+            (
+                _rand(1, len(bl_vals) * 64, dim, scale=0.25),
+                *make_rope(len(bl_vals) * 64, 192, device="cuda"),
+                torch.tensor(bl_vals, device="cuda", dtype=torch.int32),
+            )
+            for bl_vals in ([64, 33, 17, 29, 41], [64, 48, 20, 31, 19, 55, 13])
+        ],
+    )
+
+    s = 195
+    x_buf = _rand(1, s, dim, scale=0.25)
+    cos, sin = make_rope(s, 192, device="cuda")
+    out_buf = torch.empty_like(x_buf)
+    cg_kw: dict[str, Any] = {
+        "head_dim": head_dim,
+        "q_norm": qn,
+        "k_norm": kn,
+        "cos": cos,
+        "sin": sin,
+        "sparse": sp_cfg,
+        "sparse_key_blocks": 2,
+        "coarse_gate_weight": cg_w,
+        "coarse_scale": head_dim**-0.5,
+        "attn_gate_weight": ag_w,
+        **biases,
+    }
+    with torch.inference_mode():
+        projected_attention(x_buf, *ws, out=out_buf, **cg_kw)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            projected_attention(x_buf, *ws, out=out_buf, **cg_kw)
+        x_buf.copy_(_rand(1, s, dim, scale=0.25))
+        out_buf.zero_()
+        graph.replay()
+        torch.testing.assert_close(
+            out_buf, projected_attention(x_buf, *ws, **cg_kw), rtol=0, atol=0
+        )
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+def test_gpu_streaming_sparse_workspace_bytes_bounds_peak_vram() -> None:
+    """Verify tight workspace_bytes substantially lowers peak VRAM on long sparse D=256."""
+    torch.manual_seed(1251)
+    s, head_dim, dim = 8192, 256, 2048
+    x = _rand(1, s, dim, scale=0.2)
+    (*ws, ag_w), _, _ = _make_block(
+        head_dim, q_heads=8, kv_heads=2, kind="int8", seed=1253, with_bias=False, gate_dim=dim
+    )
+    cg_w = ConvRotInt8Tensor.from_hp(_rand(dim, dim, scale=0.01), group_size=64)
+    cos, sin = make_rope(s, head_dim, device="cuda", dtype=torch.bfloat16)
+    kw: dict[str, Any] = {
+        "head_dim": head_dim,
+        "norm": _make_norm("rms_offset", 1, s, dim),
+        "q_norm": _qk_rms_offset(head_dim),
+        "k_norm": _qk_rms_offset(head_dim),
+        "cos": cos,
+        "sin": sin,
+        "sparse": SparsePiperConfig(0.25, routing="minmax"),
+        "sparse_key_blocks": s // 64,
+        "coarse_gate_weight": cg_w,
+        "coarse_scale": head_dim**-0.5,
+        "attn_gate_weight": ag_w,
+        "out": torch.empty_like(x),
+    }
+    with torch.inference_mode():
+        for wb in (12 * 1024 * 1024, 1024 * 1024 * 1024):
+            projected_attention(x, *ws, workspace_bytes=wb, **kw)
+        torch.cuda.synchronize()
+        peaks, outs = [], []
+        for wb in (1024 * 1024 * 1024, 12 * 1024 * 1024):
+            gc.collect()
+            torch.cuda.reset_peak_memory_stats()
+            base = torch.cuda.memory_allocated()
+            res = projected_attention(x, *ws, workspace_bytes=wb, **kw)
+            torch.cuda.synchronize()
+            peaks.append(torch.cuda.max_memory_allocated() - base)
+            outs.append(res.clone())
+    torch.testing.assert_close(outs[1], outs[0], rtol=2e-2, atol=2e-2)
+    assert peaks[0] - peaks[1] >= 55 * 1024 * 1024, f"saved {(peaks[0] - peaks[1]) / 1e6:.1f} MB"
+    # Tight working set is ~35 MB plus cuBLAS's constant 32 MiB transient bmm workspace.
+    assert peaks[1] <= 75 * 1024 * 1024, f"tight peak {peaks[1] / 1e6:.1f} MB"
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+def test_gpu_streaming_sparse_neg_view_quantized_biases_and_gqa_routes() -> None:
+    """Regression: lazy _neg_view quantized biases & coarse_gate + 4-D GQA ratio=0 routes."""
+    torch.manual_seed(1271)
+    b, s, head_dim, q_heads, kv_heads = 2, 195, 256, 4, 2
+    dim = q_heads * head_dim
+    num_blocks = (s + 63) // 64
+    x = _rand(b, s, dim, scale=0.25)
+    (*ws, ag_w), (*refs, ag_r), biases = _make_block(
+        head_dim, q_heads=q_heads, kv_heads=kv_heads, kind="int8", seed=1273, gate_dim=q_heads
+    )
+    cg_hp = _rand(dim, dim, scale=0.2 / math.sqrt(dim))
+    cg_w = ConvRotInt8Tensor.from_hp(cg_hp, group_size=64)
+    cg_bias_base = _rand(dim, scale=0.4)
+    bias_bases = {**biases, "q_bias": _rand(dim, scale=0.4), "coarse_gate_bias": cg_bias_base}
+    neg_biases = {k: torch.ops.aten._neg_view(v) for k, v in bias_bases.items()}
+    mat_biases = {k: (-v).contiguous() for k, v in bias_bases.items()}
+    common: dict[str, Any] = {
+        "head_dim": head_dim,
+        "sparse": SparsePiperConfig(0.5, routing="minmax"),
+        "sparse_key_blocks": 2,
+        "coarse_gate_weight": cg_w,
+        "coarse_scale": head_dim**-0.5,
+        "attn_gate_weight": ag_w,
+    }
+    with torch.inference_mode():
+        # Both multi-spec quantized Q+attn_gate+coarse_gate and single-spec K/V/O resolve _neg_view.
+        got_neg = projected_attention(x, *ws, workspace_bytes=1, **common, **neg_biases)
+        exp_mat = projected_attention(x, *ws, workspace_bytes=1, **common, **mat_biases)
+        torch.testing.assert_close(got_neg, exp_mat, rtol=0, atol=0)
+
+        # 4-D GQA-grouped per-query routes (ratio=0, strided Q, zero counts) + mean + _neg_view cg.
+        cg_base = _rand(b, s, q_heads, head_dim, scale=0.4)
+        fidx = torch.randint(
+            0, 3, (b, kv_heads, num_blocks * 2, 2), device="cuda", dtype=torch.int32
+        )[:, :, ::2, :]
+        fcnt = torch.tensor(
+            [[[2, 0, 1, 2], [1, 2, 0, 1]], [[0, 1, 2, 0], [2, 1, 1, 0]]],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        sinks = torch.tensor([0.3, -0.5, 1.0, 0.2], device="cuda", dtype=torch.float32)
+        gqa_kw: dict[str, Any] = {
+            "head_dim": head_dim,
+            "sparse": SparsePiperConfig(0.0, routing="mean"),
+            "sparse_key_blocks": 3,
+            "sparse_query_blocks": 2,
+            "force_block_indices": fidx,
+            "force_block_counts": fcnt,
+            "sinks": torch.ops.aten._neg_view(sinks),
+            "coarse_gate": torch.ops.aten._neg_view(cg_base),
+            "coarse_scale": head_dim**-0.5,
+            "attn_gate_weight": ag_w,
+            **biases,
+        }
+        got_gqa = projected_attention(x, *ws, workspace_bytes=1, **gqa_kw)
+        exp_gqa_mat = projected_attention(
+            x,
+            *ws,
+            workspace_bytes=1,
+            **{**gqa_kw, "sinks": (-sinks).contiguous(), "coarse_gate": (-cg_base).contiguous()},
+        )
+        torch.testing.assert_close(got_gqa, exp_gqa_mat, rtol=0, atol=0)
+        ref_gqa = _sparse_oracle(
+            x,
+            refs,
+            biases,
+            {**gqa_kw, "sinks": (-sinks).contiguous(), "coarse_gate": (-cg_base).contiguous()},
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            attn_gate_ref=ag_r,
+        )
+        torch.testing.assert_close(got_gqa, ref_gqa, rtol=9e-2, atol=9e-2)
+        # Dense streaming path also honors lazy _neg_view sinks.
+        got_dense_neg = projected_attention(
+            x, *ws, head_dim=head_dim, sinks=torch.ops.aten._neg_view(sinks), workspace_bytes=1
+        )
+        exp_dense_mat = projected_attention(
+            x, *ws, head_dim=head_dim, sinks=(-sinks).contiguous(), workspace_bytes=1
+        )
+        torch.testing.assert_close(got_dense_neg, exp_dense_mat, rtol=0, atol=0)

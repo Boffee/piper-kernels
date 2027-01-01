@@ -127,6 +127,7 @@ def test_nvidia_prep_stage_distinguishes_all_candidates(
         seq: int,
         head_dim: int,
         seed: int,
+        **_kwargs: object,
     ) -> SimpleNamespace:
         del heads, kv_heads, seq, seed
         return SimpleNamespace(
@@ -137,9 +138,7 @@ def test_nvidia_prep_stage_distinguishes_all_candidates(
     captured_prep: list[Any] = []
 
     def _capture_prep(fix: Any, backend: Any) -> torch.Tensor:
-        captured_prep.append(
-            backend.plan_prep(sm120, contracts.PrepInputs(fix.head_dim, contracts.MINMAX_ROUTING))
-        )
+        captured_prep.append(backend.plan_prep(sm120, contracts.PrepInputs(fix.head_dim)))
         return fix.query_bhsd
 
     monkeypatch.setattr(pa_harness, "make_prep_workload_fixture", _fake_prep_fixture)

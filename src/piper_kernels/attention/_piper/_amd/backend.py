@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from functools import partial
 
-from piper_kernels._triton.targets import AcceleratorTarget
-
 from .._launch import (
     prepare_key_operand,
     prepare_query_operand,
@@ -13,7 +11,6 @@ from .._launch import (
 )
 from .._planning import PiperBackendBase
 from ..contracts import (
-    MEAN_ROUTING,
     TILE_ROWS,
     AttentionInputs,
     AttentionPlan,
@@ -50,14 +47,13 @@ class AmdBackend(PiperBackendBase[AmdArchTuning]):
             launch_attention_fn=_launch_attention,
         )
 
-    def plan_prep(
+    def _plan_prep_for_arch(
         self,
-        target: AcceleratorTarget,
+        arch: AmdArchTuning,
         inputs: PrepInputs,
     ) -> PrepPlan:
-        """Resolve RDNA4 fused min/max operand preparation."""
-        self._arch_for_target(target)
-        return PrepPlan(use_fused_prep=inputs.routing_mode != MEAN_ROUTING)
+        del arch, inputs
+        return PrepPlan(block_size=TILE_ROWS, num_warps=8)
 
     def _plan_attention_for_arch(
         self,

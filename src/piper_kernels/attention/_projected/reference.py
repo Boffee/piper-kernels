@@ -26,11 +26,12 @@ from piper_kernels.attention._piper import (
     sparse_piper_coarse_residual,
 )
 from piper_kernels.attention._piper.contracts import (
-    TILE_ROWS as _PIPER_TILE_ROWS,
-)
-from piper_kernels.attention._piper.contracts import (
+    MEAN_ROUTING,
     QKPrepInputs,
     SparsePiperBackend,
+)
+from piper_kernels.attention._piper.contracts import (
+    TILE_ROWS as _PIPER_TILE_ROWS,
 )
 from piper_kernels.attention._qkv_prepare import prepare_attention_qkv
 from piper_kernels.ops._linear import dispatch as linear_dispatch
@@ -42,7 +43,13 @@ from piper_kernels.ops._linear.validation import (
 )
 from piper_kernels.weights._dispatch import QuantizedWeight
 
-from ._specs import QUANTIZED_PARAM_DTYPES, is_static_int, optional_contiguous, resolve_neg_conj
+from ._specs import (
+    QUANTIZED_PARAM_DTYPES,
+    is_static_int,
+    optional_contiguous,
+    resolve_coarse_key_blocks,
+    resolve_neg_conj,
+)
 from .validation import ProjectedAttentionPlan
 
 DEFAULT_QUERY_CHUNK_ROWS = 8192
@@ -218,14 +225,19 @@ def _prepare_joint_qk(
     )
 
 
+def _canonical_bias(weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor | None:
+    if bias is None:
+        return None
+    if isinstance(weight, QuantizedWeight):
+        return optional_contiguous(bias)
+    return bias if bias.dtype is weight.dtype else bias.to(dtype=weight.dtype)
+
+
 def _projection_spec(
     weight: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    if bias is None:
-        return weight
-    if not isinstance(weight, QuantizedWeight) and bias.dtype is not weight.dtype:
-        return (weight, bias.to(dtype=weight.dtype))
-    return (weight, bias)
+    resolved = _canonical_bias(weight, bias)
+    return weight if resolved is None else (weight, resolved)
 
 
 def _project_siblings(
@@ -234,9 +246,16 @@ def _project_siblings(
     *,
     norm: Norm | None,
 ) -> tuple[torch.Tensor, ...]:
-    proj_specs = [_projection_spec(w, b) for w, b in specs]
     if isinstance(source, PreparedActivation):
-        return linear_projections(source, proj_specs)
+        if len(specs) == 1:
+            weight, bias = specs[0]
+            return (
+                linear_dispatch.execute_validated_linear_prepared(
+                    source, weight, _canonical_bias(weight, bias)
+                ),
+            )
+        return linear_projections(source, [_projection_spec(w, b) for w, b in specs])
+    proj_specs = [_projection_spec(w, b) for w, b in specs]
     if norm is not None and any(isinstance(w, QuantizedWeight) for w, _ in specs):
         source = contiguous_for_convrot_norm(source)
     return linear_projections(source, proj_specs, norm=norm)
@@ -341,7 +360,7 @@ def _project_output_into_target(
             for b in range(batch)
         )
     )
-    canonical_bias = optional_contiguous(bias)
+    canonical_bias = _canonical_bias(weight, bias)
     for batch_idx, rows, merged_2d, target_2d in slices:
         gate_2d = _format_gate(
             attn_gate,
@@ -435,10 +454,9 @@ def _slice_seq_residual(
     return chunk_res, _slice_seq_broadcast(res.gate, start, stop), None
 
 
-def _can_use_streaming_dense(plan: ProjectedAttentionPlan) -> bool:
+def _can_use_streaming(plan: ProjectedAttentionPlan) -> bool:
     if (
-        plan.sparse.config is not None
-        or plan.is_meta_or_fake
+        plan.is_meta_or_fake
         or torch.compiler.is_compiling()
         or not is_static_int(plan.batch)
         or not is_static_int(plan.seq_q)
@@ -449,6 +467,18 @@ def _can_use_streaming_dense(plan: ProjectedAttentionPlan) -> bool:
         or (plan.window_right is not None and not is_static_int(plan.window_right))
     ):
         return False
+    sp = plan.sparse
+    if sp.config is not None:
+        if (
+            not is_static_int(sp.key_blocks)
+            or (sp.query_blocks is not None and not is_static_int(sp.query_blocks))
+            or (sp.coarse_key_blocks is not None and not is_static_int(sp.coarse_key_blocks))
+        ):
+            return False
+        coarse_blocks = resolve_coarse_key_blocks(plan)
+        if coarse_blocks is not None and coarse_blocks < sp.key_blocks:
+            return False
+        return plan.seq_q >= _PIPER_TILE_ROWS
     return plan.batch * plan.seq_q > _SMALL_BATCH_UNCHUNKED_ROWS and plan.seq_kv > 0
 
 
@@ -465,13 +495,15 @@ def _plan_streaming_q_chunk_rows(
     batch, seq_q = plan.batch, plan.seq_q
     q_width = plan.q_heads * plan.head_dim
     elem_bytes = plan.dtype.itemsize
-    w, t = plan.weights, plan.transform
-    needs_unfused_q_copy = (
-        t.q_norm is not None or t.cos is not None
-    ) and not _can_fuse_qk_transform(t.q_norm, t.cos, t.sin)
+    w, t, sp = plan.weights, plan.transform, plan.sparse
+    is_sparse = sp.config is not None
+    needs_unfused_q_copy = (t.q_norm is not None or t.cos is not None) and not (
+        _can_fuse_qk_transform(t.q_norm, t.cos, t.sin)
+    )
 
     attn_buf_bytes = 0 if reuse_target_for_attention else batch * q_width * elem_bytes
-    gate_bytes = 0 if w.attn_gate is None else batch * w.attn_gate.shape[0] * elem_bytes
+    attn_gate_bytes = 0 if w.attn_gate is None else batch * w.attn_gate.shape[0] * elem_bytes
+    coarse_gate_bytes = 0 if sp.coarse_gate_weight is None else batch * q_width * elem_bytes
     if pre_prepared_primary:
         primary_chunk_bytes = 0
     elif isinstance(w.q, QuantizedWeight):
@@ -486,14 +518,15 @@ def _plan_streaming_q_chunk_rows(
     )
     # attended_chunk is allocated only after Q prep frees BF16 Q/norm scratch, so it never
     # coexists with prep_peak; PyTorch's caching allocator reuses the freed Q block in O(1).
-    prep_peak = gate_bytes + primary_chunk_bytes + q_prep_bytes
+    prep_peak = attn_gate_bytes + coarse_gate_bytes + primary_chunk_bytes + q_prep_bytes
+    attn_peak = attn_gate_bytes + coarse_gate_bytes + attn_buf_bytes + batch * q_width
     o_peak = (
         attn_buf_bytes
-        + gate_bytes
+        + attn_gate_bytes
         + (batch * q_width if isinstance(w.o, QuantizedWeight) else 0)
         + (batch * plan.out_features * elem_bytes if plan.residual.residual is not None else 0)
     )
-    per_row = max(prep_peak, o_peak)
+    per_row = max(prep_peak, attn_peak, o_peak)
 
     budget = DEFAULT_WORKSPACE_BYTES if plan.workspace_bytes is None else plan.workspace_bytes
     assert isinstance(budget, int)
@@ -501,7 +534,7 @@ def _plan_streaming_q_chunk_rows(
         return seq_q
 
     raw_rows = max(_PIPER_TILE_ROWS, budget // max(1, per_row))
-    granularity = 2 * _PIPER_TILE_ROWS
+    granularity = _PIPER_TILE_ROWS if is_sparse else 2 * _PIPER_TILE_ROWS
     alignment = granularity if raw_rows >= granularity else _PIPER_TILE_ROWS
     cap = max(alignment, (min(DEFAULT_QUERY_CHUNK_ROWS, raw_rows) // alignment) * alignment)
     return balance_chunk_size(seq_q, cap, alignment=alignment) if seq_q > cap else seq_q
@@ -540,10 +573,12 @@ def _prepare_streaming_primary(
 ) -> tuple[int, torch.Tensor | PreparedActivation, Norm | None]:
     """Plan Q chunk size and prepare shared primary input (ConvRot INT8 or single-chunk norm)."""
     assert isinstance(plan.seq_q, int)
-    w = plan.weights
+    w, sp = plan.weights, plan.sparse
     shared_self_weights: list[torch.Tensor] = [w.q, w.k, w.v]
     if w.attn_gate is not None:
         shared_self_weights.append(w.attn_gate)
+    if sp.coarse_gate_weight is not None:
+        shared_self_weights.append(sp.coarse_gate_weight)
     can_pre_prepare_primary = (
         plan.kv_is_primary
         and not isinstance(input, PreparedActivation)
@@ -579,14 +614,22 @@ def _prepare_streaming_kv_context(
     *,
     chunk_rows: int,
     backend: SparsePiperBackend,
+    coarse_key_blocks: int | None,
+    need_summaries: bool,
 ) -> piper_dispatch.PreparedQuantizedSparsePiperContext:
-    """Stream K -> Piper INT8 (free BF16 K), then V -> Piper INT8 (free BF16 V)."""
+    """Stream K -> Piper INT8 (+ optional summaries, free K), then V -> Piper INT8 (free V)."""
     assert isinstance(plan.batch, int)
     assert isinstance(plan.seq_kv, int)
     batch, seq_kv = plan.batch, plan.seq_kv
-    w, t = plan.weights, plan.transform
+    w, t, sp = plan.weights, plan.transform, plan.sparse
+    is_sparse = sp.config is not None
+    mean_pool = sp.config is not None and sp.config._routing_mode == MEAN_ROUTING
+    summary_key_blocks = 0
+    if is_sparse and need_summaries:
+        assert isinstance(sp.key_blocks, int)
+        summary_key_blocks = sp.key_blocks if coarse_key_blocks is None else coarse_key_blocks
 
-    k_proj = _project_kv_operand(
+    k_bshd = _project_kv_operand(
         kv_source,
         w.k,
         w.k_bias,
@@ -596,37 +639,67 @@ def _prepare_streaming_kv_context(
         seq_kv=seq_kv,
         device=plan.device,
         dtype=plan.dtype,
-    )
-    k_bshd = k_proj.view(batch, seq_kv, plan.kv_heads, plan.head_dim)
+    ).view(batch, seq_kv, plan.kv_heads, plan.head_dim)
     k_transform = _resolve_fused_qk_transform(t.k_norm, t.k_cos, t.k_sin)
-    if k_transform is not None:
-        prepared_k = backend.prepare_key(k_bshd.transpose(1, 2), transform=k_transform)
-        del k_proj, k_bshd
-    else:
-        k = _apply_qk_norm_rope(k_bshd, norm=t.k_norm, cos=t.k_cos, sin=t.k_sin)
-        del k_proj, k_bshd
-        prepared_k = backend.prepare_key(k.transpose(1, 2))
-        del k
+    if k_transform is None:
+        k_bshd = _apply_qk_norm_rope(k_bshd, norm=t.k_norm, cos=t.k_cos, sin=t.k_sin)
+    prepared_k = backend.prepare_key(
+        k_bshd.transpose(1, 2),
+        sparse_key_blocks=summary_key_blocks,
+        block_lengths=sp.block_lengths,
+        emit_summaries=need_summaries,
+        mean_pool_summary=mean_pool,
+        transform=k_transform,
+    )
+    del k_bshd
 
-    v_proj = _project_kv_operand(
-        kv_source,
-        w.v,
-        w.v_bias,
-        norm=kv_norm,
-        chunk_rows=chunk_rows,
-        batch=batch,
-        seq_kv=seq_kv,
-        device=plan.device,
-        dtype=plan.dtype,
-    )
     prepared_v = backend.prepare_value(
-        v_proj.view(batch, seq_kv, plan.kv_heads, plan.head_dim).transpose(1, 2)
+        _project_kv_operand(
+            kv_source,
+            w.v,
+            w.v_bias,
+            norm=kv_norm,
+            chunk_rows=chunk_rows,
+            batch=batch,
+            seq_kv=seq_kv,
+            device=plan.device,
+            dtype=plan.dtype,
+        )
+        .view(batch, seq_kv, plan.kv_heads, plan.head_dim)
+        .transpose(1, 2),
+        block_lengths=sp.block_lengths,
     )
-    del v_proj
-    return piper_dispatch.build_dense_context(
-        prepared_k,
-        prepared_v,
+    if not is_sparse:
+        return piper_dispatch.build_dense_context(
+            prepared_k,
+            prepared_v,
+            num_query_heads=plan.q_heads,
+            backend=backend,
+            validate=False,
+        )
+    assert sp.config is not None
+    assert isinstance(sp.key_blocks, int)
+    return piper_dispatch.prepare_quantized_sparse_piper_context(
+        prepared_k.key,
+        prepared_k.key_scale,
+        prepared_k.key_center,
+        prepared_k.key_center_scale,
+        prepared_k.key_summary,
+        prepared_k.key_aux,
+        prepared_v.value,
+        prepared_v.value_scale_multiplier,
+        prepared_v.value_mean,
+        sp.config._ratio_profile,
+        sp.key_blocks,
+        seq_kv,
+        sp.config._routing_mode,
+        sp.block_lengths,
+        sp.coarse_scale,
+        coarse_key_blocks,
+        sp.query_blocks,
         num_query_heads=plan.q_heads,
+        force_block_indices=sp.force_block_indices,
+        force_block_counts=sp.force_block_counts,
         backend=backend,
         validate=False,
     )
@@ -640,11 +713,12 @@ def _project_streaming_q_chunk(
     q_start: int,
     q_end: int,
     q_specs: Sequence[tuple[torch.Tensor, torch.Tensor | None]],
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Project one query chunk (and optional projected gate) from ``q_source``."""
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Project one query chunk (and optional projected attn/coarse gates) from ``q_source``."""
     assert isinstance(plan.batch, int)
     assert isinstance(plan.seq_q, int)
-    full_seq = (q_end - q_start) == plan.seq_q
+    chunk_rows = q_end - q_start
+    full_seq = chunk_rows == plan.seq_q
     if full_seq:
         q_in_chunk, chunk_norm = q_source, q_norm
     elif isinstance(q_source, PreparedActivation):
@@ -658,11 +732,23 @@ def _project_streaming_q_chunk(
                 q_norm, batch=plan.batch, seq_q=plan.seq_q, start=q_start, stop=q_end
             )
         )
-    projected_q = _project_siblings(q_in_chunk, q_specs, norm=chunk_norm)
-    if plan.weights.attn_gate is None:
-        chunk_gate = None if plan.attn_gate is None else plan.attn_gate[:, q_start:q_end]
-        return projected_q[0], chunk_gate
-    return projected_q[0], projected_q[1]
+    projs = iter(_project_siblings(q_in_chunk, q_specs, norm=chunk_norm))
+    q_proj_chunk = next(projs)
+    if plan.weights.attn_gate is not None:
+        chunk_attn_gate: torch.Tensor | None = next(projs)
+    else:
+        chunk_attn_gate = None if plan.attn_gate is None else plan.attn_gate[:, q_start:q_end]
+    sp = plan.sparse
+    if sp.coarse_gate_weight is not None:
+        chunk_coarse_gate: torch.Tensor | None = next(projs).view(
+            plan.batch, chunk_rows, plan.q_heads, plan.head_dim
+        )
+    elif sp.coarse_gate is not None:
+        raw_cg = resolve_neg_conj(sp.coarse_gate[:, q_start:q_end])
+        chunk_coarse_gate = raw_cg if raw_cg.stride(-1) == 1 else raw_cg.contiguous()
+    else:
+        chunk_coarse_gate = None
+    return q_proj_chunk, chunk_attn_gate, chunk_coarse_gate
 
 
 def _finalize_streaming_chunk(
@@ -709,43 +795,81 @@ def _prepare_streaming_query_chunk(
     q_end: int,
     q_transform: QKPrepInputs | None,
     backend: SparsePiperBackend,
+    need_summaries: bool,
 ) -> piper_dispatch.PreparedQueryOperands:
-    """Apply optional Q-norm/RoPE (fused or fallback) and quantize one streaming query chunk."""
+    """Apply optional Q-norm/RoPE (fused or fallback), summarize if sparse, and quantize Q."""
     assert isinstance(plan.batch, int)
     assert isinstance(plan.seq_q, int)
-    t = plan.transform
-    q_bshd = q_proj_chunk.view(plan.batch, q_end - q_start, plan.q_heads, plan.head_dim)
-    if q_transform is not None:
-        if q_transform.cos is not None and (q_start != 0 or q_end != plan.seq_q):
-            assert q_transform.sin is not None
-            chunk_transform = QKPrepInputs(
-                norm_weight=q_transform.norm_weight,
-                norm_eps=q_transform.norm_eps,
-                cos=q_transform.cos[q_start:q_end],
-                sin=q_transform.sin[q_start:q_end],
-            )
-        else:
-            chunk_transform = q_transform
-        return backend.prepare_query(
-            q_bshd.transpose(1, 2),
-            plan.eff_scale,
-            global_block_offset=q_start // _PIPER_TILE_ROWS,
-            transform=chunk_transform,
+    t, sp = plan.transform, plan.sparse
+    chunk_rows = q_end - q_start
+    block_offset = q_start // _PIPER_TILE_ROWS
+    q_bshd = q_proj_chunk.view(plan.batch, chunk_rows, plan.q_heads, plan.head_dim)
+    chunk_transform = q_transform
+    if chunk_transform is None:
+        q_bshd = _apply_qk_norm_rope(
+            q_bshd,
+            norm=t.q_norm,
+            cos=None if t.cos is None else t.cos[q_start:q_end],
+            sin=None if t.sin is None else t.sin[q_start:q_end],
         )
-    q_chunk = _apply_qk_norm_rope(
-        q_bshd,
-        norm=t.q_norm,
-        cos=None if t.cos is None else t.cos[q_start:q_end],
-        sin=None if t.sin is None else t.sin[q_start:q_end],
-    )
+    elif chunk_transform.cos is not None and (q_start != 0 or q_end != plan.seq_q):
+        assert chunk_transform.sin is not None
+        chunk_transform = replace(
+            chunk_transform,
+            cos=chunk_transform.cos[q_start:q_end],
+            sin=chunk_transform.sin[q_start:q_end],
+        )
+    mean_pool = sp.config is not None and sp.config._routing_mode == MEAN_ROUTING
     return backend.prepare_query(
-        q_chunk.transpose(1, 2),
+        q_bshd.transpose(1, 2),
         plan.eff_scale,
-        global_block_offset=q_start // _PIPER_TILE_ROWS,
+        global_block_offset=block_offset,
+        block_lengths=sp.block_lengths,
+        emit_summaries=need_summaries,
+        mean_pool_summary=mean_pool,
+        transform=chunk_transform,
     )
 
 
-def _run_streaming_dense_general(
+def _launch_streaming_attention_chunk(
+    context: piper_dispatch.PreparedQuantizedSparsePiperContext,
+    prepared_q: piper_dispatch.PreparedQueryOperands,
+    attended_chunk: torch.Tensor,
+    plan: ProjectedAttentionPlan,
+    *,
+    backend: SparsePiperBackend,
+    q_start: int,
+    dense_launch: piper_dispatch.DenseLaunchInputs | None,
+    chunk_coarse_gate: torch.Tensor | None,
+) -> None:
+    """Route (if sparse) and launch Piper attention for one streaming query chunk."""
+    if plan.sparse.config is not None:
+        local_attention, coarse_output = piper_dispatch.prepare_quantized_sparse_piper_query(
+            context,
+            prepared_q.data,
+            prepared_q.scale,
+            prepared_q.query_summary,
+            global_block_offset=q_start // _PIPER_TILE_ROWS,
+            validate=False,
+        )
+        piper_dispatch.launch_quantized_sparse_piper_attention(
+            local_attention,
+            attended_chunk.transpose(1, 2),
+            coarse_output=coarse_output,
+            coarse_gate=chunk_coarse_gate,
+            sinks=plan.sinks,
+        )
+        return
+    backend.launch_attention(
+        context.kernel_context,
+        prepared_q,
+        attended_chunk.transpose(1, 2),
+        sinks=plan.sinks,
+        dense=dense_launch,
+    )
+
+
+def _run_streaming_general(
     input: torch.Tensor | PreparedActivation,  # noqa: A002
     plan: ProjectedAttentionPlan,
     *,
@@ -757,7 +881,12 @@ def _run_streaming_dense_general(
     assert isinstance(plan.seq_kv, int)
     batch, seq_q, seq_kv = plan.batch, plan.seq_q, plan.seq_kv
     q_width = plan.q_heads * plan.head_dim
-    w, t, res = plan.weights, plan.transform, plan.residual
+    w, t, sp, res = plan.weights, plan.transform, plan.sparse, plan.residual
+    is_sparse = sp.config is not None
+    coarse_key_blocks = resolve_coarse_key_blocks(plan) if is_sparse else None
+    need_summaries = sp.config is not None and (
+        coarse_key_blocks is not None or not sp.config._ratio_profile.is_zero
+    )
 
     direct_out = (
         res.out is not None
@@ -769,7 +898,9 @@ def _run_streaming_dense_general(
         res.residual is None and plan.out_features >= q_width and isinstance(w.o, QuantizedWeight)
     )
     chunk_q, q_source, q_norm = _prepare_streaming_primary(
-        input, plan, reuse_target_for_attention=reuse_target_for_attention
+        input,
+        plan,
+        reuse_target_for_attention=reuse_target_for_attention,
     )
     kv_source = q_source if plan.kv_is_primary else plan.kv_source
     kv_norm = q_norm if plan.kv_is_primary else None
@@ -779,6 +910,8 @@ def _run_streaming_dense_general(
         plan,
         chunk_rows=chunk_q,
         backend=backend,
+        coarse_key_blocks=coarse_key_blocks,
+        need_summaries=need_summaries,
     )
     del kv_source
 
@@ -786,25 +919,26 @@ def _run_streaming_dense_general(
     q_specs: list[tuple[torch.Tensor, torch.Tensor | None]] = [(w.q, w.q_bias)]
     if w.attn_gate is not None:
         q_specs.append((w.attn_gate, w.attn_gate_bias))
-    dense_launch = piper_dispatch.resolve_dense_launch_inputs(
-        query_end=seq_q,
-        key_length=seq_kv,
-        is_causal=plan.is_causal,
-        window_left=plan.window_left,
-        window_right=plan.window_right,
+    if sp.coarse_gate_weight is not None:
+        q_specs.append((sp.coarse_gate_weight, sp.coarse_gate_bias))
+    dense_launch = (
+        None
+        if is_sparse
+        else piper_dispatch.resolve_dense_launch_inputs(
+            query_end=seq_q,
+            key_length=seq_kv,
+            is_causal=plan.is_causal,
+            window_left=plan.window_left,
+            window_right=plan.window_right,
+        )
     )
-
     q_transform = _resolve_fused_qk_transform(t.q_norm, t.cos, t.sin)
+
     for q_start in range(0, seq_q, chunk_q):
         q_end = min(q_start + chunk_q, seq_q)
         chunk_rows = q_end - q_start
-        q_proj_chunk, chunk_gate = _project_streaming_q_chunk(
-            q_source,
-            q_norm,
-            plan,
-            q_start=q_start,
-            q_end=q_end,
-            q_specs=q_specs,
+        q_proj_chunk, chunk_gate, chunk_coarse_gate = _project_streaming_q_chunk(
+            q_source, q_norm, plan, q_start=q_start, q_end=q_end, q_specs=q_specs
         )
         if q_end == seq_q and q_source is not input:
             q_source = input
@@ -815,6 +949,7 @@ def _run_streaming_dense_general(
             q_end=q_end,
             q_transform=q_transform,
             backend=backend,
+            need_summaries=need_summaries,
         )
         del q_proj_chunk
 
@@ -834,15 +969,17 @@ def _run_streaming_dense_general(
                 device=plan.device,
                 dtype=plan.dtype,
             )
-
-        backend.launch_attention(
-            context.kernel_context,
+        _launch_streaming_attention_chunk(
+            context,
             prepared_q,
-            attended_chunk.transpose(1, 2),
-            sinks=plan.sinks,
-            dense=dense_launch,
+            attended_chunk,
+            plan,
+            backend=backend,
+            q_start=q_start,
+            dense_launch=dense_launch,
+            chunk_coarse_gate=chunk_coarse_gate,
         )
-        del prepared_q
+        del prepared_q, chunk_coarse_gate
         _finalize_streaming_chunk(
             attended_chunk,
             target_slice,
@@ -886,82 +1023,43 @@ def _run_unchunked_general(
     q_raw = q_proj.view(plan.batch, plan.seq_q, plan.q_heads, plan.head_dim)
     k_raw = k_proj.view(plan.batch, plan.seq_kv, plan.kv_heads, plan.head_dim)
     v = v_proj.view(plan.batch, plan.seq_kv, plan.kv_heads, plan.head_dim)
+    q, k = _prepare_joint_qk(q_raw, k_raw, plan)
     if sp.config is not None:
         assert sp.key_blocks is not None
-        t = plan.transform
-        can_fuse_sparse = (
-            not plan.is_meta_or_fake
-            and not torch.compiler.is_compiling()
-            and sp.coarse_gate is None
-            and coarse_gate_proj is None
-            and (sp.config.routing == "minmax" or sp.config._ratio_profile.is_zero)
+        attended = sparse_piper_attention(
+            q,
+            k,
+            v,
+            sp.config,
+            sparse_key_blocks=sp.key_blocks,
+            sparse_query_blocks=sp.query_blocks,
+            scale=plan.eff_scale,
+            block_lengths=sp.block_lengths,
+            force_block_indices=sp.force_block_indices,
+            force_block_counts=sp.force_block_counts,
+            sinks=plan.sinks,
         )
-        q_transform = (
-            _resolve_fused_qk_transform(t.q_norm, t.cos, t.sin) if can_fuse_sparse else None
-        )
-        k_transform = (
-            _resolve_fused_qk_transform(t.k_norm, t.k_cos, t.k_sin)
-            if q_transform is not None
-            else None
-        )
-        sparse_backend = (
-            piper_dispatch.select_attention_backend(q_raw) if k_transform is not None else None
-        )
-        if sparse_backend is not None:
-            attended = piper_dispatch.run_sparse_piper_attention(
-                q_raw,
-                k_raw,
-                v,
-                sp.config._ratio_profile,
-                sparse_key_blocks=sp.key_blocks,
-                sparse_query_blocks=sp.query_blocks,
-                scale=plan.eff_scale,
-                routing_mode=sp.config._routing_mode,
-                block_lengths=sp.block_lengths,
-                force_block_indices=sp.force_block_indices,
-                force_block_counts=sp.force_block_counts,
-                sinks=plan.sinks,
-                query_transform=q_transform,
-                key_transform=k_transform,
-                backend=sparse_backend,
-            )
-        else:
-            q, k = _prepare_joint_qk(q_raw, k_raw, plan)
-            attended = sparse_piper_attention(
+        if sp.coarse_gate is not None or coarse_gate_proj is not None:
+            assert sp.coarse_scale is not None
+            if sp.coarse_gate is not None:
+                gate_tensor = sp.coarse_gate
+            else:
+                assert coarse_gate_proj is not None
+                gate_tensor = coarse_gate_proj.view(
+                    plan.batch, plan.seq_q, plan.q_heads, plan.head_dim
+                )
+            coarse = sparse_piper_coarse_residual(
                 q,
                 k,
                 v,
-                sp.config,
-                sparse_key_blocks=sp.key_blocks,
-                sparse_query_blocks=sp.query_blocks,
-                scale=plan.eff_scale,
+                gate_tensor,
+                routing=sp.config.routing,
+                coarse_scale=sp.coarse_scale,
+                coarse_key_blocks=sp.coarse_key_blocks,
                 block_lengths=sp.block_lengths,
-                force_block_indices=sp.force_block_indices,
-                force_block_counts=sp.force_block_counts,
-                sinks=plan.sinks,
             )
-            if sp.coarse_gate is not None or coarse_gate_proj is not None:
-                assert sp.coarse_scale is not None
-                if sp.coarse_gate is not None:
-                    gate_tensor = sp.coarse_gate
-                else:
-                    assert coarse_gate_proj is not None
-                    gate_tensor = coarse_gate_proj.view(
-                        plan.batch, plan.seq_q, plan.q_heads, plan.head_dim
-                    )
-                coarse = sparse_piper_coarse_residual(
-                    q,
-                    k,
-                    v,
-                    gate_tensor,
-                    routing=sp.config.routing,
-                    coarse_scale=sp.coarse_scale,
-                    coarse_key_blocks=sp.coarse_key_blocks,
-                    block_lengths=sp.block_lengths,
-                )
-                attended = (attended.float() + coarse.float()).to(dtype=attended.dtype)
+            attended = (attended.float() + coarse.float()).to(dtype=attended.dtype)
     else:
-        q, k = _prepare_joint_qk(q_raw, k_raw, plan)
         attended = piper_attention(
             q,
             k,
@@ -989,11 +1087,11 @@ def run_general_projected_attention(
 ) -> torch.Tensor:
     """Run format-polymorphic projected attention across unquantized and quantized weights."""
     with autocast_disabled(plan.device):
-        if _can_use_streaming_dense(plan):
+        if _can_use_streaming(plan):
             ref_tensor = input.data if isinstance(input, PreparedActivation) else input
             backend = piper_dispatch.select_attention_backend(ref_tensor)
             if backend is not None:
-                return _run_streaming_dense_general(input, plan, backend=backend)
+                return _run_streaming_general(input, plan, backend=backend)
         return _run_unchunked_general(input, plan)
 
 

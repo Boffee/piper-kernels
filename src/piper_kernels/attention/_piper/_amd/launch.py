@@ -77,6 +77,7 @@ def launch_query_preparation(
     query_summary: torch.Tensor | None,
     block_lengths: torch.Tensor | None,
     transform: QKPrepInputs | None = None,
+    mean_pool_summary: bool = False,
 ) -> None:
     """Populate preallocated Piper Q storage via the vectorized 8-warp RDNA4 Gluon kernel."""
     batch, query_heads, query_logical_length, head_dim = query.shape
@@ -85,6 +86,7 @@ def launch_query_preparation(
     if batch == 0 or query_heads == 0 or query_tiles == 0:
         return
     emit_summaries = query_summary is not None
+    eff_mean_pool = emit_summaries and mean_pool_summary
     mask_block_lengths = block_lengths is not None
     query_mask_rows = (query_logical_length != query_storage_length) or mask_block_lengths
     heads_per_program = 2 if head_dim == 64 else 1
@@ -132,6 +134,7 @@ def launch_query_preparation(
             has_norm_weight,
             has_rope,
             partial_rope,
+            eff_mean_pool,
             num_warps=8,
             num_stages=1,
             **lds_only_fence_options(True),
@@ -142,6 +145,7 @@ def launch_key_preparation(
     key: torch.Tensor,
     operands: PreparedKeyOperands,
     transform: QKPrepInputs | None = None,
+    mean_pool_summary: bool = False,
 ) -> None:
     """Populate preallocated Piper K storage via the vectorized 8-warp RDNA4 Gluon kernel."""
     batch, kv_heads, kv_logical_length, head_dim = key.shape
@@ -151,6 +155,7 @@ def launch_key_preparation(
         return
     block_lengths = operands.block_lengths
     emit_summaries = operands.key_summary is not None
+    eff_mean_pool = emit_summaries and mean_pool_summary
     mask_block_lengths = block_lengths is not None
     kv_mask_rows = (kv_logical_length != kv_storage_length) or mask_block_lengths
     heads_per_program = 2 if head_dim == 64 else 1
@@ -175,7 +180,9 @@ def launch_key_preparation(
             operands.key_center,
             operands.key_center_scale,
             operands.key_summary if operands.key_summary is not None else operands.key_scale,
-            operands.key_aux if operands.key_aux is not None else operands.key_scale,
+            operands.key_aux
+            if (operands.key_aux is not None and not eff_mean_pool)
+            else operands.key_scale,
             block_lengths if block_lengths is not None else operands.key_scale,
             norm_weight,
             cos,
@@ -200,6 +207,7 @@ def launch_key_preparation(
             has_norm_weight,
             has_rope,
             partial_rope,
+            eff_mean_pool,
             num_warps=8,
             num_stages=1,
             enable_fp_fusion=False,

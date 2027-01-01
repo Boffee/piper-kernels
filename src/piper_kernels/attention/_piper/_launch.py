@@ -41,8 +41,6 @@ from .kernels import (
 from .validation import normalize_shared_force_blocks, validate_qk_prep_inputs
 
 _DEFAULT_SCORE_PLAN = MinmaxScorePlan(32, 64, 16)
-_DENSE_QUERY_BLOCK_M = 32
-_DENSE_QUERY_BLOCK_M_D256 = 16
 
 type LaunchQueryPrepFn = Callable[
     [
@@ -52,11 +50,12 @@ type LaunchQueryPrepFn = Callable[
         torch.Tensor | None,
         torch.Tensor | None,
         QKPrepInputs | None,
+        bool,
     ],
     None,
 ]
 type LaunchKeyPrepFn = Callable[
-    [torch.Tensor, PreparedKeyOperands, QKPrepInputs | None],
+    [torch.Tensor, PreparedKeyOperands, QKPrepInputs | None, bool],
     None,
 ]
 type LaunchValuePrepFn = Callable[[torch.Tensor, PreparedValueOperands], None]
@@ -304,19 +303,17 @@ def _launch_triton_query(
     query_summary: torch.Tensor | None,
     block_lengths: torch.Tensor | None,
     transform: QKPrepInputs | None = None,
+    mean_pool_summary: bool = False,
     *,
+    dense_block_m: int = TILE_ROWS,
     num_warps: int,
 ) -> None:
     """Launch unified Triton per-token Q quantization with optional norm, RoPE, and summary."""
     _batch, heads, logical_length, head_dim = query.shape
     storage_length = operands.data.shape[2]
     emit_summaries = query_summary is not None
-    block_m = (
-        TILE_ROWS
-        if emit_summaries
-        else (_DENSE_QUERY_BLOCK_M_D256 if head_dim == 256 else _DENSE_QUERY_BLOCK_M)
-    )
-    resolved_warps = num_warps if emit_summaries else 2
+    eff_mean_pool = emit_summaries and mean_pool_summary
+    block_m = TILE_ROWS if emit_summaries else dense_block_m
     tiles = storage_length // block_m
     query_grid, query_heads_inner = select_block_grid(query, tiles)
     (
@@ -354,12 +351,13 @@ def _launch_triton_query(
             block_m=block_m,
             tile_rows=TILE_ROWS,
             emit_summaries=emit_summaries,
+            mean_pool_summary=eff_mean_pool,
             mask_block_lengths=block_lengths is not None,
             has_norm=has_norm,
             has_norm_weight=has_norm_weight,
             has_rope=has_rope,
             partial_rope=partial_rope,
-            num_warps=resolved_warps,
+            num_warps=num_warps,
             **lds_only_fence_options(query.device),
         )
 
@@ -368,6 +366,7 @@ def _launch_triton_key(
     key: torch.Tensor,
     operands: PreparedKeyOperands,
     transform: QKPrepInputs | None = None,
+    mean_pool_summary: bool = False,
     *,
     num_warps: int,
 ) -> None:
@@ -376,6 +375,7 @@ def _launch_triton_key(
     storage_length = operands.key.shape[2]
     tile_count = storage_length // TILE_ROWS
     emit_summaries = operands.key_summary is not None
+    eff_mean_pool = emit_summaries and mean_pool_summary
     block_lengths = operands.block_lengths
     key_grid, key_heads_inner = select_block_grid(key, tile_count)
     (
@@ -397,7 +397,9 @@ def _launch_triton_key(
             operands.key_center,
             operands.key_center_scale,
             operands.key_summary if operands.key_summary is not None else operands.key_scale,
-            operands.key_aux if operands.key_aux is not None else operands.key_scale,
+            operands.key_aux
+            if (operands.key_aux is not None and not eff_mean_pool)
+            else operands.key_scale,
             block_lengths if block_lengths is not None else operands.key_scale,
             norm_weight,
             cos,
@@ -416,6 +418,7 @@ def _launch_triton_key(
             head_dim=head_dim,
             block_n=TILE_ROWS,
             emit_summaries=emit_summaries,
+            mean_pool_summary=eff_mean_pool,
             mask_block_lengths=block_lengths is not None,
             has_norm=has_norm,
             has_norm_weight=has_norm_weight,
@@ -463,10 +466,12 @@ def prepare_query_operand(
     global_block_offset: int = 0,
     block_lengths: torch.Tensor | None = None,
     emit_summaries: bool = False,
+    mean_pool_summary: bool = False,
     launch_query: LaunchQueryPrepFn | None = None,
+    prep_block_size: int = TILE_ROWS,
     prep_num_warps: int = 4,
     transform: QKPrepInputs | None = None,
-) -> tuple[PreparedQueryOperands, torch.Tensor | None]:
+) -> PreparedQueryOperands:
     """Allocate Unified K64 Q storage and quantize one BHSD query tensor (or Q chunk)."""
     if global_block_offset < 0:
         raise ValueError(f"global_block_offset must be non-negative, got {global_block_offset}")
@@ -514,11 +519,19 @@ def prepare_query_operand(
         global_block_offset=global_block_offset,
         route_counts=None,
         logical_sequence_length=None if block_lengths is not None else logical_length,
+        query_summary=query_summary,
     )
     if batch > 0 and heads > 0 and tile_count > 0:
+        eff_mean_pool = emit_summaries and mean_pool_summary
         if launch_query is not None:
             launch_query(
-                query, scale, operands, query_summary, chunk_block_lengths, resolved_transform
+                query,
+                scale,
+                operands,
+                query_summary,
+                chunk_block_lengths,
+                resolved_transform,
+                eff_mean_pool,
             )
         else:
             _launch_triton_query(
@@ -528,9 +541,11 @@ def prepare_query_operand(
                 query_summary,
                 chunk_block_lengths,
                 resolved_transform,
+                eff_mean_pool,
+                dense_block_m=prep_block_size,
                 num_warps=prep_num_warps,
             )
-    return operands, query_summary
+    return operands
 
 
 def prepare_key_operand(
@@ -539,11 +554,20 @@ def prepare_key_operand(
     sparse_key_blocks: int = 0,
     block_lengths: torch.Tensor | None = None,
     emit_summaries: bool = False,
+    mean_pool_summary: bool = False,
     launch_key: LaunchKeyPrepFn | None = None,
     prep_num_warps: int = 4,
     transform: QKPrepInputs | None = None,
 ) -> PreparedKeyOperands:
     """Allocate Unified K64 K storage and quantize one BHSD key tensor."""
+    if (
+        isinstance(sparse_key_blocks, bool)
+        or not isinstance(sparse_key_blocks, int)
+        or sparse_key_blocks < 0
+    ):
+        raise ValueError(
+            f"sparse_key_blocks must be a non-negative integer, got {sparse_key_blocks}"
+        )
     batch, kv_heads, logical_length, head_dim = key.shape
     resolved_transform = validate_qk_prep_inputs(
         transform,
@@ -553,6 +577,14 @@ def prepare_key_operand(
     )
     storage_length = padded_sequence_length(logical_length)
     tile_count = storage_length // TILE_ROWS
+    if emit_summaries and sparse_key_blocks > tile_count:
+        raise ValueError(
+            f"sparse_key_blocks ({sparse_key_blocks}) cannot exceed key tile count ({tile_count})"
+        )
+    if block_lengths is not None and block_lengths.numel() < tile_count:
+        raise ValueError(
+            f"block_lengths must cover key tile count ({tile_count}), got {block_lengths.numel()}"
+        )
     key_int8 = torch.empty(
         (batch, kv_heads, storage_length, head_dim),
         device=key.device,
@@ -582,7 +614,11 @@ def prepare_key_operand(
         if emit_summaries
         else None
     )
-    key_aux = torch.empty_like(key_summary) if key_summary is not None else None
+    key_aux = (
+        (key_summary[:, :, :0] if mean_pool_summary else torch.empty_like(key_summary))
+        if key_summary is not None
+        else None
+    )
     operands = PreparedKeyOperands(
         key=key_int8,
         key_scale=key_scale,
@@ -595,10 +631,17 @@ def prepare_key_operand(
         key_aux=key_aux,
     )
     if batch > 0 and kv_heads > 0 and tile_count > 0:
+        eff_mean_pool = emit_summaries and mean_pool_summary
         if launch_key is not None:
-            launch_key(key, operands, resolved_transform)
+            launch_key(key, operands, resolved_transform, eff_mean_pool)
         else:
-            _launch_triton_key(key, operands, resolved_transform, num_warps=prep_num_warps)
+            _launch_triton_key(
+                key,
+                operands,
+                resolved_transform,
+                eff_mean_pool,
+                num_warps=prep_num_warps,
+            )
     return operands
 
 

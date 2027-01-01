@@ -9,6 +9,7 @@ from piper_kernels._triton.targets import AcceleratorTarget, resolve_multiproces
 from piper_kernels._tuning import TileConfig, WaveSchedule, select_tile
 
 from .contracts import (
+    TILE_ROWS,
     AttentionInputs,
     AttentionPlan,
     DenseLaunchInputs,
@@ -83,6 +84,7 @@ class _PrepareKeyFn(Protocol):
         sparse_key_blocks: int = 0,
         block_lengths: torch.Tensor | None = None,
         emit_summaries: bool = False,
+        mean_pool_summary: bool = False,
         prep_num_warps: int = 4,
         transform: QKPrepInputs | None = None,
     ) -> PreparedKeyOperands: ...
@@ -106,9 +108,11 @@ class _PrepareQueryFn(Protocol):
         global_block_offset: int = 0,
         block_lengths: torch.Tensor | None = None,
         emit_summaries: bool = False,
+        mean_pool_summary: bool = False,
+        prep_block_size: int = TILE_ROWS,
         prep_num_warps: int = 4,
         transform: QKPrepInputs | None = None,
-    ) -> tuple[PreparedQueryOperands, torch.Tensor | None]: ...
+    ) -> PreparedQueryOperands: ...
 
 
 class PiperBackendBase[ArchT: HasMinmaxScore]:
@@ -152,6 +156,13 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         resolved = AcceleratorTarget.from_device(device) if target is None else target
         return self._arch_for_target(resolved)
 
+    def _plan_prep_for_arch(
+        self,
+        arch: ArchT,
+        inputs: PrepInputs,
+    ) -> PrepPlan:
+        raise NotImplementedError
+
     def _plan_attention_for_arch(
         self,
         arch: ArchT,
@@ -173,8 +184,9 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         target: AcceleratorTarget,
         inputs: PrepInputs,
     ) -> PrepPlan:
-        """Resolve fused Q/K summary preparation policy."""
-        raise NotImplementedError
+        """Resolve Q/K operand preparation tile size and warp count."""
+        arch = self._arch_for_target(target)
+        return self._plan_prep_for_arch(arch, inputs)
 
     def plan_attention(
         self,
@@ -185,23 +197,30 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         arch = self._arch_for_target(target)
         return self._plan_attention_for_arch(arch, inputs)
 
-    def _prep_num_warps(self, device: torch.device, head_dim: int) -> int:
-        del device, head_dim
-        return 4
+    def _plan_prep_for_device(self, device: torch.device, head_dim: int) -> PrepPlan:
+        if self._arch is not None:
+            return self._plan_prep_for_arch(self._arch, PrepInputs(head_dim=head_dim))
+        return self.plan_prep(AcceleratorTarget.from_device(device), PrepInputs(head_dim=head_dim))
 
     def prepare_key(
         self,
         key: torch.Tensor,
         *,
+        sparse_key_blocks: int = 0,
         block_lengths: torch.Tensor | None = None,
+        emit_summaries: bool = False,
+        mean_pool_summary: bool = False,
         transform: QKPrepInputs | None = None,
     ) -> PreparedKeyOperands:
         """Quantize a single BHSD key tensor into Unified K64 INT8 storage."""
-        prep_warps = self._prep_num_warps(key.device, key.shape[-1])
+        prep = self._plan_prep_for_device(key.device, key.shape[-1])
         return self._prepare_key_fn(
             key,
+            sparse_key_blocks=sparse_key_blocks,
             block_lengths=block_lengths,
-            prep_num_warps=prep_warps,
+            emit_summaries=emit_summaries,
+            mean_pool_summary=mean_pool_summary,
+            prep_num_warps=prep.num_warps,
             transform=transform,
         )
 
@@ -221,19 +240,25 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         *,
         global_block_offset: int = 0,
         block_lengths: torch.Tensor | None = None,
+        emit_summaries: bool = False,
+        mean_pool_summary: bool = False,
         transform: QKPrepInputs | None = None,
     ) -> PreparedQueryOperands:
         """Quantize a single BHSD query tensor or chunk into Unified K64 INT8 storage."""
-        query_ops, _ = self._prepare_query_fn(
+        prep = self._plan_prep_for_device(query.device, query.shape[-1])
+        return self._prepare_query_fn(
             query,
             scale,
             global_block_offset=global_block_offset,
             block_lengths=block_lengths,
+            emit_summaries=emit_summaries,
+            mean_pool_summary=mean_pool_summary,
+            prep_block_size=prep.block_size,
+            prep_num_warps=prep.num_warps,
             transform=transform,
         )
-        return query_ops
 
-    def prepare(
+    def prepare(  # noqa: PLR0913
         self,
         query: torch.Tensor,
         scale: float,
@@ -244,17 +269,20 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         block_lengths: torch.Tensor | None = None,
         sparse_query_blocks: int | None = None,
         emit_summaries: bool = False,
+        mean_pool_summary: bool = False,
         query_transform: QKPrepInputs | None = None,
         key_transform: QKPrepInputs | None = None,
     ) -> PreparedAttentionOperands:
         """Allocate and quantize Q/K/V operands into Unified K64 5-D tile-packed storage."""
-        prep_warps = self._prep_num_warps(query.device, query.shape[-1])
-        query_ops, query_summary = self._prepare_query_fn(
+        prep = self._plan_prep_for_device(query.device, query.shape[-1])
+        query_ops = self._prepare_query_fn(
             query,
             scale,
             block_lengths=block_lengths,
             emit_summaries=emit_summaries,
-            prep_num_warps=prep_warps,
+            mean_pool_summary=mean_pool_summary,
+            prep_block_size=prep.block_size,
+            prep_num_warps=prep.num_warps,
             transform=query_transform,
         )
         key_ops = self._prepare_key_fn(
@@ -262,7 +290,8 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
             sparse_key_blocks=sparse_key_blocks,
             block_lengths=block_lengths,
             emit_summaries=emit_summaries,
-            prep_num_warps=prep_warps,
+            mean_pool_summary=mean_pool_summary,
+            prep_num_warps=prep.num_warps,
             transform=key_transform,
         )
         value_ops = self._prepare_value_fn(combined_value, block_lengths=block_lengths)
@@ -282,7 +311,7 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
             sparse_key_blocks=sparse_key_blocks,
             sparse_query_blocks=sparse_query_blocks,
             logical_sequence_length=key_logical_length,
-            query_summary=query_summary,
+            query_summary=query_ops.query_summary,
             key_summary=key_ops.key_summary,
             key_aux=key_ops.key_aux,
             query_logical_sequence_length=(
