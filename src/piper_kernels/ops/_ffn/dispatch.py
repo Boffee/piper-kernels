@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from typing import TypeGuard
 
 import torch
+from torch.fx.experimental.symbolic_shapes import has_static_value
 
 from piper_kernels._input_activations import Activation, PreparedActivation
 from piper_kernels._norm import (
@@ -25,7 +27,7 @@ from piper_kernels._residual import (
     prepare_residual_target,
     validate_residual_add,
 )
-from piper_kernels._validation import is_fake_or_compiling, is_fake_tensor, tensors_may_overlap
+from piper_kernels._validation import is_fake_or_compiling, tensors_may_overlap
 from piper_kernels.ops._linear._norm_dispatch import as_2d_view, can_view_2d
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend
 from piper_kernels.ops._linear.ops import linear, prepare_input
@@ -767,8 +769,11 @@ def _prepare_chunked_output(
     return target, target.view(rows, spec.out_features), None
 
 
+def _is_static_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and has_static_value(value)
+
+
 def _plan_generic_chunk_rows(
-    ref_tensor: torch.Tensor,
     gate_up_weight: torch.Tensor,
     *,
     spec: ValidatedFfn,
@@ -778,11 +783,12 @@ def _plan_generic_chunk_rows(
     """Return bounded chunk rows for ``run_generic_ffn``, or ``0`` to execute unchunked."""
     in_features = gate_up_weight.shape[1]
     if (
-        not isinstance(spec.rows, int)
-        or not isinstance(in_features, int)
-        or spec.device.type == "meta"
-        or is_fake_tensor(ref_tensor)
-        or torch.compiler.is_compiling()
+        spec.is_meta_or_fake
+        or (torch.compiler.is_compiling() and workspace_bytes is None)
+        or not _is_static_int(spec.rows)
+        or not _is_static_int(in_features)
+        or not _is_static_int(gate_up_weight.shape[0])
+        or (workspace_bytes is not None and not _is_static_int(workspace_bytes))
     ):
         return 0
     unfused_norm_bytes = (
@@ -819,9 +825,7 @@ def run_generic_ffn(  # noqa: PLR0913
     workspace_bytes: int | None,
 ) -> torch.Tensor:
     """Execute unquantized, Trellis, or mixed-format FFN with bounded row chunking."""
-    ref_tensor = input.data if isinstance(input, PreparedActivation) else input
     resolved_chunk = _plan_generic_chunk_rows(
-        ref_tensor,
         gate_up_weight,
         spec=spec,
         norm=norm,

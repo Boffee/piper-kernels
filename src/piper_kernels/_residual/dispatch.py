@@ -70,7 +70,7 @@ def apply_residual_add(
     row_offset: int = 0,
 ) -> torch.Tensor:
     """Apply a validated ``ResidualAdd`` via Triton when supported or PyTorch otherwise."""
-    if supports_device(projection.device):
+    if not torch.compiler.is_compiling() and supports_device(projection.device):
         return apply_residual_add_triton(projection, residual_add, row_offset)
 
     features = projection.shape[-1]

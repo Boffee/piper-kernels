@@ -2850,3 +2850,63 @@ def test_gpu_ffn_norm_expanded_partial_adaln_shapes_and_autocast() -> None:
         torch.testing.assert_close(
             out_ac, ffn(xf32.to(_BF16), gu_i, dn_i, activation=act, norm=n_f32), rtol=0, atol=0
         )
+
+
+@_trellis_w8a8
+def test_gpu_compiled_static_generic_ffn_honors_workspace_bytes() -> None:
+    """Static compiled (dynamic=False) generic FFNs honor explicit workspace_bytes budgets."""
+    torch.manual_seed(2692)
+    act = Activation.gelu()
+    gu_d = torch.randn(128, 64, device="cuda", dtype=_BF16) * 0.1
+    dn_d = torch.randn(64, 128, device="cuda", dtype=_BF16) * 0.1
+    n_pg = Norm.rms(torch.randn(3, 64, device="cuda", dtype=_BF16) * 0.2 + 1.0, eps=1e-5)
+    gu_t, dn_t = _make_pair(
+        "convrot_trellis", "convrot_trellis", (256, 256, 256), act=act, seed=2693
+    )
+    n_rms = Norm.rms(torch.randn(256, device="cuda", dtype=_BF16) * 0.2 + 1.0, eps=1e-5)
+
+    with torch.inference_mode():
+        # 1) Dense + per-group 2-D norm + residual under dynamic=False chunks with workspace_bytes.
+        x_d = torch.randn(10, 3, 64, device="cuda", dtype=_BF16) * 0.3
+        ctr_un = CompileCounterWithBackend("aot_eager")
+        c_un = torch.compile(
+            lambda inp: ffn(inp, gu_d, dn_d, activation=act, norm=n_pg, residual=inp),
+            backend=ctr_un,
+            fullgraph=True,
+            dynamic=False,
+        )
+        _ = c_un(x_d)
+
+        ctr_ch = CompileCounterWithBackend("inductor")
+        c_ch = torch.compile(
+            lambda inp: ffn(
+                inp, gu_d, dn_d, activation=act, norm=n_pg, residual=inp, workspace_bytes=4096
+            ),
+            backend=ctr_ch,
+            fullgraph=True,
+            dynamic=False,
+        )
+        with capture_triton_launches() as dense_launched:
+            y_d = c_ch(x_d)
+        exp_d = ffn(x_d, gu_d, dn_d, activation=act, norm=n_pg, residual=x_d, workspace_bytes=4096)
+        torch.testing.assert_close(y_d, exp_d, rtol=1e-2, atol=1e-2)
+        assert ctr_ch.frame_count == 1
+        assert ctr_ch.op_count > ctr_un.op_count
+        assert sum(name == "norm_kernel" for name in dense_launched) >= 2
+
+        # 2) Trellis + RMSNorm under dynamic=False chunks with explicit workspace_bytes.
+        x_t = torch.randn(24, 256, device="cuda", dtype=_BF16) * 0.3
+        wb_t = 8 * (256 + 256) * 2
+        ctr_t = CompileCounterWithBackend("aot_eager")
+        c_t = torch.compile(
+            lambda inp: ffn(inp, gu_t, dn_t, activation=act, norm=n_rms, workspace_bytes=wb_t),
+            backend=ctr_t,
+            fullgraph=True,
+            dynamic=False,
+        )
+        with capture_triton_launches() as trellis_launched:
+            y_t = c_t(x_t)
+        exp_t = ffn(x_t, gu_t, dn_t, activation=act, norm=n_rms, workspace_bytes=wb_t)
+        torch.testing.assert_close(y_t, exp_t, rtol=1e-2, atol=1e-2)
+        assert ctr_t.frame_count == 1
+        assert sum("norm_rotate_quantize" in name for name in trellis_launched) >= 2
