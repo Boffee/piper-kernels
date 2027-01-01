@@ -2,8 +2,8 @@
 
 Unifies dense and sparse attention projections (Q/K/V/O, optional per-head Q/K norm
 and split-half RoPE, optional coarse sparse residual, optional gated/indexed in-place
-residual updates, bounded query-window chunking, and head slicing) behind one direct
-operator without FX graph pattern matching.
+residual updates, and bounded query-window chunking) behind one direct operator without
+FX graph pattern matching.
 """
 
 from __future__ import annotations
@@ -64,7 +64,6 @@ def projected_attention(  # noqa: PLR0913
     python_indexing: bool = True,
     out: torch.Tensor | None = None,
     workspace_bytes: int | None = None,
-    head_slices: int = 1,
     sinks: torch.Tensor | None = None,
     attn_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -85,19 +84,18 @@ def projected_attention(  # noqa: PLR0913
       supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU; ``meta`` and CUDA ``FakeTensorMode``
       tracing supported). When all weights are eligible ``ConvRotInt8Tensor`` (``head_dim``
       64 or 128) on supported NVIDIA (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``) or
-      AMD RDNA4 GPUs with optional per-head Q/K :meth:`Norm.rms` (zero ``weight_offset``,
-      positive ``eps``) and optional split-half RoPE, dispatches directly to fused
-      direct-to-INT8 Q/K/V projection, bounded ``workspace_bytes`` query-window
-      attention-to-output projection (soft cap on ephemeral per-chunk query-window scratch;
-      default 512 MiB; clamped to at least one aligned query tile and capped at 8192 query
-      rows; excludes caller inputs, full-sequence K/V, and the returned output tensor;
-      validated and otherwise ignored on non-ConvRot-INT8, general, and ``"sdpa"`` paths),
-      optional ``head_slices`` K/V slicing (ignored on ``ConvRotTrellisTensor`` weights
-      after head-divisibility validation), and fused in-place gated residual updates (when
-      ``out is residual``). Ungated, unmodulated :meth:`Norm.layer`, non-zero
-      ``weight_offset``, or zero ``eps`` run on the general path. Multi-chunk fused paths
-      and ``SparsePiperConfig`` disable automatic Inductor CUDA graph capture
-      (``cudagraph_unsafe``); use explicit CUDA graphs when shapes/profiles are fixed.
+      AMD RDNA4 GPUs with optional per-head Q/K :meth:`Norm.rms` (positive ``eps``,
+      including non-zero ``weight_offset``) and optional split-half RoPE, dispatches
+      directly to fused direct-to-INT8 Q/K/V projection, bounded ``workspace_bytes``
+      query-window attention-to-output projection (soft cap on ephemeral per-chunk
+      query-window scratch; default 512 MiB; clamped to at least one aligned query tile and
+      capped at 8192 query rows; excludes caller inputs, full-sequence K/V, and the returned
+      output tensor; validated and otherwise ignored on non-ConvRot-INT8, general, and
+      ``"sdpa"`` paths), and fused in-place gated residual updates (when ``out is residual``).
+      Ungated, unmodulated :meth:`Norm.layer` or zero ``eps`` run on the general path.
+      Multi-chunk fused paths and ``SparsePiperConfig`` disable automatic Inductor CUDA
+      graph capture (``cudagraph_unsafe``); use explicit CUDA graphs when shapes/profiles
+      are fixed.
     - ``"sdpa"``: runs floating-point PyTorch SDPA (unquantized, quantized, or mixed weights;
       CPU/GPU, FP16/BF16/FP32/FP64, arbitrary ``head_dim``, and autograd for unquantized
       weights with ``out=None``). Bypasses the fused ConvRot INT8 attention path and
@@ -109,7 +107,7 @@ def projected_attention(  # noqa: PLR0913
     cross-attention via ``kv_input``, with optional ``is_causal`` and sliding window).
     Optional ``sinks`` (strided 1-D ``[q_heads]``) folds natural-log attention
     sinks across dense, sparse, SDPA, and fused ConvRot INT8 paths (including
-    bounded ``workspace_bytes`` and ``head_slices``). Optional ``attn_gate`` (strided
+    bounded ``workspace_bytes``). Optional ``attn_gate`` (strided
     4-D ``[batch, seq_q, q_heads, 1]`` or ``[batch, seq_q, q_heads, head_dim]``)
     applies ``attn_out * sigmoid(attn_gate)`` in FP32 (or FP64 under ``"sdpa"``)
     immediately before ``o_proj`` across general and chunked ConvRot INT8 paths.
@@ -149,7 +147,6 @@ def projected_attention(  # noqa: PLR0913
         python_indexing=python_indexing,
         out=out,
         workspace_bytes=workspace_bytes,
-        head_slices=head_slices,
         sinks=sinks,
         attn_gate=attn_gate,
     )

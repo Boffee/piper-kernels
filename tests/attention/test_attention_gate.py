@@ -142,21 +142,6 @@ def test_projected_attention_sdpa_attn_gate_parity_extremes_and_gradcheck(
         sinks=sinks,
         attn_gate=gate,
     )
-    sliced = projected_attention(
-        x,
-        wq,
-        wk,
-        wv,
-        wo,
-        head_dim=head_dim,
-        o_bias=ob,
-        attention="sdpa",
-        is_causal=True,
-        head_slices=2,
-        sinks=sinks,
-        attn_gate=gate,
-    )
-    torch.testing.assert_close(actual, sliced, atol=1e-12, rtol=1e-12)
 
     q = (x @ wq.T).view(batch, seq, hq, head_dim).transpose(1, 2)
     k = (x @ wk.T).view(batch, seq, hkv, head_dim).transpose(1, 2).repeat_interleave(2, dim=1)
@@ -269,18 +254,6 @@ def test_gpu_projected_attention_general_piper_attn_gate(gate_last_dim: int) -> 
             sinks=sinks,
             attn_gate=gate,
         )
-        out_sliced = projected_attention(
-            x,
-            wq,
-            wk,
-            wv,
-            wo,
-            head_dim=head_dim,
-            is_causal=True,
-            head_slices=2,
-            sinks=sinks,
-            attn_gate=gate,
-        )
         out_sdpa = projected_attention(
             x,
             wq,
@@ -293,20 +266,17 @@ def test_gpu_projected_attention_general_piper_attn_gate(gate_last_dim: int) -> 
             sinks=sinks,
             attn_gate=gate,
         )
-    torch.testing.assert_close(out_piper, out_sliced, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(out_piper, out_sdpa, atol=5e-2, rtol=5e-2)
 
 
 @pytest.mark.gpu
 @_REQUIRES_CONVROT_DENSE
-@pytest.mark.parametrize("head_slices", [1, 2])
 @pytest.mark.parametrize("gate_last_dim", [1, 128])
 def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
-    head_slices: int,
     gate_last_dim: int,
 ) -> None:
     """Verify fused ConvRot INT8 dense projected_attention fuses attn_gate into o_proj prep."""
-    torch.manual_seed(1400 + head_slices * 10 + gate_last_dim)
+    torch.manual_seed(1400 + gate_last_dim)
     batch, seq, head_dim, hq, hkv = 2, 260, 128, 4, 2
     d_in = hq * head_dim
     x = torch.randn(batch, seq, d_in, device="cuda", dtype=torch.bfloat16) * 0.3
@@ -342,7 +312,6 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
                 cos=cos,
                 sin=sin,
                 workspace_bytes=1,
-                head_slices=head_slices,
                 sinks=sinks,
                 attn_gate=attn_gate,
             )
@@ -367,65 +336,63 @@ def test_gpu_projected_attention_convrot_int8_dense_attn_gate(
         )
 
         # Fused in-place gated residual + torch.compile(fullgraph=True, dynamic=True).
-        if (head_slices, gate_last_dim) in ((1, 1), (2, 128)):
-            res_gate = torch.full((2, d_in), 0.5, device="cuda", dtype=torch.bfloat16)
+        res_gate = torch.full((2, d_in), 0.5, device="cuda", dtype=torch.bfloat16)
 
-            def _compiled_fn(
-                xt: torch.Tensor,
-                res: torch.Tensor,
-                c: torch.Tensor,
-                s: torch.Tensor,
-                g_idx: torch.Tensor,
-                ag: torch.Tensor,
-            ) -> torch.Tensor:
-                return projected_attention(
-                    xt,
-                    wq,
-                    wk,
-                    wv,
-                    wo,
-                    head_dim=head_dim,
-                    q_norm=Norm.rms(q_norm, eps=1e-5),
-                    k_norm=Norm.rms(k_norm, eps=1e-5),
-                    cos=c,
-                    sin=s,
-                    residual=res,
-                    residual_gate=res_gate,
-                    residual_gate_indices=g_idx,
-                    out=res,
-                    workspace_bytes=1,
-                    head_slices=head_slices,
-                    sinks=sinks,
-                    attn_gate=ag,
-                )
-
-            compile_backend = "inductor" if (head_slices, gate_last_dim) == (2, 128) else "eager"
-            compiled = torch.compile(
-                _compiled_fn, backend=compile_backend, fullgraph=True, dynamic=True
+        def _compiled_fn(
+            xt: torch.Tensor,
+            res: torch.Tensor,
+            c: torch.Tensor,
+            s: torch.Tensor,
+            g_idx: torch.Tensor,
+            ag: torch.Tensor,
+        ) -> torch.Tensor:
+            return projected_attention(
+                xt,
+                wq,
+                wk,
+                wv,
+                wo,
+                head_dim=head_dim,
+                q_norm=Norm.rms(q_norm, eps=1e-5),
+                k_norm=Norm.rms(k_norm, eps=1e-5),
+                cos=c,
+                sin=s,
+                residual=res,
+                residual_gate=res_gate,
+                residual_gate_indices=g_idx,
+                out=res,
+                workspace_bytes=1,
+                sinks=sinks,
+                attn_gate=ag,
             )
-            for test_seq in (130, 260):
-                xt = x[:, :test_seq].contiguous()
-                res_buf = xt.clone()
-                ct, st = cos[:test_seq].contiguous(), sin[:test_seq].contiguous()
-                g_idx = torch.zeros((batch * test_seq,), device="cuda", dtype=torch.int64)
-                ag = attn_gate[:, :test_seq].contiguous()
-                out_c = compiled(xt, res_buf, ct, st, g_idx, ag)
-                exp_c = projected_attention(
-                    xt,
-                    wq_hp,
-                    wk_hp,
-                    wv_hp,
-                    wo_hp,
-                    head_dim=head_dim,
-                    q_norm=Norm.rms(q_norm, eps=1e-5),
-                    k_norm=Norm.rms(k_norm, eps=1e-5),
-                    cos=ct,
-                    sin=st,
-                    attention="sdpa",
-                    sinks=sinks,
-                    attn_gate=ag,
-                )
-                torch.testing.assert_close(out_c, xt + 0.5 * exp_c, atol=6e-2, rtol=6e-2)
+
+        compile_backend = "inductor" if gate_last_dim == 128 else "eager"
+        compiled = torch.compile(
+            _compiled_fn, backend=compile_backend, fullgraph=True, dynamic=True
+        )
+        for test_seq in (130, 260):
+            xt = x[:, :test_seq].contiguous()
+            res_buf = xt.clone()
+            ct, st = cos[:test_seq].contiguous(), sin[:test_seq].contiguous()
+            g_idx = torch.zeros((batch * test_seq,), device="cuda", dtype=torch.int64)
+            ag = attn_gate[:, :test_seq].contiguous()
+            out_c = compiled(xt, res_buf, ct, st, g_idx, ag)
+            exp_c = projected_attention(
+                xt,
+                wq_hp,
+                wk_hp,
+                wv_hp,
+                wo_hp,
+                head_dim=head_dim,
+                q_norm=Norm.rms(q_norm, eps=1e-5),
+                k_norm=Norm.rms(k_norm, eps=1e-5),
+                cos=ct,
+                sin=st,
+                attention="sdpa",
+                sinks=sinks,
+                attn_gate=ag,
+            )
+            torch.testing.assert_close(out_c, xt + 0.5 * exp_c, atol=6e-2, rtol=6e-2)
     torch.testing.assert_close(fast_out, sdpa_ref, atol=6e-2, rtol=6e-2)
 
 
@@ -621,21 +588,20 @@ def test_gpu_convrot_int8_dense_attn_gate_two_pass_wide_row(gate_last_dim: int) 
 @pytest.mark.gpu
 @_REQUIRES_CONVROT_SPARSE
 @pytest.mark.parametrize(
-    ("head_slices", "gate_last_dim", "with_coarse"),
+    ("gate_last_dim", "with_coarse"),
     [
-        (1, 1, False),
-        (1, 128, True),
-        (2, 1, True),
-        (2, 128, False),
+        (1, False),
+        (128, True),
+        (1, True),
+        (128, False),
     ],
 )
 def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
-    head_slices: int,
     gate_last_dim: int,
     with_coarse: bool,
 ) -> None:
     """Verify fused ConvRot INT8 sparse path fuses attn_gate after coarse residual + compiles."""
-    torch.manual_seed(1500 + head_slices * 20 + gate_last_dim + int(with_coarse))
+    torch.manual_seed(1500 + gate_last_dim + int(with_coarse))
     batch, seq, head_dim, heads = 2, 192, 128, 4
     d_in = heads * head_dim
     x = torch.randn(batch, seq, d_in, device="cuda", dtype=torch.bfloat16) * 0.3
@@ -679,7 +645,6 @@ def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
                 coarse_gate_weight=cg_w,
                 coarse_scale=(head_dim**-0.5) if with_coarse else None,
                 workspace_bytes=1,
-                head_slices=head_slices,
                 sinks=sinks,
                 attn_gate=attn_gate,
             )
@@ -702,14 +667,13 @@ def test_gpu_projected_attention_convrot_int8_sparse_attn_gate(
             sparse_key_blocks=2,
             coarse_gate_weight=cg_hp,
             coarse_scale=(head_dim**-0.5) if with_coarse else None,
-            head_slices=1,
             sinks=sinks,
             attn_gate=attn_gate,
         )
         torch.testing.assert_close(fast_out, general_ref, atol=6e-2, rtol=6e-2)
 
         # Verify dynamic fullgraph torch.compile on sparse ConvRot INT8 + attn_gate.
-        if head_slices == 1:
+        if (gate_last_dim, with_coarse) in ((1, False), (128, True)):
 
             def _compiled_sparse(
                 xt: torch.Tensor, c: torch.Tensor, s: torch.Tensor, ag: torch.Tensor

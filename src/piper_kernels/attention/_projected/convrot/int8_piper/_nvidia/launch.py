@@ -81,10 +81,8 @@ def _launch_row_blocks(
     launch: Callable[..., None],
     *,
     mask_full_tiles: bool,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
 ) -> None:
-    """Launch full 128-row tiles (or a validated partial range), then one masked tail.
+    """Launch full 128-row tiles, then one masked tail.
 
     ``launch(row_blocks, row_block_offset, mask_rows=...)`` runs one grid. Callers mask
     full tiles too when their validity can end inside a tile, as block lengths do.
@@ -93,10 +91,7 @@ def _launch_row_blocks(
     do, measured 1-3% slower for the sparse projections.
     """
     for row_blocks, row_block_offset, aligned_rows in resolve_row_block_launches(
-        sequence_rows,
-        GLUON_BLOCK_M,
-        start_row_block=start_row_block,
-        num_row_blocks=num_row_blocks,
+        sequence_rows, GLUON_BLOCK_M
     ):
         launch(row_blocks, row_block_offset, mask_rows=mask_full_tiles or not aligned_rows)
 
@@ -209,8 +204,6 @@ def launch_key(
             sequence_length,
             _launch_grid,
             mask_full_tiles=mask_block_lengths,
-            start_row_block=operands.start_row_block,
-            num_row_blocks=operands.num_row_blocks,
         )
 
 
@@ -256,8 +249,6 @@ def launch_value(
             operands.input_qdata.shape[1],
             _launch_grid,
             mask_full_tiles=mask_block_lengths,
-            start_row_block=operands.start_row_block,
-            num_row_blocks=operands.num_row_blocks,
         )
 
 

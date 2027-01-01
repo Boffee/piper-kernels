@@ -323,10 +323,9 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
     coarse_key_blocks: int | None = None,
     sparse_query_blocks: int | None = None,
     *,
+    num_query_heads: int | None = None,
     force_block_indices: torch.Tensor | None = None,
     force_block_counts: torch.Tensor | None = None,
-    start_head: int = 0,
-    end_head: int | None = None,
     backend: SparsePiperBackend | None = None,
     validate: bool = True,
 ) -> PreparedQuantizedSparsePiperContext:
@@ -334,12 +333,14 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
     resolved_backend = require_attention_backend(key) if backend is None else backend
     if validate and key.ndim != 4:
         raise ValueError("quantized sparse Piper K must be [batch,heads,storage_sequence,D] INT8")
-    slice_heads = (
-        end_head - start_head
-        if end_head is not None
-        else (key.shape[1] if ratio_profile.is_scalar else ratio_profile.num_heads - start_head)
+    resolved_query_heads = (
+        (key.shape[1] if ratio_profile.is_scalar else ratio_profile.num_heads)
+        if num_query_heads is None
+        else num_query_heads
     )
     if validate:
+        if not ratio_profile.is_scalar and ratio_profile.num_heads != resolved_query_heads:
+            raise ValueError("sparse Piper ratio profile must contain one value per head")
         validate_routing_mode(routing_mode)
         batch, kv_heads, storage_sequence_length, head_dim = validate_quantized_kv_storage(
             key,
@@ -355,7 +356,7 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
             sparse_query_blocks=sparse_query_blocks,
             is_dense_mode=False,
             per_query_routes=ratio_profile.is_zero,
-            num_query_heads=slice_heads,
+            num_query_heads=resolved_query_heads,
         )
         if coarse_scale is None and coarse_key_blocks is None:
             route_key_blocks = sparse_key_blocks
@@ -375,7 +376,7 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
             query_blocks=storage_sequence_length // TILE_ROWS,
             device=key.device,
             batch=batch,
-            heads=slice_heads,
+            heads=resolved_query_heads,
             allow_per_query_routes=ratio_profile.is_zero,
             required=ratio_profile.is_zero,
         )
@@ -389,15 +390,6 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
             min_key_blocks=route_key_blocks,
             device=key.device,
         )
-        if ratio_profile.is_scalar and start_head != 0:
-            raise ValueError(
-                "scalar sparse Piper ratio profile must be expanded to total query heads "
-                "before slicing"
-            )
-        if not ratio_profile.is_scalar and (
-            start_head < 0 or (end_head is not None and end_head > ratio_profile.num_heads)
-        ):
-            raise ValueError("sparse Piper head slice range must fit the ratio profile")
     else:
         route_key_blocks = sparse_key_blocks if coarse_key_blocks is None else coarse_key_blocks
 
@@ -414,17 +406,11 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
         routes_per_query = routes_4d.shape[-1]
     else:
         units = (
-            ratio_profile.expand_units(slice_heads)
+            ratio_profile.expand_units(resolved_query_heads)
             if ratio_profile.is_scalar
             else ratio_profile.units
         )
-        layout = _resolve_route_layout(
-            units,
-            sparse_key_blocks,
-            key.device,
-            start_head=start_head,
-            end_head=end_head,
-        )
+        layout = _resolve_route_layout(units, sparse_key_blocks, key.device)
         routes_per_query = (
             0 if layout.keeps_all_blocks(sparse_key_blocks) else layout.routes_per_query
         )
@@ -450,7 +436,7 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
         sparse_query_blocks=sparse_query_blocks,
         logical_sequence_length=logical_sequence_length,
         per_query_routes=ratio_profile.is_zero,
-        num_query_heads=slice_heads,
+        num_query_heads=resolved_query_heads,
     )
     return PreparedQuantizedSparsePiperContext(
         route_layout=layout,

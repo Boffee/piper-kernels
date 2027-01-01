@@ -115,12 +115,7 @@ def launch_triton_key(
             aligned_rows,
             aligned_projection,
         ) in plan.iter_row_block_launches(
-            batch,
-            sequence_length,
-            operands.input_qdata.shape[2],
-            heads,
-            start_row_block=operands.start_row_block,
-            num_row_blocks=operands.num_row_blocks,
+            batch, sequence_length, operands.input_qdata.shape[2], heads
         ):
             int8_piper_project_key_kernel[grid](
                 operands.input_qdata,
@@ -187,12 +182,7 @@ def launch_triton_value(
             _aligned_rows,
             aligned_projection,
         ) in plan.iter_row_block_launches(
-            batch,
-            sequence_length,
-            operands.input_qdata.shape[2],
-            heads,
-            start_row_block=operands.start_row_block,
-            num_row_blocks=operands.num_row_blocks,
+            batch, sequence_length, operands.input_qdata.shape[2], heads
         ):
             int8_piper_project_value_kernel[grid](
                 operands.input_qdata,

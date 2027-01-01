@@ -466,8 +466,6 @@ def _run_large_address_projection(
                 routing_mode=contracts.MEAN_ROUTING,
                 block_lengths=None,
                 out=(data, scales, centers, center_scales, summary, aux),
-                start_row_block=0,
-                num_row_blocks=1,
             )
         )
         return data
@@ -482,8 +480,6 @@ def _run_large_address_projection(
             weight_scale=weight_scale,
             block_lengths=None,
             out=(data, scales, means),
-            start_row_block=0,
-            num_row_blocks=1,
         )
     )
     return data

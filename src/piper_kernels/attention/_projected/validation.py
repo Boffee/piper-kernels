@@ -20,7 +20,6 @@ from piper_kernels.attention._validation import (
 )
 from piper_kernels.ops._linear.validation import (
     is_convrot_int8,
-    is_convrot_trellis,
     validate_prepared_compatibility,
 )
 from piper_kernels.weights._dispatch import QuantizedWeight
@@ -325,39 +324,6 @@ def _validate_residual_and_out(
     )
 
 
-def _resolve_head_slices(
-    head_slices: int,
-    *,
-    q_heads: int,
-    kv_heads: int,
-    head_dim: int,
-    weights: WeightsSpec,
-    coarse_gate_weight: torch.Tensor | None,
-) -> int:
-    if head_slices == 1:
-        return 1
-    if q_heads % head_slices != 0 or kv_heads % head_slices != 0:
-        raise ValueError(
-            f"projected_attention head_slices={head_slices} must divide q_heads={q_heads} "
-            f"and kv_heads={kv_heads}"
-        )
-    all_weights = (weights.q, weights.k, weights.v, weights.o, coarse_gate_weight)
-    if any(is_convrot_trellis(w) for w in all_weights if w is not None):
-        # Trellis weights require repacking to slice output-projection columns, so ignore
-        # the memory-slicing hint and execute as a single slice.
-        return 1
-    if (
-        is_convrot_int8(weights.o)
-        and ((q_heads // head_slices) * head_dim) % weights.o.group_size != 0
-    ):
-        raise ValueError(
-            f"projected_attention head_slices={head_slices} requires per-slice width "
-            f"{(q_heads // head_slices) * head_dim} to be divisible by o_weight.group_size "
-            f"({weights.o.group_size})"
-        )
-    return head_slices
-
-
 def _validate_kv_input(
     kv_input: torch.Tensor | None,
     primary_input: torch.Tensor | PreparedActivation,
@@ -405,7 +371,6 @@ def validate_projected_attention(  # noqa: PLR0913
     python_indexing: bool,
     out: torch.Tensor | None,
     workspace_bytes: int | None,
-    head_slices: int,
     sinks: torch.Tensor | None,
     attn_gate: torch.Tensor | None,
 ) -> ProjectedAttentionPlan:
@@ -418,8 +383,6 @@ def validate_projected_attention(  # noqa: PLR0913
     if not is_positive_int(head_dim):
         raise ValueError(f"projected_attention head_dim must be a positive integer, got {head_dim}")
     validate_workspace_bytes(workspace_bytes, operator="projected_attention")
-    if not is_positive_int(head_slices):
-        raise ValueError("projected_attention head_slices must be a positive integer")
 
     kv_is_primary = kv_input is None
     kv_source, seq_kv, kv_in_features = _validate_kv_input(kv_input, input, primary)
@@ -524,14 +487,6 @@ def validate_projected_attention(  # noqa: PLR0913
         allowed_dtypes=allowed_extra_dtypes,
         check_autograd=False,
     )
-    resolved_head_slices = _resolve_head_slices(
-        head_slices,
-        q_heads=q_heads,
-        kv_heads=kv_heads,
-        head_dim=head_dim,
-        weights=weights,
-        coarse_gate_weight=sparse_spec.coarse_gate_weight,
-    )
 
     has_quantized_weight = q_quant or k_quant or v_quant or o_quant or cg_quant
     if has_quantized_weight and input_device.type not in ("cuda", "meta"):
@@ -617,7 +572,6 @@ def validate_projected_attention(  # noqa: PLR0913
         window_left=window_left,
         window_right=window_right,
         workspace_bytes=workspace_bytes,
-        head_slices=resolved_head_slices,
         has_quantized_weight=has_quantized_weight,
         kv_source=kv_source,
         kv_is_primary=kv_is_primary,

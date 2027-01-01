@@ -66,8 +66,6 @@ class AttentionOutputConfig:
     window_left: int = -1
     window_right: int = -1
     python_indexing: bool = False
-    head_slice_index: int = 0
-    num_head_slices: int = 1
 
     def __fx_repr__(self) -> tuple[str, dict[str, type]]:
         return _dataclass_fx_repr(self)

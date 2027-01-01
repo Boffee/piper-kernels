@@ -703,29 +703,18 @@ def test_reference_projections_run_on_cpu_with_expected_shapes(seq, d, routing, 
         assert (k_out[4].shape, k_out[5].shape) == ((0,), (0,))
 
 
-def test_resolve_row_block_launches_covers_full_tail_and_partial_ranges():
+def test_resolve_row_block_launches_covers_full_and_tail_ranges():
     plan = contracts.SparseProjectionPlan("triton", 128, 64, 1, 4, 2)
 
-    def _launches(rows, *, start_row_block=0, num_row_blocks=None):
+    def _launches(rows):
         return tuple(
             (grid[0], offset, aligned_rows)
-            for grid, offset, aligned_rows, _ in plan.iter_row_block_launches(
-                1, rows, 128, 1, start_row_block=start_row_block, num_row_blocks=num_row_blocks
-            )
+            for grid, offset, aligned_rows, _ in plan.iter_row_block_launches(1, rows, 128, 1)
         )
 
     assert _launches(0) == ()
     assert _launches(256) == ((2, 0, True),)
     assert _launches(205) == ((1, 0, True), (1, 1, False))
-    assert _launches(384, start_row_block=1) == ((2, 1, True),)
-    assert _launches(384, start_row_block=1, num_row_blocks=0) == ()
-    for kw, msg in (
-        ({"rows": 256, "start_row_block": -1}, "non-negative"),
-        ({"rows": 205, "start_row_block": 1}, "alignment"),
-        ({"rows": 256, "start_row_block": 1, "num_row_blocks": 2}, "full block_m"),
-    ):
-        with pytest.raises(ValueError, match=msg):
-            _launches(**kw)
 
 
 # ---------------------------------------------------------------------------
@@ -866,8 +855,6 @@ def test_dense_mode_validation_and_empty_summary_allocations(monkeypatch):
         out = _fake_out(q_ops, is_dense=True, window_left=8, window_right=4)
         assert (out.shape, out.dtype) == ((2, 23, 256), torch.bfloat16)
 
-        with pytest.raises(ValueError, match="head_slice_index=0"):
-            _fake_out(q_ops, is_dense=True, head_slice_index=1, num_head_slices=2)
         with pytest.raises(ValueError, match="python_indexing=False"):
             _fake_out(q_ops, is_dense=True, python_indexing=True)
 
@@ -994,12 +981,6 @@ def test_opaque_config_fake_validation_rejects_invalid_types_and_modes(monkeypat
                 "python_indexing",
             ),  # type: ignore[arg-type]
             (
-                replace(valid_cfg, head_slice_index=False),
-                contracts.DENSE_RATIO_PROFILE,
-                TypeError,
-                "head_slice_index",
-            ),  # type: ignore[arg-type]
-            (
                 replace(valid_cfg, window_left=False),
                 contracts.DENSE_RATIO_PROFILE,
                 TypeError,
@@ -1020,11 +1001,6 @@ def test_opaque_config_fake_validation_rejects_invalid_types_and_modes(monkeypat
         for bad_cfg, exc, msg in (
             (replace(valid_cfg, output_dtype=torch.float16), ValueError, r"config\.output_dtype"),
             (replace(valid_cfg, python_indexing="yes"), TypeError, "python_indexing"),  # type: ignore[arg-type]
-            (
-                replace(valid_cfg, head_slice_index=0.5, num_head_slices=2),
-                TypeError,
-                "head_slice_index",
-            ),  # type: ignore[arg-type]
         ):
             with pytest.raises(exc, match=msg):
                 ops._projected_query_attention_residual_add_op_fake(
@@ -1083,8 +1059,6 @@ def test_opaque_projection_configs_round_trip_fx_repr() -> None:
             window_left=8,
             window_right=4,
             python_indexing=True,
-            head_slice_index=1,
-            num_head_slices=2,
         ),
         ops.AttentionOutputConfig(
             softmax_scale=float("-inf"), group_size=64, coarse_scale=float("nan")

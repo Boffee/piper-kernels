@@ -128,7 +128,6 @@ class ProjectedAttentionPlan:
     window_left: int | None
     window_right: int | None
     workspace_bytes: int | None
-    head_slices: int
     has_quantized_weight: bool
     kv_source: torch.Tensor | PreparedActivation
     kv_is_primary: bool
