@@ -47,7 +47,7 @@ from ._pdl_audit import (
     find_primary_only_pdl_launch_violations,
     src_module_entries,
 )
-from .test_archetypes import FOUR_ROLE_FEATURES
+from .test_archetypes import FOUR_ROLE_FEATURES, THREE_ROLE_FEATURES
 
 # Explicit manifest of all torch.library.custom_op registrations in src/piper_kernels/.
 REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
@@ -101,6 +101,13 @@ CONSTRUCTOR_TENSOR_INIT_HELPERS: frozenset[tuple[str, str]] = frozenset(
     {
         ("src/piper_kernels/attention/_piper/_budget.py", "_normalize_head_keep_ratios"),
         ("src/piper_kernels/cache/_cache.py", "_validate_initial_ids"),
+    }
+)
+# Exact allowlist of parent 3-role router modules imported upward by child 4-role features.
+ALLOWED_CHILD_TO_PARENT_ROUTER_IMPORTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("ops/_linear/convrot/int8", "piper_kernels.ops._linear._common"),
+        ("ops/_linear/convrot/trellis", "piper_kernels.ops._linear._common"),
     }
 )
 TRITON_ALWAYS_COMPILE_ALLOWLIST: frozenset[str] = frozenset({"tests/_nvidia_resources.py"})
@@ -635,6 +642,65 @@ def test_feature_fire_doors_and_vendor_isolation() -> None:
         guidance="use public domain APIs or promote shared helpers to Layer 0; see AGENTS.md",
     )
     assert not vendor_leaks, f"Cross-feature _nvidia/_amd import blocked: {sorted(vendor_leaks)}"
+
+
+def _child_to_parent_router_targets(
+    parent_mod: str,
+    import_targets: AbstractSet[str],
+) -> set[str]:
+    """Return parent 3-role router module targets imported upward from a nested 4-role child."""
+    convrot_mod = parent_mod + ".convrot"
+    convrot_prefix = convrot_mod + "."
+    parent_prefix = parent_mod + "."
+    hits: set[str] = set()
+    for target in import_targets:
+        if target == parent_mod:
+            hits.add(parent_mod)
+        elif (
+            target.startswith(parent_prefix)
+            and target != convrot_mod
+            and not target.startswith(convrot_prefix)
+        ):
+            child_mod = target[len(parent_prefix) :].split(".", 1)[0]
+            hits.add(f"{parent_prefix}{child_mod}")
+    return hits
+
+
+def test_convrot_children_do_not_import_parent_routers() -> None:
+    """Enforce one-way parent-router -> convrot child containment with an exact allowlist."""
+    synthetic = _child_to_parent_router_targets(
+        "piper_kernels.attention._projected",
+        {
+            "piper_kernels.attention._projected",
+            "piper_kernels.attention._projected._pipeline",
+            "piper_kernels.attention._projected._pipeline.run_chunked_attention_output",
+            "piper_kernels.attention._projected.convrot.int8_piper.dispatch",
+            "piper_kernels.attention._projected.convrot",
+            "piper_kernels.attention._piper.dispatch",
+        },
+    )
+    assert synthetic == {
+        "piper_kernels.attention._projected",
+        "piper_kernels.attention._projected._pipeline",
+    }
+
+    actual: set[tuple[str, str]] = set()
+    for feat in sorted(FOUR_ROLE_FEATURES):
+        parent = next((p for p in THREE_ROLE_FEATURES if feat.startswith(p + "/")), None)
+        if parent is None:
+            continue
+        parent_mod = "piper_kernels." + parent.replace("/", ".")
+        for path in iter_python_files(SRC_ROOT / feat):
+            targets = resolve_src_import_targets(path)
+            for mod in _child_to_parent_router_targets(parent_mod, targets):
+                actual.add((feat, mod))
+
+    assert_exact_allowlist(
+        actual,
+        ALLOWED_CHILD_TO_PARENT_ROUTER_IMPORTS,
+        label="ALLOWED_CHILD_TO_PARENT_ROUTER_IMPORTS",
+        guidance="keep child 4-role features under convrot/ independent of parent 3-role routers",
+    )
 
 
 _TRITON_FREE_SEAM_MODULES: frozenset[str] = frozenset(

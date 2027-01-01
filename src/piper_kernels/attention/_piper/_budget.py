@@ -10,7 +10,7 @@ import torch
 from torch._custom_class_base import CustomClassBase
 from torch._library.opaque_object import MemberType, register_custom_class
 
-from piper_kernels._validation import validate_finite_float
+from piper_kernels._validation import in_fake_mode, validate_finite_float
 
 _RATIO_SCALE = 1_000_000
 _UINT16_ROUTE_CAPACITY = 1 << 16
@@ -224,12 +224,13 @@ def _resolve_route_layout(
         head_keep_ratio_units, sparse_key_blocks, start_head, end_head
     )
     # Pinned staging makes the metadata copy legal during CUDA graph capture.
+    pin_memory = device.type == "cuda" and not in_fake_mode()
     metadata = torch.tensor(
         values,
         device="cpu",
         dtype=torch.int32,
-        pin_memory=device.type == "cuda",
-    ).to(device, non_blocking=True)
+        pin_memory=pin_memory,
+    ).to(device, non_blocking=pin_memory)
     heads = len(values) // 2
     return _ResolvedRouteLayout(
         head_keep_blocks=metadata[:heads],

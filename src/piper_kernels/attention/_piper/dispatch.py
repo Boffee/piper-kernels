@@ -17,15 +17,11 @@ from piper_kernels.attention._validation import (
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
 from ._budget import _resolve_route_layout, _ResolvedRouteLayout, _SparsePiperRatioProfile
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
-from ._prepared import (
-    _prepare_sparse_piper_context_from_quantized,
-    _prepare_sparse_piper_query_from_quantized,
-)
 from ._routing import (
     _coarse_blocks_from_summaries,
     _compute_coarse_blocks_unchecked,
+    _packed_routes_and_coarse_from_summaries,
     build_force_block_bitmask,
-    packed_routes_and_coarse_from_summaries,
     packed_routes_from_sequences,
     packed_routes_from_summaries,
     select_minmax_scores,
@@ -38,6 +34,7 @@ from .contracts import (
     TILE_ROWS,
     DenseLaunchInputs,
     PreparedContextOperands,
+    PreparedQueryOperands,
     PreparedSparseOperands,
     PrepInputs,
     SparsePiperBackend,
@@ -48,7 +45,12 @@ from .validation import (
     SUPPORTED_DTYPES,
     normalize_per_query_routes,
     validate_coarse_key_blocks,
+    validate_coarse_scale,
     validate_force_blocks,
+    validate_key_summaries,
+    validate_quantized_kv_storage,
+    validate_quantized_sparse_piper_query,
+    validate_query_summary,
 )
 
 
@@ -326,38 +328,81 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
     start_head: int = 0,
     end_head: int | None = None,
     backend: SparsePiperBackend | None = None,
+    validate: bool = True,
 ) -> PreparedQuantizedSparsePiperContext:
     """Prepare global K/V and routing state without requiring materialized Q."""
     resolved_backend = require_attention_backend(key) if backend is None else backend
-    validate_routing_mode(routing_mode)
-    pooled_value = None
-    if coarse_scale is None and coarse_key_blocks is None:
-        route_key_blocks = sparse_key_blocks
-    else:
-        if coarse_scale is None or coarse_key_blocks is None:
-            raise ValueError("coarse output requires a scale and a key block scope")
-        validate_coarse_key_blocks(
-            sparse_key_blocks,
-            coarse_key_blocks,
-            available_coarse_key_blocks=value_mean.shape[2],
-        )
-        route_key_blocks = coarse_key_blocks
-        pooled_value = value_mean[:, :, :route_key_blocks].float()
+    if validate and key.ndim != 4:
+        raise ValueError("quantized sparse Piper K must be [batch,heads,storage_sequence,D] INT8")
     slice_heads = (
         end_head - start_head
         if end_head is not None
         else (key.shape[1] if ratio_profile.is_scalar else ratio_profile.num_heads - start_head)
     )
-    validate_force_blocks(
-        force_block_indices,
-        force_block_counts,
-        query_blocks=key.shape[2] // TILE_ROWS,
-        device=key.device,
-        batch=key.shape[0],
-        heads=slice_heads,
-        allow_per_query_routes=ratio_profile.is_zero,
-        required=ratio_profile.is_zero,
-    )
+    if validate:
+        validate_routing_mode(routing_mode)
+        batch, kv_heads, storage_sequence_length, head_dim = validate_quantized_kv_storage(
+            key,
+            key_scale,
+            key_center,
+            key_center_scale,
+            value,
+            value_scale_multiplier,
+            value_mean,
+            sparse_key_blocks=sparse_key_blocks,
+            logical_sequence_length=logical_sequence_length,
+            block_lengths=block_lengths,
+            sparse_query_blocks=sparse_query_blocks,
+            is_dense_mode=False,
+            per_query_routes=ratio_profile.is_zero,
+            num_query_heads=slice_heads,
+        )
+        if coarse_scale is None and coarse_key_blocks is None:
+            route_key_blocks = sparse_key_blocks
+        else:
+            if coarse_scale is None or coarse_key_blocks is None:
+                raise ValueError("coarse output requires a scale and a key block scope")
+            coarse_scale = validate_coarse_scale(coarse_scale)
+            validate_coarse_key_blocks(
+                sparse_key_blocks,
+                coarse_key_blocks,
+                available_coarse_key_blocks=value_mean.shape[2],
+            )
+            route_key_blocks = coarse_key_blocks
+        validate_force_blocks(
+            force_block_indices,
+            force_block_counts,
+            query_blocks=storage_sequence_length // TILE_ROWS,
+            device=key.device,
+            batch=batch,
+            heads=slice_heads,
+            allow_per_query_routes=ratio_profile.is_zero,
+            required=ratio_profile.is_zero,
+        )
+        validate_key_summaries(
+            key_summary,
+            key_aux,
+            routing_mode,
+            batch=batch,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            min_key_blocks=route_key_blocks,
+            device=key.device,
+        )
+        if ratio_profile.is_scalar and start_head != 0:
+            raise ValueError(
+                "scalar sparse Piper ratio profile must be expanded to total query heads "
+                "before slicing"
+            )
+        if not ratio_profile.is_scalar and (
+            start_head < 0 or (end_head is not None and end_head > ratio_profile.num_heads)
+        ):
+            raise ValueError("sparse Piper head slice range must fit the ratio profile")
+    else:
+        route_key_blocks = sparse_key_blocks if coarse_key_blocks is None else coarse_key_blocks
+
+    # Resolve route layout (pure-CPU budget/offset validation) before allocating pooled_value
+    # or force_block_mask so invalid layouts fail before any GPU allocation.
     layout: _ResolvedRouteLayout | None = None
     force_block_mask: torch.Tensor | None = None
     routes_4d: torch.Tensor | None = None
@@ -368,11 +413,6 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
         routes_4d, counts_3d = normalize_per_query_routes(force_block_indices, force_block_counts)
         routes_per_query = routes_4d.shape[-1]
     else:
-        if ratio_profile.is_scalar and start_head != 0:
-            raise ValueError(
-                "scalar sparse Piper ratio profile must be expanded to total query heads "
-                "before slicing"
-            )
         units = (
             ratio_profile.expand_units(slice_heads)
             if ratio_profile.is_scalar
@@ -393,21 +433,22 @@ def prepare_quantized_sparse_piper_context(  # noqa: PLR0913, PLR0917
             force_block_mask = build_force_block_bitmask(
                 force_block_indices, force_block_counts, sparse_key_blocks
             )
-    kernel_context = _prepare_sparse_piper_context_from_quantized(
-        key,
-        key_scale,
-        key_center,
-        key_center_scale,
-        value,
-        value_scale_multiplier,
-        value_mean,
-        None if layout is None else layout.head_keep_blocks,
-        None if layout is None else layout.route_head_offsets,
-        sparse_key_blocks=sparse_key_blocks,
+    pooled_value = None if coarse_scale is None else value_mean[:, :, :route_key_blocks].float()
+    kernel_context = PreparedContextOperands(
+        key=key,
+        value=value,
+        key_scale=key_scale,
+        key_center=key_center,
+        key_center_scale=key_center_scale,
+        value_scale_multiplier=value_scale_multiplier,
+        value_mean=value_mean,
+        route_head_offsets=None if layout is None else layout.route_head_offsets,
+        head_keep_blocks=None if layout is None else layout.head_keep_blocks,
         routes_per_query=routes_per_query,
-        logical_sequence_length=logical_sequence_length,
         block_lengths=block_lengths,
+        sparse_key_blocks=sparse_key_blocks,
         sparse_query_blocks=sparse_query_blocks,
+        logical_sequence_length=logical_sequence_length,
         per_query_routes=ratio_profile.is_zero,
         num_query_heads=slice_heads,
     )
@@ -434,18 +475,27 @@ def prepare_quantized_sparse_piper_query(
     *,
     global_block_offset: int,
     logical_sequence_length: int | None = None,
+    validate: bool = True,
 ) -> tuple[PreparedSparseOperands, torch.Tensor | None]:
     """Bind (and route when sparse) one compact Q chunk against global K/V state."""
+    if validate:
+        validate_quantized_sparse_piper_query(
+            query,
+            query_scale,
+            context.kernel_context,
+            global_block_offset=global_block_offset,
+            logical_sequence_length=logical_sequence_length if context.is_dense else None,
+        )
     if context.is_dense:
         return (
             PreparedSparseOperands(
                 context=context.kernel_context,
-                query=_prepare_sparse_piper_query_from_quantized(
-                    query,
-                    query_scale,
-                    None,
-                    context.kernel_context,
+                query=PreparedQueryOperands(
+                    data=query,
+                    scale=query_scale,
+                    routes=None,
                     global_block_offset=global_block_offset,
+                    route_counts=None,
                     logical_sequence_length=logical_sequence_length,
                 ),
                 backend=context.backend,
@@ -457,44 +507,61 @@ def prepare_quantized_sparse_piper_query(
     assert context.key_summary is not None
     assert context.key_aux is not None
     assert context.routing_mode is not None
+    batch, heads, storage_rows, head_dim = query.shape
+    query_blocks = storage_rows // TILE_ROWS
+    resolved_summary = query_summary
+    if validate and (
+        not context.kernel_context.per_query_routes or context.pooled_value is not None
+    ):
+        resolved_summary = validate_query_summary(
+            query_summary,
+            batch=batch,
+            heads=heads,
+            query_blocks=query_blocks,
+            head_dim=head_dim,
+            device=context.kernel_context.key.device,
+        )
     if context.kernel_context.per_query_routes:
         assert context.per_query_route_indices is not None
         assert context.per_query_route_counts is not None
-        chunk_slice = slice(global_block_offset, global_block_offset + query.shape[2] // TILE_ROWS)
+        chunk_slice = slice(global_block_offset, global_block_offset + query_blocks)
         route_indices = context.per_query_route_indices[:, :, chunk_slice]
         route_counts = context.per_query_route_counts[:, :, chunk_slice]
         if context.pooled_value is not None:
-            assert query_summary is not None
+            assert resolved_summary is not None
             assert context.coarse_scale is not None
             coarse_output = _coarse_blocks_from_summaries(
-                query_summary,
+                resolved_summary,
                 context.key_summary,
                 context.key_aux,
                 context.pooled_value,
                 routing_mode=context.routing_mode,
                 coarse_scale=context.coarse_scale,
+                backend=context.backend,
             )
     else:
         assert context.route_layout is not None
-        assert query_summary is not None
+        assert resolved_summary is not None
         force_block_mask = context.force_block_mask
         if force_block_mask is not None:
             force_block_mask = force_block_mask[
-                global_block_offset : global_block_offset + query_summary.shape[2]
+                global_block_offset : global_block_offset + query_blocks
             ]
         if context.pooled_value is None:
             routed = packed_routes_from_summaries(
-                query_summary,
+                resolved_summary,
                 context.key_summary,
                 context.key_aux,
                 context.route_layout,
                 context.routing_mode,
                 force_block_mask=force_block_mask,
+                validate=False,
+                backend=context.backend,
             )
         else:
             assert context.coarse_scale is not None
-            routed_with_coarse = packed_routes_and_coarse_from_summaries(
-                query_summary,
+            routed, coarse_output = _packed_routes_and_coarse_from_summaries(
+                resolved_summary,
                 context.key_summary,
                 context.key_aux,
                 context.pooled_value,
@@ -503,20 +570,19 @@ def prepare_quantized_sparse_piper_query(
                 coarse_scale=context.coarse_scale,
                 routing_mode=context.routing_mode,
                 force_block_mask=force_block_mask,
+                backend=context.backend,
             )
-            routed = routed_with_coarse.routes
-            coarse_output = routed_with_coarse.coarse_output
         route_indices = routed.indices
     return (
         PreparedSparseOperands(
             context=context.kernel_context,
-            query=_prepare_sparse_piper_query_from_quantized(
-                query,
-                query_scale,
-                route_indices,
-                context.kernel_context,
+            query=PreparedQueryOperands(
+                data=query,
+                scale=query_scale,
+                routes=route_indices,
                 global_block_offset=global_block_offset,
                 route_counts=route_counts,
+                logical_sequence_length=None,
             ),
             backend=context.backend,
         ),
@@ -524,7 +590,7 @@ def prepare_quantized_sparse_piper_query(
     )
 
 
-def prepare_quantized_dense_piper_context(
+def prepare_quantized_dense_piper_context(  # noqa: PLR0913
     key: torch.Tensor,
     key_scale: torch.Tensor,
     key_center: torch.Tensor,
@@ -536,21 +602,38 @@ def prepare_quantized_dense_piper_context(
     logical_sequence_length: int,
     num_query_heads: int,
     backend: SparsePiperBackend | None = None,
+    validate: bool = True,
 ) -> PreparedQuantizedSparsePiperContext:
     """Prepare global K/V state for dense full-keep K64 attention over Q chunks."""
     resolved_backend = require_attention_backend(key) if backend is None else backend
-    kernel_context = _prepare_sparse_piper_context_from_quantized(
-        key,
-        key_scale,
-        key_center,
-        key_center_scale,
-        value,
-        value_scale_multiplier,
-        value_mean,
-        None,
-        None,
-        sparse_key_blocks=0,
+    if validate:
+        validate_quantized_kv_storage(
+            key,
+            key_scale,
+            key_center,
+            key_center_scale,
+            value,
+            value_scale_multiplier,
+            value_mean,
+            sparse_key_blocks=0,
+            logical_sequence_length=logical_sequence_length,
+            is_dense_mode=True,
+            num_query_heads=num_query_heads,
+        )
+    kernel_context = PreparedContextOperands(
+        key=key,
+        value=value,
+        key_scale=key_scale,
+        key_center=key_center,
+        key_center_scale=key_center_scale,
+        value_scale_multiplier=value_scale_multiplier,
+        value_mean=value_mean,
+        route_head_offsets=None,
+        head_keep_blocks=None,
         routes_per_query=0,
+        block_lengths=None,
+        sparse_key_blocks=0,
+        sparse_query_blocks=None,
         logical_sequence_length=logical_sequence_length,
         per_query_routes=False,
         num_query_heads=num_query_heads,

@@ -14,8 +14,15 @@ from piper_kernels.attention._validation import (
     validate_attention_inputs as _validate_dense_attention_inputs,
 )
 
-from ._budget import _SparsePiperRatioProfile
-from .contracts import SUPPORTED_HEAD_DIMS, TILE_ROWS
+from ._budget import _UINT16_ROUTE_CAPACITY, _SparsePiperRatioProfile
+from .contracts import (
+    MEAN_ROUTING,
+    SUPPORTED_HEAD_DIMS,
+    TILE_ROWS,
+    PreparedContextOperands,
+    padded_sequence_length,
+    value_storage_shape,
+)
 
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -292,6 +299,14 @@ def validate_coarse_scale(coarse_scale: float) -> float:
     )
 
 
+def _check_bound(condition: bool, message: str) -> None:
+    """Validate a scalar/symbolic bound across eager, compile, and unbacked FakeTensor runs."""
+    if torch.compiler.is_compiling() or isinstance(condition, torch.SymBool):
+        torch._check(condition, lambda: message)
+    elif not condition:
+        raise ValueError(message)
+
+
 def validate_coarse_key_blocks(
     sparse_key_blocks: int,
     coarse_key_blocks: int,
@@ -299,10 +314,256 @@ def validate_coarse_key_blocks(
     available_coarse_key_blocks: int,
 ) -> None:
     """Check that a fused coarse scope covers the sparse prefix routing scores."""
-    if not sparse_key_blocks <= coarse_key_blocks <= available_coarse_key_blocks:
-        raise ValueError(
-            "coarse_key_blocks must include the sparse prefix and fit the available K64 blocks"
+    msg = "coarse_key_blocks must include the sparse prefix and fit the available K64 blocks"
+    _check_bound(sparse_key_blocks <= coarse_key_blocks, msg)
+    _check_bound(coarse_key_blocks <= available_coarse_key_blocks, msg)
+
+
+def validate_key_summaries(
+    key_primary: torch.Tensor,
+    key_aux: torch.Tensor,
+    routing_mode: int,
+    *,
+    batch: int | None = None,
+    kv_heads: int | None = None,
+    head_dim: int | None = None,
+    min_key_blocks: int = 1,
+    device: torch.device | None = None,
+) -> None:
+    """Validate primary and auxiliary key routing summaries for ``routing_mode``."""
+    if key_primary.ndim != 4:
+        raise ValueError("routing summaries must use rank-four Q/K tensors")
+    expected_device = key_primary.device if device is None else device
+    if (
+        key_primary.shape[1] < 1
+        or (batch is not None and key_primary.shape[0] != batch)
+        or (kv_heads is not None and key_primary.shape[1] != kv_heads)
+        or (head_dim is not None and key_primary.shape[-1] != head_dim)
+    ):
+        raise ValueError("routing summary batch/head/feature dimensions must match")
+    _check_bound(
+        key_primary.shape[2] >= min_key_blocks,
+        "routing summaries must contain query and key blocks",
+    )
+    if key_primary.dtype is not torch.float32:
+        raise ValueError("routing summaries must use FP32")
+    if key_primary.device != expected_device:
+        raise ValueError("routing summaries must share a device")
+    if key_primary.stride(-1) != 1 or key_primary.stride(-2) != key_primary.shape[-1]:
+        raise ValueError("routing key summaries must have contiguous block features")
+    if key_aux.dtype is not torch.float32 or key_aux.device != expected_device:
+        raise ValueError("routing auxiliary summaries must be FP32 on the summary device")
+    if routing_mode == MEAN_ROUTING:
+        expected_aux_shape = (*key_primary.shape[:2], 0, key_primary.shape[-1])
+        if key_aux.shape != expected_aux_shape:
+            raise ValueError("mean-pool routing requires a block-empty auxiliary summary")
+    elif key_aux.shape != key_primary.shape or (
+        key_aux.stride(-1) != 1 or key_aux.stride(-2) != key_aux.shape[-1]
+    ):
+        raise ValueError("minmax-pool auxiliary summaries must match primary key summaries")
+
+
+def validate_quantized_kv_storage(  # noqa: PLR0912, PLR0913, PLR0915
+    key: torch.Tensor,
+    key_scale: torch.Tensor,
+    key_center: torch.Tensor,
+    key_center_scale: torch.Tensor,
+    value: torch.Tensor,
+    value_scale_multiplier: torch.Tensor,
+    value_mean: torch.Tensor,
+    *,
+    sparse_key_blocks: int,
+    logical_sequence_length: int,
+    block_lengths: torch.Tensor | None = None,
+    sparse_query_blocks: int | None = None,
+    is_dense_mode: bool = False,
+    per_query_routes: bool = False,
+    num_query_heads: int | None = None,
+) -> tuple[int, int, int, int]:
+    """Validate sequence-global quantized K/V storage and return ``(B, KVH, S_pad, D)``."""
+    if key.ndim != 4 or key.dtype is not torch.int8:
+        raise ValueError("quantized sparse Piper K must be [batch,heads,storage_sequence,D] INT8")
+    batch, heads, storage_sequence_length, head_dim = key.shape
+    k64_msg = "quantized sparse Piper requires K64-aligned D64/D128/D256 key storage"
+    if head_dim not in SUPPORTED_HEAD_DIMS:
+        raise ValueError(k64_msg)
+    _check_bound(storage_sequence_length >= TILE_ROWS, k64_msg)
+    _check_bound(storage_sequence_length % TILE_ROWS == 0, k64_msg)
+    if block_lengths is None:
+        min_logical = 1 if is_dense_mode else TILE_ROWS
+        pad_msg = "quantized sparse Piper storage must be the padded logical sequence"
+        _check_bound(logical_sequence_length >= min_logical, pad_msg)
+        _check_bound(
+            padded_sequence_length(logical_sequence_length) == storage_sequence_length, pad_msg
         )
+    else:
+        blk_msg = "quantized sparse Piper logical length must fit block-length storage"
+        _check_bound(logical_sequence_length >= 1, blk_msg)
+        _check_bound(logical_sequence_length <= storage_sequence_length, blk_msg)
+    if (
+        value.shape != value_storage_shape(batch, heads, storage_sequence_length, head_dim)
+        or value.dtype is not torch.int8
+    ):
+        raise ValueError("quantized sparse Piper V must be [batch,heads,K64,D,64] INT8")
+    tile_count = storage_sequence_length // TILE_ROWS
+    if key_scale.shape != (batch, heads, storage_sequence_length):
+        raise ValueError("quantized sparse Piper K scales must contain one value per token")
+    if (
+        key_center.shape != (batch, heads, tile_count, 2, head_dim)
+        or key_center.dtype is not torch.int8
+    ):
+        raise ValueError("quantized sparse Piper K centers must be [batch,heads,K64,2,D] INT8")
+    if key_center_scale.shape != (batch, heads, tile_count, 2):
+        raise ValueError("quantized sparse Piper K center scales must contain two values per K64")
+    if value_scale_multiplier.shape != (batch, heads, storage_sequence_length):
+        raise ValueError("quantized sparse Piper V scales must contain one value per token")
+    if (
+        value_mean.shape != (batch, heads, tile_count, head_dim)
+        or value_mean.dtype is not torch.bfloat16
+    ):
+        raise ValueError("quantized sparse Piper V mean must be [batch,heads,K64,D] BF16")
+    if block_lengths is not None and (
+        block_lengths.shape != (tile_count,) or block_lengths.dtype is not torch.int32
+    ):
+        raise ValueError("quantized sparse Piper block lengths must be one INT32 value per K64")
+    scales = key_scale, key_center_scale, value_scale_multiplier
+    if any(scale.dtype is not torch.float32 for scale in scales):
+        raise ValueError("quantized sparse Piper scales must use FP32")
+    tensors = (
+        key,
+        key_center,
+        value,
+        value_mean,
+        *scales,
+        *((block_lengths,) if block_lengths is not None else ()),
+    )
+    if any(tensor.device != key.device for tensor in tensors):
+        raise ValueError("quantized sparse Piper operands must share a device")
+    if any(tensor.layout is not torch.strided or not tensor.is_contiguous() for tensor in tensors):
+        raise ValueError("quantized sparse Piper operands must be contiguous strided tensors")
+    complete_blocks = (
+        tile_count if block_lengths is not None else logical_sequence_length // TILE_ROWS
+    )
+    if is_dense_mode:
+        if sparse_key_blocks != 0:
+            raise ValueError("quantized dense K64 context requires sparse_key_blocks == 0")
+    else:
+        prefix_msg = "quantized sparse Piper prefix must fit the complete K64 blocks"
+        _check_bound(sparse_key_blocks >= 1, prefix_msg)
+        _check_bound(sparse_key_blocks <= complete_blocks, prefix_msg)
+        if not per_query_routes:
+            _check_bound(
+                sparse_key_blocks <= _UINT16_ROUTE_CAPACITY,
+                "sparse Piper sparse key block count must lie in [1, 65,536]",
+            )
+    total_query_blocks = (
+        tile_count
+        if block_lengths is not None
+        else (logical_sequence_length + TILE_ROWS - 1) // TILE_ROWS
+    )
+    validate_sparse_query_blocks(
+        sparse_query_blocks,
+        query_blocks=total_query_blocks,
+        context="quantized sparse Piper",
+    )
+    if num_query_heads is not None and (
+        num_query_heads < 1 or heads < 1 or num_query_heads % heads != 0
+    ):
+        raise ValueError("quantized sparse Piper requires query heads divisible by KV heads")
+    return batch, heads, storage_sequence_length, head_dim
+
+
+def validate_quantized_sparse_piper_query(
+    query: torch.Tensor,
+    query_scale: torch.Tensor,
+    context: PreparedContextOperands,
+    *,
+    global_block_offset: int = 0,
+    logical_sequence_length: int | None = None,
+) -> None:
+    """Validate query-local quantized storage and global block offset against ``context``."""
+    if query.ndim != 4 or query.dtype is not torch.int8:
+        raise ValueError("quantized sparse Piper Q must be [batch,heads,storage_sequence,D] INT8")
+    batch, heads, storage_sequence_length, head_dim = query.shape
+    if (
+        batch != context.key.shape[0]
+        or heads < 1
+        or heads != context.resolved_query_heads
+        or context.key.shape[1] < 1
+        or heads % context.key.shape[1]
+        or head_dim != context.key.shape[-1]
+        or storage_sequence_length < TILE_ROWS
+        or storage_sequence_length % TILE_ROWS
+    ):
+        raise ValueError(
+            "quantized sparse Piper requires compatible K64-aligned D64/D128/D256 Q storage"
+        )
+    is_dense_mode = (
+        (not context.per_query_routes)
+        and context.routes_per_query == 0
+        and context.sparse_key_blocks == 0
+    )
+    query_block_count = storage_sequence_length // TILE_ROWS
+    total_query_blocks = context.key.shape[2] // TILE_ROWS
+    if (
+        isinstance(global_block_offset, bool)
+        or not isinstance(global_block_offset, int)
+        or global_block_offset < 0
+        or (not is_dense_mode and global_block_offset + query_block_count > total_query_blocks)
+    ):
+        raise ValueError("quantized sparse Piper Q storage must fit the global sequence")
+    if logical_sequence_length is not None and (
+        isinstance(logical_sequence_length, bool)
+        or not isinstance(logical_sequence_length, int)
+        or logical_sequence_length < 1
+        or logical_sequence_length > storage_sequence_length
+        or padded_sequence_length(logical_sequence_length) != storage_sequence_length
+    ):
+        raise ValueError("quantized sparse Piper Q logical length must fit Q storage")
+    if query_scale.shape != (batch, heads, storage_sequence_length):
+        raise ValueError("quantized sparse Piper Q scales must contain one value per token")
+    if query_scale.dtype is not torch.float32:
+        raise ValueError("quantized sparse Piper Q scales must use FP32")
+    if any(tensor.device != context.key.device for tensor in (query, query_scale)):
+        raise ValueError("quantized sparse Piper operands must share a device")
+    if any(
+        tensor.layout is not torch.strided or not tensor.is_contiguous()
+        for tensor in (query, query_scale)
+    ):
+        raise ValueError("quantized sparse Piper operands must be contiguous strided tensors")
+
+
+def validate_query_summary(
+    query_summary: torch.Tensor | None,
+    *,
+    batch: int,
+    heads: int,
+    query_blocks: int,
+    head_dim: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Validate one chunk's FP32 query routing summary against Q dimensions."""
+    if query_summary is None:
+        raise ValueError("quantized sparse Piper routing requires query_summary")
+    if query_summary.ndim != 4:
+        raise ValueError("routing summaries must use rank-four Q/K tensors")
+    if (
+        query_summary.shape[0] != batch
+        or query_summary.shape[1] != heads
+        or query_summary.shape[3] != head_dim
+    ):
+        raise ValueError("routing summary batch/head/feature dimensions must match")
+    if query_summary.shape[2] != query_blocks:
+        raise ValueError(
+            "quantized sparse Piper query summary must match Q batch, heads, and blocks"
+        )
+    if query_summary.dtype is not torch.float32:
+        raise ValueError("routing summaries must use FP32")
+    if query_summary.device != device:
+        raise ValueError("routing summaries must share a device")
+    if not query_summary.is_contiguous():
+        raise ValueError("routing query summaries must be contiguous")
+    return query_summary
 
 
 def validate_coarse_residual_inputs(  # noqa: PLR0912
@@ -480,37 +741,6 @@ def quantized_attention_output_sequence_length(
     return query.shape[2] if block_lengths is not None else logical_sequence_length
 
 
-def validate_quantized_attention_output(
-    attention_storage: torch.Tensor,
-    logical_sequence_length: int,
-    block_lengths: torch.Tensor | None,
-    *,
-    output_dtype: torch.dtype,
-    force_block_indices: torch.Tensor | None = None,
-    force_block_counts: torch.Tensor | None = None,
-    batch: int | None = None,
-    heads: int | None = None,
-    allow_per_query_routes: bool = False,
-    required: bool = False,
-) -> int:
-    """Validate output dtype and forced-route metadata, returning the output rows."""
-    validate_output_dtype(output_dtype)
-    sequence_length = quantized_attention_output_sequence_length(
-        attention_storage, logical_sequence_length, block_lengths
-    )
-    validate_force_blocks(
-        force_block_indices,
-        force_block_counts,
-        query_blocks=(sequence_length + TILE_ROWS - 1) // TILE_ROWS,
-        device=attention_storage.device,
-        batch=batch,
-        heads=heads,
-        allow_per_query_routes=allow_per_query_routes,
-        required=required,
-    )
-    return sequence_length
-
-
 __all__ = [
     "SUPPORTED_DTYPES",
     "build_portable_force_block_bitmask",
@@ -526,10 +756,13 @@ __all__ = [
     "validate_coarse_residual_inputs",
     "validate_coarse_scale",
     "validate_force_blocks",
+    "validate_key_summaries",
     "validate_op_window_bound",
     "validate_output_dtype",
     "validate_piper_attention_inputs",
-    "validate_quantized_attention_output",
+    "validate_quantized_kv_storage",
+    "validate_quantized_sparse_piper_query",
+    "validate_query_summary",
     "validate_sparse_attention_inputs",
     "validate_sparse_key_blocks",
     "validate_sparse_query_blocks",

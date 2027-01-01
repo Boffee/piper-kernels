@@ -34,7 +34,7 @@ from .validation import (
     build_portable_force_block_bitmask,
     valid_block_rows,
     validate_block_lengths,
-    validate_coarse_scale,
+    validate_key_summaries,
 )
 
 _SCORE_WORKSPACE_BYTES = 64 * 1024 * 1024
@@ -97,6 +97,8 @@ def select_minmax_scores(
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
         return None
     resolved = AcceleratorTarget.from_device(query_summary.device) if target is None else target
+    if not _supports_native_routing(resolved):
+        return None
     inputs = MinmaxScoreInputs(
         query_blocks=query_summary.shape[2],
         key_blocks=key_primary.shape[2],
@@ -174,14 +176,6 @@ class PackedRoutes:
     head_keep_blocks: torch.Tensor
 
 
-@dataclass(frozen=True, slots=True)
-class PackedRoutesAndCoarseOutput:
-    """Packed fine routes and the coarse output derived from the same scores."""
-
-    routes: PackedRoutes
-    coarse_output: torch.Tensor
-
-
 def _allocate_packed_routes(
     layout: _ResolvedRouteLayout,
     *,
@@ -190,9 +184,11 @@ def _allocate_packed_routes(
     query_blocks: int,
     sparse_key_blocks: int,
     device: torch.device,
+    validate: bool = True,
 ) -> tuple[PackedRoutes, bool]:
     """Validate route layout and allocate packed routes (width 0 when keeping all blocks)."""
-    _validate_route_layout(layout, heads, sparse_key_blocks, device)
+    if validate:
+        _validate_route_layout(layout, heads, sparse_key_blocks, device)
     full_keep = layout.keeps_all_blocks(sparse_key_blocks)
     routes = PackedRoutes(
         indices=torch.empty(
@@ -235,30 +231,6 @@ def write_packed_route_chunk(
         query_block_offset=query_block_offset,
         force_block_mask=force_block_mask,
     )
-
-
-def _validate_pooled_value(
-    pooled_value: torch.Tensor,
-    *,
-    batch: int,
-    heads: int,
-    sparse_key_blocks: int,
-    device: torch.device,
-) -> None:
-    if pooled_value.ndim != 4 or pooled_value.shape[-1] < 1:
-        raise ValueError("pooled V must use [batch,heads,key blocks,features]")
-    if (
-        pooled_value.shape[0] != batch
-        or pooled_value.shape[1] < 1
-        or heads % pooled_value.shape[1] != 0
-    ):
-        raise ValueError("pooled V must match the routing batch and divide query heads")
-    if not sparse_key_blocks <= pooled_value.shape[2]:
-        raise ValueError("coarse attention must include every sparse key block")
-    if pooled_value.dtype is not torch.float32:
-        raise ValueError("pooled V must use FP32")
-    if pooled_value.device != device:
-        raise ValueError("pooled V and routing scores must share a device")
 
 
 def _validate_route_layout(
@@ -423,12 +395,18 @@ def packed_routes_from_sequences(
     backend: SparsePiperBackend | None = None,
 ) -> PackedRoutes:
     """Select routes for compact or valid-front padded Q and K64 sequences."""
-    if validate and key.ndim == 4 and (key.shape[2] < _BLOCK_ROWS or key.shape[2] % _BLOCK_ROWS):
-        raise ValueError("sparse routing requires complete sparse-prefix K64 blocks")
-    if key.ndim == 4 and layout.keeps_all_blocks(key.shape[2] // _BLOCK_ROWS):
-        if validate:
-            validate_routing_mode(routing_mode)
-            _validate_sequences(query, key, block_lengths)
+    if validate:
+        validate_routing_mode(routing_mode)
+        _validate_sequences(query, key, block_lengths)
+        if key.shape[2] < _BLOCK_ROWS or key.shape[2] % _BLOCK_ROWS:
+            raise ValueError("sparse routing requires complete sparse-prefix K64 blocks")
+        _validate_route_layout(
+            layout,
+            query.shape[1],
+            key.shape[2] // _BLOCK_ROWS,
+            query.device,
+        )
+    if layout.keeps_all_blocks(key.shape[2] // _BLOCK_ROWS):
         routes, _ = _allocate_packed_routes(
             layout,
             batch=query.shape[0],
@@ -436,6 +414,7 @@ def packed_routes_from_sequences(
             query_blocks=(query.shape[2] + _BLOCK_ROWS - 1) // _BLOCK_ROWS,
             sparse_key_blocks=key.shape[2] // _BLOCK_ROWS,
             device=query.device,
+            validate=False,
         )
         return routes
     query_summary, key_primary, key_aux = sequence_block_summaries(
@@ -443,7 +422,7 @@ def packed_routes_from_sequences(
         key,
         routing_mode,
         block_lengths,
-        validate=validate,
+        validate=False,
     )
     return packed_routes_from_summaries(
         query_summary,
@@ -479,6 +458,7 @@ def packed_routes_from_summaries(
         query_blocks=query_blocks,
         sparse_key_blocks=key_primary.shape[2],
         device=query_summary.device,
+        validate=validate,
     )
     if full_keep:
         return routes
@@ -489,6 +469,7 @@ def packed_routes_from_summaries(
         key_aux,
         routing_mode,
         backend=backend,
+        validate=False,
     ):
         write_packed_route_chunk(
             scores,
@@ -502,7 +483,7 @@ def packed_routes_from_summaries(
     return routes
 
 
-def packed_routes_and_coarse_from_summaries(
+def _packed_routes_and_coarse_from_summaries(
     query_summary: torch.Tensor,
     key_primary: torch.Tensor,
     key_aux: torch.Tensor,
@@ -514,23 +495,9 @@ def packed_routes_and_coarse_from_summaries(
     routing_mode: int,
     force_block_mask: torch.Tensor | None = None,
     backend: SparsePiperBackend | None = None,
-) -> PackedRoutesAndCoarseOutput:
-    """Route sparsely and attend coarsely from the same summary score chunks."""
-    _validate_summaries(query_summary, key_primary, key_aux, routing_mode)
-    validate_coarse_scale(coarse_scale)
+) -> tuple[PackedRoutes, torch.Tensor]:
+    """Route sparsely and attend coarsely from validated summaries and pooled values."""
     batch, heads, query_blocks, _head_dim = query_summary.shape
-    _validate_pooled_value(
-        pooled_value,
-        batch=batch,
-        heads=heads,
-        sparse_key_blocks=sparse_key_blocks,
-        device=query_summary.device,
-    )
-    if (
-        key_primary.shape[1] != pooled_value.shape[1]
-        or key_primary.shape[2] != pooled_value.shape[2]
-    ):
-        raise ValueError("coarse score key heads and blocks must match pooled V")
     routes, full_keep = _allocate_packed_routes(
         layout,
         batch=batch,
@@ -538,6 +505,7 @@ def packed_routes_and_coarse_from_summaries(
         query_blocks=query_blocks,
         sparse_key_blocks=sparse_key_blocks,
         device=query_summary.device,
+        validate=False,
     )
     selector = None if full_keep else select_route_selector(routes.indices)
     coarse_output = pooled_value.new_empty((batch, heads, query_blocks, pooled_value.shape[-1]))
@@ -549,6 +517,7 @@ def packed_routes_and_coarse_from_summaries(
         score_scale=coarse_scale,
         include_probabilities=True,
         backend=backend,
+        validate=False,
     ):
         if not full_keep:
             write_packed_route_chunk(
@@ -563,23 +532,18 @@ def packed_routes_and_coarse_from_summaries(
             scores, pooled_value
         )
         del scores
-    return PackedRoutesAndCoarseOutput(routes=routes, coarse_output=coarse_output)
+    return routes, coarse_output
 
 
-def _routing_scores_unchecked(
+def _portable_routing_scores(
     query_summary: torch.Tensor,
     key_primary: torch.Tensor,
     key_aux: torch.Tensor,
     routing_mode: int,
     *,
     score_scale: float | None = None,
-    backend: SparsePiperBackend | None = None,
 ) -> torch.Tensor:
-    """Contract one validated summary chunk using the selected routing policy."""
-    if routing_mode != MEAN_ROUTING:
-        score = select_minmax_scores(query_summary, key_primary, key_aux, backend=backend)
-        if score is not None:
-            return score(query_summary, key_primary, key_aux, score_scale=score_scale)
+    """Contract one validated summary chunk via portable PyTorch BMM."""
     batch, heads, query_blocks, head_dim = query_summary.shape
     key_blocks = key_primary.shape[2]
     kv_heads = key_primary.shape[1]
@@ -617,6 +581,29 @@ def _routing_scores_unchecked(
     return scores.reshape(batch, heads, query_blocks, key_blocks)
 
 
+def _routing_scores_unchecked(
+    query_summary: torch.Tensor,
+    key_primary: torch.Tensor,
+    key_aux: torch.Tensor,
+    routing_mode: int,
+    *,
+    score_scale: float | None = None,
+    backend: SparsePiperBackend | None = None,
+) -> torch.Tensor:
+    """Contract one validated summary chunk using the selected routing policy."""
+    if routing_mode != MEAN_ROUTING:
+        score = select_minmax_scores(query_summary, key_primary, key_aux, backend=backend)
+        if score is not None:
+            return score(query_summary, key_primary, key_aux, score_scale=score_scale)
+    return _portable_routing_scores(
+        query_summary,
+        key_primary,
+        key_aux,
+        routing_mode,
+        score_scale=score_scale,
+    )
+
+
 def routing_scores(
     query_summary: torch.Tensor,
     key_primary: torch.Tensor,
@@ -641,21 +628,17 @@ def routing_scores(
 def _select_score_chunk_blocks(
     query_summary: torch.Tensor,
     key_primary: torch.Tensor,
-    key_aux: torch.Tensor,
     routing_mode: int,
     *,
+    has_fused_minmax: bool,
     include_probabilities: bool = False,
     workspace_bytes: int = _SCORE_WORKSPACE_BYTES,
-    backend: SparsePiperBackend | None = None,
 ) -> int:
     """Choose a tile-aligned query-block chunk fitting ``workspace_bytes``."""
     batch, heads, query_blocks, _ = query_summary.shape
     key_blocks = key_primary.shape[2]
     live_matrices = 1
-    if (
-        routing_mode != MEAN_ROUTING
-        and select_minmax_scores(query_summary, key_primary, key_aux, backend=backend) is None
-    ):
+    if routing_mode != MEAN_ROUTING and not has_fused_minmax:
         live_matrices += 1
     if include_probabilities:
         live_matrices += 1
@@ -681,29 +664,60 @@ def score_chunks(
     include_probabilities: bool = False,
     workspace_bytes: int = _SCORE_WORKSPACE_BYTES,
     backend: SparsePiperBackend | None = None,
+    validate: bool = True,
 ) -> Iterator[tuple[int, torch.Tensor]]:
     """Yield workspace-bounded query-block score chunks for either routing policy."""
-    validate_routing_mode(routing_mode)
+    if validate:
+        validate_routing_mode(routing_mode)
+    query_blocks = query_summary.shape[2]
+    if query_blocks <= 0:
+        return
+    minmax_score = (
+        None
+        if routing_mode == MEAN_ROUTING
+        else select_minmax_scores(query_summary, key_primary, key_aux, backend=backend)
+    )
     chunk_blocks = _select_score_chunk_blocks(
         query_summary,
         key_primary,
-        key_aux,
         routing_mode,
+        has_fused_minmax=minmax_score is not None,
         include_probabilities=include_probabilities,
         workspace_bytes=workspace_bytes,
-        backend=backend,
     )
-    for start in range(0, query_summary.shape[2], chunk_blocks):
-        stop = min(start + chunk_blocks, query_summary.shape[2])
-        yield (
-            start,
-            _routing_scores_unchecked(
-                query_summary[:, :, start:stop],
+    full_chunk_scorer = (
+        None
+        if minmax_score is None
+        else (
+            minmax_score
+            if chunk_blocks >= query_blocks
+            else select_minmax_scores(
+                query_summary[:, :, :chunk_blocks],
                 key_primary,
                 key_aux,
-                routing_mode,
-                score_scale=score_scale,
                 backend=backend,
+            )
+        )
+    )
+    for start in range(0, query_blocks, chunk_blocks):
+        stop = min(start + chunk_blocks, query_blocks)
+        is_full_input = start == 0 and stop == query_blocks
+        chunk = query_summary if is_full_input else query_summary[:, :, start:stop]
+        scorer = (
+            None
+            if minmax_score is None
+            else (
+                full_chunk_scorer
+                if is_full_input or stop - start == chunk_blocks
+                else select_minmax_scores(chunk, key_primary, key_aux, backend=backend)
+            )
+        )
+        yield (
+            start,
+            scorer(chunk, key_primary, key_aux, score_scale=score_scale)
+            if scorer is not None
+            else _portable_routing_scores(
+                chunk, key_primary, key_aux, routing_mode, score_scale=score_scale
             ),
         )
 
@@ -728,6 +742,7 @@ def _coarse_blocks_from_summaries(
         score_scale=coarse_scale,
         include_probabilities=True,
         backend=backend,
+        validate=False,
     ):
         coarse_chunks.append(_coarse_attention_unchecked(scores, pooled_value))
         del scores
@@ -774,41 +789,27 @@ def _validate_summaries(
     validate_routing_mode(routing_mode)
     if query_summary.ndim != 4 or key_primary.ndim != 4:
         raise ValueError("routing summaries must use rank-four Q/K tensors")
-    if (
-        query_summary.shape[0] != key_primary.shape[0]
-        or key_primary.shape[1] < 1
-        or query_summary.shape[1] < 1
-        or query_summary.shape[1] % key_primary.shape[1]
-        or query_summary.shape[-1] != key_primary.shape[-1]
-    ):
+    validate_key_summaries(
+        key_primary,
+        key_aux,
+        routing_mode,
+        batch=query_summary.shape[0],
+        head_dim=query_summary.shape[-1],
+        device=query_summary.device,
+    )
+    if query_summary.shape[1] < 1 or query_summary.shape[1] % key_primary.shape[1]:
         raise ValueError("routing summary batch/head/feature dimensions must match")
-    if query_summary.shape[2] < 1 or key_primary.shape[2] < 1:
+    if query_summary.shape[2] < 1:
         raise ValueError("routing summaries must contain query and key blocks")
-    if query_summary.dtype is not torch.float32 or key_primary.dtype is not torch.float32:
+    if query_summary.dtype is not torch.float32:
         raise ValueError("routing summaries must use FP32")
-    if query_summary.device != key_primary.device:
-        raise ValueError("routing summaries must share a device")
     if not query_summary.is_contiguous():
         raise ValueError("routing query summaries must be contiguous")
-    if key_primary.stride(-1) != 1 or key_primary.stride(-2) != key_primary.shape[-1]:
-        raise ValueError("routing key summaries must have contiguous block features")
-    if key_aux.dtype is not torch.float32 or key_aux.device != query_summary.device:
-        raise ValueError("routing auxiliary summaries must be FP32 on the summary device")
-    if routing_mode == MEAN_ROUTING:
-        expected_aux_shape = (*key_primary.shape[:2], 0, key_primary.shape[-1])
-        if key_aux.shape != expected_aux_shape:
-            raise ValueError("mean-pool routing requires a block-empty auxiliary summary")
-    elif key_aux.shape != key_primary.shape or (
-        key_aux.stride(-1) != 1 or key_aux.stride(-2) != key_aux.shape[-1]
-    ):
-        raise ValueError("minmax-pool auxiliary summaries must match primary key summaries")
 
 
 __all__ = [
     "PackedRoutes",
-    "PackedRoutesAndCoarseOutput",
     "build_force_block_bitmask",
-    "packed_routes_and_coarse_from_summaries",
     "packed_routes_from_sequences",
     "packed_routes_from_summaries",
     "routing_scores",

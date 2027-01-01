@@ -687,6 +687,20 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
     with pytest.raises(ValueError, match="one D64/D128 vector per head"):
         output_fusion.projected_query_attention_output_op(*bad_gate_args, **bad_gate_kw)
 
+    # 4) Truncated key_summary fails during context preparation before mutating base.
+    short_key_args, short_key_kw = _gqa_op_call(gqa, (pk, pv), prof4, seq, out_proj)
+    short_key_kw["key_summary"] = pk[4][:, :, :1].contiguous()
+    short_key_kw["key_aux"] = pk[5][:, :, :1].contiguous()
+    with pytest.raises(ValueError, match="contain query and key blocks"):
+        output_fusion.projected_query_attention_residual_add_op(
+            base,
+            torch.ones((2, _OUTPUT_FEATURES), device="cuda", dtype=torch.bfloat16),
+            torch.zeros(seq, device="cuda", dtype=torch.int64),
+            *short_key_args,
+            **short_key_kw,
+        )
+    assert torch.equal(base, base_before)
+
 
 @pytest.mark.gpu
 @_REQUIRE_OUTPUT
@@ -762,6 +776,23 @@ def test_projected_query_output_and_residual_fake_kernels() -> None:
     wrong_counts = torch.empty(1, device="meta", dtype=torch.int32)
     bad_gqa_args, bad_gqa_kw = _meta_call(q_heads=3, kv_heads=2)
     meta_norm = torch.empty(128, device="meta", dtype=torch.bfloat16)
+    fake_kv_cases = (
+        (
+            (*args[:8], torch.empty((2, 3, 192, 128), device="meta", dtype=torch.int8), *args[9:]),
+            kw,
+            r"V must be \[batch,heads,K64,D,64\] INT8",
+        ),
+        ((*args[:16], 3, *args[17:]), kw, "complete K64 blocks"),
+        (
+            args,
+            {
+                **kw,
+                "key_summary": torch.empty((2, 3, 1, 128), device="meta", dtype=torch.float32),
+                "key_aux": torch.empty((2, 3, 1, 128), device="meta", dtype=torch.float32),
+            },
+            "contain query and key blocks",
+        ),
+    )
     with _OutputOnly():
         assert out_fake(*args, **kw, force_block_indices=ids, force_block_counts=counts).shape == (
             2,
@@ -782,6 +813,10 @@ def test_projected_query_output_and_residual_fake_kernels() -> None:
             out_fake(*no_tx_args, **no_tx_kw, query_norm_weight=meta_norm)
         with pytest.raises(ValueError, match="cos and sin must both be provided or both None"):
             out_fake(*args, **{**kw, "sin": None})
+        # Fake ops enforce the same K/V storage and key-summary contracts as live dispatch.
+        for f_args, f_kw, msg in fake_kv_cases:
+            with pytest.raises(ValueError, match=msg):
+                out_fake(*f_args, **f_kw)
 
     # Residual-add fake contracts: padded rows, mismatched base shapes, and head-slice checks.
     good_base = torch.empty((2, 192, _OUTPUT_FEATURES), device="meta", dtype=torch.bfloat16)
@@ -805,3 +840,104 @@ def test_projected_query_output_and_residual_fake_kernels() -> None:
         )
         with pytest.raises(ValueError, match=msg):
             res_fake(*bad_s_args, **bad_s_kw)
+
+
+def test_output_fake_kernels_handle_dense_kv_route_cap_and_unbacked_symints() -> None:
+    """Fake output ops reject dense bad K/V, uint16 route overflow, and trace unbacked SymInts."""
+    from torch._subclasses.fake_tensor import FakeTensorMode  # noqa: PLC0415
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv  # noqa: PLC0415
+
+    out_fake = output_fusion._projected_query_attention_output_op_fake
+    args, kw = _meta_call()
+
+    # 1. Dense fake op rejects malformed K/V storage (not just sparse mode).
+    dense_cfg = replace(args[13], is_dense=True)  # type: ignore[arg-type]
+    dense_args = (
+        *args[:8],
+        torch.empty((2, 3, 192, 128), device="meta", dtype=torch.int8),
+        *args[9:13],
+        dense_cfg,
+        output_fusion.DENSE_RATIO_PROFILE,
+        191,
+        0,
+        64,
+    )
+    with pytest.raises(ValueError, match=r"V must be \[batch,heads,K64,D,64\] INT8"):
+        out_fake(*dense_args, cos=kw["cos"], sin=kw["sin"])
+
+    # 2. Sparse fake op enforces the uint16 route capacity limit consistently with live dispatch.
+    huge_blocks = 65_537
+    huge_seq = huge_blocks * 64
+    with FakeTensorMode():
+        huge_args = (
+            torch.empty((1, huge_seq, 256), device="cuda:0", dtype=torch.int8),
+            torch.empty((1, huge_seq), device="cuda:0", dtype=torch.float32),
+            torch.empty((128, 256), device="cuda:0", dtype=torch.int8),
+            torch.empty((128, 1), device="cuda:0", dtype=torch.float32),
+            torch.empty((1, 1, huge_seq, 128), device="cuda:0", dtype=torch.int8),
+            torch.empty((1, 1, huge_seq), device="cuda:0", dtype=torch.float32),
+            torch.empty((1, 1, huge_blocks, 2, 128), device="cuda:0", dtype=torch.int8),
+            torch.empty((1, 1, huge_blocks, 2), device="cuda:0", dtype=torch.float32),
+            torch.empty((1, 1, huge_blocks, 128, 64), device="cuda:0", dtype=torch.int8),
+            torch.empty((1, 1, huge_seq), device="cuda:0", dtype=torch.float32),
+            torch.empty((1, 1, huge_blocks, 128), device="cuda:0", dtype=torch.bfloat16),
+            torch.empty((_OUTPUT_FEATURES, 128), device="cuda:0", dtype=torch.int8),
+            torch.empty((_OUTPUT_FEATURES, 1), device="cuda:0", dtype=torch.float32),
+            output_fusion.AttentionOutputConfig(
+                softmax_scale=128**-0.5, group_size=64, output_dtype=torch.bfloat16
+            ),
+            SparsePiperConfig((0.5,))._ratio_profile,
+            huge_seq,
+            huge_blocks,
+        )
+        with pytest.raises(ValueError, match="65,536"):
+            out_fake(
+                *huge_args,
+                key_summary=torch.empty((1, 1, huge_blocks, 128), device="cuda:0"),
+                key_aux=torch.empty((1, 1, huge_blocks, 128), device="cuda:0"),
+            )
+
+    # 3. Unbacked SymInt sequence lengths trace cleanly under standalone FakeTensorMode(ShapeEnv).
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        sym_seq = shape_env.create_unbacked_symint()
+        torch._check(sym_seq >= 64)
+        q_in = torch.empty((1, sym_seq, 256), device="cuda:0", dtype=torch.int8)
+        q_s = torch.empty((1, sym_seq), device="cuda:0", dtype=torch.float32)
+        w_qk = torch.empty((128, 256), device="cuda:0", dtype=torch.int8)
+        w_qks = torch.empty((128, 1), device="cuda:0", dtype=torch.float32)
+        w_o = torch.empty((_OUTPUT_FEATURES, 128), device="cuda:0", dtype=torch.int8)
+        w_os = torch.empty((_OUTPUT_FEATURES, 1), device="cuda:0", dtype=torch.float32)
+        for is_dense in (True, False):
+            k_out = output_fusion._project_key_op_fake(
+                q_in,
+                q_s,
+                w_qk,
+                w_qks,
+                output_fusion.KeyProjectionConfig(head_dim=128, emit_summaries=not is_dense),
+            )
+            v_out = output_fusion._project_value_op_fake(q_in, q_s, w_qk, w_qks, head_dim=128)
+            out = out_fake(
+                q_in,
+                q_s,
+                w_qk,
+                w_qks,
+                *k_out[:4],
+                *v_out,
+                w_o,
+                w_os,
+                output_fusion.AttentionOutputConfig(
+                    softmax_scale=128**-0.5,
+                    group_size=64,
+                    output_dtype=torch.bfloat16,
+                    is_dense=is_dense,
+                ),
+                output_fusion.DENSE_RATIO_PROFILE
+                if is_dense
+                else SparsePiperConfig((0.5,))._ratio_profile,
+                sym_seq,
+                0 if is_dense else 1,
+                key_summary=None if is_dense else k_out[4],
+                key_aux=None if is_dense else k_out[5],
+            )
+            assert out.shape == (1, sym_seq, _OUTPUT_FEATURES)

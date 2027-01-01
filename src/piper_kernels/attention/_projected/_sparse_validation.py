@@ -62,8 +62,6 @@ def _validate_sparse_coarse(
     validate_positive_finite_float(
         spec.coarse_scale, "projected_attention coarse_scale must be finite and positive"
     )
-    if spec.coarse_key_blocks is not None and not is_positive_int(spec.coarse_key_blocks):
-        raise ValueError("projected_attention coarse_key_blocks must be positive or None")
     if spec.coarse_gate is not None:
         expected_shape = (batch, seq_q, q_heads, head_dim)
         if not is_strided_float(spec.coarse_gate, device=device, shape=expected_shape, dtype=dtype):
