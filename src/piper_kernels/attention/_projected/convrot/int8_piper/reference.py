@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
+from piper_kernels.attention._kernels.piper.reference import (
     rotate_signed_hadamard_heads,
 )
 from piper_kernels.attention._piper.contracts import (

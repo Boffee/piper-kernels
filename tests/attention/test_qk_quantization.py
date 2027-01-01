@@ -1,16 +1,16 @@
-"""Tests for shared Sage-style Q/K reference preparation."""
+"""Tests for shared Piper Q/K rotation, reference quantization, and 64-bit stride safety."""
 
 import pytest
 import torch
+from _accelerators import sm80_plus_available
 
-from piper_kernels.attention._kernels.qk_quantization.int8.sage import (
-    dispatch as triton_qk_quantization,
-)
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
+from piper_kernels.attention._kernels.piper.reference import (
     encode_residual_int8,
-    quantize_query_key,
+    quantize_per_token,
     quantize_tile_centered_query_key,
+    rotate_signed_hadamard_heads,
 )
+from piper_kernels.attention._piper._nvidia import backend as nv_backend
 
 _SIGNED_HADAMARD_MASK = (
     0xF62B39F3,
@@ -44,10 +44,9 @@ def _signed_hadamard(head_dim: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
-def test_quantize_query_key_uses_fixed_orthogonal_rotation(head_dim: int) -> None:
+def test_rotate_and_quantize_per_token_uses_fixed_orthogonal_rotation(head_dim: int) -> None:
     torch.manual_seed(71)
     query = torch.randn(1, 2, 5, head_dim, dtype=torch.float16)
-    key = torch.randn(1, 2, 5, head_dim, dtype=torch.float16)
     rotation = _signed_hadamard(head_dim)
     torch.testing.assert_close(
         rotation @ rotation.transpose(-1, -2),
@@ -56,29 +55,47 @@ def test_quantize_query_key_uses_fixed_orthogonal_rotation(head_dim: int) -> Non
         rtol=1e-5,
     )
 
-    query_int8, _, query_scale, _ = quantize_query_key(query, key)
+    rotated = rotate_signed_hadamard_heads(query)
     expected_rotated = query.float() @ rotation
+    torch.testing.assert_close(rotated, expected_rotated, atol=1e-5, rtol=1e-5)
+
+    query_int8, query_scale = quantize_per_token(rotated, 127)
     dequantized = query_int8.float() * query_scale[..., None]
     assert bool(((dequantized - expected_rotated).abs() <= query_scale[..., None] / 2 + 1e-5).all())
 
 
-def test_quantize_query_key_rejects_unsupported_head_widths() -> None:
+def test_rotate_signed_hadamard_rejects_unsupported_head_widths() -> None:
     empty = torch.empty((1, 1, 2, 32), dtype=torch.float16)
     with pytest.raises(ValueError, match="must be one of 64, 128, 256"):
-        quantize_query_key(empty, empty)
+        rotate_signed_hadamard_heads(empty)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
-def test_quantize_query_key_centers_and_smooths_before_quantization(head_dim: int) -> None:
+def test_quantize_tile_centered_query_key_centers_and_smooths_tiles(head_dim: int) -> None:
     torch.manual_seed(70 + head_dim)
     query = torch.randn(2, 3, 35, head_dim, dtype=torch.float16)
-    key = torch.randn(2, 3, 67, head_dim, dtype=torch.float16)
+    key = torch.randn(2, 3, 128, head_dim, dtype=torch.float16) + 3.0
 
-    query_int8, key_int8, query_scale, key_scale = quantize_query_key(query, key)
+    (
+        query_int8,
+        key_int8,
+        query_scale,
+        key_scale,
+        key_center,
+        key_center_scale,
+    ) = quantize_tile_centered_query_key(query, key, tile_rows=64)
 
     rotation = _signed_hadamard(head_dim)
     query_rotated = query.float() @ rotation
-    key_centered = (key.float() - key.float().mean(dim=2, keepdim=True)) @ rotation
+    key_tiles = key.float().reshape(2, 3, 2, 64, head_dim)
+    rotated_tiles = key_tiles @ rotation
+    tile_mean = rotated_tiles.mean(dim=3, keepdim=True)
+    key_centered = (rotated_tiles - tile_mean).reshape_as(key)
+    reconstructed_center = (
+        key_center[..., 0, :].float() * key_center_scale[..., 0:1]
+        + key_center[..., 1, :].float() * key_center_scale[..., 1:2]
+    )
+    torch.testing.assert_close(reconstructed_center, tile_mean.squeeze(3), atol=1e-3, rtol=1e-3)
     query_error = (query_int8.float() * query_scale[..., None] - query_rotated).abs()
     key_error = (key_int8.float() * key_scale[..., None] - key_centered).abs()
     assert query_int8.shape == query.shape
@@ -90,10 +107,13 @@ def test_quantize_query_key_centers_and_smooths_before_quantization(head_dim: in
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires native NVIDIA Piper kernels")
 @pytest.mark.usefixtures("large_device_memory")
 @pytest.mark.parametrize("strided_axis", [0, 1, 2], ids=["batch", "head", "sequence"])
-def test_query_key_quantization_preserves_offsets_above_int32(strided_axis: int) -> None:
+@pytest.mark.parametrize("emit_summaries", [False, True], ids=["dense", "sparse"])
+def test_query_preparation_preserves_offsets_above_int32(
+    strided_axis: int, emit_summaries: bool
+) -> None:
     """Small logical tensors exercise addresses beyond 2**31 elements."""
     if torch.cuda.mem_get_info()[0] < 7 * 2**30:
         pytest.skip("requires 7 GiB free for strided input and output storage")
@@ -106,16 +126,33 @@ def test_query_key_quantization_preserves_offsets_above_int32(strided_axis: int)
     value = torch.empty_strided(shape, strides, device="cuda", dtype=torch.bfloat16)
     value.copy_(compact)
 
-    expected_query, expected_query_scale = triton_qk_quantization.prepare_query(
-        compact,
-        128**-0.5,
-    )
-    query, query_scale = triton_qk_quantization.prepare_query(
-        value,
-        128**-0.5,
-    )
-    torch.testing.assert_close(query, expected_query, atol=0, rtol=0)
-    torch.testing.assert_close(query_scale, expected_query_scale, atol=0, rtol=0)
+    if not emit_summaries:
+        expected = nv_backend.BACKEND.prepare_query(compact, 128**-0.5)
+        actual = nv_backend.BACKEND.prepare_query(value, 128**-0.5)
+        torch.testing.assert_close(actual.data, expected.data, atol=0, rtol=0)
+        torch.testing.assert_close(actual.scale, expected.scale, atol=0, rtol=0)
+    else:
+        expected = nv_backend.BACKEND.prepare(
+            compact,
+            128**-0.5,
+            sparse_key_blocks=1,
+            combined_key=compact,
+            combined_value=compact,
+            emit_summaries=True,
+        )
+        actual = nv_backend.BACKEND.prepare(
+            value,
+            128**-0.5,
+            sparse_key_blocks=1,
+            combined_key=compact,
+            combined_value=compact,
+            emit_summaries=True,
+        )
+        torch.testing.assert_close(actual.query, expected.query, atol=0, rtol=0)
+        torch.testing.assert_close(actual.query_scale, expected.query_scale, atol=0, rtol=0)
+        assert actual.query_summary is not None
+        assert expected.query_summary is not None
+        torch.testing.assert_close(actual.query_summary, expected.query_summary, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
@@ -168,10 +205,13 @@ def test_quantize_tile_centered_query_key_masks_block_lengths(head_dim: int) -> 
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not sm80_plus_available(), reason="requires native NVIDIA Piper kernels")
 @pytest.mark.usefixtures("large_device_memory")
 @pytest.mark.parametrize("strided_axis", [0, 1, 2], ids=["batch", "head", "sequence"])
-def test_tile_centered_key_quantization_preserves_offsets_above_int32(strided_axis: int) -> None:
+@pytest.mark.parametrize("emit_summaries", [False, True], ids=["dense", "sparse"])
+def test_key_and_value_preparation_preserves_offsets_above_int32(
+    strided_axis: int, emit_summaries: bool
+) -> None:
     """Small logical tensors exercise addresses beyond 2**31 elements."""
     if torch.cuda.mem_get_info()[0] < 7 * 2**30:
         pytest.skip("requires 7 GiB free for strided input and output storage")
@@ -184,7 +224,48 @@ def test_tile_centered_key_quantization_preserves_offsets_above_int32(strided_ax
     strided = torch.empty_strided(shape, strides, device="cuda", dtype=torch.bfloat16)
     strided.copy_(compact)
 
-    expected = triton_qk_quantization.prepare_tile_centered_key(compact, storage_key_length=64)
-    actual = triton_qk_quantization.prepare_tile_centered_key(strided, storage_key_length=64)
-    for got, want in zip(actual, expected, strict=True):
-        torch.testing.assert_close(got, want, atol=0, rtol=0)
+    if not emit_summaries:
+        expected_k = nv_backend.BACKEND.prepare_key(compact)
+        actual_k = nv_backend.BACKEND.prepare_key(strided)
+        torch.testing.assert_close(actual_k.key, expected_k.key, atol=0, rtol=0)
+        torch.testing.assert_close(actual_k.key_scale, expected_k.key_scale, atol=0, rtol=0)
+        torch.testing.assert_close(actual_k.key_center, expected_k.key_center, atol=0, rtol=0)
+        torch.testing.assert_close(
+            actual_k.key_center_scale, expected_k.key_center_scale, atol=0, rtol=0
+        )
+        expected_v = nv_backend.BACKEND.prepare_value(compact)
+        actual_v = nv_backend.BACKEND.prepare_value(strided)
+        torch.testing.assert_close(actual_v.value, expected_v.value, atol=0, rtol=0)
+        torch.testing.assert_close(actual_v.value_mean, expected_v.value_mean, atol=0, rtol=0)
+        torch.testing.assert_close(
+            actual_v.value_scale_multiplier, expected_v.value_scale_multiplier, atol=0, rtol=0
+        )
+    else:
+        expected_s = nv_backend.BACKEND.prepare(
+            compact,
+            128**-0.5,
+            sparse_key_blocks=1,
+            combined_key=compact,
+            combined_value=compact,
+            emit_summaries=True,
+        )
+        actual_s = nv_backend.BACKEND.prepare(
+            compact,
+            128**-0.5,
+            sparse_key_blocks=1,
+            combined_key=strided,
+            combined_value=compact,
+            emit_summaries=True,
+        )
+        torch.testing.assert_close(actual_s.key, expected_s.key, atol=0, rtol=0)
+        torch.testing.assert_close(actual_s.key_scale, expected_s.key_scale, atol=0, rtol=0)
+        torch.testing.assert_close(actual_s.key_center, expected_s.key_center, atol=0, rtol=0)
+        torch.testing.assert_close(
+            actual_s.key_center_scale, expected_s.key_center_scale, atol=0, rtol=0
+        )
+        assert actual_s.key_summary is not None
+        assert expected_s.key_summary is not None
+        assert actual_s.key_aux is not None
+        assert expected_s.key_aux is not None
+        torch.testing.assert_close(actual_s.key_summary, expected_s.key_summary, atol=0, rtol=0)
+        torch.testing.assert_close(actual_s.key_aux, expected_s.key_aux, atol=0, rtol=0)

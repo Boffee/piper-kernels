@@ -380,9 +380,11 @@ def _compile_preparation(
     [
         pytest.param("query", False, 64, "bf16", True, id="q-nosum-d64-bf16-blklen"),
         pytest.param("query", True, 128, "bf16", True, id="q-sum-d128-bf16-blklen"),
+        pytest.param("query", False, 256, "bf16", False, id="q-nosum-d256-bf16-dense"),
         pytest.param("query", True, 256, "bf16", True, id="q-sum-d256-bf16-blklen"),
         pytest.param("key", False, 64, "fp16", True, id="k-nosum-d64-fp16-blklen"),
         pytest.param("key", True, 128, "fp16", True, id="k-sum-d128-fp16-blklen"),
+        pytest.param("key", False, 256, "bf16", False, id="k-nosum-d256-bf16-dense"),
         pytest.param("key", True, 256, "bf16", True, id="k-sum-d256-bf16-blklen"),
         pytest.param("value", False, 64, "bf16", False, id="v-d64-bf16-full"),
         pytest.param("value", False, 128, "fp16", True, id="v-d128-fp16-blklen"),

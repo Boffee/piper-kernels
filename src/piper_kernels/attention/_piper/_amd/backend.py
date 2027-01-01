@@ -6,7 +6,11 @@ from functools import partial
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._launch import prepare_sparse_piper_operands
+from .._launch import (
+    prepare_key_operand,
+    prepare_query_operand,
+    prepare_value_operand,
+)
 from .._planning import PiperBackendBase
 from ..contracts import (
     MEAN_ROUTING,
@@ -16,14 +20,19 @@ from ..contracts import (
     PrepInputs,
     PrepPlan,
 )
-from .launch import launch_attention as _launch_attention
-from .launch import launch_operand_preparation
+from .launch import (
+    launch_attention as _launch_attention,
+)
+from .launch import (
+    launch_key_preparation,
+    launch_query_preparation,
+    launch_value_preparation,
+)
 from .tuning import AmdArchTuning, resolve_arch_tuning
 
-_prepare_amd_operands = partial(
-    prepare_sparse_piper_operands,
-    launch_kernels=launch_operand_preparation,
-)
+_prepare_amd_key = partial(prepare_key_operand, launch_key=launch_key_preparation)
+_prepare_amd_value = partial(prepare_value_operand, launch_value=launch_value_preparation)
+_prepare_amd_query = partial(prepare_query_operand, launch_query=launch_query_preparation)
 
 
 class AmdBackend(PiperBackendBase[AmdArchTuning]):
@@ -35,7 +44,9 @@ class AmdBackend(PiperBackendBase[AmdArchTuning]):
         super().__init__(
             arch,
             resolve_arch=resolve_arch_tuning,
-            prepare_fn=_prepare_amd_operands,
+            prepare_key_fn=_prepare_amd_key,
+            prepare_value_fn=_prepare_amd_value,
+            prepare_query_fn=_prepare_amd_query,
             launch_attention_fn=_launch_attention,
         )
 

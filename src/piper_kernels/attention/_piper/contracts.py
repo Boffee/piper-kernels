@@ -166,6 +166,32 @@ class PreparedContextOperands:
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedKeyOperands:
+    """Quantized K64-centered key storage and optional sparse routing summaries."""
+
+    key: torch.Tensor
+    key_scale: torch.Tensor
+    key_center: torch.Tensor
+    key_center_scale: torch.Tensor
+    logical_sequence_length: int
+    block_lengths: torch.Tensor | None = None
+    sparse_key_blocks: int = 0
+    key_summary: torch.Tensor | None = None
+    key_aux: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedValueOperands:
+    """Quantized 5-D tile-packed V64 storage and BF16 per-tile means."""
+
+    value: torch.Tensor
+    value_scale_multiplier: torch.Tensor
+    value_mean: torch.Tensor
+    logical_sequence_length: int
+    block_lengths: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedQueryOperands:
     """Quantized storage and optional routes validated against one context and global offset."""
 
@@ -377,6 +403,29 @@ class SparsePiperBackend(Protocol):
         inputs: AttentionInputs,
     ) -> AttentionPlan: ...
 
+    def prepare_key(
+        self,
+        key: torch.Tensor,
+        *,
+        block_lengths: torch.Tensor | None = None,
+    ) -> PreparedKeyOperands: ...
+
+    def prepare_value(
+        self,
+        value: torch.Tensor,
+        *,
+        block_lengths: torch.Tensor | None = None,
+    ) -> PreparedValueOperands: ...
+
+    def prepare_query(
+        self,
+        query: torch.Tensor,
+        scale: float,
+        *,
+        global_block_offset: int = 0,
+        block_lengths: torch.Tensor | None = None,
+    ) -> PreparedQueryOperands: ...
+
     def prepare(
         self,
         query: torch.Tensor,
@@ -423,8 +472,10 @@ __all__ = [
     "PrepPlan",
     "PreparedAttentionOperands",
     "PreparedContextOperands",
+    "PreparedKeyOperands",
     "PreparedQueryOperands",
     "PreparedSparseOperands",
+    "PreparedValueOperands",
     "SparsePiperBackend",
     "SparseRouting",
     "ValidatedAttentionOperands",

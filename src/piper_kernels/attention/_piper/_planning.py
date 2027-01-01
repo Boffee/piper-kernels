@@ -16,7 +16,9 @@ from .contracts import (
     MinmaxScorePlan,
     PreparedAttentionOperands,
     PreparedContextOperands,
+    PreparedKeyOperands,
     PreparedQueryOperands,
+    PreparedValueOperands,
     PrepInputs,
     PrepPlan,
 )
@@ -72,20 +74,38 @@ class _LaunchAttentionFn(Protocol):
     ) -> None: ...
 
 
-class _PrepareOperandsFn(Protocol):
+class _PrepareKeyFn(Protocol):
+    def __call__(
+        self,
+        key: torch.Tensor,
+        *,
+        sparse_key_blocks: int = 0,
+        block_lengths: torch.Tensor | None = None,
+        emit_summaries: bool = False,
+        prep_num_warps: int = 4,
+    ) -> PreparedKeyOperands: ...
+
+
+class _PrepareValueFn(Protocol):
+    def __call__(
+        self,
+        value: torch.Tensor,
+        *,
+        block_lengths: torch.Tensor | None = None,
+    ) -> PreparedValueOperands: ...
+
+
+class _PrepareQueryFn(Protocol):
     def __call__(
         self,
         query: torch.Tensor,
         scale: float,
         *,
-        sparse_key_blocks: int,
-        combined_key: torch.Tensor,
-        combined_value: torch.Tensor,
+        global_block_offset: int = 0,
         block_lengths: torch.Tensor | None = None,
-        sparse_query_blocks: int | None = None,
         emit_summaries: bool = False,
-        fused_qk_num_warps: int = 4,
-    ) -> PreparedAttentionOperands: ...
+        prep_num_warps: int = 4,
+    ) -> tuple[PreparedQueryOperands, torch.Tensor | None]: ...
 
 
 class PiperBackendBase[ArchT: HasMinmaxScore]:
@@ -98,12 +118,16 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         arch: ArchT | None,
         *,
         resolve_arch: Callable[[AcceleratorTarget], ArchT | None],
-        prepare_fn: _PrepareOperandsFn,
+        prepare_key_fn: _PrepareKeyFn,
+        prepare_value_fn: _PrepareValueFn,
+        prepare_query_fn: _PrepareQueryFn,
         launch_attention_fn: _LaunchAttentionFn,
     ) -> None:
         self._arch = arch
         self._resolve_arch = resolve_arch
-        self._prepare_fn = prepare_fn
+        self._prepare_key_fn = prepare_key_fn
+        self._prepare_value_fn = prepare_value_fn
+        self._prepare_query_fn = prepare_query_fn
         self._launch_attention_fn = launch_attention_fn
 
     def _arch_for_target(self, target: AcceleratorTarget) -> ArchT:
@@ -158,9 +182,49 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         arch = self._arch_for_target(target)
         return self._plan_attention_for_arch(arch, inputs)
 
-    def _fused_qk_num_warps(self, device: torch.device, head_dim: int) -> int:
+    def _prep_num_warps(self, device: torch.device, head_dim: int) -> int:
         del device, head_dim
         return 4
+
+    def prepare_key(
+        self,
+        key: torch.Tensor,
+        *,
+        block_lengths: torch.Tensor | None = None,
+    ) -> PreparedKeyOperands:
+        """Quantize a single BHSD key tensor into Unified K64 INT8 storage."""
+        prep_warps = self._prep_num_warps(key.device, key.shape[-1])
+        return self._prepare_key_fn(
+            key,
+            block_lengths=block_lengths,
+            prep_num_warps=prep_warps,
+        )
+
+    def prepare_value(
+        self,
+        value: torch.Tensor,
+        *,
+        block_lengths: torch.Tensor | None = None,
+    ) -> PreparedValueOperands:
+        """Quantize a single BHSD value tensor into 5-D tile-packed V64 INT8 storage."""
+        return self._prepare_value_fn(value, block_lengths=block_lengths)
+
+    def prepare_query(
+        self,
+        query: torch.Tensor,
+        scale: float,
+        *,
+        global_block_offset: int = 0,
+        block_lengths: torch.Tensor | None = None,
+    ) -> PreparedQueryOperands:
+        """Quantize a single BHSD query tensor or chunk into Unified K64 INT8 storage."""
+        query_ops, _ = self._prepare_query_fn(
+            query,
+            scale,
+            global_block_offset=global_block_offset,
+            block_lengths=block_lengths,
+        )
+        return query_ops
 
     def prepare(
         self,
@@ -175,19 +239,44 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         emit_summaries: bool = False,
     ) -> PreparedAttentionOperands:
         """Allocate and quantize Q/K/V operands into Unified K64 5-D tile-packed storage."""
-        fused_warps = (
-            self._fused_qk_num_warps(query.device, query.shape[-1]) if emit_summaries else 4
-        )
-        return self._prepare_fn(
+        prep_warps = self._prep_num_warps(query.device, query.shape[-1])
+        query_ops, query_summary = self._prepare_query_fn(
             query,
             scale,
-            sparse_key_blocks=sparse_key_blocks,
-            combined_key=combined_key,
-            combined_value=combined_value,
             block_lengths=block_lengths,
-            sparse_query_blocks=sparse_query_blocks,
             emit_summaries=emit_summaries,
-            fused_qk_num_warps=fused_warps,
+            prep_num_warps=prep_warps,
+        )
+        key_ops = self._prepare_key_fn(
+            combined_key,
+            sparse_key_blocks=sparse_key_blocks,
+            block_lengths=block_lengths,
+            emit_summaries=emit_summaries,
+            prep_num_warps=prep_warps,
+        )
+        value_ops = self._prepare_value_fn(combined_value, block_lengths=block_lengths)
+        query_logical_length = query.shape[2]
+        key_logical_length = combined_key.shape[2]
+        return PreparedAttentionOperands(
+            key=key_ops.key,
+            value=value_ops.value,
+            key_scale=key_ops.key_scale,
+            key_center=key_ops.key_center,
+            key_center_scale=key_ops.key_center_scale,
+            value_scale_multiplier=value_ops.value_scale_multiplier,
+            value_mean=value_ops.value_mean,
+            query=query_ops.data,
+            query_scale=query_ops.scale,
+            block_lengths=block_lengths,
+            sparse_key_blocks=sparse_key_blocks,
+            sparse_query_blocks=sparse_query_blocks,
+            logical_sequence_length=key_logical_length,
+            query_summary=query_summary,
+            key_summary=key_ops.key_summary,
+            key_aux=key_ops.key_aux,
+            query_logical_sequence_length=(
+                query_logical_length if query_logical_length != key_logical_length else None
+            ),
         )
 
     def launch_attention(

@@ -30,9 +30,7 @@ from piper_kernels._triton._nvidia import gluon_int8 as linear_gluon
 from piper_kernels._triton._nvidia.gluon_int8 import (
     _accumulate as _accumulate_tiles,
 )
-from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
-    SIGNED_HADAMARD_MASK,
-)
+from piper_kernels.attention._kernels.piper import SIGNED_HADAMARD_MASK
 
 HEAD_DIM = 128
 BLOCK_M = 128

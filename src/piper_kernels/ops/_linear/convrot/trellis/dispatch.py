@@ -169,6 +169,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     logical_dtype: torch.dtype,
     *,
     int8_backend: convrot_int8_backend.LinearBackend,
+    out: torch.Tensor | None = None,
     target: AcceleratorTarget | None = None,
     backend: TrellisLinearBackend | None = None,
 ) -> torch.Tensor:
@@ -176,20 +177,44 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     out_features, blocks_per_row = block_scales.shape
     in_features = blocks_per_row * block_size
     leading_shape = input_qdata.shape[:-1]
+    expected_shape = (*leading_shape, out_features)
     rows = math.prod(leading_shape)
+    if out is not None and (
+        out.shape != expected_shape
+        or out.dtype is not logical_dtype
+        or out.device != input_qdata.device
+        or not out.is_contiguous()
+        or out.is_neg()
+        or out.is_conj()
+    ):
+        raise ValueError(
+            f"ConvRot Trellis output buffer must be contiguous {expected_shape} "
+            f"({logical_dtype}) on {input_qdata.device}"
+        )
     if rows == 0 or out_features == 0:
-        return input_qdata.new_empty((*leading_shape, out_features), dtype=logical_dtype)
+        return input_qdata.new_empty(expected_shape, dtype=logical_dtype) if out is None else out
     if in_features == 0:
+        if out is not None:
+            if bias is None:
+                out.zero_()
+            else:
+                out.copy_(bias.to(logical_dtype).expand(expected_shape))
+            return out
         if bias is None:
-            return input_qdata.new_zeros((*leading_shape, out_features), dtype=logical_dtype)
-        return bias.to(logical_dtype).expand(*leading_shape, out_features).clone()
+            return input_qdata.new_zeros(expected_shape, dtype=logical_dtype)
+        return bias.to(logical_dtype).expand(expected_shape).clone()
     resolved_target = (
         AcceleratorTarget.from_device(input_qdata.device) if target is None else target
     )
 
     q_2d = input_qdata.reshape(rows, in_features).contiguous()
     s_1d = input_scale.reshape(rows).contiguous()
-    output = torch.empty((rows, out_features), device=input_qdata.device, dtype=logical_dtype)
+    output = (
+        torch.empty((rows, out_features), device=input_qdata.device, dtype=logical_dtype)
+        if out is None
+        else out.view(rows, out_features)
+    )
+    result = output.reshape(expected_shape) if out is None else out
 
     resolved_backend = select_backend(resolved_target) if backend is None else backend
     if resolved_backend is not None:
@@ -228,7 +253,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
                 bias,
                 output,
             )
-            return output.reshape(*leading_shape, out_features)
+            return result
 
     scratch_budget = default_w8a8_scratch_budget(
         rows,
@@ -260,7 +285,7 @@ def _linear_w8a8_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
             out=output[:, start:end],
             target=target,
         )
-    return output.reshape(*leading_shape, out_features)
+    return result
 
 
 def linear_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
@@ -274,6 +299,7 @@ def linear_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
     block_size: int,
     logical_dtype: torch.dtype,
     *,
+    out: torch.Tensor | None = None,
     target: AcceleratorTarget | None = None,
     backend: TrellisLinearBackend | None = None,
 ) -> torch.Tensor:
@@ -290,6 +316,7 @@ def linear_prepared(  # noqa: PLR0913 - mirrors custom-op tensor signature
         block_size,
         logical_dtype,
         int8_backend=int8_backend,
+        out=out,
         target=target,
         backend=backend,
     )

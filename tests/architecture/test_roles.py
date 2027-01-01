@@ -214,7 +214,6 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
                 "piper_kernels._tuning",
                 "piper_kernels.weights.trellis._layout",
                 "piper_kernels.weights._convrot.int8._packing",
-                "piper_kernels.attention._kernels.qk_quantization.int8.sage.reference",
             }
         ),
         external_vendor_exact_tpls=(

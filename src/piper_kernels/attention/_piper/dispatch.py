@@ -34,8 +34,10 @@ from .contracts import (
     TILE_ROWS,
     DenseLaunchInputs,
     PreparedContextOperands,
+    PreparedKeyOperands,
     PreparedQueryOperands,
     PreparedSparseOperands,
+    PreparedValueOperands,
     PrepInputs,
     SparsePiperBackend,
     WindowMode,
@@ -630,6 +632,63 @@ def prepare_quantized_dense_piper_context(  # noqa: PLR0913
     )
 
 
+def build_dense_context(
+    key: PreparedKeyOperands,
+    value: PreparedValueOperands,
+    *,
+    num_query_heads: int,
+    backend: SparsePiperBackend | None = None,
+    validate: bool = True,
+) -> PreparedQuantizedSparsePiperContext:
+    """Assemble a dense K64 attention context from separately prepared K and V operands."""
+    if validate:
+        if key.block_lengths is not None or value.block_lengths is not None:
+            raise ValueError("dense Piper context does not support block_lengths")
+        if key.logical_sequence_length != value.logical_sequence_length:
+            raise ValueError(
+                "dense Piper key and value logical sequence lengths must match, "
+                f"got {key.logical_sequence_length}/{value.logical_sequence_length}"
+            )
+    return prepare_quantized_dense_piper_context(
+        key.key,
+        key.key_scale,
+        key.key_center,
+        key.key_center_scale,
+        value.value,
+        value.value_scale_multiplier,
+        value.value_mean,
+        logical_sequence_length=key.logical_sequence_length,
+        num_query_heads=num_query_heads,
+        backend=backend,
+        validate=validate,
+    )
+
+
+def resolve_dense_launch_inputs(
+    *,
+    query_end: int,
+    key_length: int,
+    is_causal: bool = False,
+    window_left: int | None = None,
+    window_right: int | None = None,
+    lse: torch.Tensor | None = None,
+) -> DenseLaunchInputs:
+    """Resolve dense launch window mode, downgrading causal to windowed when Q exceeds K."""
+    eff_left, eff_right, window_mode = normalize_window_bounds(
+        is_causal,
+        window_left,
+        window_right,
+    )
+    if window_mode == "causal" and query_end > key_length:
+        window_mode = "windowed"
+    return DenseLaunchInputs(
+        lse=lse,
+        window_mode=window_mode,
+        window_left=eff_left,
+        window_right=eff_right,
+    )
+
+
 def _normalize_dense_window(
     is_causal: bool,
     window_left: int | None,
@@ -683,14 +742,14 @@ def run_dense_k64_attention(  # noqa: PLR0913
         validate_attention_sinks(
             "Piper Attention", sinks, heads=query.shape[2], device=query.device
         )
-        eff_left, eff_right, window_mode = _normalize_dense_window(
+        eff_left, eff_right, _ = _normalize_dense_window(
             is_causal,
             window_left,
             window_right,
         )
     else:
         eff_scale = query.shape[-1] ** -0.5 if scale is None else scale
-        eff_left, eff_right, window_mode = normalize_window_bounds(
+        eff_left, eff_right, _ = normalize_window_bounds(
             is_causal,
             window_left,
             window_right,
@@ -730,17 +789,20 @@ def run_dense_k64_attention(  # noqa: PLR0913
             combined_value=value_bhsd,
             emit_summaries=False,
         ).as_dense(backend=resolved_backend)
+        dense_launch = resolve_dense_launch_inputs(
+            query_end=query.shape[1],
+            key_length=key.shape[1],
+            is_causal=is_causal,
+            window_left=eff_left,
+            window_right=eff_right,
+            lse=None if target_lse is None else target_lse.transpose(1, 2),
+        )
         resolved_backend.launch_attention(
             prepared.context,
             prepared.query,
             target_out.transpose(1, 2),
             sinks=sinks,
-            dense=DenseLaunchInputs(
-                lse=None if target_lse is None else target_lse.transpose(1, 2),
-                window_mode=window_mode,
-                window_left=eff_left,
-                window_right=eff_right,
-            ),
+            dense=dense_launch,
         )
     if return_lse:
         assert target_lse is not None
@@ -785,12 +847,14 @@ def launch_quantized_sparse_piper_attention(
 
 __all__ = [
     "PreparedQuantizedSparsePiperContext",
+    "build_dense_context",
     "build_force_block_bitmask",
     "launch_quantized_sparse_piper_attention",
     "prepare_quantized_dense_piper_context",
     "prepare_quantized_sparse_piper_context",
     "prepare_quantized_sparse_piper_query",
     "require_attention_backend",
+    "resolve_dense_launch_inputs",
     "run_coarse_blocks",
     "run_dense_k64_attention",
     "run_sparse_piper_attention",

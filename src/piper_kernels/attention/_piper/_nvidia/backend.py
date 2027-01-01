@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING
 
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._launch import prepare_sparse_piper_operands
+from .._launch import (
+    prepare_key_operand,
+    prepare_query_operand,
+    prepare_value_operand,
+)
 from .._planning import PiperBackendBase
 from ..contracts import (
     MEAN_ROUTING,
@@ -32,11 +36,13 @@ class NvidiaBackend(PiperBackendBase[NvidiaArchTuning]):
         super().__init__(
             arch,
             resolve_arch=resolve_arch_tuning,
-            prepare_fn=prepare_sparse_piper_operands,
+            prepare_key_fn=prepare_key_operand,
+            prepare_value_fn=prepare_value_operand,
+            prepare_query_fn=prepare_query_operand,
             launch_attention_fn=_launch_attention,
         )
 
-    def _fused_qk_num_warps(self, device: torch.device, head_dim: int) -> int:
+    def _prep_num_warps(self, device: torch.device, head_dim: int) -> int:
         arch = self._arch_for_device(device)
         return arch.prep.select(head_dim=head_dim).num_warps
 

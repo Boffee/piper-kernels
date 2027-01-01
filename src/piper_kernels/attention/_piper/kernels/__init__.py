@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from .preparation import (
-    FUSED_PREP_DO_NOT_SPECIALIZE,
-    piper_quantize_value_per_tile_kernel,
-    sparse_piper_quantize_query_with_summary_kernel,
+    PREP_KEY_DO_NOT_SPECIALIZE,
+    PREP_QUERY_DO_NOT_SPECIALIZE,
+    PREP_VALUE_DO_NOT_SPECIALIZE,
+    piper_prepare_key_kernel,
+    piper_prepare_query_kernel,
+    piper_prepare_value_kernel,
 )
 from .routes import (
     RADIX_BINS,
@@ -36,15 +39,18 @@ ATTENTION_DO_NOT_SPECIALIZE: tuple[str, ...] = (
 
 __all__ = [
     "ATTENTION_DO_NOT_SPECIALIZE",
-    "FUSED_PREP_DO_NOT_SPECIALIZE",
+    "PREP_KEY_DO_NOT_SPECIALIZE",
+    "PREP_QUERY_DO_NOT_SPECIALIZE",
+    "PREP_VALUE_DO_NOT_SPECIALIZE",
     "RADIX_BINS",
     "RADIX_DO_NOT_SPECIALIZE",
     "SELECTOR_TILE",
     "SINGLE_LOAD_BLOCK_SIZES",
-    "piper_quantize_value_per_tile_kernel",
+    "piper_prepare_key_kernel",
+    "piper_prepare_query_kernel",
+    "piper_prepare_value_kernel",
     "sparse_piper_block_summary_kernel",
     "sparse_piper_minmax_scores_kernel",
-    "sparse_piper_quantize_query_with_summary_kernel",
     "sparse_piper_scatter_force_block_bits_kernel",
     "sparse_piper_single_load_radix_select_packed_routes_kernel",
     "sparse_piper_tiled_radix_select_packed_routes_kernel",

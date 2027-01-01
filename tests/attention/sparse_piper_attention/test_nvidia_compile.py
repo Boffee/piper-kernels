@@ -22,7 +22,12 @@ from piper_kernels.attention._piper.contracts import (
     AttentionInputs,
     AttentionPlan,
 )
-from piper_kernels.attention._piper.kernels import sparse_piper_minmax_scores_kernel
+from piper_kernels.attention._piper.kernels import (
+    piper_prepare_key_kernel,
+    piper_prepare_query_kernel,
+    piper_prepare_value_kernel,
+    sparse_piper_minmax_scores_kernel,
+)
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="requires Linux NVIDIA compiler tooling"
@@ -366,3 +371,140 @@ def test_nvidia_minmax_score_production_tiles_compile_zero_spills(
     assert compiled.asm["cubin"]
     assert spill_store_bytes == 0
     assert stack_frame_bytes(compiled) == 0
+
+
+@pytest.mark.parametrize(
+    ("arch", "head_dim"),
+    [
+        *(
+            pytest.param(arch, hd, id=f"sm{arch}-d{hd}")
+            for arch in (80, 89, 120)
+            for hd in (64, 128, 256)
+        ),
+        pytest.param(86, 256, id="sm86-d256-canary"),
+        pytest.param(121, 256, id="sm121-d256-canary"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("emit_summaries", "mask_block_lengths"),
+    [
+        pytest.param(False, False, id="dense"),
+        pytest.param(False, True, id="dense-masked"),
+        pytest.param(True, False, id="sparse"),
+        pytest.param(True, True, id="sparse-masked"),
+    ],
+)
+def test_nvidia_unified_preparation_kernels_compile_zero_spills(
+    arch: int,
+    head_dim: int,
+    emit_summaries: bool,
+    mask_block_lengths: bool,
+) -> None:
+    """Verify unified NVIDIA Q/K/V preparation kernels compile zero-spill at production warps."""
+    prep_warps = nv_tuning.ARCH_TUNINGS[f"sm{arch}"].prep.select(head_dim=head_dim).num_warps
+    # Query preparation: dense uses block_m=16/32 with num_warps=2; sparse uses tuned prep_warps.
+    q_block_m = 64 if emit_summaries else (16 if head_dim == 256 else 32)
+    q_warps = prep_warps if emit_summaries else 2
+    q_constants: dict[str, object] = {
+        "head_dim": head_dim,
+        "block_m": q_block_m,
+        "tile_rows": 64,
+        "emit_summaries": emit_summaries,
+        "mask_block_lengths": mask_block_lengths,
+    }
+    q_sig = {
+        name: "i32" for name in piper_prepare_query_kernel.arg_names if name not in q_constants
+    }
+    q_sig.update(
+        query_ptr="*bf16",
+        query_int8_ptr="*i8",
+        query_scale_ptr="*fp32",
+        query_summary_ptr="*fp32",
+        block_lengths_ptr="*i32",
+        stride_qb="i64",
+        stride_qh="i64",
+        stride_qn="i64",
+        softmax_scale="fp32",
+    )
+    q_attrs = {
+        (piper_prepare_query_kernel.arg_names.index(n),): [["tt.divisibility", 16]]
+        for n, dt in q_sig.items()
+        if dt.startswith("*")
+    }
+    compiled_q, spill_q = compile_with_spill_stores(
+        ASTSource(piper_prepare_query_kernel, q_sig, q_constants, q_attrs),
+        target=GPUTarget("cuda", arch, 32),
+        options={"num_warps": q_warps},
+    )
+    assert compiled_q.asm["cubin"]
+    assert spill_q == 0
+    assert stack_frame_bytes(compiled_q) == 0
+
+    # Key preparation: unified K64 tile centering + optional summary emission at production warps.
+    k_constants: dict[str, object] = {
+        "head_dim": head_dim,
+        "block_n": 64,
+        "emit_summaries": emit_summaries,
+        "mask_block_lengths": mask_block_lengths,
+    }
+    k_sig = {name: "i32" for name in piper_prepare_key_kernel.arg_names if name not in k_constants}
+    k_sig.update(
+        key_ptr="*bf16",
+        key_int8_ptr="*i8",
+        key_scale_ptr="*fp32",
+        key_center_ptr="*i8",
+        key_center_scale_ptr="*fp32",
+        key_summary_ptr="*fp32",
+        key_aux_ptr="*fp32",
+        block_lengths_ptr="*i32",
+        stride_kb="i64",
+        stride_kh="i64",
+        stride_kn="i64",
+    )
+    k_attrs = {
+        (piper_prepare_key_kernel.arg_names.index(n),): [["tt.divisibility", 16]]
+        for n, dt in k_sig.items()
+        if dt.startswith("*")
+    }
+    compiled_k, spill_k = compile_with_spill_stores(
+        ASTSource(piper_prepare_key_kernel, k_sig, k_constants, k_attrs),
+        target=GPUTarget("cuda", arch, 32),
+        options={"num_warps": prep_warps},
+    )
+    assert compiled_k.asm["cubin"]
+    assert spill_k == 0
+    assert stack_frame_bytes(compiled_k) == 0
+
+    # Value preparation: test once per (arch, head_dim, mask_block_lengths).
+    if not emit_summaries:
+        v_constants: dict[str, object] = {
+            "head_dim": head_dim,
+            "block_n": 64,
+            "mask_block_lengths": mask_block_lengths,
+        }
+        v_sig = {
+            name: "i32" for name in piper_prepare_value_kernel.arg_names if name not in v_constants
+        }
+        v_sig.update(
+            value_ptr="*bf16",
+            value_mean_ptr="*bf16",
+            value_scale_ptr="*fp32",
+            output_ptr="*i8",
+            block_lengths_ptr="*i32",
+            stride_vb="i64",
+            stride_vh="i64",
+            stride_vn="i64",
+        )
+        v_attrs = {
+            (piper_prepare_value_kernel.arg_names.index(n),): [["tt.divisibility", 16]]
+            for n, dt in v_sig.items()
+            if dt.startswith("*")
+        }
+        compiled_v, spill_v = compile_with_spill_stores(
+            ASTSource(piper_prepare_value_kernel, v_sig, v_constants, v_attrs),
+            target=GPUTarget("cuda", arch, 32),
+            options={"num_warps": 4},
+        )
+        assert compiled_v.asm["cubin"]
+        assert spill_v == 0
+        assert stack_frame_bytes(compiled_v) == 0
