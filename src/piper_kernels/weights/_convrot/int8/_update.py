@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton import runtime
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._convrot.dispatch import rotate_input
@@ -91,6 +92,7 @@ def _addmm_fused_(
         torch.bfloat16: tl.bfloat16,
         torch.float32: tl.float32,
     }[dtype]
+    fence_opts = lds_only_fence_options(resolved)
     with device_context(qdata.device):
         for write_maxima in (True, False) if tiles > 1 else (False,):
             convrot_int8_merge_lora_tiles_kernel[(triton.cdiv(rows, ADDMM_BLOCK_M), tiles)](
@@ -120,6 +122,7 @@ def _addmm_fused_(
                 block_k=ADDMM_BLOCK_K,
                 num_warps=ADDMM_NUM_WARPS,
                 num_stages=ADDMM_NUM_STAGES,
+                **fence_opts,
             )
             if write_maxima:
                 convrot_int8_reduce_row_scales_kernel[(rows,)](
@@ -129,6 +132,7 @@ def _addmm_fused_(
                     block_size=triton.next_power_of_2(tiles),
                     reciprocal_scale=select_vendor_backend(resolved).reciprocal_scale,
                     num_warps=4,
+                    **fence_opts,
                 )
         # Every packing CTA must finish reading the old scales before replacement.
         if tiles > 1:
@@ -279,6 +283,7 @@ def _requantize_update_(
             stochastic=rounding_seed is not None,
             reciprocal_scale=select_vendor_backend(resolved).reciprocal_scale,
             num_warps=8,
+            **lds_only_fence_options(resolved),
         )
 
 

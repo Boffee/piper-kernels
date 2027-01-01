@@ -107,7 +107,6 @@ class SparseIndexerRadixPlan:
     fused_score_hist_stages: int = 2
     fuse_hist_in_score: bool = True
     use_pdl: bool = False
-    lds_only_fences: bool = False
 
     @property
     def use_parallel_hist(self) -> bool:

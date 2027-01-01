@@ -124,7 +124,6 @@ class SparseProjectionPlan:
     num_stages: int
     group_m: int = 0
     round_rsqrt_to_nearest: bool = False
-    lds_only_fences: bool = False
     packed_value_layout: bool = False
     waves_per_eu: str | None = None
 

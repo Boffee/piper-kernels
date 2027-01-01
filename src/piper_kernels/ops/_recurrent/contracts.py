@@ -74,7 +74,6 @@ class GdnRecurrentPlan:
 
     block_v: int
     num_warps: int
-    lds_only_fences: bool = False
     maxnreg: int | None = None
     use_pdl: bool = False
 
@@ -103,7 +102,6 @@ class GdnChunkPlan:
     out_block_v: int = 64
     out_warps: int = 8
     out_stages: int = 1
-    lds_only_fences: bool = False
 
 
 class RecurrentBackend(Protocol):

@@ -119,7 +119,6 @@ class NvidiaSparseProjectionBackend:
                 num_stages=_GLUON_NUM_STAGES,
                 group_m=0,
                 round_rsqrt_to_nearest=True,
-                lds_only_fences=False,
                 packed_value_layout=False,
                 waves_per_eu=None,
             )
@@ -133,7 +132,6 @@ class NvidiaSparseProjectionBackend:
             num_stages=cfg.num_stages,
             group_m=cfg.group_size_m,
             round_rsqrt_to_nearest=True,
-            lds_only_fences=False,
             packed_value_layout=False,
             waves_per_eu=None,
         )

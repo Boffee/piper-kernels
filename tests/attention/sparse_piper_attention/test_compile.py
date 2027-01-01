@@ -205,7 +205,7 @@ def test_minmax_scoring_stays_fp32_without_spills(
         has_score_scale=has_score_scale,
         specialization=specialization,
         query_heads_per_kv_head=query_heads_per_kv_head,
-        lds_only_fences=schedule.lds_only_fences,
+        lds_only_fences=True,
         max_vgpr_spills=None if allow_triton39_generic_spill else 0,
         max_private_scratch_bytes=64 if allow_triton39_generic_spill else 0,
     )

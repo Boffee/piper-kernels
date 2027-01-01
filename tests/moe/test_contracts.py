@@ -1693,9 +1693,9 @@ def test_vendor_backend_int8_compiler_flags_and_batch_x_loads() -> None:
     nv_prefill = nv_be.plan_int8_prefill(
         sched.Int8PrefillInputs(sm120, 256, 2, 1, 0, 2048, 1024, 2048)
     )
-    assert (amd_prefill.lds_only_fences, amd_prefill.use_iterative_ilp) == (True, True)
-    assert (unknown_prefill.lds_only_fences, unknown_prefill.use_iterative_ilp) == (False, False)
-    assert (nv_prefill.lds_only_fences, nv_prefill.use_iterative_ilp) == (False, False)
+    assert amd_prefill.use_iterative_ilp is True
+    assert unknown_prefill.use_iterative_ilp is False
+    assert nv_prefill.use_iterative_ilp is False
 
     amd_batched = amd_be.plan_int8_moe(
         sched.Int8MoEPlanInputs(gfx1201, 16, 8, 64, 0, 2, 2048, 1024, 2048, True, True)

@@ -6,6 +6,7 @@ from dataclasses import replace
 from functools import partial
 
 from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
+from piper_kernels._triton._amd.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.targets import (
     MAX_GRID_DIM_Y,
     AcceleratorTarget,
@@ -62,8 +63,6 @@ from .launch import (
     launch_trellis_gluon,
     launch_trellis_proj,
     launch_trellis_up_swiglu,
-    resolve_trellis_batched_grid_n,
-    resolve_trellis_up_swiglu_grid_n,
 )
 from .tuning import (
     FUSED_DOWN_COOP_MAX_BPR,
@@ -74,7 +73,6 @@ from .tuning import (
     resolve_arch_tuning,
 )
 
-_RDNA4_COOP_GRID_PAD_CTAS = 4
 _BATCHED_SHORT_MAX_BPR = 3
 _BATCHED_LDS_MAX_BPR = 16
 _DEFAULT_WEIGHTED_REDUCE_WARPS = 2
@@ -174,28 +172,24 @@ def _select_trellis_gemv_launch(
     )
     bm = clamp_batched_gemv_block_m(arch.trellis_gemv_batched.block_m, chunk_rows) if batched else 1
     block_n = num_warps * rpw
-    pad_ctas = _RDNA4_COOP_GRID_PAD_CTAS
     wgps = resolve_multiprocessor_count(inp.target, inp.num_sms)
     if batched and kind != "1w" and num_pairs > 0 and inp.num_slots > 0:
         grid_tiles = max_bucket_tiles(num_pairs, inp.num_slots, bm)
         _, eff_nw, eff_bn = batched_launch_dims(kind, num_warps, block_n)
-        grid_n = resolve_trellis_batched_grid_n(
-            out_features,
-            eff_bn,
-            grid_tiles,
+        grid_n = dodge_rdna4_wave_cliff(
+            cdiv(out_features, eff_bn),
             eff_nw,
-            pad_ctas=pad_ctas,
+            grid_other=max(1, grid_tiles),
             target=inp.target,
             num_wgps=wgps,
         )
     elif not batched and kind == "m1_up_lds" and num_pairs > 0:
         grid_y = min(num_pairs, MAX_GRID_DIM_Y)
         grid_z = cdiv(num_pairs, grid_y)
-        grid_n = resolve_trellis_up_swiglu_grid_n(
-            out_features,
-            grid_y * grid_z,
-            cta_n=block_n,
-            pad_ctas=pad_ctas,
+        grid_n = dodge_rdna4_wave_cliff(
+            cdiv(out_features, block_n),
+            M1_UP_LDS_WARPS,
+            grid_other=max(1, grid_y * grid_z),
             target=inp.target,
             num_wgps=wgps,
         )
@@ -207,7 +201,6 @@ def _select_trellis_gemv_launch(
         num_warps=num_warps,
         unroll_k=unroll_k,
         kind=kind,
-        coop_grid_pad_ctas=pad_ctas,
         is_down=is_down,
         batched=batched,
         grid_n=grid_n,
@@ -257,7 +250,6 @@ def _resolve_trellis_decode_specs(
     )
     if up_spec is None or down_spec is None:
         return None
-    pad_ctas = _RDNA4_COOP_GRID_PAD_CTAS
     wgps = resolve_multiprocessor_count(inp.target, inp.num_sms)
     use_coop = (
         down_spec.num_warps == 1
@@ -269,28 +261,23 @@ def _resolve_trellis_decode_specs(
         num_pairs = chunk_rows * inp.top_k
         grid_y = min(num_pairs, MAX_GRID_DIM_Y)
         fused_up_grid_n = (
-            resolve_trellis_up_swiglu_grid_n(
-                inp.intermediate_size,
-                grid_y * cdiv(num_pairs, grid_y),
-                cta_n=M1_UP_LDS_WARPS,
-                pad_ctas=pad_ctas,
+            dodge_rdna4_wave_cliff(
+                cdiv(inp.intermediate_size, M1_UP_LDS_WARPS),
+                M1_UP_LDS_WARPS,
+                grid_other=max(1, grid_y * cdiv(num_pairs, grid_y)),
                 target=inp.target,
                 num_wgps=wgps,
             )
             if grid_y > 0
             else 0
         )
-        fused_up: AmdTrellisUpSwigluLaunch | None = AmdTrellisUpSwigluLaunch(
-            pad_ctas, fused_up_grid_n, wgps
-        )
+        fused_up: AmdTrellisUpSwigluLaunch | None = AmdTrellisUpSwigluLaunch(fused_up_grid_n, wgps)
     else:
         fused_up = None
     fused_dn = (
         None
         if eff_batched
-        else AmdTrellisDownFusedLaunch(
-            down_spec.num_warps, down_spec.unroll_k, use_coop, pad_ctas, wgps
-        )
+        else AmdTrellisDownFusedLaunch(down_spec.num_warps, down_spec.unroll_k, use_coop, wgps)
     )
     return eff_batched, up_spec, down_spec, fused_up, fused_dn
 
@@ -340,9 +327,6 @@ class AmdMoEBackend:
         del target
         return False
 
-    def lds_only_fences(self, target: AcceleratorTarget) -> bool:
-        return self._resolve_arch(target) is not None
-
     def weighted_reduce_warps(self, target: AcceleratorTarget) -> int:
         arch = self._resolve_arch(target)
         return _DEFAULT_WEIGHTED_REDUCE_WARPS if arch is None else arch.weighted_reduce.num_warps
@@ -360,12 +344,10 @@ class AmdMoEBackend:
 
     def plan_int8_prefill(self, inp: Int8PrefillInputs) -> Int8PrefillPlan:
         arch = self._resolve_arch(inp.target)
-        use_amd_opts = arch is not None
         return resolve_int8_prefill_plan(
             inp,
             None if arch is None else arch.int8_gemm,
-            lds_only_fences=use_amd_opts,
-            use_iterative_ilp=use_amd_opts,
+            use_iterative_ilp=arch is not None,
         )
 
     def plan_int8_moe(self, inp: Int8MoEPlanInputs) -> Int8MoEPlan:

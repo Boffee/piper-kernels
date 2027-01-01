@@ -19,13 +19,11 @@ Each workaround below applies to a range of Triton releases.
    the fused sparse Piper Q/K/V projections about 8%. Kernels whose barriers order
    only LDS pass :data:`LDS_ONLY_FENCE_ATTRS`; their workgroup fences are tagged
    as LDS-only, which keeps the LDS waits and drops the global ones. Remove this
-   once Triton emits LDS-only fences for its shared-memory barriers. Uses:
-   :data:`LDS_ONLY_FENCE_ATTRS` at the RDNA4 ConvRot INT8 GEMM, sparse Piper
-   projection, dense Piper attention, and sparse Piper attention launches;
-   :func:`lds_only_fence_options` at the shared Conv3D, sparse Piper minmax
-   routing-score, dense/sparse Piper projection, sparse indexer, and RDNA4
-   ConvRot Trellis Gluon W8A8 WMMA launches (enabled by RDNA4 policies or
-   HIP dispatch); and the stage hook below.
+   once Triton emits LDS-only fences for its shared-memory barriers. Safe
+   multi-warp HIP kernels opt in at dispatch via :func:`lds_only_fence_options`
+   (or :data:`LDS_ONLY_FENCE_ATTRS` when composing extra ``llvm_fn_attrs``);
+   coverage and ``tl.debug_barrier`` / ``scope="sys"`` safety are enforced by
+   ``tests/architecture/test_containment.py``.
 
 To retire a workaround, set its ``fixed`` version below when a Triton release
 addresses the cause; releases from then on compile without it. Once Piper's
@@ -81,23 +79,30 @@ memory written by one wave is then not ordered for the rest of its workgroup.
 
 
 def lds_only_fence_options(
-    requested: bool | AcceleratorTarget, *, allow: bool = True
+    requested: bool | AcceleratorTarget | torch.device,
+    *,
+    allow: bool = True,
+    extra_attrs: tuple[tuple[str, str], ...] = (),
 ) -> dict[str, object]:
-    """Return :data:`LDS_ONLY_FENCE_ATTRS` launch options when enabled and ``allow`` is true."""
+    """Return ``llvm_fn_attrs`` launch options combining ``extra_attrs`` and LDS-only fences."""
     if isinstance(requested, AcceleratorTarget):
         is_requested = requested.is_amd_hip
+    elif isinstance(requested, torch.device):
+        hip_build = torch.version.hip is not None  # noqa: TID251 - zero-probe ROCm check
+        is_requested = requested.type == "cuda" and hip_build
     elif isinstance(requested, bool):
         is_requested = requested
     else:
         raise TypeError(
-            "lds_only_fence_options expected bool or AcceleratorTarget, "
+            "lds_only_fence_options expected bool, AcceleratorTarget, or torch.device, "
             f"got {type(requested).__name__}"
         )
-    return (
-        {"llvm_fn_attrs": LDS_ONLY_FENCE_ATTRS}
+    attrs = (
+        (*extra_attrs, *LDS_ONLY_FENCE_ATTRS)
         if is_requested and allow and LDS_ONLY_FENCE_ATTRS
-        else {}
+        else extra_attrs
     )
+    return {"llvm_fn_attrs": attrs} if attrs else {}
 
 
 # Mask 1 lets only non-memory ALU work cross; Triton emits it after each memory op.

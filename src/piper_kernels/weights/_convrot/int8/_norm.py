@@ -295,7 +295,7 @@ def norm_rotate_quantize_input(  # noqa: PLR0913 - fused norm+prep launcher
         (not single_pass) and (residual_2d is not None) and (u.has_norm or static_scale is None)
     )
     backend = select_vendor_backend(resolved)
-    compiler_options = lds_only_fence_options(backend.lds_only_fences, allow=not reloads_residual)
+    compiler_options = lds_only_fence_options(resolved, allow=not reloads_residual)
 
     # Pass already-mutated q_out/scale_out for unused outputs so Dynamo never marks inputs mutated.
     with device_context(input_2d.device):

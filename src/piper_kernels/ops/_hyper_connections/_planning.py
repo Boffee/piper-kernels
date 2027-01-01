@@ -228,7 +228,6 @@ def build_int8_tc_plan(
     *,
     num_sms: int = 0,
     use_pdl: bool = False,
-    lds_only_fences: bool = False,
     prep_default_warps: int = 8,
     reduce_num_stages: int = 2,
 ) -> HcPrepareTcPlan:
@@ -286,7 +285,6 @@ def build_int8_tc_plan(
         prep_default_warps=prep_default_warps,
         reduce_num_stages=reduce_num_stages,
         use_pdl=use_pdl,
-        lds_only_fences=lds_only_fences,
     )
 
 
@@ -316,7 +314,6 @@ class BaseHyperConnectionsBackend[ArchT: HyperConnectionsArchTable]:
     """Shared 1-shot planner base forwarding ``m1``, ``tc``, ``int8_tc``, and ``mhc_proj``."""
 
     _vendor_name: str = ""
-    _lds_only_fences: bool = False
     _prep_default_warps: int = 8
     _reduce_num_stages: int = 2
 
@@ -382,7 +379,6 @@ class BaseHyperConnectionsBackend[ArchT: HyperConnectionsArchTable]:
             inputs,
             num_sms=num_sms,
             use_pdl=self._use_pdl(target),
-            lds_only_fences=self._lds_only_fences,
             prep_default_warps=self._prep_default_warps,
             reduce_num_stages=self._reduce_num_stages,
         )

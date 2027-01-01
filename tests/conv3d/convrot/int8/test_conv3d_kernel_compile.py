@@ -223,7 +223,7 @@ def _compile_conv3d(
         options={
             "num_warps": schedule.num_warps,
             "num_stages": schedule.num_stages,
-            **lds_only_fence_options(plan.lds_only_fences),
+            **lds_only_fence_options(target.backend == "hip"),
         },
     )
     return plan, compiled

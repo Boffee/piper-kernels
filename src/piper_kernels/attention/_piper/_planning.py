@@ -29,8 +29,6 @@ def plan_minmax_score_from_schedule(
     schedule: WaveSchedule[TileConfig],
     target: AcceleratorTarget,
     inputs: MinmaxScoreInputs,
-    *,
-    lds_only_fences: bool,
 ) -> MinmaxScorePlan:
     """Resolve one ``MinmaxScorePlan`` from a ``WaveSchedule`` via wave-occupancy selection."""
     num_mps = resolve_multiprocessor_count(target, inputs.num_multiprocessors)
@@ -47,7 +45,6 @@ def plan_minmax_score_from_schedule(
         block_k=cfg.block_k,
         num_warps=cfg.num_warps,
         num_stages=cfg.num_stages,
-        lds_only_fences=lds_only_fences,
     )
 
 
@@ -95,7 +92,6 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
     """Shared planner/dispatch boilerplate for NVIDIA and AMD Unified-K64 backends."""
 
     _vendor_label: ClassVar[str]
-    _lds_only_fences: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -143,12 +139,7 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
     ) -> MinmaxScorePlan | None:
         """Resolve the fused min/max routing-score tile plan via wave-occupancy selection."""
         arch = self._arch_for_target(target)
-        return plan_minmax_score_from_schedule(
-            arch.minmax_score,
-            target,
-            inputs,
-            lds_only_fences=self._lds_only_fences,
-        )
+        return plan_minmax_score_from_schedule(arch.minmax_score, target, inputs)
 
     def plan_prep(
         self,

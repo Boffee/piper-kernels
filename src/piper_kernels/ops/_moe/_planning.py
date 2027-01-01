@@ -44,7 +44,6 @@ def _default_int8_prefill_plan(
     top_k: int,
     num_slots: int,
     active_slots_hint: int,
-    lds_only_fences: bool = False,
     use_iterative_ilp: bool = False,
 ) -> Int8PrefillPlan:
     """Return the portable baseline ConvRot INT8 MoE grouped prefill schedule."""
@@ -52,13 +51,9 @@ def _default_int8_prefill_plan(
         chunk_rows, top_k, num_slots, active_slots_hint, sparse_m=16, dense_m=64
     )
     return (
-        Int8PrefillPlan(
-            16, 64, 64, 4, 1, lds_only_fences=lds_only_fences, use_iterative_ilp=use_iterative_ilp
-        )
+        Int8PrefillPlan(16, 64, 64, 4, 1, use_iterative_ilp=use_iterative_ilp)
         if bm == 16
-        else Int8PrefillPlan(
-            64, 128, 64, 8, 1, lds_only_fences=lds_only_fences, use_iterative_ilp=use_iterative_ilp
-        )
+        else Int8PrefillPlan(64, 128, 64, 8, 1, use_iterative_ilp=use_iterative_ilp)
     )
 
 
@@ -66,7 +61,6 @@ def resolve_int8_prefill_plan(
     inp: Int8PrefillInputs,
     schedule: WaveSchedule[TileConfig] | None,
     *,
-    lds_only_fences: bool = False,
     use_iterative_ilp: bool = False,
 ) -> Int8PrefillPlan:
     """Resolve ConvRot INT8 MoE grouped prefill tiling from V2 ``WaveSchedule`` or fallback."""
@@ -76,7 +70,6 @@ def resolve_int8_prefill_plan(
             top_k=inp.top_k,
             num_slots=inp.num_slots,
             active_slots_hint=inp.active_slots_hint,
-            lds_only_fences=lds_only_fences,
             use_iterative_ilp=use_iterative_ilp,
         )
     num_pairs = max(1, inp.chunk_rows * inp.top_k)
@@ -98,7 +91,6 @@ def resolve_int8_prefill_plan(
         block_k=tile.block_k,
         num_warps=tile.num_warps,
         num_stages=tile.num_stages,
-        lds_only_fences=lds_only_fences,
         use_iterative_ilp=use_iterative_ilp,
     )
 

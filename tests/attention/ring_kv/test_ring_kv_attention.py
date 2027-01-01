@@ -424,7 +424,6 @@ def test_schedule_selection_splits_and_direct_paths() -> None:
         )
         assert short.split_k == 1
         assert short.reduce_block_s == 1
-        assert short.lds_only_fences is tgt.is_amd_hip
 
         direct_d64 = _ring_kv_dispatch.select_plan(
             tgt,

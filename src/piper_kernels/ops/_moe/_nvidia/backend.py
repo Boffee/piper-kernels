@@ -223,10 +223,6 @@ class NvidiaMoEBackend:
     def use_pdl(self, target: AcceleratorTarget) -> bool:
         return False if self._resolve_arch(target) is None else target.supports_pdl
 
-    def lds_only_fences(self, target: AcceleratorTarget) -> bool:
-        del target
-        return False
-
     def weighted_reduce_warps(self, target: AcceleratorTarget) -> int:
         arch = self._resolve_arch(target)
         return _DEFAULT_WEIGHTED_REDUCE_WARPS if arch is None else arch.weighted_reduce.num_warps

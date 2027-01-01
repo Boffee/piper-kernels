@@ -894,6 +894,7 @@ def test_norm_kernel_ttir_writes(device: str, hidden_dim: int, is_layer: bool) -
     base: dict[str, object] = {
         **_fill(0, "sx0 sx1 sr0 sr1 sw_group sw sb_group sb sg0 sg1 ms_row_stride mt_row_stride"),
         **_fill(hidden_dim, "sx2 sr2 sg2 sy_row hidden_dim"),
+        "total_rows": 2,
         **_fill(1, "n1 n2 num_groups num_cond mod_repeat mod_period in_sw in_sb"),
         **_fill(
             False,
@@ -1516,3 +1517,46 @@ def test_norm_map_tensors_and_slice_norm_rows() -> None:
         sliced_g = norm_pkg.slice_norm_rows(sg, (4, g), g, 3 * g, per_group_dim=g)
         actual_g = norm_reference(xg.reshape(4 * g, h)[g : 3 * g].view(-1, g, h), sliced_g)
         torch.testing.assert_close(actual_g.reshape(-1, h), exp_g[g : 3 * g], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_norm_wave_cliff_rows_parity_and_dynamic_compile() -> None:
+    """Verify RDNA4 wave-cliff row counts keep exact parity and 1-frame dynamic compile."""
+    device = "cuda"
+    torch.manual_seed(9520)
+
+    for rows, hidden in ((125, 8192), (128, 8192), (253, 4096), (256, 4096), (512, 1024)):
+        x = torch.randn((rows, hidden), device=device, dtype=_BF16)
+        w = torch.randn((hidden,), device=device, dtype=_BF16) * 0.2 + 1.0
+        _check_norm_parity(x, Norm.rms(w), expected_launch="exact")
+
+    # Verify padded wave-cliff CTAs never overwrite trailing guard rows in out= or residual= slices.
+    backing = torch.full((140, 8192), -7.5, device=device, dtype=_BF16)
+    res_backing = torch.full((140, 8192), -3.25, device=device, dtype=_BF16)
+    x_cliff = torch.randn((128, 8192), device=device, dtype=_BF16)
+    w_dyn = torch.randn((8192,), device=device, dtype=_BF16) * 0.2 + 1.0
+    norm_pkg.norm_triton(x_cliff, Norm.rms(w_dyn), out=backing[:128])
+    torch.testing.assert_close(
+        backing[:128], norm_reference(x_cliff, Norm.rms(w_dyn)), rtol=1.6e-2, atol=1.6e-2
+    )
+    assert (backing[128:] == -7.5).all()
+    _ = norm(x_cliff, Norm.rms(w_dyn), residual=res_backing[:128])
+    assert (res_backing[128:] == -3.25).all()
+
+    counter = CompileCounterWithBackend("inductor")
+
+    @torch.compile(backend=counter, fullgraph=True, dynamic=True)
+    def compiled_rms(inp: torch.Tensor) -> torch.Tensor:
+        return norm(inp, Norm.rms(w_dyn))
+
+    torch.compiler.reset()
+    try:
+        for rows in (124, 125, 128, 130):
+            x = torch.randn((rows, 8192), device=device, dtype=_BF16)
+            actual = compiled_rms(x)
+            expected = norm_reference(x, Norm.rms(w_dyn))
+            torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1.6e-2)
+        assert counter.frame_count == 1
+    finally:
+        torch.compiler.reset()

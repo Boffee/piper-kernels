@@ -372,6 +372,7 @@ def _launch_gdn_chunk_window(  # noqa: PLR0913 - launches stages 0-4 on one sequ
             block_t=GDN_CHUNK_PREP_BLOCK_T,
             block_k=block_k,
             num_warps=GDN_CHUNK_PREP_WARPS,
+            **fence_opts,
         )
 
         # Stage 1A + 1B: Chunk cumsum G, strictly lower A, and 64x64 T = (I + A)^{-1}.
@@ -702,7 +703,7 @@ def launch_gdn_chunked(
     )
     fuse_norm = spec.out_norm is not None and plan.out_block_v >= d_v
     has_unfused_norm = spec.out_norm is not None and not fuse_norm
-    fence_opts = lds_only_fence_options(plan.lds_only_fences)
+    fence_opts = lds_only_fence_options(spec.target)
 
     ctx = _prepare_gdn_chunk_context(
         spec, has_unfused_norm=has_unfused_norm, initial_state=initial_state

@@ -86,14 +86,13 @@ class MinmaxScoreInputs:
 
 @dataclass(frozen=True, slots=True)
 class MinmaxScorePlan:
-    """Resolved tile dimensions, launch config, and fence policy for fused FP32 min/max scoring."""
+    """Resolved tile dimensions and launch config for fused FP32 min/max scoring."""
 
     block_m: int
     block_n: int
     block_k: int
     num_warps: int = 4
     num_stages: int = 1
-    lds_only_fences: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -152,7 +152,6 @@ def _run_w8a8_chunk(  # noqa: PLR0913 - shared W8A8 MoE chunk driver
         group_size=w.group_size,
         use_compact_map=False,
         allow_pdl=ctx.backend.use_pdl(ctx.target),
-        lds_only_fences=ctx.backend.lds_only_fences(ctx.target),
         num_wgps=device_multiprocessor_count(device),
     )
     _launch.launch_int8_activate_quant(

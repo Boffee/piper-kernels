@@ -59,25 +59,26 @@ class AmdSharedLaunch:
     per_tile_tail: bool | None = None
 
 
+_GEMM_SCHED_ATTRS: tuple[tuple[str, str], ...] = (("amdgpu-sched-strategy", "iterative-ilp"),)
+
+
 def gemv_llvm_fn_attrs() -> tuple[tuple[str, str], ...]:
     """Return RDNA4 LDS-only barrier attributes for multi-projection GEMV."""
-    fence_attrs = amd_compiler_workarounds.lds_only_fence_options(True).get("llvm_fn_attrs", ())
-    assert isinstance(fence_attrs, tuple)
-    return fence_attrs
+    return amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS
 
 
 def gemm_llvm_fn_attrs() -> tuple[tuple[str, str], ...]:
     """Return RDNA4 scheduling and LDS-only barrier attributes for GEMM."""
     return (
-        ("amdgpu-sched-strategy", "iterative-ilp"),
+        *_GEMM_SCHED_ATTRS,
         # Barriers here only guard LDS tile reuse, so prefetches need not drain.
-        *gemv_llvm_fn_attrs(),
+        *amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS,
     )
 
 
 def gemm_compiler_options() -> dict[str, object]:
     """Return RDNA4 scheduling and LDS-only barrier compiler options."""
-    return {"llvm_fn_attrs": gemm_llvm_fn_attrs()}
+    return amd_compiler_workarounds.lds_only_fence_options(True, extra_attrs=_GEMM_SCHED_ATTRS)
 
 
 def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedLaunch) -> None:

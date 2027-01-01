@@ -58,7 +58,6 @@ class RingKVPlan:
     split_k: int
     reduce_block_s: int
     reduce_num_warps: int
-    lds_only_fences: bool = False
 
 
 class RingKVBackend(Protocol):

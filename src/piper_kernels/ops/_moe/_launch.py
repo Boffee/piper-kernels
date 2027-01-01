@@ -181,18 +181,12 @@ def alloc_fused_splitk_scratch(
     )
 
 
-def int8_prefill_compiler_options(schedule: Int8PrefillPlan) -> dict[str, object]:
+def int8_prefill_compiler_options(
+    schedule: Int8PrefillPlan, target: AcceleratorTarget
+) -> dict[str, object]:
     """Return backend compiler attributes for ``moe_int8_grouped_gemm_kernel``."""
-    fence_attrs = amd_compiler_workarounds.lds_only_fence_options(schedule.lds_only_fences).get(
-        "llvm_fn_attrs", ()
-    )
-    assert isinstance(fence_attrs, tuple)
-    attrs = (
-        (("amdgpu-sched-strategy", "iterative-ilp"), *fence_attrs)
-        if schedule.use_iterative_ilp
-        else fence_attrs
-    )
-    return {"llvm_fn_attrs": attrs} if attrs else {}
+    extra = (("amdgpu-sched-strategy", "iterative-ilp"),) if schedule.use_iterative_ilp else ()
+    return amd_compiler_workarounds.lds_only_fence_options(target, extra_attrs=extra)
 
 
 def resolve_int8_activate_plan(
@@ -203,26 +197,21 @@ def resolve_int8_activate_plan(
     group_size: int,
     use_compact_map: bool,
     allow_pdl: bool,
-    lds_only_fences: bool,
     num_wgps: int = 0,
 ) -> Int8ActivatePlan:
     """Return shared runtime/offline launch options for ``moe_int8_activate_quant_kernel``."""
     single_tile, block_k, num_warps = select_int8_activate_schedule(intermediate_size)
     split_i = use_int8_activate_split(num_pairs, intermediate_size)
-    use_warp32, num_warps, grid_x = (
-        warp32_launch_config(
-            target,
-            num_pairs,
-            block_k,
-            group_size,
-            default_num_warps=num_warps,
-            num_wgps=num_wgps,
-        )
-        if group_size > 0
-        else (False, num_warps, num_pairs)
+    use_warp32, num_warps, grid_x = warp32_launch_config(
+        target,
+        num_pairs,
+        block_k,
+        group_size,
+        default_num_warps=num_warps,
+        num_wgps=num_wgps,
     )
     use_pdl = allow_pdl and (not use_compact_map) and (not split_i)
-    fence_opts = amd_compiler_workarounds.lds_only_fence_options(lds_only_fences)
+    fence_opts = amd_compiler_workarounds.lds_only_fence_options(target)
     if use_pdl:
         fence_opts = {**fence_opts, "launch_pdl": True}
     return Int8ActivatePlan(
@@ -254,6 +243,8 @@ def weighted_reduce_opts(
     num_warps: int,
     use_compact_map: bool,
     use_pdl: bool,
+    *,
+    target: AcceleratorTarget,
 ) -> tuple[dict[str, object], dict[str, object], int]:
     """Build shared constexprs and launch options for ``moe_m1_weighted_reduce_kernel``."""
     const: dict[str, object] = {
@@ -266,7 +257,11 @@ def weighted_reduce_opts(
         "is_splitk": split_k > 1,
         "use_pdl": use_pdl,
     }
-    opts: dict[str, object] = {"num_warps": num_warps, **({"launch_pdl": True} if use_pdl else {})}
+    opts: dict[str, object] = {
+        "num_warps": num_warps,
+        **amd_compiler_workarounds.lds_only_fence_options(target),
+        **({"launch_pdl": True} if use_pdl else {}),
+    }
     return const, opts, num_warps
 
 
@@ -298,7 +293,13 @@ def int8_activate_quant_constexprs(
 
 
 def unquantized_grouped_gemm_opts(
-    sched: UnquantizedPrefillPlan, out_f: int, in_f: int, use_ieee: bool, gather_free: bool
+    sched: UnquantizedPrefillPlan,
+    out_f: int,
+    in_f: int,
+    use_ieee: bool,
+    gather_free: bool,
+    *,
+    target: AcceleratorTarget,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Build shared constexprs and launch options for ``moe_unquantized_grouped_gemm_kernel``."""
     return (
@@ -311,7 +312,11 @@ def unquantized_grouped_gemm_opts(
             "use_ieee": use_ieee,
             "gather_free": gather_free,
         },
-        {"num_stages": sched.num_stages, "num_warps": sched.num_warps},
+        {
+            "num_stages": sched.num_stages,
+            "num_warps": sched.num_warps,
+            **amd_compiler_workarounds.lds_only_fence_options(target),
+        },
     )
 
 
@@ -407,21 +412,25 @@ def launch_moe_prefill_bucket(
     compact_to_pair = torch.empty((num_pairs,), device=device, dtype=torch.int32)
     pair_to_compact = torch.empty((num_pairs,), device=device, dtype=torch.int32)
     grid = (triton.cdiv(num_pairs, PREFILL_BUCKET_BLOCK_P),)
+    fence_opts = amd_compiler_workarounds.lds_only_fence_options(
+        AcceleratorTarget.from_device(device)
+    )
     with device_context(device):
         moe_prefill_bucket_count_kernel[grid](
             topk_ids_flat, expert_to_slot, slot_counts, pair_slots, pair_pos, num_experts,
             num_slots, num_pairs, block_p=PREFILL_BUCKET_BLOCK_P, has_slot_map=has_slot_map,
-            num_warps=PREFILL_BUCKET_NUM_WARPS,
+            num_warps=PREFILL_BUCKET_NUM_WARPS, **fence_opts,
         )  # fmt: skip
         moe_prefill_bucket_scan_kernel[(1,)](
             slot_counts, slot_offsets, slot_tile_base, tile_slots, compact_to_pair, num_slots,
             max_tiles, num_pairs, block_s=PREFILL_BUCKET_SCAN_BLOCK_S, block_m=block_m,
-            num_warps=PREFILL_BUCKET_NUM_WARPS,
+            num_warps=PREFILL_BUCKET_NUM_WARPS, **fence_opts,
         )  # fmt: skip
         moe_prefill_bucket_scatter_kernel[grid](
             pair_slots, pair_pos, slot_counts, slot_offsets, slot_tile_base, compact_to_pair,
             pair_to_compact, tile_slots, tile_m_start, tile_m_len, num_pairs,
             block_p=PREFILL_BUCKET_BLOCK_P, block_m=block_m, num_warps=PREFILL_BUCKET_NUM_WARPS,
+            **fence_opts,
         )  # fmt: skip
     return PrefillBucketOperands(
         tile_slots, tile_m_start, tile_m_len, compact_to_pair, pair_to_compact, max_tiles,
@@ -445,12 +454,15 @@ def launch_moe_bucket(
     num_experts = expert_to_slot.shape[0] if expert_to_slot is not None else num_slots
     tile_slots = torch.empty((max_tiles,), device=device, dtype=torch.int32)
     tile_pair_ids = torch.empty((max_tiles, block_m), device=device, dtype=torch.int32)
+    fence_opts = amd_compiler_workarounds.lds_only_fence_options(
+        AcceleratorTarget.from_device(device)
+    )
     with device_context(device):
         moe_bucket_tokens_kernel[(1,)](
             topk_ids_flat, expert_to_slot, tile_slots, tile_pair_ids, num_experts, num_slots,
             num_pairs, max_tiles, block_p=block_p, block_m=block_m,
             has_slot_map=expert_to_slot is not None, use_pdl=use_pdl,
-            num_warps=select_bucket_num_warps(block_p),
+            num_warps=select_bucket_num_warps(block_p), **fence_opts,
         )  # fmt: skip
     return tile_slots, tile_pair_ids, max_tiles
 
@@ -479,6 +491,7 @@ def launch_activate(
             mid, act, compact_to_pair, intermediate_size, num_pairs, activation._gate_bound_value,
             activation._up_bound_value, activation._gate_alpha_value, activation._up_bias_value,
             activation._input_softcap_value, **const, num_warps=ACTIVATE_NUM_WARPS,
+            **amd_compiler_workarounds.lds_only_fence_options(target),
         )  # fmt: skip
 
 
@@ -515,6 +528,7 @@ def launch_weighted_reduce(  # noqa: PLR0913 - launches weighted expert output r
         num_warps,
         use_compact_map,
         use_pdl,
+        target=AcceleratorTarget.from_device(down_partial.device),
     )
     n_tiles = triton.cdiv(hidden_size, WEIGHTED_REDUCE_BLOCK_N)
     grid = (
@@ -546,7 +560,12 @@ def launch_unquantized_grouped_gemm(
     """Launch grouped unquantized FP16/BF16/FP32 MoE GEMM over slot-compacted tiles."""
     grid = (buckets.max_tiles * triton.cdiv(out_features, schedule.block_n),)
     const, opts = unquantized_grouped_gemm_opts(
-        schedule, out_features, in_features, x.dtype is torch.float32, gather_free
+        schedule,
+        out_features,
+        in_features,
+        x.dtype is torch.float32,
+        gather_free,
+        target=AcceleratorTarget.from_device(x.device),
     )
     with device_context(x.device):
         moe_unquantized_grouped_gemm_kernel[grid](
@@ -714,7 +733,10 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
         pdl_wait,
         pdl_launch_dependents,
     )
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if pdl_wait else {}
+    launch_opts: dict[str, object] = {
+        **amd_compiler_workarounds.lds_only_fence_options(target),
+        **({"launch_pdl": True} if pdl_wait else {}),
+    }
     dev = x_q.device
     with device_context(dev):
         partial, done_cnt = alloc_fused_splitk_scratch(
@@ -731,7 +753,7 @@ def launch_int8_gemv(  # noqa: PLR0913 - launches shared Gluon INT8 GEMV
             None if batched else routing.expert_to_slot,
             routing.tile_slots, routing.tile_pair_ids, output, partial, done_cnt, out_features,
             k_vec, w_stride, w_scale.stride(0), routing.num_experts, num_slots, routing.num_pairs,
-            routing.top_k, grid_tiles, split_k, **const, num_warps=schedule.warps_n, **pdl_opts,
+            routing.top_k, grid_tiles, split_k, **const, num_warps=schedule.warps_n, **launch_opts,
         )  # fmt: skip
 
 
@@ -760,13 +782,16 @@ def launch_int8_down_fused(  # noqa: PLR0913 - launches fused INT8 down_proj + r
     const = _int8_down_fused_const(
         schedule, vec_u32, routing.has_slot_map, accumulate, target.backend, pdl_wait
     )
-    pdl_opts: dict[str, object] = {"launch_pdl": True} if pdl_wait else {}
+    launch_opts: dict[str, object] = {
+        **amd_compiler_workarounds.lds_only_fence_options(target),
+        **({"launch_pdl": True} if pdl_wait else {}),
+    }
     with device_context(x_q.device):
         moe_int8_down_fused_kernel[grid](
             x_u32, x_scale.reshape(-1), w_q, w_scale, routing.topk_ids_flat, topk_weights_flat,
             routing.expert_to_slot, output, out_features, output.stride(0), k_vec, w_stride,
             w_scale.stride(0), routing.num_experts, num_slots, routing.top_k,
-            **const, num_warps=schedule.warps_n, **pdl_opts,
+            **const, num_warps=schedule.warps_n, **launch_opts,
         )  # fmt: skip
 
 
@@ -797,6 +822,12 @@ def compile_int8_gemv(
         pdl_launch_dependents=use_pdl,
     )
     fuse_splitk = (not per_expert_input) and is_splitk
+    opts: dict[str, object] = {
+        **amd_compiler_workarounds.lds_only_fence_options(
+            AcceleratorTarget.from_compiler_target(target)
+        ),
+        **({"launch_pdl": True} if pdl_wait else {}),
+    }
     return compile_gluon(
         moe_int8_gemv_kernel,
         target,
@@ -810,7 +841,7 @@ def compile_int8_gemv(
             "partial_ptr": opt_ptr(fuse_splitk, "*i32"),
             "done_cnt_ptr": opt_ptr(fuse_splitk, "*i32"),
         },
-        options={"launch_pdl": True} if pdl_wait else None,
+        options=opts or None,
         num_warps=schedule.warps_n,
         compile_fn=compile_fn,
     )
@@ -837,6 +868,12 @@ def compile_int8_down_fused(
         target.backend,
         pdl_wait=use_pdl,
     )
+    opts: dict[str, object] = {
+        **amd_compiler_workarounds.lds_only_fence_options(
+            AcceleratorTarget.from_compiler_target(target)
+        ),
+        **({"launch_pdl": True} if use_pdl else {}),
+    }
     return compile_gluon(
         moe_int8_down_fused_kernel,
         target,
@@ -847,7 +884,7 @@ def compile_int8_down_fused(
             "output_ptr": out_ty,
             "out_row_stride": "i64",
         },
-        options={"launch_pdl": True} if use_pdl else None,
+        options=opts or None,
         num_warps=schedule.warps_n,
         compile_fn=compile_fn,
     )

@@ -158,6 +158,7 @@ def _launch_prepare_channelwise(
             groups=norm_groups if has_group_norm else 1,
             channels_per_group=(channels // norm_groups) if has_group_norm else 1,
             num_warps=plan.num_warps,
+            **lds_only_fence_options(input.device),
         )
     return qdata
 
@@ -204,6 +205,7 @@ def prepare_group_norm_silu_input(
     partial_m2 = torch.empty_like(partial_mean)
     mean = torch.empty(stats_rows, device=input.device, dtype=torch.float32)
     rstd = torch.empty_like(mean)
+    fence_opts = lds_only_fence_options(input.device)
     with device_context(input.device):
         kernels.conv3d_int8_group_norm_partial_stats_kernel[(stats_rows, chunk_count)](
             input,
@@ -221,6 +223,7 @@ def prepare_group_norm_silu_input(
             stride_width=input.stride(4),
             stats_block=stats_block,
             num_warps=8,
+            **fence_opts,
         )
         finalize_block = triton.next_power_of_2(chunk_count)
         kernels.conv3d_int8_group_norm_finalize_stats_kernel[(stats_rows,)](
@@ -234,6 +237,7 @@ def prepare_group_norm_silu_input(
             stats_block=stats_block,
             epsilon=norm_epsilon,
             num_warps=4,
+            **fence_opts,
         )
     return _launch_prepare_channelwise(
         input,
@@ -311,7 +315,7 @@ def conv3d_prepared(
             accumulator_seed=execution_plan.accumulator_seed,
             num_warps=conv_plan.num_warps,
             num_stages=conv_plan.num_stages,
-            **lds_only_fence_options(execution_plan.lds_only_fences),
+            **lds_only_fence_options(input_qdata.device),
         )
     return output
 

@@ -99,8 +99,6 @@ class ConvolutionExecutionPlan:
 
     preparation: PreparationPlan
     convolution: ConvolutionPlan
-    # Fence only LDS at barriers; an RDNA workaround in _triton.amd_compiler_workarounds.
-    lds_only_fences: bool = False
     accumulator_seed: int = 0
 
 

@@ -1128,7 +1128,7 @@ def test_all_reduce_decode_fallbacks_and_strided_affine_single_gpu() -> None:
 def test_all_reduce_prepare_input_rdna4_wave_cliff_keeps_warp32() -> None:
     """Fused all_reduce + prepare_input keeps warp32 (16 warps) on RDNA4 wave-cliff row counts."""
     # Simulate a 16-WGP RDNA4 GPU (gfx1200) in a fresh process where rows=64, block_k=4096
-    # hits 64 * 16 == 1024 == 16 * 64 waves (rdna4_wave32_grid_x(64, 16, num_wgps=16) == 65 != 64).
+    # hits 64 * 16 == 1024 == 16 * 64 waves (dodge_rdna4_wave_cliff(64, 16, num_wgps=16) == 65).
     script = f"""
 import json
 from pathlib import Path

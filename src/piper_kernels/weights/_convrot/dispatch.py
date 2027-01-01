@@ -9,6 +9,7 @@ import math
 
 import torch
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 
 from .int8.kernels.dequantize import convrot_int8_dequantize_groups_kernel
@@ -46,6 +47,7 @@ def dequantize_convrot_int8_out(
         q_slot_stride = 0
         s_slot_stride = 0
 
+    fence_opts = lds_only_fence_options(qdata.device)
     with device_context(qdata.device):
         convrot_int8_dequantize_groups_kernel[(total_flat_rows * tiles_per_row,)](
             qdata,
@@ -60,6 +62,7 @@ def dequantize_convrot_int8_out(
             group_size=group_size,
             spatial_size=spatial_size,
             num_warps=4,
+            **fence_opts,
         )
 
 
@@ -73,6 +76,7 @@ def rotate_input(
     """Materialize a grouped ConvRot transform into caller-owned storage."""
     rows, features = input.shape
     groups_per_row = features // group_size
+    fence_opts = lds_only_fence_options(input.device)
     with device_context(input.device):
         convrot_rotate_groups_kernel[(rows * groups_per_row,)](
             input,
@@ -81,6 +85,7 @@ def rotate_input(
             groups_per_row,
             group_size=group_size,
             num_warps=num_warps,
+            **fence_opts,
         )
 
 

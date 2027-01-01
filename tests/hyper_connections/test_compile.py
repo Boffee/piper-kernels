@@ -451,6 +451,7 @@ def test_stream_norm_kernels_compile_zero_spills(
             target,
             _flags("has_weight", static_streams=static_streams, block_h=block_h),
             num_warps,
+            hip_fences=True,
         )
     consts = _flags(
         "has_norm has_norm_weight",
@@ -459,7 +460,7 @@ def test_stream_norm_kernels_compile_zero_spills(
         block_h=block_h,
         **_fill(has_aux, "has_aux_read has_aux_norm has_aux_norm_weight"),
     )
-    _compile(stream_step_norm_kernel, target, consts, num_warps)
+    _compile(stream_step_norm_kernel, target, consts, num_warps, hip_fences=True)
 
 
 @pytest.mark.parametrize(
@@ -484,7 +485,8 @@ def test_hc_prologue_kernel_compiles_zero_spills(
         apply_norm=apply_norm,
         **_fill(apply_norm, "has_weight is_grouped_weight"),
     )
-    _compile(hc_prologue_kernel, target, consts, num_warps)
+    reloads_residual = apply_norm and not single_pass
+    _compile(hc_prologue_kernel, target, consts, num_warps, hip_fences=not reloads_residual)
 
 
 def _assert_ttir_writes(kernel: Any, kw: dict[str, object], expected: list[str]) -> None:

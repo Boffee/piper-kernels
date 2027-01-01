@@ -446,7 +446,7 @@ def run_router_stage1_tc(
         st_arg=st_arg,
         prep_chunks=prep_chunks,
         prep_kwargs=prep_kwargs,
-        fence_opts=lds_only_fence_options(plan.lds_only_fences),
+        fence_opts=lds_only_fence_options(target),
     )
     return partials
 

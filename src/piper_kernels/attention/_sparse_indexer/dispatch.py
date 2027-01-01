@@ -245,6 +245,7 @@ def _quantize_q_int8(
             block_d=max(16, next_power_of_2(d_idx)),
             use_pdl=use_pdl,
             num_warps=4,
+            **lds_only_fence_options(query.device),
         )
     return score_q, score_w
 
@@ -270,7 +271,9 @@ def _launch_fused_score_chunk(
     h_stride = ws.hist_buf.stride(0) if ws.hist_buf is not None else 0
     # Only set launch_pdl=True when waiting on our own preceding zero_hist kernel.
     pdl_opts = {"launch_pdl": True} if use_pdl_zero_hist else {}
-    lds_opts = lds_only_fence_options(radix_plan.lds_only_fences) if not use_fused_hist else {}
+    lds_opts = lds_only_fence_options(
+        AcceleratorTarget.from_device(ops.query.device), allow=not use_fused_hist
+    )
     with device_context(ops.query.device):
         if use_pdl_zero_hist:
             assert ws.hist_buf is not None
@@ -350,7 +353,6 @@ def _launch_score_chunk(
     q_start: int,
     cur_q: int,
     use_pdl: bool,
-    lds_only_fences: bool,
 ) -> None:
     """Score one query chunk into ``u_buf`` using ``sparse_indexer_score_kernel``."""
     batch, _, h_idx, d_idx = ops.query.shape
@@ -417,7 +419,7 @@ def _launch_score_chunk(
             use_pdl=use_pdl,
             num_warps=score_plan.num_warps,
             num_stages=score_plan.num_stages,
-            **lds_only_fence_options(lds_only_fences),
+            **lds_only_fence_options(ops.query.device),
             **pdl_opts,
         )
 
@@ -436,8 +438,9 @@ def _launch_radix_chunk(
 ) -> None:
     """Select deterministic top-k block IDs for one scored query chunk."""
     cur_rows = ws.u_buf.shape[0] * cur_q
+    target = AcceleratorTarget.from_device(ws.u_buf.device)
     pdl_opts = {"launch_pdl": True} if use_pdl else {}
-    lds_opts = lds_only_fence_options(radix_plan.lds_only_fences)
+    lds_opts = lds_only_fence_options(target)
     with device_context(ws.u_buf.device):
         if not (radix_plan.use_parallel_hist and ws.hist_buf is not None):
             kernels.sparse_indexer_radix_single_tile_kernel[(cur_rows,)](
@@ -581,6 +584,7 @@ def _launch_radix_chunk(
             clear_hist=clear_hist,
             use_pdl=use_pdl,
             num_warps=radix_plan.finalize_warps,
+            **lds_only_fence_options(target, allow=not has_cand_workspace),
             **pdl_opts,
         )
 
@@ -725,7 +729,6 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0913 - validated sparse_indexer_to
                 q_start=q_start,
                 cur_q=cur_q,
                 use_pdl=use_pdl,
-                lds_only_fences=radix_plan.lds_only_fences,
             )
         _launch_radix_chunk(
             ws,
@@ -870,6 +873,7 @@ def update_sparse_indexer_keys_dispatch_(  # noqa: PLR0913
             quantize_int8=is_int8,
             block_d=block_d,
             num_warps=4,
+            **lds_only_fence_options(device, allow=not has_tail),
         )
 
     return out_num_blocks

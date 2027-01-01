@@ -111,13 +111,9 @@ def select_minmax_scores(
     if backend is not None:
         plan = backend.plan_minmax_score(resolved, inputs)
     elif (amd_arch := resolve_amd_tuning(resolved)) is not None:
-        plan = plan_minmax_score_from_schedule(
-            amd_arch.minmax_score, resolved, inputs, lds_only_fences=True
-        )
+        plan = plan_minmax_score_from_schedule(amd_arch.minmax_score, resolved, inputs)
     elif (nv_arch := resolve_nvidia_tuning(resolved)) is not None:
-        plan = plan_minmax_score_from_schedule(
-            nv_arch.minmax_score, resolved, inputs, lds_only_fences=False
-        )
+        plan = plan_minmax_score_from_schedule(nv_arch.minmax_score, resolved, inputs)
     else:
         plan = None
     return None if plan is None else partial(_launch.minmax_scores, plan=plan)

@@ -239,7 +239,6 @@ def test_score_selection_is_independent_and_uses_operand_target(target, supporte
         assert isinstance(selected, partial)
         plan = selected.keywords["plan"]
         assert isinstance(plan, contracts.MinmaxScorePlan)
-        assert plan.lds_only_fences is target.is_amd_hip
         assert plan.block_m > 0
         assert plan.block_m & (plan.block_m - 1) == 0
         assert plan.block_n > 0
@@ -264,7 +263,6 @@ def test_score_selection_accepts_large_query_chunks(target, query_heads_per_kv_h
         assert isinstance(selected, partial)
         plan = selected.keywords["plan"]
         assert isinstance(plan, contracts.MinmaxScorePlan)
-        assert plan.lds_only_fences is target.is_amd_hip
         tile_areas.append(plan.block_m * plan.block_n)
         block_ms.append(plan.block_m)
     assert tile_areas == sorted(tile_areas)

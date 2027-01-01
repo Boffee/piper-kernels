@@ -11,8 +11,6 @@ from .tuning import AmdArchTuning, resolve_arch_tuning
 class AmdBackend(RingKVPlannerBase[AmdArchTuning]):
     """1-shot AMD RDNA4 ``ring_kv_attention`` planner bound to ``tuning.json`` (or an override)."""
 
-    _lds_only_fences = True
-
     def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning:
         resolved = resolve_arch_tuning(target)
         if resolved is None:

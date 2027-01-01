@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import torch
 import triton
 
-from piper_kernels._triton._amd.grid import rdna4_wave32_grid_x
+from piper_kernels._triton._amd.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 
@@ -52,10 +52,10 @@ def launch_int8_m1(
     inj_s = operands.inject_scale if operands.inject_scale is not None else operands.down_scale
     block_g = triton.next_power_of_2(operands.num_streams)
     hip_opts = lds_only_fence_options(True)
-    down_grid_x = rdna4_wave32_grid_x(
+    down_grid_x = dodge_rdna4_wave_cliff(
         triton.cdiv(operands.n_down, spec.down_block_n), spec.down_num_warps, num_wgps=spec.num_wgps
     )
-    up_grid_x = rdna4_wave32_grid_x(
+    up_grid_x = dodge_rdna4_wave_cliff(
         triton.cdiv(operands.hidden_dim, spec.up_block_h), spec.up_num_warps, num_wgps=spec.num_wgps
     )
 

@@ -218,7 +218,7 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
             head_dim=head_dim,
             num_warps=plan.num_warps,
             num_stages=plan.num_stages,
-            **lds_only_fence_options(plan.lds_only_fences),
+            **lds_only_fence_options(target),
         )
         if emit_partials:
             sinks_sh = int(sinks.stride(0)) if (sinks is not None and q_heads > 1) else 0
@@ -253,7 +253,7 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
                 block_s=plan.reduce_block_s,
                 head_dim=head_dim,
                 num_warps=plan.reduce_num_warps,
-                **lds_only_fence_options(plan.lds_only_fences),
+                **lds_only_fence_options(target),
                 **epilogue_kwargs,
             )
     if epilogue is not None:

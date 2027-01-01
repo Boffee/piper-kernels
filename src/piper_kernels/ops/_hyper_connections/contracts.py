@@ -97,7 +97,6 @@ class HcPrepareTcPlan:
     prep_default_warps: int = 8
     reduce_num_stages: int = 2
     use_pdl: bool = False
-    lds_only_fences: bool = False
 
     def allows_rows(self, rows: int) -> bool:
         """Return ``True`` when ``rows`` fits within ``max_fused_rows`` (``None`` = unbounded)."""

@@ -5,6 +5,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- **AMD RDNA4 wave-cliff & LDS-only fence unification:** collapsed `rdna4_wave32_grid_x`,
+  `dodge_rdna4_wave_cliff`, and five ad-hoc `pad_ctas` overrides into one silicon-verified,
+  SymInt-safe `dodge_rdna4_wave_cliff(grid_x, waves_per_cta, *, grid_other=1, target=None,
+  num_wgps=0)` helper (decoupled from ConvRot `use_warp32`), extending wave-cliff dodging to
+  `_norm` (up to 3.6× faster at cliff row counts on RX 9070 XT), `_hyper_connections` stream
+  ops, `_dynamic_conv`, and `_moe_router`. Removed static `lds_only_fences` plan-field
+  plumbing from 10 feature contracts/planners, added `extra_attrs` and `torch.device` support
+  to `lds_only_fence_options`, enabled LDS-only fences across all remaining safe multi-warp
+  barrier kernels, and added permanent AST guardrails in `tests/architecture/` enforcing
+  coverage and blocking unconditional opt-ins on `tl.debug_barrier()` / `scope="sys"` kernels.
+
 ## [0.14.2] - 2027-01-01
 
 ### Changed

@@ -67,7 +67,6 @@ def _cdiv(a: int, b: int) -> int:
 
 
 def _pin_plan(
-    target: AcceleratorTarget,
     cfg: TileConfig,
     reduce_cfg: BlockConfig,
     *,
@@ -93,7 +92,6 @@ def _pin_plan(
         split_k=split_k,
         reduce_block_s=rbs,
         reduce_num_warps=rnw,
-        lds_only_fences=target.is_amd_hip,
     )
 
 
@@ -205,7 +203,6 @@ def prepare_attn_wave_stage(
                 _run_fixture,
                 _spill_fix(sq, qh, kvh, ex, dt),
                 _pin_plan(
-                    target,
                     cfg,
                     reduce_cfg,
                     seq_q=sq,
@@ -272,7 +269,6 @@ def prepare_attn_wave_stage(
                 _sk: Callable[[int], int] = sk_fn,
             ) -> torch.Tensor:
                 plan = _pin_plan(
-                    target,
                     cfg,
                     reduce_cfg,
                     seq_q=_sq,
@@ -313,7 +309,6 @@ def prepare_attn_wave_stage(
             )
         else:
             plan = _pin_plan(
-                target,
                 cfg,
                 reduce_cfg,
                 seq_q=seq_q,
@@ -377,7 +372,6 @@ def prepare_reduce_trait_stage(
                 _run_fixture,
                 fix,
                 _pin_plan(
-                    target,
                     attn_tile,
                     cfg,
                     seq_q=4,

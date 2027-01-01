@@ -5,8 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._dynamo.source import ConstantSource
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from piper_kernels._triton import targets as targets_mod
 from piper_kernels._triton._amd.accumulator_seed import (
@@ -17,7 +19,6 @@ from piper_kernels._triton._amd.accumulator_seed import (
 )
 from piper_kernels._triton.grid import (
     dodge_rdna4_wave_cliff,
-    rdna4_wave32_grid_x,
     warp32_launch_config,
 )
 from piper_kernels._triton.targets import (
@@ -479,47 +480,61 @@ def test_last_level_cache_bytes_defaults_and_device_probe(
 def test_rdna4_wave_grid_scales_period_by_target_and_live_wgps() -> None:
     gfx1200 = AcceleratorTarget("hip", "gfx1200")
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    sm120 = AcceleratorTarget("cuda", "sm120")
 
-    # gfx1201 (32 WGPs * 64 waves/WGP = 2048): dodges 2048 waves, leaves 1024 untouched.
-    assert rdna4_wave32_grid_x(1024, 1, target=gfx1201) == 1024
-    assert rdna4_wave32_grid_x(2048, 1, target=gfx1201) == 2049
-    assert rdna4_wave32_grid_x(512, 4, target=gfx1201) == 513
+    # Non-HIP targets pass grid_x through unchanged; non-positive grid_x is preserved.
+    assert dodge_rdna4_wave_cliff(2048, 1, target=sm120) == 2048
+    assert dodge_rdna4_wave_cliff(2048, 1, target=AcceleratorTarget("hip", "gfx942")) == 2048
+    assert dodge_rdna4_wave_cliff(2048, 1, target=AcceleratorTarget("hip")) == 2048
+    assert dodge_rdna4_wave_cliff(0, 4, target=gfx1201) == 0
+    assert dodge_rdna4_wave_cliff(0, 16, target=gfx1200) == 0
+
+    # gfx1201 (32 WGPs * 64 waves/WGP = 2048): dodges [2048-lead..2048] to 2048+32.
+    assert dodge_rdna4_wave_cliff(1024, 1, target=gfx1201) == 1024
+    assert dodge_rdna4_wave_cliff(2032, 1, target=gfx1201) == 2032
+    assert dodge_rdna4_wave_cliff(2033, 1, target=gfx1201) == 2080
+    assert dodge_rdna4_wave_cliff(2048, 1, target=gfx1201) == 2080
+    assert dodge_rdna4_wave_cliff(508, 4, target=gfx1201) == 508
+    assert dodge_rdna4_wave_cliff(509, 4, target=gfx1201) == 520
+    assert dodge_rdna4_wave_cliff(512, 4, target=gfx1201) == 520
+    # 4-SE round-robin window at nw=8 (253..256 -> 260) and nw=16 (125..128 -> 130).
+    assert dodge_rdna4_wave_cliff(252, 8, target=gfx1201) == 252
+    assert dodge_rdna4_wave_cliff(253, 8, target=gfx1201) == 260
+    assert dodge_rdna4_wave_cliff(124, 16, target=gfx1201) == 124
+    assert dodge_rdna4_wave_cliff(125, 16, target=gfx1201) == 130
+    assert dodge_rdna4_wave_cliff(128, 16, target=gfx1201) == 130
+    # 2-D grid_other accounts for total waves across grid_x * grid_other.
+    assert dodge_rdna4_wave_cliff(254, 4, grid_other=2, target=gfx1201) == 254
+    assert dodge_rdna4_wave_cliff(255, 4, grid_other=2, target=gfx1201) == 260
+    assert dodge_rdna4_wave_cliff(256, 4, grid_other=2, target=gfx1201) == 260
 
     # gfx1200 (16 WGPs * 64 waves/WGP = 1024): dodges both 1024 and 2048 waves.
-    assert rdna4_wave32_grid_x(1024, 1, target=gfx1200) == 1025
-    assert rdna4_wave32_grid_x(2048, 1, target=gfx1200) == 2049
-    assert rdna4_wave32_grid_x(256, 4, target=gfx1200) == 257
+    assert dodge_rdna4_wave_cliff(1008, 1, target=gfx1200) == 1008
+    assert dodge_rdna4_wave_cliff(1009, 1, target=gfx1200) == 1040
+    assert dodge_rdna4_wave_cliff(1024, 1, target=gfx1200) == 1040
+    assert dodge_rdna4_wave_cliff(2048, 1, target=gfx1200) == 2064
+    assert dodge_rdna4_wave_cliff(256, 4, target=gfx1200) == 260
 
     # Explicit live WGP count overrides arch defaults (e.g., 28-WGP SKU -> 1792-wave period).
-    assert rdna4_wave32_grid_x(1792, 1, target=gfx1201, num_wgps=28) == 1793
-    assert rdna4_wave32_grid_x(2048, 1, target=gfx1201, num_wgps=28) == 2048
+    assert dodge_rdna4_wave_cliff(1792, 1, target=gfx1201, num_wgps=28) == 1792 + 28
+    assert dodge_rdna4_wave_cliff(2048, 1, target=gfx1201, num_wgps=28) == 2048
 
-    # warp32_launch_config forwards target and live num_wgps so gfx1200 / cut-down SKUs scale.
-    assert warp32_launch_config(gfx1200, 256, 1024, 256, default_num_warps=4) == (True, 4, 257)
+    # Padding is idempotent and skips futile padding when waves_per_cta >= period - lead.
+    padded = dodge_rdna4_wave_cliff(256, 4, target=gfx1200)
+    assert dodge_rdna4_wave_cliff(padded, 4, target=gfx1200) == padded
+    assert dodge_rdna4_wave_cliff(8, 1024, target=gfx1200) == 8
+
+    # warp32_launch_config dodges RDNA4 wave cliffs both with and without warp32 rotation.
+    assert warp32_launch_config(gfx1200, 256, 1024, 256, default_num_warps=4) == (True, 4, 260)
     assert warp32_launch_config(gfx1201, 256, 1024, 256, default_num_warps=4) == (True, 4, 256)
-    assert warp32_launch_config(gfx1201, 512, 1024, 256, default_num_warps=4) == (True, 4, 513)
+    assert warp32_launch_config(gfx1201, 512, 1024, 256, default_num_warps=4) == (True, 4, 520)
     assert warp32_launch_config(gfx1201, 448, 1024, 256, default_num_warps=4, num_wgps=28) == (
         True,
         4,
-        449,
+        455,
     )
-
-    # dodge_rdna4_wave_cliff scales period, cliff_lo, and default pad by target / live WGP count.
-    assert dodge_rdna4_wave_cliff(1024, 1, target=gfx1201) == 1024
-    assert dodge_rdna4_wave_cliff(2048, 1, target=gfx1201) == 2048 + 32
-    assert dodge_rdna4_wave_cliff(1024, 1, target=gfx1200) == 1024 + 16
-    assert dodge_rdna4_wave_cliff(1009, 1, target=gfx1200) == 1024 + 16
-    assert dodge_rdna4_wave_cliff(1008, 1, target=gfx1200) == 1008
-    assert dodge_rdna4_wave_cliff(1792, 1, target=gfx1201, num_wgps=28) == 1792 + 28
-    # Padding is idempotent and skips futile padding when waves_per_cta is a multiple of period.
-    padded = dodge_rdna4_wave_cliff(256, 4, target=gfx1200)
-    assert padded == 256 + 4
-    assert dodge_rdna4_wave_cliff(padded, 4, target=gfx1200) == padded
-    assert dodge_rdna4_wave_cliff(8, 1024, target=gfx1200) == 8
-    with pytest.raises(ValueError, match="AMD HIP target"):
-        rdna4_wave32_grid_x(1024, 1, target=AcceleratorTarget("cuda", "sm120"))
-    with pytest.raises(ValueError, match="AMD HIP target"):
-        dodge_rdna4_wave_cliff(1024, 1, target=AcceleratorTarget("cuda", "sm120"))
+    assert warp32_launch_config(gfx1201, 128, 8192, 256, default_num_warps=16) == (False, 16, 130)
+    assert warp32_launch_config(sm120, 512, 1024, 256, default_num_warps=4) == (True, 4, 512)
 
 
 def test_nvidia_max_active_ctas_per_sm() -> None:
@@ -579,15 +594,21 @@ def test_device_property_probes_under_torch_compile() -> None:
         _, _, grid_x = warp32_launch_config(
             gfx1201, x.shape[0], 1024, 256, default_num_warps=4, num_wgps=wgps
         )
-        return x + (wgps + llc + grid_x * 0)
+        grid_1d = dodge_rdna4_wave_cliff(x.shape[0], 16, target=gfx1201, num_wgps=wgps)
+        grid_2d = dodge_rdna4_wave_cliff(x.shape[0], 4, grid_other=2, target=gfx1201, num_wgps=wgps)
+        return x + (wgps + llc + grid_x * 0 + (grid_1d + grid_2d) * 0)
 
     torch.compiler.reset()
     try:
         out1 = fn_cpu(torch.ones((16, 4)))
-        out2 = fn_cpu(torch.ones((512, 4)))
+        out2 = fn_cpu(torch.ones((128, 4)))
+        out3 = fn_cpu(torch.ones((256, 4)))
+        out4 = fn_cpu(torch.ones((512, 4)))
         assert counter.frame_count == 1
         torch.testing.assert_close(out1, torch.ones((16, 4)))
-        torch.testing.assert_close(out2, torch.ones((512, 4)))
+        torch.testing.assert_close(out2, torch.ones((128, 4)))
+        torch.testing.assert_close(out3, torch.ones((256, 4)))
+        torch.testing.assert_close(out4, torch.ones((512, 4)))
 
         # On CPU-only hosts, verify compiling before eager cache dicts are populated installs no
         # dict-missing guards on _SM_COUNT_CACHE / _LLC_BYTES_CACHE (live GPU coverage below).
@@ -614,6 +635,41 @@ def test_device_property_probes_under_torch_compile() -> None:
         targets_mod._SM_COUNT_CACHE.pop(125, None)
         targets_mod._LLC_BYTES_CACHE.pop(125, None)
         torch.compiler.reset()
+
+
+def test_dodge_rdna4_wave_cliff_unbacked_symint_and_zero() -> None:
+    """Verify data-dependent unbacked SymInts and ShapeEnv SymInt(0) trace with 0 guards."""
+    gfx1201 = AcceleratorTarget("hip", "gfx1201")
+    counter = CompileCounterWithBackend("eager")
+
+    @torch.compile(backend=counter, fullgraph=True, dynamic=True)
+    def fn_unbacked(mask: torch.Tensor) -> torch.Tensor:
+        n = mask.nonzero().shape[0]
+        g = dodge_rdna4_wave_cliff(n, 4, target=gfx1201, num_wgps=32)
+        return mask.new_full((1,), g, dtype=torch.int64)
+
+    torch.compiler.reset()
+    try:
+        for count, expected_grid in ((0, 0), (5, 5), (512, 520)):
+            mask = torch.zeros((600,), dtype=torch.bool)
+            if count > 0:
+                mask[:count] = True
+            assert int(fn_unbacked(mask).item()) == expected_grid
+        assert counter.frame_count == 1
+    finally:
+        torch.compiler.reset()
+
+    shape_env = ShapeEnv()
+    s0 = shape_env.create_symintnode(
+        shape_env.create_symbol(
+            0, source=ConstantSource("s0"), positive=False, do_not_specialize_zero_one=True
+        ),
+        hint=0,
+    )
+    padded_s0 = dodge_rdna4_wave_cliff(s0, 4, target=gfx1201, num_wgps=32)
+    assert isinstance(padded_s0, torch.SymInt)
+    assert int(padded_s0.node.hint) == 0
+    assert not shape_env.guards
 
 
 @pytest.mark.gpu

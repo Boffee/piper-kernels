@@ -238,7 +238,7 @@ def _run_int8_prefill_chunk(
             num_sms=num_sms,
         )
     )
-    compiler_options = _launch.int8_prefill_compiler_options(schedule)
+    compiler_options = _launch.int8_prefill_compiler_options(schedule, ctx.target)
     bucket_block_m = schedule.block_m
     up_block_n = down_block_n = schedule.block_n
     up_gluon: TrellisGluonProjPlan | None = None
@@ -321,7 +321,6 @@ def _run_int8_prefill_chunk(
             group_size=ctx.weights.group_size,
             use_compact_map=True,
             allow_pdl=ctx.backend.use_pdl(ctx.target),
-            lds_only_fences=ctx.backend.lds_only_fences(ctx.target),
             num_wgps=device_multiprocessor_count(device),
         )
         _launch.launch_int8_activate_quant(

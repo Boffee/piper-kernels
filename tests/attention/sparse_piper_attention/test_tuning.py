@@ -27,7 +27,6 @@ def test_nvidia_sm8x_production_plans_match_reference_policy(arch: str) -> None:
     target = AcceleratorTarget("cuda", arch)
     score = nv_backend.BACKEND.plan_minmax_score(target, contracts.MinmaxScoreInputs(64))
     assert score is not None
-    assert score.lds_only_fences is False
     for head_dim in (64, 128, 256):
         prep_mm = nv_backend.BACKEND.plan_prep(
             target, contracts.PrepInputs(head_dim, contracts.MINMAX_ROUTING)
@@ -69,8 +68,6 @@ def test_nvidia_sm12x_production_plans_match_reference_policy(arch: str) -> None
     )
     assert small is not None
     assert large is not None
-    assert small.lds_only_fences is False
-    assert large.lds_only_fences is False
     assert small.block_m * small.block_n <= large.block_m * large.block_n
 
     for head_dim in (64, 128, 256):
@@ -108,8 +105,6 @@ def test_amd_rdna4_production_plans_match_reference_policy(arch: str) -> None:
     )
     assert small is not None
     assert large is not None
-    assert small.lds_only_fences is True
-    assert large.lds_only_fences is True
     assert small.block_m * small.block_n <= large.block_m * large.block_n
 
     expected_amd_plans = {
@@ -319,16 +314,14 @@ def test_attention_schedule_invariants(head_dim: int) -> None:
 
 
 @pytest.mark.parametrize(
-    ("backend_mod", "target", "expect_lds_only_fences"),
+    ("backend_mod", "target"),
     [
-        (nv_backend, AcceleratorTarget("cuda", "sm120"), False),
-        (amd_backend, AcceleratorTarget("hip", "gfx1201"), True),
+        (nv_backend, AcceleratorTarget("cuda", "sm120")),
+        (amd_backend, AcceleratorTarget("hip", "gfx1201")),
     ],
     ids=["sm120", "rdna4"],
 )
-def test_minmax_score_schedules_have_valid_tiles_and_scale_with_grid(
-    backend_mod, target, expect_lds_only_fences
-) -> None:
+def test_minmax_score_schedules_have_valid_tiles_and_scale_with_grid(backend_mod, target) -> None:
     schedules = [
         backend_mod.BACKEND.plan_minmax_score(
             target, contracts.MinmaxScoreInputs(query_blocks=blocks, key_blocks=256, batch_heads=8)
@@ -341,6 +334,5 @@ def test_minmax_score_schedules_have_valid_tiles_and_scale_with_grid(
         assert _is_power_of_two(schedule.block_n)
         assert _is_power_of_two(schedule.block_k)
         assert 128 % schedule.block_k == 0
-        assert schedule.lds_only_fences is expect_lds_only_fences
     areas = [s.block_m * s.block_n for s in schedules if s is not None]
     assert areas[-1] >= areas[0]

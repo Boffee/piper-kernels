@@ -14,7 +14,6 @@ class AmdBackend:
 
     accelerator_backend: Literal["hip"] = "hip"
     reciprocal_scale: bool = True
-    lds_only_fences: bool = True
     pass_fused_rotate_rows: bool = True
     prefer_last_cta_head_epilogue: bool = True
 

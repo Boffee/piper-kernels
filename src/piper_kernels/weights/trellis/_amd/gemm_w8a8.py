@@ -731,15 +731,8 @@ def gemm_w8a8_tile_accumulate(
 
 def gemm_w8a8_compiler_options() -> dict[str, object]:
     """Return RDNA4 scheduling and LDS-only barrier attributes for W8A8 Gluon kernels."""
-    fence_attrs = lds_only_fence_options(True).get("llvm_fn_attrs", ())
-    assert isinstance(fence_attrs, tuple)
-    return {
-        "llvm_fn_attrs": (
-            ("amdgpu-sched-strategy", "iterative-ilp"),
-            # Barriers here only guard LDS tile reuse, so prefetches need not drain.
-            *fence_attrs,
-        )
-    }
+    # Barriers here only guard LDS tile reuse, so prefetches need not drain.
+    return lds_only_fence_options(True, extra_attrs=(("amdgpu-sched-strategy", "iterative-ilp"),))
 
 
 __all__ = [

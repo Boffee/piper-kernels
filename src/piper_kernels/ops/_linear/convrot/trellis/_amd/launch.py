@@ -293,6 +293,7 @@ def launch_gemv(
             uniform_bpb(bitstreams, block_scales, row_offsets),
             **constexprs,
             num_warps=spec.num_warps,
+            **lds_only_fence_options(True),
         )
 
 
@@ -322,6 +323,7 @@ def launch_gemv_multi(
             slots.blocks_per_row,
             **constexprs,
             num_warps=spec.num_warps,
+            **lds_only_fence_options(True),
         )
 
 

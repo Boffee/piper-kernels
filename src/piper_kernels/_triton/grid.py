@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from typing import overload
+
 import torch
 
-from ._amd.grid import dodge_rdna4_wave_cliff, rdna4_wave32_grid_x
+from ._amd.grid import dodge_rdna4_wave_cliff
 from .targets import MAX_GRID_DIM_Y, AcceleratorTarget
 
 _WARP32_GROUP_SIZES = (16, 64, 256)
@@ -83,6 +85,42 @@ def warp32_num_warps(block_size: int) -> int:
     return 16
 
 
+@overload
+def warp32_launch_config(
+    target: AcceleratorTarget,
+    rows: int,
+    block_size: int,
+    group_size: int,
+    *,
+    default_num_warps: int,
+    num_wgps: int = 0,
+) -> tuple[bool, int, int]: ...
+
+
+@overload
+def warp32_launch_config(
+    target: AcceleratorTarget,
+    rows: torch.SymInt,
+    block_size: int,
+    group_size: int,
+    *,
+    default_num_warps: int,
+    num_wgps: int = 0,
+) -> tuple[bool, int, torch.SymInt]: ...
+
+
+@overload
+def warp32_launch_config(
+    target: AcceleratorTarget,
+    rows: int | torch.SymInt,
+    block_size: int,
+    group_size: int,
+    *,
+    default_num_warps: int,
+    num_wgps: int = 0,
+) -> tuple[bool, int, int | torch.SymInt]: ...
+
+
 def warp32_launch_config(
     target: AcceleratorTarget,
     rows: int | torch.SymInt,
@@ -92,16 +130,11 @@ def warp32_launch_config(
     default_num_warps: int,
     num_wgps: int = 0,
 ) -> tuple[bool, int, int | torch.SymInt]:
-    """Resolve ``(use_warp32, num_warps, grid_x)`` for 1-CTA/row warp32 launches."""
-    if not supports_warp32_rotation(target, block_size, group_size):
-        return False, default_num_warps, rows
-    num_warps = warp32_num_warps(block_size)
-    grid_x = (
-        rdna4_wave32_grid_x(rows, num_warps, target=target, num_wgps=num_wgps)
-        if target.is_amd_hip
-        else rows
-    )
-    return True, num_warps, grid_x
+    """Resolve ``(use_warp32, num_warps, grid_x)`` for 1-CTA/row launches."""
+    use_warp32 = supports_warp32_rotation(target, block_size, group_size)
+    num_warps = warp32_num_warps(block_size) if use_warp32 else default_num_warps
+    grid_x = dodge_rdna4_wave_cliff(rows, num_warps, target=target, num_wgps=num_wgps)
+    return use_warp32, num_warps, grid_x
 
 
 def can_fuse_all_reduce_rows(
@@ -123,7 +156,6 @@ def can_fuse_all_reduce_rows(
 __all__ = [
     "can_fuse_all_reduce_rows",
     "dodge_rdna4_wave_cliff",
-    "rdna4_wave32_grid_x",
     "select_block_grid",
     "supports_warp32_rotation",
     "warp32_launch_config",

@@ -109,7 +109,7 @@ def launch_candidate_selector(
     block_k, block_r, num_warps = select_schedule(
         top_k, rank, may_be_stochastic=controls.may_be_stochastic, return_probs=return_probs
     )
-    fence_opts = lds_only_fence_options(AcceleratorTarget.from_device(candidate_ids.device))
+    fence_opts = lds_only_fence_options(candidate_ids.device)
 
     with device_context(candidate_ids.device):
         candidate_selector_kernel[(batch,)](
