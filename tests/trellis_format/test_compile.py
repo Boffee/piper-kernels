@@ -24,6 +24,7 @@ from piper_kernels.weights.trellis._encoder.kernels import (
     trellis_encode_estimate_scales_kernel,
     trellis_encode_pack_states_kernel,
     trellis_encode_refit_scale_kernel,
+    trellis_encode_refit_scale_schur_kernel,
     trellis_encode_score_multipliers_kernel,
 )
 
@@ -269,6 +270,51 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
             ),
             {"num_warps": 4, "enable_fp_fusion": False},
         ),
+        *(
+            (
+                ASTSource(
+                    trellis_encode_refit_scale_schur_kernel,
+                    {
+                        "w_col_ptr": "*fp32",
+                        "states_ptr": "*i32",
+                        "row_scale_ptr": "*fp32",
+                        "base_codes_ptr": "*u8",
+                        "l_bb_ptr": "*fp32",
+                        "out_codes_ptr": "*u8",
+                        "q_out_ptr": "*i8",
+                        "w_orig_ptr": "*fp32",
+                        "delta_out_ptr": "*fp32",
+                        "rows_per_slot": "i32",
+                        "l_bb_slot_stride": "i64",
+                        "out_codes_slot_stride": "i64",
+                        "out_codes_row_stride": "i32",
+                        "q_slot_stride": "i64",
+                        "q_row_stride": "i32",
+                        "w_orig_slot_stride": "i64",
+                        "w_orig_row_stride": "i32",
+                        "delta_slot_stride": "i64",
+                        "delta_row_stride": "i32",
+                    },
+                    constexprs={
+                        "block_size": block_size,
+                        "bm": 32,
+                        "bk": min(block_size, 32),
+                        "bn": min(block_size, 64),
+                        "radius": 8,
+                        "write_delta": write_delta,
+                    },
+                ),
+                {"num_warps": 8 if block_size >= 64 else 4, "num_stages": 1},
+            )
+            for block_size, write_delta in (
+                (16, True),
+                (32, True),
+                (64, True),
+                (128, True),
+                (256, True),
+                (256, False),
+            )
+        ),
         (
             ASTSource(
                 trellis_encode_pack_states_kernel,
@@ -332,7 +378,11 @@ def test_encoder_triton_kernels_compile(
 
 def test_encoder_triton_kernels_sm86_smoke_compile() -> None:
     """Smoke-check identical-PTX sm86 on the heaviest encoder and traceback Triton kernels."""
-    smoke_names = {"trellis_encode_refit_scale_kernel", "trellis_viterbi_traceback_nvidia_kernel"}
+    smoke_names = {
+        "trellis_encode_refit_scale_kernel",
+        "trellis_encode_refit_scale_schur_kernel",
+        "trellis_viterbi_traceback_nvidia_kernel",
+    }
     smoke = [
         (source, options)
         for source, options in _encoder_triton_sources()

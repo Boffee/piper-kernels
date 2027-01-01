@@ -15,8 +15,11 @@ from ._layout import resolve_block_size, validate_block_size
 _DEFAULT_HESSIAN_DAMPING = 0.1
 _HESSIAN_DAMPING_MULTIPLIERS = (1.0, 2.0, 5.0, 10.0, 25.0)
 _SUPPORTED_HESSIAN_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+# Keep K >= 4096 at 1 slot/chunk (64 MiB L2-resident); batch K <= 2048 up to 256 MiB for cuSOLVER.
 _MAX_FACTOR_FP32_BYTES = 64 << 20
-_INPLACE_TILE = 2048
+_MAX_FACTOR_SMALL_FP32_BYTES = 256 << 20
+_SMALL_HESSIAN_MAX_COLS = 2048
+_FP64_CAST_TILE = 2048
 
 
 def _validate_damping(damping: float) -> float:
@@ -87,63 +90,16 @@ def _validate_raw_hessian(hessian: object, *, group_size: int, block_size: int |
     )
 
 
-def _symmetrize_inplace(h: torch.Tensor, *, tile: int = _INPLACE_TILE) -> None:
-    """Replace ``h`` (``[B, K, K]``) with ``0.5 * (h + h^T)`` in-place via tiled scratch."""
-    cols = h.shape[-1]
-    for r in range(0, cols, tile):
-        r_end = min(cols, r + tile)
-        diag_block = h[:, r:r_end, r:r_end]
-        diag_block.copy_((diag_block + diag_block.transpose(-1, -2)).mul_(0.5))
-        for c in range(r_end, cols, tile):
-            c_end = min(cols, c + tile)
-            upper = h[:, r:r_end, c:c_end]
-            lower = h[:, c:c_end, r:r_end]
-            avg = (upper + lower.transpose(-1, -2)).mul_(0.5)
-            upper.copy_(avg)
-            lower.copy_(avg.transpose(-1, -2))
-
-
-def _transpose_inplace(h: torch.Tensor, *, tile: int = _INPLACE_TILE) -> None:
-    """Transpose square ``h`` (``[B, K, K]``) in-place via tiled scratch."""
-    cols = h.shape[-1]
-    for r in range(0, cols, tile):
-        r_end = min(cols, r + tile)
-        diag_block = h[:, r:r_end, r:r_end]
-        diag_block.copy_(diag_block.transpose(-1, -2).contiguous())
-        for c in range(r_end, cols, tile):
-            c_end = min(cols, c + tile)
-            upper = h[:, r:r_end, c:c_end]
-            lower = h[:, c:c_end, r:r_end]
-            saved = upper.clone()
-            upper.copy_(lower.transpose(-1, -2))
-            lower.copy_(saved.transpose(-1, -2))
-
-
-def _rotate_last_dim_inplace(
-    h: torch.Tensor, group_size: int, *, tile: int = _INPLACE_TILE
-) -> None:
-    """Apply ConvRot ``rotate_groups`` along the last dim of ``[B, K, K]`` in row chunks."""
-    cols = h.shape[-1]
-    for r in range(0, cols, tile):
-        r_end = min(cols, r + tile)
-        h[:, r:r_end, :].copy_(rotate_groups(h[:, r:r_end, :], group_size))
-
-
-def _make_contiguous_inplace(h: torch.Tensor) -> torch.Tensor:
-    """Make square ``[B, K, K]`` C-contiguous in-place when column-major (Cholesky output)."""
-    if h.is_contiguous():
-        return h
-    if h.transpose(-1, -2).is_contiguous():
-        c_view = h.transpose(-1, -2)
-        _transpose_inplace(c_view)
-        return c_view
-    return h.contiguous()
-
-
 def _cholesky_failed(l_c: torch.Tensor, info: torch.Tensor) -> torch.Tensor:
     """Flag failed Cholesky slots, catching CUDA ``B == 1`` last-pivot ``info == 0`` NaNs."""
     diag = l_c.diagonal(dim1=-2, dim2=-1)
     return (info != 0) | ~(torch.isfinite(diag) & (diag > 0.0)).all(dim=-1)
+
+
+def _equilibrate_inplace(h: torch.Tensor, ratio: torch.Tensor) -> None:
+    """Rescale symmetric batch ``h`` in-place by ``diag(ratio)`` and set diagonal to 1."""
+    h.mul_(ratio[:, :, None]).mul_(ratio[:, None, :])
+    h.diagonal(dim1=-2, dim2=-1).fill_(1.0)
 
 
 def _cholesky_with_damping_retry(
@@ -182,8 +138,7 @@ def _cholesky_with_damping_retry(
         if try_slots.numel() == batch:
             # All slots run (pass 0 for valid batches and all 2-D retries): reuse h_rot in-place.
             l_c = None
-            h_rot.mul_(ratio[:, :, None]).mul_(ratio[:, None, :])
-            h_rot.diagonal(dim1=-2, dim2=-1).fill_(1.0)
+            _equilibrate_inplace(h_rot, ratio)
             s_base = s_cand
             l_try, info = torch.linalg.cholesky_ex(h_rot)
             l_c = l_try
@@ -195,22 +150,23 @@ def _cholesky_with_damping_retry(
                 used_damping = max(used_damping, cand)
             continue
 
-        # Partial 3-D subset (only possible when batch >= 2, so total chunk <= 64 MiB).
+        # Partial 3-D subset (only possible when batch >= 2, within the chunk FP32 budget).
         h_sub = h_rot.index_select(0, try_slots)
-        h_sub.mul_(ratio[:, :, None]).mul_(ratio[:, None, :])
-        h_sub.diagonal(dim1=-2, dim2=-1).fill_(1.0)
+        _equilibrate_inplace(h_sub, ratio)
         h_rot.index_copy_(0, try_slots, h_sub)
         s_base.index_copy_(0, try_slots, s_cand)
         l_sub, info_sub = torch.linalg.cholesky_ex(h_sub)
+        del h_sub
         ok_local = ~_cholesky_failed(l_sub, info_sub)
         if bool(ok_local.any()):
             l_c = torch.empty_like(h_rot) if l_c is None else l_c
-            ok_slots = try_slots[ok_local]
-            l_c.index_copy_(0, ok_slots, l_sub[ok_local])
-            s_final.index_copy_(0, ok_slots, s_cand[ok_local])
+            all_ok = bool(ok_local.all())
+            ok_slots = try_slots if all_ok else try_slots[ok_local]
+            l_c.index_copy_(0, ok_slots, l_sub if all_ok else l_sub[ok_local])
+            s_final.index_copy_(0, ok_slots, s_cand if all_ok else s_cand[ok_local])
             failed[ok_slots] = False
             used_damping = max(used_damping, cand)
-        del h_sub, l_sub
+        del l_sub
 
     if bool(failed.any()) or l_c is None:
         raise ValueError("trellis Hessian is not positive definite")
@@ -221,6 +177,7 @@ def _resolve_scales_and_zero_mask(
     tensor: torch.Tensor, *, damping: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validate finiteness and return per-slot ``(safe_scales, zero_mask)`` without copying."""
+    # Joint (-2, -1) reduction avoids both flatten(-2) copies and single-dim CUDA strided scratch.
     mins = tensor.amin(dim=(-2, -1))
     maxs = tensor.amax(dim=(-2, -1))
     if not bool(torch.isfinite(mins).all()) or not bool(torch.isfinite(maxs).all()):
@@ -240,8 +197,8 @@ def _normalize_chunk_fp32(
     if chunk.dtype is torch.float64:
         safe_scales, zero_mask = _resolve_scales_and_zero_mask(chunk, damping=damping)
         scales_dev = safe_scales.to(device=h_batch.device)[:, None, None]
-        for r in range(0, chunk.shape[-1], _INPLACE_TILE):
-            r_end = min(chunk.shape[-1], r + _INPLACE_TILE)
+        for r in range(0, chunk.shape[-1], _FP64_CAST_TILE):
+            r_end = min(chunk.shape[-1], r + _FP64_CAST_TILE)
             tile = chunk[:, r:r_end, :].to(device=h_batch.device, copy=True)
             tile.div_(scales_dev)
             h_batch[:, r:r_end, :].copy_(tile)
@@ -267,11 +224,16 @@ def _factorize_batch_fp32(
     batch, cols, _ = h_batch.shape
     blocks = cols // block_size
 
-    _symmetrize_inplace(h_batch)
-    _rotate_last_dim_inplace(h_batch, group_size)
-    _transpose_inplace(h_batch)
-    _rotate_last_dim_inplace(h_batch, group_size)
-    _symmetrize_inplace(h_batch)
+    # Symmetrizing once after M^T H M is exact in real arithmetic (for near-symmetric Hessians).
+    # Dropping each predecessor before the next op keeps peak scratch <= 2x (matching cholesky_ex).
+    h_rot1 = rotate_groups(h_batch, group_size)
+    del h_batch
+    h_t = h_rot1.transpose(-1, -2).contiguous()
+    del h_rot1
+    h_rot2 = rotate_groups(h_t, group_size)
+    del h_t
+    h_batch = h_rot2.add(h_rot2.transpose(-1, -2)).mul_(0.5)
+    del h_rot2
 
     diag_orig = h_batch.diagonal(dim1=-2, dim2=-1).clone()
     pos_mask = diag_orig > 0.0
@@ -295,16 +257,19 @@ def _factorize_batch_fp32(
         (batch, blocks, block_size, block_size), dtype=torch.float32, device=device
     )
     eye_t = torch.eye(block_size, dtype=torch.float32, device=device)
+    s_inv = s_final.reciprocal()
     for b in range(blocks):
         s, e = b * block_size, (b + 1) * block_size
-        l_c_bb = l_c[:, s:e, s:e].clone()
-        block_factors[:, b].copy_(l_c_bb * s_final[:, s:e, None])
+        l_c_bb = l_c[:, s:e, s:e]
+        block_factors[:, b].copy_(l_c_bb)
         if e < cols:
             solved = torch.linalg.solve_triangular(l_c_bb, l_c[:, e:, s:e], upper=False, left=False)
-            solved.mul_(s_final[:, e:, None] / s_final[:, None, s:e])
+            solved.mul_(s_final[:, e:, None]).mul_(s_inv[:, None, s:e])
             l_c[:, e:, s:e].copy_(solved)
         l_c[:, s:e, s:e].copy_(eye_t)
-    feedback = _make_contiguous_inplace(l_c)
+    block_factors.mul_(s_final.view(batch, blocks, block_size, 1))
+    feedback = l_c.contiguous()
+    del l_c
     if not all_finite(feedback) or not all_finite(block_factors):
         raise ValueError("trellis Hessian feedback overflowed float32; increase damping")
     return feedback, block_factors, used_damping
@@ -327,7 +292,10 @@ def factorize_rotated_hessian(
     is_2d = hessian.ndim == 2
     detached = hessian.detach().unsqueeze(0) if is_2d else hessian.detach()
     num_slots, cols, _ = detached.shape
-    chunk_slots = min(num_slots, max(1, _MAX_FACTOR_FP32_BYTES // max(1, cols * cols * 4)))
+    factor_budget = (
+        _MAX_FACTOR_SMALL_FP32_BYTES if cols <= _SMALL_HESSIAN_MAX_COLS else _MAX_FACTOR_FP32_BYTES
+    )
+    chunk_slots = min(num_slots, max(1, factor_budget // max(1, cols * cols * 4)))
 
     if num_slots <= chunk_slots:
         fb, bf, used_damping = _factorize_batch_fp32(
@@ -386,11 +354,11 @@ class TrellisHessian:
     Stores the float32 block unit-lower-triangular ``feedback`` (``[in, in]`` or
     ``[num_slots, in, in]``) whose strict block-lower entries equal
     ``L[e:, s:e] @ L[s:e, s:e]^{-1}`` for the damped Cholesky factor
-    ``L @ L^T = M^T H M + damping * mean_diag * I``, alongside optional diagonal Cholesky
-    blocks ``block_factors`` (``[blocks, block_size, block_size]`` or
-    ``[num_slots, blocks, block_size, block_size]``) storing ``L[s:e, s:e]`` so
-    ``L = feedback @ block_diag(block_factors)`` drives both intra-block Schur-metric
-    ``block_scales`` refitting (``||(w - q) L_bb||^2``) and closed-form H-optimal
+    ``L @ L^T = M^T H M + damping * mean_diag * I``, alongside optional lower-triangular
+    diagonal Cholesky blocks ``block_factors`` (``[blocks, block_size, block_size]`` or
+    ``[num_slots, blocks, block_size, block_size]``, zero strict upper triangle) storing
+    ``L[s:e, s:e]`` so ``L = feedback @ block_diag(block_factors)`` drives both intra-block
+    Schur-metric ``block_scales`` refitting (``||(w - q) L_bb||^2``) and closed-form H-optimal
     ``scale`` refitting. Build one with :meth:`from_hessian` and reuse it across weights
     sharing the same input covariance.
     """

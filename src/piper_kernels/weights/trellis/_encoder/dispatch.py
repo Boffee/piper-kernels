@@ -39,7 +39,6 @@ from piper_kernels._triton.targets import device_multiprocessor_count
 
 from .._layout import (
     BLOCK_SCALE_MASK,
-    BLOCK_SCALE_ROUND,
     BLOCK_SCALE_SHIFT,
     CODE_DIVISOR,
     CODE_RECIPROCAL,
@@ -47,7 +46,6 @@ from .._layout import (
     VECTOR_DIM,
     TrellisLayout,
 )
-from .._reference import compute_code_numerators
 from ._nvidia.backend import (
     BACKPOINTER_BUDGET_BYTES,
     FP16_SCALE,
@@ -60,6 +58,7 @@ from .kernels import (
     trellis_encode_estimate_scales_kernel,
     trellis_encode_pack_states_kernel,
     trellis_encode_refit_scale_kernel,
+    trellis_encode_refit_scale_schur_kernel,
     trellis_encode_score_multipliers_kernel,
 )
 
@@ -229,6 +228,8 @@ def _refit_block_scale_l2(
     delta_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused unweighted L2 ``m_b`` refit over ``±radius`` with optional Block-LDLQ delta."""
+    if (w_orig is None) != (delta_out is None):
+        raise ValueError("w_orig and delta_out must either both be provided or both be None")
     num_blocks = w_flat.shape[0]
     final_codes = torch.empty(num_blocks, dtype=torch.uint8, device=w_flat.device)
     write_delta = w_orig is not None and delta_out is not None
@@ -256,36 +257,99 @@ def _layout_c_q(layout: TrellisLayout) -> float:
     return 2.0 ** (-2.0 * layout.block_bits / layout.block_size)
 
 
-def _decode_quantized_block(numerators: torch.Tensor, mb: torch.Tensor) -> torch.Tensor:
-    """Exact Fix8+Rnd INT8 decode ``(n * m_b + 128) >> 8`` for int32 ``numerators``."""
-    return (
-        (numerators * mb.to(torch.int32).unsqueeze(-1) + BLOCK_SCALE_ROUND) >> BLOCK_SCALE_SHIFT
-    ).to(torch.int8)
-
-
-def _refit_block_scale_schur(
+def refit_block_scale_schur(
     w_col: torch.Tensor,
     states: torch.Tensor,
     row_scale: torch.Tensor,
     base_codes: torch.Tensor,
     l_bb: torch.Tensor,
+    *,
+    out_codes: torch.Tensor | None = None,
+    q_out: torch.Tensor | None = None,
+    w_orig: torch.Tensor | None = None,
+    delta_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Refit ``m_b`` minimizing exact intra-block Schur error ``||(w_col - q) L_bb||^2``."""
-    numerators = compute_code_numerators(states).to(torch.int32)
-    cands = _compute_scale_window(base_codes, _SCALE_REFIT_RADIUS)
-    w_proj = torch.matmul(w_col / row_scale.unsqueeze(-1), l_bb)
+    """Fused lower-triangular Schur ``m_b`` refit minimizing ``||(w_col/s - q) L_bb||^2``.
 
-    best_err = torch.full(base_codes.shape, float("inf"), device=w_col.device, dtype=torch.float64)
-    best_mb = base_codes.clone()
-    for ci in range(cands.shape[-1]):
-        mb = cands[..., ci]
-        q_i8 = _decode_quantized_block(numerators, mb)
-        diff = w_proj - torch.matmul(q_i8.to(torch.float32), l_bb)
-        err = diff.to(torch.float64).square().sum(dim=-1)
-        better = err < best_err
-        best_err = torch.where(better, err, best_err)
-        best_mb = torch.where(better, mb, best_mb)
-    return best_mb, _decode_quantized_block(numerators, best_mb)
+    Requires ``l_bb`` of shape ``[num_slots, block_size, block_size]`` to be lower-triangular
+    (zero strict upper triangle, matching Cholesky ``L[s:e, s:e]``). Supports strided
+    destination slices for ``out_codes``, ``q_out``, ``w_orig``, and ``delta_out`` as long as
+    the trailing block dimension of ``q_out`` and ``delta_out`` is unit-strided.
+    """
+    if (w_orig is None) != (delta_out is None):
+        raise ValueError("w_orig and delta_out must either both be provided or both be None")
+    num_slots, rows_per_slot, block_size = w_col.shape
+    expected_l_shape = (num_slots, block_size, block_size)
+    if tuple(l_bb.shape) != expected_l_shape:
+        raise ValueError(f"l_bb shape {tuple(l_bb.shape)} must match {expected_l_shape}")
+
+    codes_dst = (
+        torch.empty((num_slots, rows_per_slot), dtype=torch.uint8, device=w_col.device)
+        if out_codes is None
+        else out_codes
+    )
+    q_dst = (
+        torch.empty(w_col.shape, dtype=torch.int8, device=w_col.device) if q_out is None else q_out
+    )
+    if q_dst.stride(2) != 1:
+        raise ValueError(f"q_out trailing stride must be 1, got {q_dst.stride(2)}")
+    if w_orig is not None and delta_out is not None:
+        if delta_out.stride(2) != 1:
+            raise ValueError(f"delta_out trailing stride must be 1, got {delta_out.stride(2)}")
+        write_delta = True
+        w_orig_src = w_orig if w_orig.stride(2) == 1 else w_orig.contiguous()
+        delta_dst = delta_out
+    else:
+        write_delta = False
+        w_orig_src = w_col
+        delta_dst = w_col
+    if num_slots == 0 or rows_per_slot == 0:
+        return codes_dst, q_dst
+
+    w_col_c = w_col.contiguous()
+    states_c = states.contiguous()
+    row_scale_c = row_scale.contiguous()
+    base_codes_c = base_codes.contiguous()
+    l_mat = l_bb if (l_bb.stride(1) == block_size and l_bb.stride(2) == 1) else l_bb.contiguous()
+    if not write_delta:
+        w_orig_src = w_col_c
+        delta_dst = w_col_c
+
+    bm = 32
+    bk = min(block_size, 32)
+    bn = min(block_size, 64)
+    num_warps = 8 if block_size >= 64 else 4
+    with device_context(w_col_c.device):
+        trellis_encode_refit_scale_schur_kernel[(triton.cdiv(rows_per_slot, bm), num_slots)](
+            w_col_c,
+            states_c,
+            row_scale_c,
+            base_codes_c,
+            l_mat,
+            codes_dst,
+            q_dst,
+            w_orig_src,
+            delta_dst,
+            rows_per_slot,
+            l_mat.stride(0),
+            codes_dst.stride(0),
+            codes_dst.stride(1),
+            q_dst.stride(0),
+            q_dst.stride(1),
+            w_orig_src.stride(0),
+            w_orig_src.stride(1),
+            delta_dst.stride(0),
+            delta_dst.stride(1),
+            block_size=block_size,
+            bm=bm,
+            bk=bk,
+            bn=bn,
+            radius=_SCALE_REFIT_RADIUS,
+            write_delta=write_delta,
+            num_warps=num_warps,
+            num_stages=1,
+        )
+    return codes_dst, q_dst
 
 
 def _refit_row_scale_hessian(
@@ -303,18 +367,24 @@ def _refit_row_scale_hessian(
     row_step = max(1, _REFIT_CHUNK_WEIGHTS // max(1, num_slots * cols))
     for r0 in range(0, rows_per_slot, row_step):
         r1 = min(rows_per_slot, r0 + row_step)
+        r_c = r1 - r0
         y_w = torch.matmul(w_orig[:, r0:r1] / base_scale[:, r0:r1].unsqueeze(-1), feedback)
+        u = torch.matmul(
+            y_w.view(num_slots, r_c, blocks, block_size).transpose(1, 2), block_factors
+        )
+        del y_w
+        u64 = u.to(torch.float64)
+        del u
         y_q = torch.matmul(q_i8[:, r0:r1].to(torch.float32), feedback)
-        num_c = num[:, r0:r1]
-        den_c = den[:, r0:r1]
-        for b in range(blocks):
-            s, e = b * block_size, (b + 1) * block_size
-            l_bb = block_factors[:, b]
-            u_b = torch.matmul(y_w[:, :, s:e], l_bb).to(torch.float64)
-            v_b = torch.matmul(y_q[:, :, s:e], l_bb).to(torch.float64)
-            num_c.add_((u_b * v_b).sum(dim=-1))
-            den_c.add_((v_b * v_b).sum(dim=-1))
-        del y_w, y_q
+        v = torch.matmul(
+            y_q.view(num_slots, r_c, blocks, block_size).transpose(1, 2), block_factors
+        )
+        del y_q
+        v64 = v.to(torch.float64)
+        del v
+        num[:, r0:r1] = u64.mul_(v64).sum(dim=(1, 3))
+        den[:, r0:r1] = v64.square_().sum(dim=(1, 3))
+        del u64, v64
     ratio = num / den.clamp_min(1e-30)
     opt = (base_scale.to(torch.float64) * ratio).to(torch.float32)
     ok = torch.isfinite(opt) & (den > 1e-24) & (ratio > 1e-6) & (ratio < 4.0) & (opt > 0.0)
@@ -575,19 +645,17 @@ def _encode_ldlq_chunk(
         write_delta = block_idx > 0
         if block_factors is not None:
             assert q_i8_all is not None
-            final_codes, best_q_i8 = _refit_block_scale_schur(
+            refit_block_scale_schur(
                 w_col,
                 states_col.view(num_slots, rows_per_slot, num_steps),
                 row_scale,
                 mb0_u8.view(num_slots, rows_per_slot),
                 block_factors[:, block_idx],
+                out_codes=targets.block_scales[:, :, block_idx],
+                q_out=q_i8_all[:, :, start:end],
+                w_orig=w_orig[:, :, start:end] if write_delta else None,
+                delta_out=delta_block if write_delta else None,
             )
-            targets.block_scales[:, :, block_idx] = final_codes
-            q_i8_all[:, :, start:end] = best_q_i8
-            if write_delta:
-                delta_block.copy_(
-                    w_orig[:, :, start:end] - best_q_i8.to(torch.float32) * row_scale.unsqueeze(-1)
-                )
         else:
             final_codes_flat = _refit_block_scale_l2(
                 w_col_flat,
@@ -736,5 +804,6 @@ __all__ = [
     "encode_chunk",
     "max_encode_chunk_rows",
     "pack_states_into",
+    "refit_block_scale_schur",
     "supports_encoder_device",
 ]

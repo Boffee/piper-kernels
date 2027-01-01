@@ -25,8 +25,9 @@ from piper_kernels.weights.trellis._encoder.dispatch import (
     encode_chunk,
     max_encode_chunk_rows,
     pack_states_into,
+    refit_block_scale_schur,
 )
-from piper_kernels.weights.trellis._reference import compute_states
+from piper_kernels.weights.trellis._reference import compute_code_numerators, compute_states
 from trellis_format._encoding_vectors import ENCODER_VECTORS, EncoderVector, build_rows
 
 type _T = torch.Tensor
@@ -1080,10 +1081,10 @@ def test_from_hp_3d_degenerate_block_factors_fallback() -> None:
 @_nvidia
 @pytest.mark.usefixtures("large_device_memory")
 def test_from_hp_3d_per_slot_hessian_multichunk_factor_and_rows() -> None:
-    """Multi-chunk 3-D factorization (>64 MiB FP32) and multi-slot/multi-row 3-D encoding."""
+    """Batched small-K 3-D factorization with partial retry and multi-slot/multi-row 3-D encode."""
     from_hp = ConvRotTrellisTensor.from_hp
 
-    # 5 slots x 2048x2048 FP32 = 80 MiB > 64 MiB -> 2 factorization chunks ([0:4], [4:5]).
+    # 5 slots x 2048x2048 FP32 = 80 MiB <= 256 MiB small-K budget -> single-chunk partial retry.
     cols = 2048
     eye = torch.eye(cols, dtype=torch.float32)
     gen = torch.Generator().manual_seed(801)
@@ -1092,7 +1093,7 @@ def test_from_hp_3d_per_slot_hessian_multichunk_factor_and_rows() -> None:
         u = torch.randn(64, cols, generator=gen)
         psd = (u.T @ u) / 64.0
         if s == 4:
-            # Force damping retry specifically inside the second factorization chunk.
+            # Force damping retry specifically on the last slot inside the batched chunk.
             h_chunks.append(psd - 2e-5 * float(psd.diagonal().mean().item()) * eye)
         else:
             h_chunks.append(psd + 0.1 * eye)
@@ -1106,8 +1107,7 @@ def test_from_hp_3d_per_slot_hessian_multichunk_factor_and_rows() -> None:
         assert_close(f5.feedback[idx], f_ref.feedback, atol=2e-5, rtol=2e-5)
         assert_close(f5.block_factors[idx], f_ref.block_factors, atol=1e-5, rtol=1e-5)
 
-    # Raw 3-D Hessian in from_hp batches all 5 slots (80 MiB <= 1 GiB) while internal
-    # factorization still chunks under the 64 MiB Cholesky scratch budget.
+    # Raw 3-D Hessian in from_hp batches all 5 slots cleanly against pre-factored f5.
     w5 = _randn_w((5, 8, cols), 805, gen_dtype=torch.bfloat16)
     enc5_raw = from_hp(w5, group_size=256, code_bits=3.0, hessian=h5, hessian_damping=1e-5)
     enc5_pre = from_hp(w5, group_size=256, code_bits=3.0, hessian=f5)
@@ -1324,12 +1324,12 @@ def test_from_hp_variable_all_rates_and_multichunk_parity() -> None:
 
 
 def test_trellis_hessian_multitile_and_low_precision_inputs() -> None:
-    """Widths > _INPLACE_TILE (2304) exercise off-diagonal tiles, plus FP16/BF16 inputs."""
+    """Widths > _FP64_CAST_TILE (2304) exercise multi-tile FP64 cast, plus FP16/BF16 inputs."""
     cols, gs = 2304, 256
     gen = torch.Generator().manual_seed(901)
     x = torch.randn(128, cols, generator=gen, dtype=torch.float32)
     h = (x.T @ x) / 128.0 + 0.1 * torch.eye(cols, dtype=torch.float32)
-    factor = TrellisHessian.from_hessian(h, group_size=gs, damping=0.05)
+    factor = TrellisHessian.from_hessian(h.double(), group_size=gs, damping=0.05)
     assert factor.block_factors is not None
     assert factor.feedback.is_contiguous()
     h_norm = h.double() / float(h.double().abs().max().item())
@@ -1411,6 +1411,16 @@ def test_trellis_hessian_peak_vram_bounded() -> None:
     peak_64 = torch.cuda.max_memory_allocated() - base
     del f_64, h_cpu_f64
     assert peak_64 <= 2.3 * unit_bytes
+
+    # Non-contiguous transposed CUDA FP64 must not materialize a full copy or strided scratch.
+    h_cuda_f64_t = (torch.eye(big_k, device="cuda", dtype=torch.float64) * 1e100).t()
+    assert not h_cuda_f64_t.is_contiguous()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    f_64_t = TrellisHessian.from_hessian(h_cuda_f64_t, group_size=gs, damping=0.1, device="cuda")
+    peak_64_t = torch.cuda.max_memory_allocated() - base
+    del f_64_t, h_cuda_f64_t
+    assert peak_64_t <= 2.3 * unit_bytes
 
     h_cuda_f32 = torch.eye(big_k, device="cuda", dtype=torch.float32)
     h_cuda_f32[big_k - 2, big_k - 1] = h_cuda_f32[big_k - 1, big_k - 2] = 1.6
@@ -1715,3 +1725,221 @@ def test_from_hp_3d_ldlq_batches_wide_raw_hessians_and_strided_shared() -> None:
         got_df = from_hp(w_in, group_size=256, code_bits=rates_sh, device="cuda")
         ref_df = from_hp(w_in.contiguous(), group_size=256, code_bits=rates_sh, device="cuda")
         _assert_enc_eq(got_df, ref_df, row_off=True, slot_off=True)
+
+
+@pytest.mark.gpu
+@_gpu
+@pytest.mark.usefixtures("large_device_memory")
+def test_trellis_hessian_4k_multichunk_and_asymmetric_parity() -> None:
+    """Multi-chunk factorization (64 MiB wide, 256 MiB small-K) and asymmetric input parity."""
+    cols = 4096
+    eye = torch.eye(cols, dtype=torch.float32)
+    gen = torch.Generator().manual_seed(811)
+    u0 = torch.randn(32, cols, generator=gen)
+    u1 = torch.randn(32, cols, generator=gen)
+    skew = torch.randn(cols, cols, generator=gen) * 1e-3
+    h_asym0 = (u0.T @ u0) / 32.0 + 0.1 * eye + (skew - skew.T)
+    psd1 = (u1.T @ u1) / 32.0
+    h_retry1 = psd1 - 2e-5 * float(psd1.diagonal().mean().item()) * eye
+    h2 = torch.stack((h_asym0, h_retry1), dim=0)
+
+    f2 = TrellisHessian.from_hessian(h2, group_size=256, damping=1e-5, device="cuda")
+    assert f2.block_factors is not None
+    assert f2.damping > 1e-5
+    f_sym0 = TrellisHessian.from_hessian(
+        0.5 * (h_asym0 + h_asym0.T), group_size=256, damping=1e-5, device="cuda"
+    )
+    f_ref1 = TrellisHessian.from_hessian(h_retry1, group_size=256, damping=1e-5, device="cuda")
+    assert f_sym0.block_factors is not None
+    assert f_ref1.block_factors is not None
+    assert_close(f2.feedback[0], f_sym0.feedback, atol=2e-5, rtol=2e-5)
+    assert_close(f2.block_factors[0], f_sym0.block_factors, atol=1e-5, rtol=1e-5)
+    assert_close(f2.feedback[1], f_ref1.feedback, atol=2e-5, rtol=2e-5)
+    assert_close(f2.block_factors[1], f_ref1.block_factors, atol=1e-5, rtol=1e-5)
+    del h2, f2, f_sym0, f_ref1
+
+    # Small-K multi-chunk: 65 x 1024x1024 FP32 = 260 MiB > 256 MiB -> chunks [0:64] + [64:65].
+    cols_s = 1024
+    eye_s = torch.eye(cols_s, dtype=torch.float32)
+    u_s = torch.randn(32, cols_s, generator=gen)
+    psd_s = (u_s.T @ u_s) / 32.0
+    h_ok_s = psd_s + 0.1 * eye_s
+    h_retry_s = psd_s - 2e-5 * float(psd_s.diagonal().mean().item()) * eye_s
+    h65 = torch.cat((h_ok_s.unsqueeze(0).expand(64, -1, -1), h_retry_s.unsqueeze(0)), dim=0)
+    f65 = TrellisHessian.from_hessian(h65, group_size=256, damping=1e-5, device="cuda")
+    assert f65.block_factors is not None
+    assert f65.damping > 1e-5
+    for idx, h_ref in ((0, h_ok_s), (64, h_retry_s)):
+        f_ref = TrellisHessian.from_hessian(h_ref, group_size=256, damping=1e-5, device="cuda")
+        assert f_ref.block_factors is not None
+        assert_close(f65.feedback[idx], f_ref.feedback, atol=2e-5, rtol=2e-5)
+        assert_close(f65.block_factors[idx], f_ref.block_factors, atol=1e-5, rtol=1e-5)
+
+
+def _ref_schur_mb_fp64(
+    w_col: _T, states: _T, row_scale: _T, base_codes: _T, l_bb: _T
+) -> tuple[_T, _T]:
+    """Exact FP64 PyTorch reference for lower-triangular Schur ``m_b`` refit."""
+    dev = w_col.device
+    numerators = compute_code_numerators(states).to(torch.int32)
+    offsets = torch.arange(-8, 9, device=dev, dtype=torch.int32)
+    cands = (base_codes.to(torch.int32).unsqueeze(-1) + offsets).clamp(1, 63)
+    l_bb64 = l_bb.double()
+    w_proj = torch.matmul((w_col / row_scale.unsqueeze(-1)).double(), l_bb64)
+    best_err = torch.full(base_codes.shape, float("inf"), device=dev, dtype=torch.float64)
+    best_mb = base_codes.clone()
+    for ci in range(cands.shape[-1]):
+        mb = cands[..., ci]
+        q_i8 = ((numerators * mb.unsqueeze(-1) + 128) >> 8).to(torch.int8)
+        err = (w_proj - torch.matmul(q_i8.double(), l_bb64)).square().sum(dim=-1)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        best_mb = torch.where(better, mb.to(torch.uint8), best_mb)
+    ref_q = ((numerators * best_mb.to(torch.int32).unsqueeze(-1) + 128) >> 8).to(torch.int8)
+    return best_mb, ref_q
+
+
+@pytest.mark.gpu
+@_nvidia
+@pytest.mark.parametrize("block_size", [16, 32, 64, 128, 256])
+def test_trellis_encode_refit_scale_schur_kernel_parity(block_size: int) -> None:
+    """Fused lower-triangular Schur m_b refit matches FP64 reference across all block sizes."""
+    num_slots, rows, num_blocks = 3, 37, 3
+    cols = num_blocks * block_size
+    block_idx = 1
+    start, end = block_idx * block_size, (block_idx + 1) * block_size
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(1100 + block_size)
+
+    w_col = torch.randn((num_slots, rows, block_size), generator=gen, device=dev) * 0.5
+    w_orig_full = torch.randn((num_slots, rows, cols), generator=gen, device=dev) * 0.5
+    states = torch.randint(
+        0, 1 << 18, (num_slots, rows, block_size // 2), generator=gen, device=dev, dtype=torch.int32
+    )
+    row_scale = torch.rand((num_slots, rows), generator=gen, device=dev) * 0.05 + 0.01
+    base_codes = torch.randint(
+        1, 64, (num_slots, rows), generator=gen, device=dev, dtype=torch.uint8
+    )
+    # Exercise both clamp boundaries (1 and 63) inside the +-8 candidate window.
+    base_codes[0, 0], base_codes[0, 1] = 1, 63
+    raw = torch.randn((num_slots, num_blocks, block_size, block_size), generator=gen, device=dev)
+    l_bb = torch.linalg.cholesky(
+        torch.matmul(raw, raw.transpose(-1, -2)) * 0.01 + torch.eye(block_size, device=dev)
+    )[:, block_idx].contiguous()
+
+    best_mb, ref_q = _ref_schur_mb_fp64(w_col, states, row_scale, base_codes, l_bb)
+    ref_delta = w_orig_full[:, :, start:end] - ref_q.to(torch.float32) * row_scale.unsqueeze(-1)
+
+    # Exercise strided destination slices (including strided delta_out) for both write_delta modes.
+    for write_delta in (False, True):
+        bscales_full = torch.full((num_slots, rows, num_blocks), 255, dtype=torch.uint8, device=dev)
+        q_full = torch.full((num_slots, rows, cols), -127, dtype=torch.int8, device=dev)
+        delta_full = torch.full((num_slots, rows, cols), float("nan"), device=dev)
+        out_codes_slice, q_slice = bscales_full[:, :, block_idx], q_full[:, :, start:end]
+        delta_slice = delta_full[:, :, start:end]
+        got_mb, got_q = refit_block_scale_schur(
+            w_col,
+            states,
+            row_scale,
+            base_codes,
+            l_bb,
+            out_codes=out_codes_slice,
+            q_out=q_slice,
+            w_orig=w_orig_full[:, :, start:end] if write_delta else None,
+            delta_out=delta_slice if write_delta else None,
+        )
+        assert got_mb.data_ptr() == out_codes_slice.data_ptr()
+        assert got_q.data_ptr() == q_slice.data_ptr()
+        assert torch.equal(out_codes_slice, best_mb)
+        assert torch.equal(q_slice, ref_q)
+        # Neighboring blocks in all strided output buffers remain untouched.
+        assert bool((bscales_full[:, :, 0] == 255).all())
+        assert bool((bscales_full[:, :, 2] == 255).all())
+        assert bool((q_full[:, :, :start] == -127).all())
+        assert bool((q_full[:, :, end:] == -127).all())
+        if write_delta:
+            assert_close(delta_slice, ref_delta, atol=1e-6, rtol=1e-6)
+            assert bool(torch.isnan(delta_full[:, :, :start]).all())
+            assert bool(torch.isnan(delta_full[:, :, end:]).all())
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_refit_block_scale_schur_edge_cases_and_validation() -> None:
+    """Default outputs, non-contiguous inputs, empty/degenerate L_bb, and stride/arg errors."""
+    slots, rows, bs = 2, 13, 32
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(1200)
+    w_col = torch.randn((slots, rows, bs), generator=gen, device=dev) * 0.5
+    w_orig = torch.randn((slots, rows, bs), generator=gen, device=dev) * 0.5
+    states = torch.randint(0, 1 << 18, (slots, rows, bs // 2), generator=gen, device=dev).int()
+    row_scale = torch.rand((slots, rows), generator=gen, device=dev) * 0.05 + 0.01
+    base_codes = torch.randint(1, 64, (slots, rows), generator=gen, device=dev, dtype=torch.uint8)
+    raw = torch.randn((slots, bs, bs), generator=gen, device=dev)
+    l_bb = torch.linalg.cholesky(
+        torch.matmul(raw, raw.transpose(-1, -2)) * 0.01 + torch.eye(bs, device=dev)
+    ).contiguous()
+
+    # 1. Default out_codes=None / q_out=None and non-contiguous read inputs match contiguous.
+    ref_mb, ref_q = refit_block_scale_schur(w_col, states, row_scale, base_codes, l_bb)
+    assert ref_mb.shape == (slots, rows)
+    assert ref_q.shape == (slots, rows, bs)
+    nc_delta = torch.empty_like(w_orig)
+    got_mb, got_q = refit_block_scale_schur(
+        w_col.transpose(0, 1).contiguous().transpose(0, 1),
+        states.transpose(0, 1).contiguous().transpose(0, 1),
+        row_scale.t().contiguous().t(),
+        base_codes.t().contiguous().t(),
+        l_bb.transpose(1, 2).contiguous().transpose(1, 2),
+        w_orig=w_orig.transpose(1, 2).contiguous().transpose(1, 2),
+        delta_out=nc_delta,
+    )
+    assert torch.equal(got_mb, ref_mb)
+    assert torch.equal(got_q, ref_q)
+    assert_close(nc_delta, w_orig - ref_q.float() * row_scale.unsqueeze(-1), atol=1e-6, rtol=1e-6)
+
+    # 2. Empty slots / rows return cleanly for both write_delta modes.
+    for e_slots, e_rows in ((0, rows), (slots, 0)):
+        ew = torch.empty((e_slots, e_rows, bs), device=dev)
+        es = torch.empty((e_slots, e_rows, bs // 2), dtype=torch.int32, device=dev)
+        ers = torch.empty((e_slots, e_rows), device=dev)
+        ebc = torch.empty((e_slots, e_rows), dtype=torch.uint8, device=dev)
+        el = torch.empty((e_slots, bs, bs), device=dev)
+        ed = torch.empty_like(ew)
+        emb, eq = refit_block_scale_schur(ew, es, ers, ebc, el, w_orig=ew, delta_out=ed)
+        assert emb.shape == (e_slots, e_rows)
+        assert eq.shape == (e_slots, e_rows, bs)
+
+    # 3. Degenerate L_bb (0.0 and inf) stay finite, deterministic, and within [1, 63].
+    for fill_val in (0.0, float("inf")):
+        d_out = torch.empty_like(w_orig)
+        mb_deg, q_deg = refit_block_scale_schur(
+            w_col,
+            states,
+            row_scale,
+            base_codes,
+            torch.full_like(l_bb, fill_val),
+            w_orig=w_orig,
+            delta_out=d_out,
+        )
+        assert bool(((mb_deg >= 1) & (mb_deg <= 63)).all())
+        assert bool(torch.isfinite(d_out).all())
+        if fill_val == float("inf"):
+            assert torch.equal(mb_deg, base_codes)
+        assert q_deg.shape == (slots, rows, bs)
+
+    # 4. Validation errors: partial delta args, wrong l_bb shape, non-unit trailing strides.
+    with pytest.raises(ValueError, match="both be provided"):
+        refit_block_scale_schur(w_col, states, row_scale, base_codes, l_bb, w_orig=w_orig)
+    with pytest.raises(ValueError, match="both be provided"):
+        refit_block_scale_schur(w_col, states, row_scale, base_codes, l_bb, delta_out=nc_delta)
+    with pytest.raises(ValueError, match="l_bb shape"):
+        refit_block_scale_schur(w_col, states, row_scale, base_codes, l_bb[:1])
+    bad_q = torch.empty((slots, bs, rows), dtype=torch.int8, device=dev).transpose(1, 2)
+    with pytest.raises(ValueError, match="q_out trailing stride"):
+        refit_block_scale_schur(w_col, states, row_scale, base_codes, l_bb, q_out=bad_q)
+    bad_d = torch.empty((slots, bs, rows), device=dev).transpose(1, 2)
+    with pytest.raises(ValueError, match="delta_out trailing stride"):
+        refit_block_scale_schur(
+            w_col, states, row_scale, base_codes, l_bb, w_orig=w_orig, delta_out=bad_d
+        )
