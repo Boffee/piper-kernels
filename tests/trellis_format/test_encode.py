@@ -722,7 +722,9 @@ def test_from_hp_3d_variable_rows_and_shared_hessian() -> None:
             assert stacked.row_offsets is not None
             assert per_slot.row_offsets is not None
             assert int(stacked.slot_offsets[s].item()) == cursor
-            _assert_row_eq(stacked, per_slot, cursor, cursor + nbytes, s, None)
+            _assert_row_eq(
+                stacked, per_slot, cursor, cursor + nbytes, s, None, close=stacked is stacked_h
+            )
             assert torch.equal(stacked.row_offsets[s], per_slot.row_offsets)
         cursor += nbytes
     assert (stacked_h.bitstreams.numel(), stacked_h.block_scales.shape) == (
@@ -1324,7 +1326,7 @@ def test_from_hp_variable_all_rates_and_multichunk_parity() -> None:
 
 
 def test_trellis_hessian_multitile_and_low_precision_inputs() -> None:
-    """Widths > _FP64_CAST_TILE (2304) exercise multi-tile FP64 cast, plus FP16/BF16 inputs."""
+    """Multi-tile FP64 normalization at K=2304 (tile_rows < cols), plus FP16/BF16 inputs."""
     cols, gs = 2304, 256
     gen = torch.Generator().manual_seed(901)
     x = torch.randn(128, cols, generator=gen, dtype=torch.float32)
@@ -1421,6 +1423,17 @@ def test_trellis_hessian_peak_vram_bounded() -> None:
     peak_64_t = torch.cuda.max_memory_allocated() - base
     del f_64_t, h_cuda_f64_t
     assert peak_64_t <= 2.3 * unit_bytes
+
+    # Batched small-K FP64 host -> CUDA (256 MiB FP32 chunk) tiles FP64 cast to stay <= 2.3x.
+    h_batch_f64 = torch.eye(2048, dtype=torch.float64).unsqueeze(0).expand(16, -1, -1).contiguous()
+    h_batch_f64.mul_(1e100)
+    batch_unit_bytes = 16 * 2048 * 2048 * 4
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    f_batch_64 = TrellisHessian.from_hessian(h_batch_f64, group_size=gs, damping=0.1, device="cuda")
+    peak_batch_64 = torch.cuda.max_memory_allocated() - base
+    del f_batch_64, h_batch_f64
+    assert peak_batch_64 <= 2.3 * batch_unit_bytes
 
     h_cuda_f32 = torch.eye(big_k, device="cuda", dtype=torch.float32)
     h_cuda_f32[big_k - 2, big_k - 1] = h_cuda_f32[big_k - 1, big_k - 2] = 1.6
@@ -1823,9 +1836,11 @@ def test_trellis_encode_refit_scale_schur_kernel_parity(block_size: int) -> None
     # Exercise both clamp boundaries (1 and 63) inside the +-8 candidate window.
     base_codes[0, 0], base_codes[0, 1] = 1, 63
     raw = torch.randn((num_slots, num_blocks, block_size, block_size), generator=gen, device=dev)
+    # Exercise real block_factors[:, block_idx] slot stride (non-contiguous across slots).
     l_bb = torch.linalg.cholesky(
         torch.matmul(raw, raw.transpose(-1, -2)) * 0.01 + torch.eye(block_size, device=dev)
-    )[:, block_idx].contiguous()
+    ).contiguous()[:, block_idx]
+    assert l_bb.stride(0) == num_blocks * block_size * block_size
 
     best_mb, ref_q = _ref_schur_mb_fp64(w_col, states, row_scale, base_codes, l_bb)
     ref_delta = w_orig_full[:, :, start:end] - ref_q.to(torch.float32) * row_scale.unsqueeze(-1)
@@ -1928,18 +1943,54 @@ def test_refit_block_scale_schur_edge_cases_and_validation() -> None:
             assert torch.equal(mb_deg, base_codes)
         assert q_deg.shape == (slots, rows, bs)
 
-    # 4. Validation errors: partial delta args, wrong l_bb shape, non-unit trailing strides.
-    with pytest.raises(ValueError, match="both be provided"):
-        refit_block_scale_schur(w_col, states, row_scale, base_codes, l_bb, w_orig=w_orig)
-    with pytest.raises(ValueError, match="both be provided"):
-        refit_block_scale_schur(w_col, states, row_scale, base_codes, l_bb, delta_out=nc_delta)
+    # 4. Validation errors: partial delta args, wrong shapes, non-unit trailing strides.
+    bad_q = torch.empty((slots, bs, rows), dtype=torch.int8, device=dev).transpose(1, 2)
+    bad_d = torch.empty((slots, bs, rows), device=dev).transpose(1, 2)
     with pytest.raises(ValueError, match="l_bb shape"):
         refit_block_scale_schur(w_col, states, row_scale, base_codes, l_bb[:1])
-    bad_q = torch.empty((slots, bs, rows), dtype=torch.int8, device=dev).transpose(1, 2)
-    with pytest.raises(ValueError, match="q_out trailing stride"):
-        refit_block_scale_schur(w_col, states, row_scale, base_codes, l_bb, q_out=bad_q)
-    bad_d = torch.empty((slots, bs, rows), device=dev).transpose(1, 2)
-    with pytest.raises(ValueError, match="delta_out trailing stride"):
-        refit_block_scale_schur(
-            w_col, states, row_scale, base_codes, l_bb, w_orig=w_orig, delta_out=bad_d
-        )
+    bad_kwargs: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("both be provided", {"w_orig": w_orig}),
+        ("both be provided", {"delta_out": nc_delta}),
+        ("out_codes shape", {"out_codes": base_codes[:1]}),
+        ("q_out shape", {"q_out": ref_q[:1]}),
+        ("w_orig shape", {"w_orig": w_orig[:1], "delta_out": nc_delta}),
+        ("delta_out shape", {"w_orig": w_orig, "delta_out": nc_delta[:1]}),
+        ("q_out trailing stride", {"q_out": bad_q}),
+        ("delta_out trailing stride", {"w_orig": w_orig, "delta_out": bad_d}),
+    )
+    for match, kw in bad_kwargs:
+        with pytest.raises(ValueError, match=match):
+            refit_block_scale_schur(w_col, states, row_scale, base_codes, l_bb, **kw)
+
+
+@pytest.mark.gpu
+@_nvidia
+def test_from_hp_ldlq_row_scale_matches_closed_form_hessian_optimum() -> None:
+    """LDLQ residual-identity row-scale refit matches exact FP64 ``<W_rot L, q L> / ||q L||^2``."""
+    # 2 slots x 4100 rows x 1024 cols > 8M _REFIT_CHUNK_WEIGHTS -> exercises r0=4096 > 0 chunking
+    # with multi-slot non-contiguous w_work[:, r0:r1] slicing in _refit_row_scale_hessian.
+    slots, rows, cols, bs = 2, 4100, 1024, 256
+    w = _randn_w((slots, rows, cols), 1250, gen_dtype=torch.bfloat16)
+    h3_cpu = torch.stack([_correlated_hessian(cols, seed=1251 + s)[0] for s in range(slots)], dim=0)
+    factor = TrellisHessian.from_hessian(h3_cpu, group_size=256, block_size=bs, device="cuda")
+    assert factor.block_factors is not None
+    enc = ConvRotTrellisTensor.from_hp(
+        w, group_size=256, code_bits=4.0, block_size=bs, hessian=factor
+    )
+
+    sample = slice(4092, rows)  # Spans the r0=4096 _refit_row_scale_hessian chunk boundary.
+    w_rot = rotate_groups(w[:, sample].float(), 256)
+    for s in range(slots):
+        q_i8 = decode_trellis_to_int8(
+            enc.bitstreams[s, sample],
+            enc.block_scales[s, sample],
+            torch.ones((rows - 4092, 1), device="cuda"),
+            None,
+            block_size=bs,
+            group_size=256,
+        ).qdata.double()
+        full_l = factor.feedback[s].double() @ torch.block_diag(*factor.block_factors[s].double())
+        u = w_rot[s].double() @ full_l
+        v = q_i8 @ full_l
+        opt_scale = ((u * v).sum(dim=-1) / v.square().sum(dim=-1)).float().unsqueeze(-1)
+        assert_close(enc.scale[s, sample], opt_scale, rtol=1e-5, atol=1e-7)

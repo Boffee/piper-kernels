@@ -73,7 +73,7 @@ _ROW_MULTIPLIERS = tuple(2.0 ** (i / 16) for i in range(-4, 25))
 _MAX_CHUNK_WEIGHTS = 1 << 24
 _MAX_LDLQ_CHUNK_ROWS = 16384
 _MAX_LDLQ_CHUNK_WEIGHTS = 1 << 26
-_REFIT_CHUNK_WEIGHTS = 4 * 1024 * 1024
+_REFIT_CHUNK_WEIGHTS = 8 * 1024 * 1024
 _MAX_RATE_STREAMS = 11
 _MAX_STD_Q = CODE_DIVISOR * (BLOCK_SCALE_MASK / float(1 << BLOCK_SCALE_SHIFT))
 
@@ -121,8 +121,8 @@ def _estimate_initial_scales(
     w_rows: torch.Tensor,
     block_size: int,
     row_c_q: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Analytical per-block and per-row scale estimation for ``w_rows [R, K]``."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Analytical per-row scale and per-block target scale ``best_s`` for ``w_rows [R, K]``."""
     rows, cols = w_rows.shape
     blocks_per_row = cols // block_size
     w = w_rows.reshape(-1, block_size)
@@ -148,18 +148,13 @@ def _estimate_initial_scales(
     s_c0 = torch.maximum(s_from_rms, s_from_amax).clamp(min=_MIN_SCALE)
     multipliers = torch.tensor(_ROW_MULTIPLIERS, dtype=torch.float32, device=device)
     sc_all = (s_c0[:, None] * multipliers[None, :]).contiguous()
-    sc_blk = sc_all.repeat_interleave(blocks_per_row, dim=0)
-    cand_codes = _round_block_scale_positive((best_s[:, None] / sc_blk) * CODE_RECIPROCAL)
-    eff_s = (
-        cand_codes.to(torch.float32) * (CODE_DIVISOR / float(1 << BLOCK_SCALE_SHIFT)) * sc_blk
-    ).contiguous()
 
     blk_errs = torch.empty(num_blocks, len(_ROW_MULTIPLIERS), dtype=torch.float32, device=device)
     with device_context(device):
         trellis_encode_score_multipliers_kernel[(num_blocks,)](
             w,
             sc_all,
-            eff_s,
+            best_s,
             blk_errs,
             num_blocks,
             blocks_per_row,
@@ -170,9 +165,7 @@ def _estimate_initial_scales(
         )
     best_m = blk_errs.view(rows, blocks_per_row, len(_ROW_MULTIPLIERS)).double().sum(1).argmin(-1)
     row_scale = sc_all.gather(1, best_m[:, None]).squeeze(1)
-    p2 = row_scale.repeat_interleave(blocks_per_row)
-    block_codes = _round_block_scale_positive((best_s / p2) * CODE_RECIPROCAL)
-    return row_scale, p2, block_codes
+    return row_scale, best_s
 
 
 def _run_viterbi_stage(
@@ -279,30 +272,33 @@ def refit_block_scale_schur(
     if (w_orig is None) != (delta_out is None):
         raise ValueError("w_orig and delta_out must either both be provided or both be None")
     num_slots, rows_per_slot, block_size = w_col.shape
-    expected_l_shape = (num_slots, block_size, block_size)
-    if tuple(l_bb.shape) != expected_l_shape:
-        raise ValueError(f"l_bb shape {tuple(l_bb.shape)} must match {expected_l_shape}")
+    row_shape = (num_slots, rows_per_slot)
+    col_shape = tuple(w_col.shape)
+    for name, tensor, expected in (
+        ("states", states, (num_slots, rows_per_slot, block_size // VECTOR_DIM)),
+        ("row_scale", row_scale, row_shape),
+        ("base_codes", base_codes, row_shape),
+        ("l_bb", l_bb, (num_slots, block_size, block_size)),
+        ("out_codes", out_codes, row_shape),
+        ("q_out", q_out, col_shape),
+        ("w_orig", w_orig, col_shape),
+        ("delta_out", delta_out, col_shape),
+    ):
+        if tensor is not None and tuple(tensor.shape) != expected:
+            raise ValueError(f"{name} shape {tuple(tensor.shape)} must match {expected}")
+    if q_out is not None and q_out.stride(2) != 1:
+        raise ValueError(f"q_out trailing stride must be 1, got {q_out.stride(2)}")
+    if delta_out is not None and delta_out.stride(2) != 1:
+        raise ValueError(f"delta_out trailing stride must be 1, got {delta_out.stride(2)}")
 
     codes_dst = (
-        torch.empty((num_slots, rows_per_slot), dtype=torch.uint8, device=w_col.device)
+        torch.empty(row_shape, dtype=torch.uint8, device=w_col.device)
         if out_codes is None
         else out_codes
     )
     q_dst = (
         torch.empty(w_col.shape, dtype=torch.int8, device=w_col.device) if q_out is None else q_out
     )
-    if q_dst.stride(2) != 1:
-        raise ValueError(f"q_out trailing stride must be 1, got {q_dst.stride(2)}")
-    if w_orig is not None and delta_out is not None:
-        if delta_out.stride(2) != 1:
-            raise ValueError(f"delta_out trailing stride must be 1, got {delta_out.stride(2)}")
-        write_delta = True
-        w_orig_src = w_orig if w_orig.stride(2) == 1 else w_orig.contiguous()
-        delta_dst = delta_out
-    else:
-        write_delta = False
-        w_orig_src = w_col
-        delta_dst = w_col
     if num_slots == 0 or rows_per_slot == 0:
         return codes_dst, q_dst
 
@@ -311,9 +307,11 @@ def refit_block_scale_schur(
     row_scale_c = row_scale.contiguous()
     base_codes_c = base_codes.contiguous()
     l_mat = l_bb if (l_bb.stride(1) == block_size and l_bb.stride(2) == 1) else l_bb.contiguous()
-    if not write_delta:
-        w_orig_src = w_col_c
-        delta_dst = w_col_c
+    write_delta = w_orig is not None and delta_out is not None
+    w_orig_src = (
+        w_col_c if w_orig is None else (w_orig if w_orig.stride(2) == 1 else w_orig.contiguous())
+    )
+    delta_dst = w_col_c if delta_out is None else delta_out
 
     bm = 32
     bk = min(block_size, 32)
@@ -353,39 +351,42 @@ def refit_block_scale_schur(
 
 
 def _refit_row_scale_hessian(
-    w_orig: torch.Tensor,
+    w_work: torch.Tensor,
     q_i8: torch.Tensor,
     base_scale: torch.Tensor,
     feedback: torch.Tensor,
     block_factors: torch.Tensor,
 ) -> torch.Tensor:
-    """Closed-form H-optimal float32 row scale minimizing ``||(w_orig - scale * q_i8) L||^2``."""
-    num_slots, rows_per_slot, cols = w_orig.shape
+    """Closed-form H-optimal float32 row scale minimizing ``||(w_orig - scale * q_i8) L||^2``.
+
+    Consumes ``w_work`` in-place, exploiting the exact Block-LDLQ residual identity
+    ``w_work / s - q_i8 == (w_orig / s - q_i8) @ feedback`` (for block unit-lower-triangular
+    ``feedback``) so only one ``K x K`` feedback matmul (``q_i8 @ feedback``) is needed and
+    ``ratio = 1 + <e L_diag, v> / ||v||^2``.
+    """
+    num_slots, rows_per_slot, cols = w_work.shape
     blocks, block_size = block_factors.shape[1], block_factors.shape[3]
-    num = torch.zeros(base_scale.shape, dtype=torch.float64, device=w_orig.device)
-    den = torch.zeros(base_scale.shape, dtype=torch.float64, device=w_orig.device)
+    num = torch.zeros(base_scale.shape, dtype=torch.float64, device=w_work.device)
+    den = torch.zeros(base_scale.shape, dtype=torch.float64, device=w_work.device)
     row_step = max(1, _REFIT_CHUNK_WEIGHTS // max(1, num_slots * cols))
     for r0 in range(0, rows_per_slot, row_step):
         r1 = min(rows_per_slot, r0 + row_step)
         r_c = r1 - r0
-        y_w = torch.matmul(w_orig[:, r0:r1] / base_scale[:, r0:r1].unsqueeze(-1), feedback)
-        u = torch.matmul(
-            y_w.view(num_slots, r_c, blocks, block_size).transpose(1, 2), block_factors
+        w_slice = w_work[:, r0:r1]
+        w_slice.div_(base_scale[:, r0:r1].unsqueeze(-1)).sub_(q_i8[:, r0:r1])
+        e_proj = torch.matmul(
+            w_slice.view(num_slots, r_c, blocks, block_size).transpose(1, 2), block_factors
         )
-        del y_w
-        u64 = u.to(torch.float64)
-        del u
         y_q = torch.matmul(q_i8[:, r0:r1].to(torch.float32), feedback)
         v = torch.matmul(
             y_q.view(num_slots, r_c, blocks, block_size).transpose(1, 2), block_factors
         )
         del y_q
-        v64 = v.to(torch.float64)
+        num[:, r0:r1] = e_proj.mul_(v).sum(dim=(1, 3), dtype=torch.float64)
+        del e_proj
+        den[:, r0:r1] = v.square_().sum(dim=(1, 3), dtype=torch.float64)
         del v
-        num[:, r0:r1] = u64.mul_(v64).sum(dim=(1, 3))
-        den[:, r0:r1] = v64.square_().sum(dim=(1, 3))
-        del u64, v64
-    ratio = num / den.clamp_min(1e-30)
+    ratio = 1.0 + num / den.clamp_min(1e-30)
     opt = (base_scale.to(torch.float64) * ratio).to(torch.float32)
     ok = torch.isfinite(opt) & (den > 1e-24) & (ratio > 1e-6) & (ratio < 4.0) & (opt > 0.0)
     return torch.where(ok, opt, base_scale)
@@ -591,7 +592,7 @@ def _encode_ldlq_chunk(
     device = w_orig.device
 
     w_work = w_orig.clone()
-    w_orig_2d = w_orig.reshape(total_rows, cols)
+    w_orig_2d = w_orig.reshape(total_rows, cols) if block_factors is None else None
     row_scale_flat = row_scale.reshape(total_rows)
     dst_starts_flat = targets.dst_starts.reshape(total_rows)
     delta_block = torch.empty(
@@ -657,6 +658,7 @@ def _encode_ldlq_chunk(
                 delta_out=delta_block if write_delta else None,
             )
         else:
+            assert w_orig_2d is not None
             final_codes_flat = _refit_block_scale_l2(
                 w_col_flat,
                 states_col,
@@ -671,26 +673,28 @@ def _encode_ldlq_chunk(
         if write_delta:
             w_work[:, :, :start].baddbmm_(delta_block, feedback[:, start:end, :start])
 
-    del w_work, delta_block, best_s, cap_amax, states_buf, mb0_buf
+    del delta_block, best_s, cap_amax, states_buf, mb0_buf
     if block_factors is not None:
         assert q_i8_all is not None
-        final_scale = _refit_row_scale_hessian(w_orig, q_i8_all, row_scale, feedback, block_factors)
+        final_scale = _refit_row_scale_hessian(w_work, q_i8_all, row_scale, feedback, block_factors)
         targets.scale.copy_(final_scale.unsqueeze(-1))
     else:
         targets.scale.copy_(row_scale.unsqueeze(-1))
+    del w_work
 
 
 def _encode_data_free(
     w_2d: torch.Tensor,
-    p2: torch.Tensor,
-    block_codes: torch.Tensor,
     row_scale: torch.Tensor,
+    best_s: torch.Tensor,
     buckets: list[_RateBucket],
     targets: EncodeTargets,
 ) -> None:
     """Data-free encoding across one or more rate buckets."""
     rows, cols = w_2d.shape
     blocks_per_row = cols // buckets[0][0].block_size
+    p2 = row_scale.repeat_interleave(blocks_per_row)
+    block_codes = _round_block_scale_positive((best_s / p2) * CODE_RECIPROCAL)
     p2_2d = p2.view(rows, blocks_per_row)
     codes_2d = block_codes.view(rows, blocks_per_row)
     bscales_2d = targets.block_scales.view(rows, blocks_per_row)
@@ -778,15 +782,16 @@ def encode_chunk(
     buckets, row_c_q = _build_buckets(
         rate_spec, total_rows=total_rows, block_size=block_size, device=device
     )
-    row_scale_flat, p2, block_codes = _estimate_initial_scales(
+    row_scale_flat, best_s = _estimate_initial_scales(
         rotated_c.view(total_rows, cols), block_size, row_c_q
     )
     with device_context(device):
         if feedback is None:
             _encode_data_free(
-                rotated_c.view(total_rows, cols), p2, block_codes, row_scale_flat, buckets, targets
+                rotated_c.view(total_rows, cols), row_scale_flat, best_s, buckets, targets
             )
         else:
+            del best_s
             _encode_ldlq_chunk(
                 rotated_c,
                 row_scale_flat.view(num_slots, rows_per_slot),

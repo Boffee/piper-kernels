@@ -242,7 +242,7 @@ def _encoder_triton_sources() -> list[tuple[ASTSource, dict[str, object]]]:
                 {
                     "w_ptr": "*fp32",
                     "sc_ptr": "*fp32",
-                    "eff_s_ptr": "*fp32",
+                    "best_s_ptr": "*fp32",
                     "out_err_ptr": "*fp32",
                     "num_blocks": "i32",
                     "blocks_per_row": "i32",

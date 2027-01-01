@@ -19,7 +19,6 @@ _SUPPORTED_HESSIAN_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch
 _MAX_FACTOR_FP32_BYTES = 64 << 20
 _MAX_FACTOR_SMALL_FP32_BYTES = 256 << 20
 _SMALL_HESSIAN_MAX_COLS = 2048
-_FP64_CAST_TILE = 2048
 
 
 def _validate_damping(damping: float) -> float:
@@ -135,38 +134,36 @@ def _cholesky_with_damping_retry(
         s_cand = diag_cand[cand_ok].sqrt()
         ratio = s_base.index_select(0, try_slots) / s_cand
 
-        if try_slots.numel() == batch:
+        is_full = try_slots.numel() == batch
+        if is_full:
             # All slots run (pass 0 for valid batches and all 2-D retries): reuse h_rot in-place.
-            l_c = None
             _equilibrate_inplace(h_rot, ratio)
             s_base = s_cand
             l_try, info = torch.linalg.cholesky_ex(h_rot)
-            l_c = l_try
-            ok_local = ~_cholesky_failed(l_try, info)
-            del l_try
-            if bool(ok_local.any()):
+        else:
+            # Partial 3-D subset (only possible when batch >= 2, within the chunk FP32 budget).
+            h_sub = h_rot.index_select(0, try_slots)
+            _equilibrate_inplace(h_sub, ratio)
+            h_rot.index_copy_(0, try_slots, h_sub)
+            s_base.index_copy_(0, try_slots, s_cand)
+            l_try, info = torch.linalg.cholesky_ex(h_sub)
+            del h_sub
+
+        ok_local = ~_cholesky_failed(l_try, info)
+        if bool(ok_local.any()):
+            used_damping = max(used_damping, cand)
+            if is_full:
+                l_c = l_try
                 s_final[ok_local] = s_cand[ok_local]
                 failed[ok_local] = False
-                used_damping = max(used_damping, cand)
-            continue
-
-        # Partial 3-D subset (only possible when batch >= 2, within the chunk FP32 budget).
-        h_sub = h_rot.index_select(0, try_slots)
-        _equilibrate_inplace(h_sub, ratio)
-        h_rot.index_copy_(0, try_slots, h_sub)
-        s_base.index_copy_(0, try_slots, s_cand)
-        l_sub, info_sub = torch.linalg.cholesky_ex(h_sub)
-        del h_sub
-        ok_local = ~_cholesky_failed(l_sub, info_sub)
-        if bool(ok_local.any()):
-            l_c = torch.empty_like(h_rot) if l_c is None else l_c
-            all_ok = bool(ok_local.all())
-            ok_slots = try_slots if all_ok else try_slots[ok_local]
-            l_c.index_copy_(0, ok_slots, l_sub if all_ok else l_sub[ok_local])
-            s_final.index_copy_(0, ok_slots, s_cand if all_ok else s_cand[ok_local])
-            failed[ok_slots] = False
-            used_damping = max(used_damping, cand)
-        del l_sub
+            else:
+                l_c = torch.empty_like(h_rot) if l_c is None else l_c
+                all_ok = bool(ok_local.all())
+                ok_slots = try_slots if all_ok else try_slots[ok_local]
+                l_c.index_copy_(0, ok_slots, l_try if all_ok else l_try[ok_local])
+                s_final.index_copy_(0, ok_slots, s_cand if all_ok else s_cand[ok_local])
+                failed[ok_slots] = False
+        del l_try
 
     if bool(failed.any()) or l_c is None:
         raise ValueError("trellis Hessian is not positive definite")
@@ -193,18 +190,22 @@ def _normalize_chunk_fp32(
     chunk: torch.Tensor, *, device: torch.device, damping: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Scale-normalize ``[B, K, K]`` (in float64 for float64 inputs, float32 otherwise)."""
-    h_batch = torch.empty(chunk.shape, dtype=torch.float32, device=device)
     if chunk.dtype is torch.float64:
         safe_scales, zero_mask = _resolve_scales_and_zero_mask(chunk, damping=damping)
+        h_batch = torch.empty(chunk.shape, dtype=torch.float32, device=device)
         scales_dev = safe_scales.to(device=h_batch.device)[:, None, None]
-        for r in range(0, chunk.shape[-1], _FP64_CAST_TILE):
-            r_end = min(chunk.shape[-1], r + _FP64_CAST_TILE)
+        batch, cols, _ = chunk.shape
+        # Bound temporary FP64 tile to <= min(chunk_fp32_bytes, 64 MiB) so peak stays <= 2.0x FP32.
+        tile_rows = max(1, min(cols // 2, _MAX_FACTOR_FP32_BYTES // max(1, batch * cols * 8)))
+        for r in range(0, cols, tile_rows):
+            r_end = min(cols, r + tile_rows)
             tile = chunk[:, r:r_end, :].to(device=h_batch.device, copy=True)
             tile.div_(scales_dev)
             h_batch[:, r:r_end, :].copy_(tile)
             del tile
         return h_batch, zero_mask.to(device=h_batch.device)
 
+    h_batch = torch.empty(chunk.shape, dtype=torch.float32, device=device)
     h_batch.copy_(chunk)
     safe_scales, zero_mask = _resolve_scales_and_zero_mask(h_batch, damping=damping)
     h_batch.div_(safe_scales[:, None, None])
@@ -268,6 +269,7 @@ def _factorize_batch_fp32(
             l_c[:, e:, s:e].copy_(solved)
         l_c[:, s:e, s:e].copy_(eye_t)
     block_factors.mul_(s_final.view(batch, blocks, block_size, 1))
+    # cholesky_ex returns column-major storage; convert once to C-contiguous.
     feedback = l_c.contiguous()
     del l_c
     if not all_finite(feedback) or not all_finite(block_factors):
