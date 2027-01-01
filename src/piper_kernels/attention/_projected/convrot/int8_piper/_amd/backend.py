@@ -96,7 +96,6 @@ def _build_gluon_launch(
 ) -> AmdProjectionLaunch:
     if plan.kernel != "gluon":
         raise ValueError(f"Unsupported AMD Gluon projection kernel: {plan.kernel!r}")
-    fence_attrs = LDS_ONLY_FENCE_ATTRS if plan.lds_only_fences else ()
     options = resolve_gluon_compile_options(
         operation,
         head_dim=head_dim,
@@ -107,7 +106,7 @@ def _build_gluon_launch(
         emit_summaries=emit_summaries,
         has_norm=has_norm,
         waves_per_eu=plan.waves_per_eu,
-        lds_only_fence_attrs=fence_attrs,
+        lds_only_fence_attrs=LDS_ONLY_FENCE_ATTRS,
     )
     tail_options = (
         resolve_gluon_compile_options(
@@ -120,7 +119,7 @@ def _build_gluon_launch(
             emit_summaries=emit_summaries,
             has_norm=has_norm,
             waves_per_eu=plan.waves_per_eu,
-            lds_only_fence_attrs=fence_attrs,
+            lds_only_fence_attrs=LDS_ONLY_FENCE_ATTRS,
         )
         if operation == "key"
         else None
@@ -182,7 +181,6 @@ class AmdSparseProjectionBackend:
                 num_stages=_GLUON_NUM_STAGES,
                 group_m=_GLUON_GROUP_M,
                 round_rsqrt_to_nearest=False,
-                lds_only_fences=True,
                 packed_value_layout=True,
                 waves_per_eu=gluon_waves_per_eu(inputs.operation),
             )
@@ -196,7 +194,6 @@ class AmdSparseProjectionBackend:
             num_stages=cfg.num_stages,
             group_m=cfg.group_size_m,
             round_rsqrt_to_nearest=False,
-            lds_only_fences=True,
             packed_value_layout=True,
             waves_per_eu=None,
         )

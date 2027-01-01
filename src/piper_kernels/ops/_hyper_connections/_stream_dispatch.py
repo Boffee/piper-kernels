@@ -12,6 +12,8 @@ import torch
 import triton
 
 from piper_kernels._norm import Norm, collapse_2d_row_stride, norm_triton
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._tuning import clamp_pow2_block_size, row_reduction_num_warps
@@ -132,7 +134,9 @@ def stream_combine_triton(
     norm: Norm | None = None,
 ) -> torch.Tensor:
     """Launch fused pure-Triton ``sum_g(h_pre[g] * streams[g])`` with optional RMSNorm."""
-    resolve_hc_target(streams.device, op_name="stream_combine")
+    target = resolve_hc_target(streams.device, op_name="stream_combine")
+    wgps = device_multiprocessor_count(streams.device)
+    fence_opts = lds_only_fence_options(target)
     num_streams = streams.shape[-2]
     hidden_dim = int(streams.shape[-1])
     leading_shape = streams.shape[:-2]
@@ -157,8 +161,9 @@ def stream_combine_triton(
         has_weight = weight is not None
         sw = weight.stride(0) if weight is not None else 0
         block_h, num_warps = _select_norm_row_schedule(hidden_dim)
+        grid_x = dodge_rdna4_wave_cliff(total_rows, num_warps, target=target, num_wgps=wgps)
         with device_context(streams.device):
-            stream_combine_norm_kernel[(total_rows,)](
+            stream_combine_norm_kernel[(grid_x,)](
                 streams,
                 h_pre,
                 weight if weight is not None else streams,
@@ -178,6 +183,7 @@ def stream_combine_triton(
                 has_weight=has_weight,
                 block_h=block_h,
                 num_warps=num_warps,
+                **fence_opts,
             )
         return out
 
@@ -188,9 +194,12 @@ def stream_combine_triton(
     block_h, num_warps = select_row_block_h(
         total_rows, hidden_dim=hidden_dim, device=streams.device
     )
-    grid = (total_rows, triton.cdiv(hidden_dim, block_h))
+    h_tiles = triton.cdiv(hidden_dim, block_h)
+    grid_x = dodge_rdna4_wave_cliff(
+        total_rows, num_warps, grid_other=h_tiles, target=target, num_wgps=wgps
+    )
     with device_context(streams.device):
-        stream_combine_kernel[grid](
+        stream_combine_kernel[(grid_x, h_tiles)](
             streams,
             h_pre,
             combine_out,
@@ -205,6 +214,7 @@ def stream_combine_triton(
             static_streams=static_streams,
             block_h=block_h,
             num_warps=num_warps,
+            **fence_opts,
         )
     if norm is None:
         return combine_out
@@ -370,7 +380,9 @@ class _StreamStepOperands:
     spec: StreamStepSpec
 
 
-def _launch_stream_step_norm(ops: _StreamStepOperands) -> None:
+def _launch_stream_step_norm(
+    ops: _StreamStepOperands, *, target: AcceleratorTarget, num_wgps: int
+) -> None:
     norm = ops.spec.norm
     norm_aux = ops.spec.norm_aux
     nw = None if norm is None else norm._weight
@@ -383,9 +395,10 @@ def _launch_stream_step_norm(ops: _StreamStepOperands) -> None:
     has_norm_weight = nw is not None
     has_aux_norm_weight = aux_nw is not None
     block_h, num_warps = _select_norm_row_schedule(ops.hidden_dim, dual_read=has_aux_read)
+    grid_x = dodge_rdna4_wave_cliff(ops.total_rows, num_warps, target=target, num_wgps=num_wgps)
 
     with device_context(ops.streams.device):
-        stream_step_norm_kernel[(ops.total_rows,)](
+        stream_step_norm_kernel[(grid_x,)](
             ops.streams,
             ops.branch_out,
             ops.h_res if ops.h_res is not None else ops.streams,
@@ -430,6 +443,7 @@ def _launch_stream_step_norm(ops: _StreamStepOperands) -> None:
             has_aux_norm_weight=has_aux_norm_weight,
             block_h=block_h,
             num_warps=num_warps,
+            **lds_only_fence_options(target),
         )
 
 
@@ -449,7 +463,8 @@ def stream_step_triton(
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 ):
     """Launch fused pure-Triton stream update + optional 1-or-2 reads + RMSNorm(s)."""
-    resolve_hc_target(streams.device, op_name="stream_step")
+    target = resolve_hc_target(streams.device, op_name="stream_step")
+    wgps = device_multiprocessor_count(streams.device)
     num_streams = streams.shape[-2]
     hidden_dim = int(streams.shape[-1])
     leading_shape = streams.shape[:-2]
@@ -501,7 +516,9 @@ def stream_step_triton(
                 static_streams=static_streams,
                 strides=strides,
                 spec=spec,
-            )
+            ),
+            target=target,
+            num_wgps=wgps,
         )
     else:
         read_dtype = torch.float32 if spec.norm is not None else streams.dtype
@@ -522,9 +539,12 @@ def stream_step_triton(
             device=streams.device,
             large_block_h=256 if (strides.res_mode_int == 2 and block_g >= 8) else 512,
         )
-        grid = (total_rows, triton.cdiv(hidden_dim, block_h))
+        h_tiles = triton.cdiv(hidden_dim, block_h)
+        grid_x = dodge_rdna4_wave_cliff(
+            total_rows, num_warps, grid_other=h_tiles, target=target, num_wgps=wgps
+        )
         with device_context(streams.device):
-            stream_step_kernel[grid](
+            stream_step_kernel[(grid_x, h_tiles)](
                 streams,
                 branch_out,
                 h_res if h_res is not None else streams,
@@ -560,6 +580,7 @@ def stream_step_triton(
                 has_aux_read=has_aux_read,
                 block_h=block_h,
                 num_warps=num_warps,
+                **lds_only_fence_options(target),
             )
         read_out = (
             _apply_composed_rms_norm(read_buf, spec.norm, out_dtype=streams.dtype)

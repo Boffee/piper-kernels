@@ -25,7 +25,6 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
                 nv_backend.BACKEND,
                 nv_tuning.ARCH_TUNINGS[arch],
                 exp_pdl,
-                False,
             )
             for arch, exp_pdl in nv_pdl.items()
         ),
@@ -35,12 +34,11 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
                 amd_backend.BACKEND,
                 amd_tuning.ARCH_TUNINGS[arch],
                 False,
-                True,
             )
             for arch in SUPPORTED_AMD_ARCHITECTURES
         ),
     )
-    for tgt, backend, cfg, exp_pdl, is_amd in canonical_targets:
+    for tgt, backend, cfg, exp_pdl in canonical_targets:
         # Decode M=1 uses 1-launch fused SIMT; E=2048 uses 2-stage SIMT + topk.
         p_m1 = backend.plan(
             tgt, MoERouterInputs(rows=1, num_experts=256, hidden_size=4096, top_k=8)
@@ -53,8 +51,6 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
             True,
             exp_pdl,
         )
-        assert p_m1.lds_only_fences is is_amd
-        assert p_m1.wave32_prep_grid is is_amd
 
         # Multi-row BF16 uses Split-K TC up to tc_max_rows, then BLAS + topk.
         tc_rows = 256 if cfg.tc_max_rows.limit is None else cfg.tc_max_rows.limit
@@ -65,8 +61,6 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
         assert p_tc.splitk is not None
         assert p_tc.splitk.mode == "tc"
         assert p_tc.use_pdl is exp_pdl
-        assert p_tc.lds_only_fences is is_amd
-        assert p_tc.wave32_prep_grid is is_amd
         assert p_tc.topk is not None
         assert p_tc.topk.num_warps == cfg.topk.num_warps
         if cfg.tc_max_rows.limit is not None:

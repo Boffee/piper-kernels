@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import torch
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 
@@ -307,6 +308,7 @@ def run_vocab_pipeline(
         step.draft_prob_indices if has_draft_probs else None,
     )
     has_valid_len = step.valid_len is not None
+    fence_opts = lds_only_fence_options(device)
 
     with device_context(device):
         kernels.sampling_vocab_stats_kernel[(rows, plan.num_chunks)](
@@ -326,6 +328,7 @@ def run_vocab_pipeline(
             hist_bins=HIST_BINS,
             bin_scale=HIST_BIN_SCALE,
             num_warps=plan.stats_warps,
+            **fence_opts,
             **step_kwargs,
         )
         kernels.sampling_vocab_reduce_kernel[(rows,)](
@@ -372,6 +375,7 @@ def run_vocab_pipeline(
             max_chunks=MAX_VOCAB_CHUNKS,
             chunk_tile=REDUCE_CHUNK_TILE,
             num_warps=plan.reduce_warps,
+            **fence_opts,
             **dp_kwargs,
         )
 
@@ -386,6 +390,7 @@ def run_vocab_pipeline(
                 block_v=plan.compact_block_v,
                 compact_cap=COMPACT_CAP,
                 num_warps=plan.compact_warps,
+                **fence_opts,
                 **step_kwargs,
             )
             kernels.sampling_vocab_top64_kernel[(rows,)](
@@ -422,6 +427,7 @@ def run_vocab_pipeline(
                 fast_k=FAST_TOP_K,
                 compact_cap=COMPACT_CAP,
                 num_warps=plan.reduce_warps,
+                **fence_opts,
                 **dp_kwargs,
             )
 
@@ -524,6 +530,7 @@ def launch_top_k_top_p_sample(
                 block_v=plan.fallback_block_v,
                 radix_bins=RADIX_BINS,
                 num_warps=plan.fallback_warps,
+                **lds_only_fence_options(target),
                 **pipe.step_kwargs,
             )
 
@@ -578,6 +585,7 @@ def launch_vocab_topk(
         cand_keys = torch.empty((num_rows, COMPACT_CAP), device=device, dtype=torch.int64)
         resolved_buf = torch.empty((num_rows,), device=device, dtype=torch.int32)
 
+    fence_opts = lds_only_fence_options(target)
     with device_context(device):
         kernels.sampling_topk_stats_kernel[(num_rows, plan.num_chunks)](
             flat_logits,
@@ -593,6 +601,7 @@ def launch_vocab_topk(
             hist_bins=HIST_BINS,
             bin_scale=HIST_BIN_SCALE,
             num_warps=plan.stats_warps,
+            **fence_opts,
             **transform_kwargs,
         )
         kernels.sampling_topk_reduce_kernel[(num_rows,)](
@@ -616,6 +625,7 @@ def launch_vocab_topk(
             max_chunks=MAX_VOCAB_CHUNKS,
             chunk_tile=REDUCE_CHUNK_TILE,
             num_warps=plan.reduce_warps,
+            **fence_opts,
         )
         if not is_k1:
             kernels.sampling_topk_compact_kernel[(num_rows, plan.num_chunks)](
@@ -629,6 +639,7 @@ def launch_vocab_topk(
                 block_v=plan.compact_block_v,
                 compact_cap=COMPACT_CAP,
                 num_warps=plan.compact_warps,
+                **fence_opts,
                 **transform_kwargs,
             )
             kernels.sampling_topk_top64_kernel[(num_rows,)](
@@ -642,6 +653,7 @@ def launch_vocab_topk(
                 fast_k=FAST_TOP_K,
                 compact_cap=COMPACT_CAP,
                 num_warps=plan.reduce_warps,
+                **fence_opts,
             )
             kernels.sampling_topk_fallback_kernel[(num_rows,)](
                 flat_logits,
@@ -656,6 +668,7 @@ def launch_vocab_topk(
                 block_v=plan.fallback_block_v,
                 radix_bins=RADIX_BINS,
                 num_warps=plan.fallback_warps,
+                **fence_opts,
                 **transform_kwargs,
             )
     return out_vals, out_ids
@@ -753,6 +766,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
     has_draft_probs = dp_t is not None
     has_block_draft_probs = block_verification and has_draft_probs
     block_draft_probs_residual = has_block_draft_probs and num_draft > 1
+    fence_opts = lds_only_fence_options(target)
     with device_context(device):
         if need_stoch:
             fb_i64 = torch.empty((total_steps, 3), device=device, dtype=torch.int64)
@@ -789,6 +803,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
                 block_v=plan.fallback_block_v,
                 radix_bins=RADIX_BINS,
                 num_warps=plan.fallback_warps,
+                **fence_opts,
                 **pipe.step_kwargs,
             )
             if block_draft_probs_residual:
@@ -810,6 +825,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
                     has_valid_len=vl_t is not None,
                     block_v=plan.fallback_block_v,
                     num_warps=plan.fallback_warps,
+                    **fence_opts,
                     **pipe.step_kwargs,
                     **pipe.draft_prob_kwargs,
                 )
@@ -876,6 +892,7 @@ def launch_speculative_verify(  # noqa: PLR0913 - validated verify operand surfa
                 block_verification=block_verification,
                 block_v=plan.fallback_block_v,
                 num_warps=plan.fallback_warps,
+                **fence_opts,
                 **pipe.step_kwargs,
                 **pipe.draft_prob_kwargs,
             )

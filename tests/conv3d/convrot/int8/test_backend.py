@@ -127,7 +127,6 @@ def test_sm120_convolution_plan_contracts():
                 plan = SM120(channels=channels, outputs=outputs, output_rows=rows)
                 conv = plan.convolution
                 assert conv == SM120(channels=128, outputs=outputs, output_rows=rows).convolution
-                assert not plan.lds_only_fences
                 assert plan.accumulator_seed == 0
                 for size in (conv.block_m, conv.block_n, conv.block_k):
                     assert size > 0
@@ -216,7 +215,6 @@ def test_amd_preparation_and_convolution_plan_contracts():
             for rows in (18, 64, 192, 1024, 3072, 8192, 40960):
                 plan = RDNA4(channels=channels, outputs=outputs, output_rows=rows)
                 conv = plan.convolution
-                assert plan.lds_only_fences
                 assert conv.num_stages in amd_tuning.CONV_NUM_STAGES_VALUES
                 assert conv.num_warps in amd_tuning.CONV_NUM_WARPS_VALUES
 

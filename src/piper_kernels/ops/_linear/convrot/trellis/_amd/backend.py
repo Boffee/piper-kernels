@@ -156,13 +156,7 @@ def _build_wave_launch(
     grid_n = (
         inp.out_features
         if split_k > 1
-        else dodge_rdna4_wave_cliff(
-            inp.out_features,
-            1,
-            pad_ctas=(max_warps_per_wgp // 8) * sms,
-            target=inp.target,
-            num_wgps=sms,
-        )
+        else dodge_rdna4_wave_cliff(inp.out_features, 1, target=inp.target, num_wgps=sms)
     )
     return AmdGemvLaunch(
         block_m=inp.rows,

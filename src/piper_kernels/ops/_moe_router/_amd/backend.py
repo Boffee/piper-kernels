@@ -11,9 +11,6 @@ from .tuning import AmdArchTuning, resolve_arch_tuning
 class AmdBackend(MoERouterPlannerBase[AmdArchTuning]):
     """1-shot AMD RDNA4 ``moe_router`` planner bound to ``tuning.json`` or an override."""
 
-    _lds_only_fences = True
-    _wave32_prep_grid = True
-
     def _resolve_arch(self, target: AcceleratorTarget) -> AmdArchTuning:
         resolved = resolve_arch_tuning(target)
         if resolved is None:

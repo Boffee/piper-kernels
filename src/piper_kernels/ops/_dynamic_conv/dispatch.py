@@ -88,18 +88,14 @@ def _plan_row_kernel(  # noqa: PLR0913 - shared launch and offline-compile plann
         convrot_group_size=convrot_group_size,
         has_static_scale=has_static_scale,
     )
-    if convrot_group_size > 0:
-        use_warp32, num_warps, grid_x_raw = warp32_launch_config(
-            target,
-            total_tokens,
-            block_c,
-            convrot_group_size,
-            default_num_warps=num_warps,
-            num_wgps=num_wgps,
-        )
-        grid_x = int(grid_x_raw)
-    else:
-        use_warp32, grid_x = False, total_tokens
+    use_warp32, num_warps, grid_x = warp32_launch_config(
+        target,
+        total_tokens,
+        block_c,
+        convrot_group_size,
+        default_num_warps=num_warps,
+        num_wgps=num_wgps,
+    )
     needs_first_pass = has_norm or (convrot_group_size > 0 and not has_static_scale)
     reloads_global = (
         (not single_pass) and needs_first_pass and (has_residual or convrot_group_size == 0)

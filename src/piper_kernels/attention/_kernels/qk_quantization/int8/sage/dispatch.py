@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 import triton
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import select_block_grid
 from piper_kernels._triton.runtime import device_context
 
@@ -76,6 +77,7 @@ def prepare_tile_centered_key(
             head_dim=head_dim,
             block_n=_KEY_BLOCK,
             num_warps=num_warps,  # pyright: ignore[reportCallIssue]
+            **lds_only_fence_options(key.device),
         )
     return key_int8, key_scale, key_center, key_center_scale
 
@@ -131,6 +133,7 @@ def prepare_query(
             head_dim=head_dim,
             block_m=block_m,
             num_warps=4,  # pyright: ignore[reportCallIssue]
+            **lds_only_fence_options(query.device),
         )
     return query_int8, query_scale
 

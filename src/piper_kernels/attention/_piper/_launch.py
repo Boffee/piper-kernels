@@ -145,6 +145,7 @@ def tiled_radix_select_packed_routes(
     )
     has_force = force_block_mask is not None
     single_load_block_k = select_single_load_block_k(sparse_key_blocks)
+    fence_opts = lds_only_fence_options(scores.device)
     with device_context(scores.device):
         if single_load_block_k is not None:
             sparse_piper_single_load_radix_select_packed_routes_kernel[
@@ -155,6 +156,7 @@ def tiled_radix_select_packed_routes(
                 has_force=has_force,
                 num_warps=4,
                 num_stages=1,
+                **fence_opts,
             )
         else:
             sparse_piper_tiled_radix_select_packed_routes_kernel[(query_blocks, heads, batch)](
@@ -163,6 +165,7 @@ def tiled_radix_select_packed_routes(
                 has_force=has_force,
                 num_warps=4,
                 num_stages=1,
+                **fence_opts,
             )
 
 
@@ -205,7 +208,7 @@ def minmax_scores(
             block_k=plan.block_k,
             num_warps=plan.num_warps,
             num_stages=plan.num_stages,
-            **lds_only_fence_options(plan.lds_only_fences),
+            **lds_only_fence_options(query_summary.device),
         )
     return output
 
@@ -238,6 +241,7 @@ def sequence_block_summaries(
         else torch.empty_like(key_primary)
     )
 
+    fence_opts = lds_only_fence_options(query.device)
     with device_context(query.device):
 
         def launch(
@@ -271,6 +275,7 @@ def sequence_block_summaries(
                 mask_ragged_tail=block_lengths is None and logical_rows % TILE_ROWS != 0,
                 num_warps=4,
                 num_stages=1,
+                **fence_opts,
             )
 
         launch(query, query_summary, query_summary, is_query=True)
@@ -300,6 +305,7 @@ def _launch_triton_fused_qk(
     lengths_or_placeholder = block_lengths if block_lengths is not None else operands.key_scale
     query_grid, query_heads_inner = select_block_grid(query, blocks)
     key_grid, key_heads_inner = select_block_grid(key, blocks)
+    fence_opts = lds_only_fence_options(query.device)
     with device_context(query.device):
         sparse_piper_quantize_query_with_summary_kernel[query_grid](
             query,
@@ -319,6 +325,7 @@ def _launch_triton_fused_qk(
             head_dim=head_dim,
             block_m=TILE_ROWS,
             num_warps=num_warps,
+            **fence_opts,
         )
         qk_quantization_kernels.sage_quantize_key_tile_centered_per_block_kernel[key_grid](
             key,
@@ -348,6 +355,7 @@ def _launch_triton_fused_qk(
             sparse_key_blocks=operands.sparse_key_blocks,
             emit_summaries=True,
             num_warps=num_warps,
+            **fence_opts,
         )
 
 
@@ -377,6 +385,7 @@ def _launch_triton_value(
             block_n=TILE_ROWS,
             mask_block_lengths=block_lengths is not None,
             num_warps=4,
+            **lds_only_fence_options(combined_value.device),
         )
 
 

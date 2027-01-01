@@ -84,8 +84,6 @@ class MoERouterPlan:
     splitk: MoERouterSplitKPlan | None
     topk: MoERouterTopKPlan | None
     use_pdl: bool = False
-    lds_only_fences: bool = False
-    wave32_prep_grid: bool = False
     fuse_topk: bool = False
 
 

@@ -9,6 +9,7 @@ import types
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 
+from ._fence_audit import audit_lds_only_fences
 from ._helpers import (
     ALLOWED_COMPOSITE_FEATURE_EDGES,
     ALLOWED_VENDOR_ENTRY_MODULES,
@@ -111,6 +112,28 @@ ALLOWED_CHILD_TO_PARENT_ROUTER_IMPORTS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 TRITON_ALWAYS_COMPILE_ALLOWLIST: frozenset[str] = frozenset({"tests/_nvidia_resources.py"})
+# Multi-warp barrier kernels that deliberately omit lds_only_fence_options because their
+# workgroup barriers order global/system memory (ring-buffer commits or cross-CTA/host polls).
+LDS_ONLY_FENCE_UNSAFE_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("cache/_slot_cache/dispatch.py", "slot_cache_build_wave_map_kernel"),
+        ("cache/_slot_cache/dispatch.py", "slot_cache_directory_plan_fetch_kernel"),
+        ("cache/_slot_cache/dispatch.py", "slot_cache_directory_plan_waves_kernel"),
+        ("cache/_slot_cache/dispatch.py", "slot_cache_exchange_slabs_u32_kernel"),
+        ("cache/_slot_cache/dispatch.py", "slot_cache_mailbox_doorbell_kernel"),
+        ("cache/_slot_cache/dispatch.py", "slot_cache_s3_fifo_plan_fetch_kernel"),
+        ("cache/_slot_cache/dispatch.py", "slot_cache_s3_fifo_plan_put_kernel"),
+        ("ops/_recurrent/_conv1d_dispatch.py", "causal_conv1d_step_kernel"),
+    }
+)
+# Kernels whose tl.debug_barrier() only serializes disjoint output column halves for VGPR
+# pressure (zero cross-warp global memory dependency) and safely pass unconditional LDS fences.
+LDS_ONLY_FENCE_SCHEDULING_BARRIER_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("ops/_conv3d/convrot/int8/dispatch.py", "conv3d_int8_kernel"),
+        ("ops/_linear/convrot/int8/_amd/launch.py", "int8_residual_gemm_amd_kernel"),
+    }
+)
 _HOST_READBACK_ATTRS: frozenset[str] = frozenset({"item", "cpu", "tolist", "numpy"})
 _PASS_BASE_NAMES: frozenset[str] = frozenset(
     {"CustomGraphPass", "CustomInferenceAwareGraphPass", "CustomPassBase"}
@@ -855,6 +878,30 @@ def test_primary_only_pdl_kernels_never_pass_launch_pdl() -> None:
     )
 
 
+def test_amd_lds_only_fence_coverage_and_barrier_safety() -> None:
+    """Enforce RDNA4 LDS-only fence coverage and guard global-barrier opt-ins."""
+    checked, missing_opt_in, unsafe_unconditional = audit_lds_only_fences(src_module_entries())
+    assert checked > 100
+    assert_exact_allowlist(
+        missing_opt_in,
+        LDS_ONLY_FENCE_UNSAFE_ALLOWLIST,
+        label="LDS_ONLY_FENCE_UNSAFE_ALLOWLIST",
+        guidance=(
+            "pass **lds_only_fence_options(target) on safe multi-warp barrier kernels, or add a "
+            "justified global/sys-barrier exclusion only when workgroup fences order global memory"
+        ),
+    )
+    assert_exact_allowlist(
+        unsafe_unconditional,
+        LDS_ONLY_FENCE_SCHEDULING_BARRIER_ALLOWLIST,
+        label="LDS_ONLY_FENCE_SCHEDULING_BARRIER_ALLOWLIST",
+        guidance=(
+            "kernels containing tl.debug_barrier() or scope='sys' must guard "
+            "lds_only_fence_options(target, allow=...) or omit it entirely"
+        ),
+    )
+
+
 def test_no_host_readbacks_in_inference_modules() -> None:
     """Block .item()/.cpu()/.tolist()/.numpy() host readbacks outside constructor init helpers."""
     offenders: list[str] = []
@@ -1391,3 +1438,108 @@ def test_containment_detectors_catch_violations() -> None:
         "pkg/dispatch.py:18 (primary_k)",
         "pkg/dispatch.py:19 (primary_k)",
     ]
+
+    fence_checked, fence_missing, fence_unsafe = audit_lds_only_fences(
+        entries_from_sources(
+            {
+                "pkg/__init__.py": "",
+                "pkg/kernels.py": (
+                    "@triton.jit\n"
+                    "def _red_helper(x):\n"
+                    "    return tl.sum(x)\n"
+                    "@triton.jit\n"
+                    "def _dbg_helper():\n"
+                    "    tl.debug_barrier()\n"
+                    "@triton.jit\n"
+                    "def safe_bar_k(x):\n"
+                    "    return _red_helper(x)\n"
+                    "@triton.jit\n"
+                    "def dbg_k(x):\n"
+                    "    _dbg_helper()\n"
+                    "    return tl.sum(x)\n"
+                    "@triton.jit\n"
+                    "def sys_k(ptr):\n"
+                    '    tl.atomic_store(ptr, 1, sem="release", scope="sys")\n'
+                ),
+                "pkg/dispatch.py": (
+                    "from dataclasses import dataclass\n"
+                    "from .kernels import dbg_k, safe_bar_k, sys_k\n"
+                    "@dataclass\n"
+                    "class Plan:\n"
+                    "    opts: dict\n"
+                    "@dataclass\n"
+                    "class Other:\n"
+                    "    opts: dict\n"
+                    "def _make_plan(t) -> Plan:\n"
+                    "    return Plan(opts=lds_only_fence_options(t))\n"
+                    "def _pair_opts(t):\n"
+                    '    return {"block": 64}, lds_only_fence_options(t)\n'
+                    "def _run(g, t, safe_flag, other: Other):\n"
+                    "    safe_bar_k[g](num_warps=4)\n"
+                    "    safe_bar_k[g](num_warps=1)\n"
+                    "    safe_bar_k[g](num_warps=4, **lds_only_fence_options(requested=False))\n"
+                    "    safe_bar_k[g](num_warps=4, **lds_only_fence_options(t, allow=False))\n"
+                    "    plan = _make_plan(t)\n"
+                    "    safe_bar_k[g](num_warps=4, **plan.opts)\n"
+                    "    safe_bar_k[g](num_warps=4, **other.opts)\n"
+                    "    const, opts = _pair_opts(t)\n"
+                    "    safe_bar_k[g](num_warps=4, **const)\n"
+                    "    safe_bar_k[g](num_warps=4, **opts)\n"
+                    "    dbg_k[g](num_warps=4, **lds_only_fence_options(t))\n"
+                    "    dbg_k[g](num_warps=4, **lds_only_fence_options(t, allow=True))\n"
+                    "    dbg_k[g](num_warps=4, **lds_only_fence_options(t, allow=safe_flag))\n"
+                    "    sys_k[g](num_warps=4, llvm_fn_attrs=LDS_ONLY_FENCE_ATTRS)\n"
+                ),
+            }
+        )
+    )
+    assert fence_checked == 12
+    assert fence_missing == {("pkg/dispatch.py", "safe_bar_k")}
+    assert fence_unsafe == {
+        ("pkg/dispatch.py", "dbg_k"),
+        ("pkg/dispatch.py", "sys_k"),
+    }
+
+    # Verify non-bleed individually: tuple const alone, unrelated Other.opts, requested=False,
+    # allow=False must each flag missing; allow=True on dbg_k must flag unsafe.
+    for snippet, exp_missing, exp_unsafe in (
+        ("safe_bar_k[g](num_warps=4, **lds_only_fence_options(requested=False))", True, False),
+        ("safe_bar_k[g](num_warps=4, **lds_only_fence_options(t, allow=False))", True, False),
+        ("safe_bar_k[g](num_warps=4, **other.opts)", True, False),
+        ("const, _opts = _pair_opts(t)\n    safe_bar_k[g](num_warps=4, **const)", True, False),
+        ("dbg_k[g](num_warps=4, **lds_only_fence_options(t, allow=True))", False, True),
+    ):
+        _, m_set, u_set = audit_lds_only_fences(
+            entries_from_sources(
+                {
+                    "pkg/__init__.py": "",
+                    "pkg/kernels.py": (
+                        "@triton.jit\n"
+                        "def safe_bar_k(x):\n"
+                        "    return tl.sum(x)\n"
+                        "@triton.jit\n"
+                        "def dbg_k(x):\n"
+                        "    tl.debug_barrier()\n"
+                        "    return tl.sum(x)\n"
+                    ),
+                    "pkg/dispatch.py": (
+                        "from dataclasses import dataclass\n"
+                        "from .kernels import dbg_k, safe_bar_k\n"
+                        "@dataclass\n"
+                        "class Plan:\n"
+                        "    opts: dict\n"
+                        "@dataclass\n"
+                        "class Other:\n"
+                        "    opts: dict\n"
+                        "def _make_plan(t) -> Plan:\n"
+                        "    return Plan(opts=lds_only_fence_options(t))\n"
+                        "def _pair_opts(t):\n"
+                        '    return {"block": 64}, lds_only_fence_options(t)\n'
+                        "def _run(g, t, other: Other):\n"
+                        f"    {snippet}\n"
+                    ),
+                }
+            )
+        )
+        assert bool(m_set) is exp_missing, snippet
+        assert bool(u_set) is exp_unsafe, snippet

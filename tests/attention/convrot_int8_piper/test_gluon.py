@@ -122,7 +122,6 @@ def _gluon_plan(kernel: str) -> contracts.SparseProjectionPlan:
         num_stages=3,
         group_m=0,
         round_rsqrt_to_nearest=True,
-        lds_only_fences=False,
         waves_per_eu=None,
     )
 

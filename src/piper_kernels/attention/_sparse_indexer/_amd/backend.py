@@ -32,7 +32,6 @@ _AMD_RADIX_POLICY = RadixVendorPolicy(
     cand_topk_mult=8,
     fused_score_hist_max_h=16,
     fuse_hist_in_score=False,
-    lds_only_fences=True,
 )
 # Maximum K-reuse Q sub-tiles per workgroup on RDNA4 single-D-tile INT8 score.
 _AMD_INT8_MAX_Q_SUBS = 4

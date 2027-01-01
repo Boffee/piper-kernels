@@ -248,7 +248,6 @@ class Int8PrefillPlan:
     block_k: int
     num_warps: int
     num_stages: int
-    lds_only_fences: bool = False
     use_iterative_ilp: bool = False
 
 
@@ -893,8 +892,6 @@ class MoEBackend(Protocol):
     def max_grid_x(self, num_warps: int) -> int: ...
 
     def use_pdl(self, target: AcceleratorTarget) -> bool: ...
-
-    def lds_only_fences(self, target: AcceleratorTarget) -> bool: ...
 
     def weighted_reduce_warps(self, target: AcceleratorTarget) -> int: ...
 

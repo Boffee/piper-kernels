@@ -520,7 +520,7 @@ def _run_norm_multipass(
             tl.store(y_ptr + y_row_off + offs_d, out.to(y_ptr.dtype.element_ty), mask=d_mask)
 
 
-@triton.jit(do_not_specialize=("num_cond", "mod_repeat", "mod_period", "n1", "n2"))
+@triton.jit(do_not_specialize=("total_rows", "num_cond", "mod_repeat", "mod_period", "n1", "n2"))
 def norm_kernel(
     x_ptr,
     res_ptr,
@@ -531,6 +531,7 @@ def norm_kernel(
     mt_ptr,
     mod_idx_ptr,
     y_ptr,
+    total_rows,
     hidden_dim,
     num_groups,
     num_cond,
@@ -589,6 +590,8 @@ def norm_kernel(
 ):
     """Apply FP32-accumulated RMSNorm/LayerNorm with optional gating, AdaLN, or sandwich norm."""
     row = tl.program_id(0).to(tl.int64)
+    if row >= total_rows:
+        return
     y_row_off = row * sy_row
     x_row_off, r_row_off, g_row_off, w_group_off, b_group_off = _resolve_norm_row_offsets(
         row,

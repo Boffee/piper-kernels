@@ -12,7 +12,10 @@ import torch
 import triton
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._tuning import row_reduction_num_warps
 from piper_kernels._validation import in_fake_mode
 
@@ -452,6 +455,12 @@ def _launch_norm_triton(
     else:
         output = out if out is not None else torch.empty(x.shape, dtype=x.dtype, device=x.device)
     single_pass, block_d, num_warps = _select_norm_schedule(hidden_dim)
+    target = AcceleratorTarget.from_device(x.device)
+    grid_x = dodge_rdna4_wave_cliff(
+        total_rows, num_warps, target=target, num_wgps=device_multiprocessor_count(x.device)
+    )
+    reloads_residual = (not single_pass) and (residual is not None) and has_norm
+    fence_opts = lds_only_fence_options(target, allow=not reloads_residual)
 
     has_weight = weight is not None
     has_bias = bias is not None
@@ -459,7 +468,7 @@ def _launch_norm_triton(
     # Pass output (already mutated) for unused residual and x for unused read-only tensors so
     # Dynamo's direct Triton wrapper never falsely marks read-only inputs as mutated.
     with device_context(x.device):
-        norm_kernel[(total_rows,)](
+        norm_kernel[(grid_x,)](
             x,
             residual if residual is not None else output,
             weight if weight is not None else x,
@@ -469,6 +478,7 @@ def _launch_norm_triton(
             mod_plan.shift,
             mod_plan.indices,
             output,
+            total_rows,
             hidden_dim,
             num_groups,
             mod_plan.num_cond,
@@ -525,6 +535,7 @@ def _launch_norm_triton(
             has_input_norm_bias=in_args.has_bias,
             store_out=store_out,
             num_warps=num_warps,
+            **fence_opts,
         )
     return output
 

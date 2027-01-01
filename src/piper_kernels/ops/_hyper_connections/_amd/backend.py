@@ -16,7 +16,6 @@ class AmdHyperConnectionsBackend(BaseHyperConnectionsBackend[AmdArchTuning]):
     """1-shot AMD RDNA4 Hyper-Connections planner bound to ``tuning.json`` or an override."""
 
     _vendor_name = "AMD"
-    _lds_only_fences = True
     _prep_default_warps = 4
     _reduce_num_stages = 1
 

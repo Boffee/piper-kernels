@@ -178,6 +178,8 @@ def hc_prologue_kernel(
                 sum_sq += x_tile * x_tile
         if apply_norm:
             inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / hidden_dim + eps)
+            if has_residual:
+                tl.debug_barrier()
             for d_start in range(0, hidden_dim, block_d):
                 offs_d = d_start + tl.arange(0, block_d).to(tl.int64)
                 d_mask = offs_d < hidden_dim

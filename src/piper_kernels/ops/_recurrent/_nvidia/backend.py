@@ -66,7 +66,6 @@ class NvidiaRecurrentBackend:
             arch.gdn_recurrent,
             inputs,
             eff_cus=eff_cus,
-            lds_only_fences=False,
         )
         # When the entire grid already fits concurrently at 128 regs/thread (16 warps/SM),
         # lift ptxas's occupancy throttling so low-batch decode/verify keeps full single-CTA ILP.
@@ -93,7 +92,6 @@ class NvidiaRecurrentBackend:
             arch.gdn_chunk_scan,
             arch.gdn_chunk_output,
             inputs,
-            lds_only_fences=False,
         )
 
 

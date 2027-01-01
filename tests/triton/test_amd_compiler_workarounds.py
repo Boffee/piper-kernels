@@ -6,6 +6,7 @@ from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -76,7 +77,7 @@ def test_lds_only_fences_leave_kernels_without_untagged_fences_unchanged() -> No
     )
 
 
-def test_lds_only_fence_options_respects_request_flag() -> None:
+def test_lds_only_fence_options_respects_request_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     assert amd_compiler_workarounds.lds_only_fence_options(False) == {}
     expected = (
         {"llvm_fn_attrs": amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS}
@@ -91,8 +92,41 @@ def test_lds_only_fence_options_respects_request_flag() -> None:
     assert amd_compiler_workarounds.lds_only_fence_options(gfx1201, allow=False) == {}
     assert amd_compiler_workarounds.lds_only_fence_options(sm120) == {}
     assert amd_compiler_workarounds.lds_only_fence_options(AcceleratorTarget("cpu")) == {}
+
+    # torch.device path checks torch.version.hip without calling torch.cuda.get_device_properties.
+    def _boom(_device: object) -> object:
+        raise AssertionError("lds_only_fence_options(torch.device) must not probe GPU properties")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _boom)
+    assert amd_compiler_workarounds.lds_only_fence_options(torch.device("cpu")) == {}
+    monkeypatch.setattr(torch.version, "hip", "7.17")
+    assert amd_compiler_workarounds.lds_only_fence_options(torch.device("cuda")) == expected
+    assert amd_compiler_workarounds.lds_only_fence_options(torch.device("cuda"), allow=False) == {}
+    assert amd_compiler_workarounds.lds_only_fence_options(torch.device("cpu")) == {}
+    monkeypatch.setattr(torch.version, "hip", None)
+    assert amd_compiler_workarounds.lds_only_fence_options(torch.device("cuda")) == {}
+
+    extra = (("amdgpu-sched-strategy", "iterative-ilp"),)
+    expected_merged = {
+        "llvm_fn_attrs": (*extra, *amd_compiler_workarounds.LDS_ONLY_FENCE_ATTRS),
+    }
+    assert amd_compiler_workarounds.lds_only_fence_options(True, extra_attrs=extra) == (
+        expected_merged
+    )
+    assert amd_compiler_workarounds.lds_only_fence_options(gfx1201, extra_attrs=extra) == (
+        expected_merged
+    )
+    assert amd_compiler_workarounds.lds_only_fence_options(False, extra_attrs=extra) == {
+        "llvm_fn_attrs": extra
+    }
+    assert amd_compiler_workarounds.lds_only_fence_options(
+        gfx1201, allow=False, extra_attrs=extra
+    ) == {"llvm_fn_attrs": extra}
+    assert amd_compiler_workarounds.lds_only_fence_options(sm120, extra_attrs=extra) == {
+        "llvm_fn_attrs": extra
+    }
     for bad in ("cuda", SimpleNamespace(backend="cuda", arch=120)):
-        with pytest.raises(TypeError, match="bool or AcceleratorTarget"):
+        with pytest.raises(TypeError, match=r"bool, AcceleratorTarget, or torch\.device"):
             amd_compiler_workarounds.lds_only_fence_options(bad)  # type: ignore[arg-type]
 
 

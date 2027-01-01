@@ -1,8 +1,11 @@
-"""AMD RDNA4 wave32 grid-padding helpers dodging full-chip wave-multiple occupancy cliffs."""
+"""AMD RDNA4 wave32 grid-padding helper dodging full-chip wave-multiple dispatch cliffs."""
 
 from __future__ import annotations
 
+from typing import overload
+
 import torch
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from ..targets import (
     AcceleratorTarget,
@@ -11,60 +14,84 @@ from ..targets import (
 )
 
 _GFX1201_TARGET = AcceleratorTarget("hip", "gfx1201")
-_RDNA4_WAVES_PER_WGP = resolve_max_warps_per_mp(_GFX1201_TARGET)
-# Empirically observed pre-cliff lead on RDNA4 (2033..2048 waves on 32-WGP gfx1201).
-_WAVE_CLIFF_LEAD = 15
+# Silicon-measured RDNA4 pre-cliff window: max(15, 4 * waves_per_cta - 1) waves below a
+# full-chip period (covering both the 16-wave window at nw=1..4 and 4-SE round-robin at nw=8..16).
+_WAVE_CLIFF_MIN_LEAD = 15
+_WAVE_CLIFF_SE_CTAS = 4
 
 
-def _resolve_rdna4_wgps(target: AcceleratorTarget | None, num_wgps: int) -> int:
-    if target is not None and not target.is_amd_hip:
-        raise ValueError(f"RDNA4 wave grid helper requires an AMD HIP target, got {target!r}")
-    if num_wgps > 0:
-        return num_wgps
-    if target is not None and target.default_multiprocessor_count is not None:
-        return target.default_multiprocessor_count
-    return resolve_multiprocessor_count(_GFX1201_TARGET)
-
-
-def rdna4_wave32_grid_x(
-    rows: int | torch.SymInt,
-    num_warps: int,
+@overload
+def dodge_rdna4_wave_cliff(
+    grid_x: int,
+    waves_per_cta: int,
     *,
+    grid_other: int = 1,
     target: AcceleratorTarget | None = None,
     num_wgps: int = 0,
-) -> int | torch.SymInt:
-    """Dodge RDNA4 exact full-chip wave-multiple cliffs with a branchless SymInt-safe grid."""
-    period = _resolve_rdna4_wgps(target, num_wgps) * _RDNA4_WAVES_PER_WGP
-    step = period // num_warps
-    if step <= 1:
-        return rows
-    return rows + (step - 1 - (rows % step)) // (step - 1)
+) -> int: ...
+
+
+@overload
+def dodge_rdna4_wave_cliff(
+    grid_x: torch.SymInt,
+    waves_per_cta: int,
+    *,
+    grid_other: int = 1,
+    target: AcceleratorTarget | None = None,
+    num_wgps: int = 0,
+) -> torch.SymInt: ...
+
+
+@overload
+def dodge_rdna4_wave_cliff(
+    grid_x: int | torch.SymInt,
+    waves_per_cta: int,
+    *,
+    grid_other: int = 1,
+    target: AcceleratorTarget | None = None,
+    num_wgps: int = 0,
+) -> int | torch.SymInt: ...
 
 
 def dodge_rdna4_wave_cliff(
-    ctas: int,
+    grid_x: int | torch.SymInt,
     waves_per_cta: int,
     *,
-    pad_ctas: int | None = None,
+    grid_other: int = 1,
     target: AcceleratorTarget | None = None,
     num_wgps: int = 0,
-) -> int:
-    """Pad ``ctas`` past RDNA4 full-chip wave-occupancy-multiple stall cliffs."""
-    wgps = _resolve_rdna4_wgps(target, num_wgps)
-    period = wgps * _RDNA4_WAVES_PER_WGP
-    if waves_per_cta <= 0 or waves_per_cta % period == 0:
-        return ctas
-    cliff_lo = period - _WAVE_CLIFF_LEAD
-    waves = ctas * waves_per_cta
-    shifted = waves + _WAVE_CLIFF_LEAD
-    pad = max(2, (wgps + waves_per_cta - 1) // waves_per_cta) if pad_ctas is None else pad_ctas
-    if waves >= cliff_lo and (shifted % period < _WAVE_CLIFF_LEAD + pad * waves_per_cta):
-        cliff_waves = (shifted // period) * period
-        return (cliff_waves + waves_per_cta - 1) // waves_per_cta + pad
-    return ctas
+) -> int | torch.SymInt:
+    """Pad ``grid_x`` past RDNA4 full-chip wave-multiple dispatch cliffs (SymInt-safe).
+
+    Returns ``grid_x`` unchanged on non-RDNA4 targets so cross-vendor dispatchers can call this
+    unconditionally. For known AMD RDNA4 targets (or ``target=None`` in AMD-only launchers),
+    detects total wave counts in ``[k * period - lead .. k * period]`` across 1-D/2-D grids
+    and pads ``grid_x`` to ``k * period + wgps`` waves (1 extra wave/WGP) via a branchless
+    expression.
+    """
+    if target is not None and not (target.is_amd_hip and target.is_known_architecture):
+        return grid_x
+    eff_target = _GFX1201_TARGET if target is None else target
+    wgps = resolve_multiprocessor_count(eff_target, num_wgps)
+    period = wgps * resolve_max_warps_per_mp(eff_target)
+    if waves_per_cta <= 0 or grid_other <= 0:
+        return grid_x
+    w = waves_per_cta * grid_other
+    lead = max(_WAVE_CLIFF_MIN_LEAD, _WAVE_CLIFF_SE_CTAS * waves_per_cta - 1)
+    if w >= period - lead or 2 * lead >= period - 1:
+        return grid_x
+    if statically_known_true(grid_x <= 0):
+        return grid_x
+    threshold = period - 1 - lead
+    rem = (grid_x * w - 1) % period
+    in_cliff = rem // threshold
+    if not statically_known_true(grid_x > 0):
+        in_cliff = in_cliff * torch.sym_max(torch.sym_min(grid_x, 1), 0)
+    gap_waves = (period - 1) - rem
+    bump_ctas = (gap_waves + wgps + w - 1) // w
+    return grid_x + in_cliff * bump_ctas
 
 
 __all__ = [
     "dodge_rdna4_wave_cliff",
-    "rdna4_wave32_grid_x",
 ]

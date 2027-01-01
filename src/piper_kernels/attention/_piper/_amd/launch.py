@@ -10,6 +10,7 @@ import torch
 from piper_kernels._triton.amd_compiler_workarounds import (
     LDS_ONLY_FENCE_ATTRS,
     UNPINNED_WARP_PIPELINE_ATTRS,
+    lds_only_fence_options,
 )
 from piper_kernels._triton.grid import select_block_grid
 from piper_kernels._triton.runtime import device_context
@@ -132,7 +133,7 @@ def launch_operand_preparation(
                 _is_aligned_16b(query),
                 num_warps=8,
                 num_stages=1,
-                llvm_fn_attrs=LDS_ONLY_FENCE_ATTRS,
+                **lds_only_fence_options(True),
             )
         if kv_heads > 0 and kv_tiles > 0:
             mask_kv_heads = head_dim == 64 and (kv_heads % 2 != 0)
@@ -165,7 +166,7 @@ def launch_operand_preparation(
                 num_warps=8,
                 num_stages=1,
                 enable_fp_fusion=False,
-                llvm_fn_attrs=LDS_ONLY_FENCE_ATTRS,
+                **lds_only_fence_options(True),
             )
             value_grid, value_heads_inner = select_block_grid(
                 combined_value, kv_tiles, cols_per_program=heads_per_program
@@ -190,7 +191,7 @@ def launch_operand_preparation(
                 _is_aligned_16b(combined_value),
                 num_warps=8,
                 num_stages=1,
-                llvm_fn_attrs=LDS_ONLY_FENCE_ATTRS,
+                **lds_only_fence_options(True),
             )
 
 

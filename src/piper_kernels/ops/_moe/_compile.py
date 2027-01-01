@@ -10,6 +10,7 @@ import triton
 from triton.backends.compiler import GPUTarget
 
 from piper_kernels._input_activations import Activation, validate_activation_args
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.compiler import (
     TRITON_FLOAT_POINTER_TYPES,
     JITKernel,
@@ -152,6 +153,7 @@ def _compile_weighted_reduce(
         cfg.backend.weighted_reduce_warps(cfg.accel),
         use_compact_map,
         use_pdl,
+        target=cfg.accel,
     )
     return _compile_kernel(
         cfg,
@@ -186,7 +188,6 @@ def _compile_int8_activate_quant(
         group_size=cfg.group_size,
         use_compact_map=use_compact_map,
         allow_pdl=cfg.backend.use_pdl(cfg.accel),
-        lds_only_fences=cfg.backend.lds_only_fences(cfg.accel),
     )
     act: Activation | None = None if pre_activated else cfg.activation
     opts = {"num_warps": plan.num_warps, **plan.fence_opts}
@@ -258,7 +259,10 @@ def _compile_decode_epilogue(
                 "use_pdl": use_pdl,
             },
             overrides={"expert_to_slot_ptr": _opt_ptr(cfg.has_slot_map, "*i64")},
-            options={"num_warps": select_bucket_num_warps(block_p)},
+            options={
+                "num_warps": select_bucket_num_warps(block_p),
+                **lds_only_fence_options(cfg.accel),
+            },
         )
     return compiled
 
@@ -271,6 +275,7 @@ def _compile_prefill_bucket_scan_scatter(
             cfg,
             moe_prefill_bucket_scan_kernel,
             constexprs={"block_s": PREFILL_BUCKET_SCAN_BLOCK_S, "block_m": block_m},
+            options={"num_warps": 4, **lds_only_fence_options(cfg.accel)},
         ),
         "bucket_scatter": _compile_kernel(
             cfg,
@@ -301,7 +306,7 @@ def _compile_int8_prefill(
     sched = cfg.backend.plan_int8_prefill(
         cfg.to_compile_inputs().to_int8_prefill_inputs(chunk_rows)
     )
-    comp_opts = _launch.int8_prefill_compiler_options(sched)
+    comp_opts = _launch.int8_prefill_compiler_options(sched, cfg.accel)
     tiles = expected_bucket_tiles(
         chunk_rows * cfg.top_k,
         cfg.num_slots,
@@ -487,7 +492,7 @@ def _compile_unquantized(
         ("unquantized_grouped_down", cfg.hidden_size, cfg.intermediate_size, False),
     ):
         const, opts = _launch.unquantized_grouped_gemm_opts(
-            sched, out_f, in_f, cfg.logical_dtype is torch.float32, gather_free
+            sched, out_f, in_f, cfg.logical_dtype is torch.float32, gather_free, target=cfg.accel
         )
         compiled[key] = _compile_kernel(
             cfg,

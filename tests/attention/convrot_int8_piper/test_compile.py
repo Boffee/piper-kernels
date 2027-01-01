@@ -212,7 +212,7 @@ def _compile_triton_projection(
         options={
             "num_warps": plan.num_warps,
             "num_stages": plan.num_stages,
-            **lds_only_fence_options(plan.lds_only_fences),
+            **lds_only_fence_options(target.backend == "hip"),
         },
     )
 
@@ -273,8 +273,7 @@ def test_production_launches_compile_with_expected_storage_precision(
         else:
             assert "v_wmma_i32_16x16x16_iu8" in compiled.asm["amdgcn"]
             assert compiled.metadata.shared <= 65536
-            if plan.lds_only_fences:
-                assert_lds_only_fences(compiled.asm["amdgcn"])
+            assert_lds_only_fences(compiled.asm["amdgcn"])
         truncations = [
             line for line in compiled.asm["ttgir"].splitlines() if "arith.truncf" in line
         ]

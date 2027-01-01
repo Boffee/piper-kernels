@@ -85,7 +85,6 @@ def build_gdn_recurrent_plan(
     inputs: GdnRecurrentInputs,
     *,
     eff_cus: int,
-    lds_only_fences: bool,
 ) -> GdnRecurrentPlan:
     """Resolve occupancy-clamped recurrent GDN V-tiling and warp schedule."""
     head_dim_bucket = resolve_recurrent_head_dim_bucket(inputs.block_k)
@@ -106,7 +105,6 @@ def build_gdn_recurrent_plan(
     return GdnRecurrentPlan(
         block_v=block_v,
         num_warps=num_warps,
-        lds_only_fences=lds_only_fences,
     )
 
 
@@ -115,8 +113,6 @@ def build_gdn_chunk_plan(
     scan_table: TraitTable[BlockConfig],
     output_table: TraitTable[TileConfig],
     inputs: GdnChunkInputs,
-    *,
-    lds_only_fences: bool,
 ) -> GdnChunkPlan:
     """Resolve per-kernel chunked GDN WY, state-scan, and output launch plans."""
     precision_key = resolve_chunk_precision_key(inputs.dtype)
@@ -142,7 +138,6 @@ def build_gdn_chunk_plan(
         out_block_v=out_block_v,
         out_warps=out_cfg.num_warps,
         out_stages=out_cfg.num_stages,
-        lds_only_fences=lds_only_fences,
     )
 
 

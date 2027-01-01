@@ -486,8 +486,8 @@ def test_rdna4_wide_k_trellis_linear_uses_split_k_preparation(rows: int) -> None
     _spec_params(
         (
             ("unpadded-1024x512-m1-fast-bpr2", 1024, 512, 1, _K_GEMV, 1024),
-            ("padded-2048x512-m1-fast-bpr2", 2048, 512, 1, _K_GEMV, 2304),
-            ("padded-2048x512-m4-gemv", 2048, 512, 4, _K_GEMV, 2304),
+            ("padded-2048x512-m1-fast-bpr2", 2048, 512, 1, _K_GEMV, 2080),
+            ("padded-2048x512-m4-gemv", 2048, 512, 4, _K_GEMV, 2080),
             ("shallow-2048x512-above-gemv-wmma", 2048, 512, None, _K_GEMM, None),
             ("padded-4096x2048-m1-lds-gemv", 4096, 2048, 1, _K_LDS, 260),
             ("padded-4096x2048-m6-lds-gemv", 4096, 2048, 6, _K_LDS, 260),

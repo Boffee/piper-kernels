@@ -57,7 +57,6 @@ class AmdRecurrentBackend:
             arch.gdn_recurrent,
             inputs,
             eff_cus=resolve_compute_unit_count(target, num_sms),
-            lds_only_fences=True,
         )
 
     def plan_gdn_chunk(
@@ -72,7 +71,6 @@ class AmdRecurrentBackend:
             arch.gdn_chunk_scan,
             arch.gdn_chunk_output,
             inputs,
-            lds_only_fences=True,
         )
 
 

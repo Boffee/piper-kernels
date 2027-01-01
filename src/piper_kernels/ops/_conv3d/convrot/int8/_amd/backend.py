@@ -65,7 +65,6 @@ class AmdBackend:
         return ConvolutionExecutionPlan(
             preparation=PreparationPlan(block_m=prep_cfg.block_size, num_warps=prep_cfg.num_warps),
             convolution=convolution_plan,
-            lds_only_fences=True,
             accumulator_seed=gfx1201_int8_accumulator_seed(
                 target, 27 * inputs.channels, output_tiles
             ),

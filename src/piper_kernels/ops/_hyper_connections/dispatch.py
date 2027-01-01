@@ -18,6 +18,8 @@ from piper_kernels._norm import (
     collapse_2d_row_stride,
     collapse_outer_dims_with_residual,
 )
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.runtime import (
     acquire_last_cta_counters,
     device_context,
@@ -154,6 +156,10 @@ def _launch_hc_prologue_triton(
     else:
         output = torch.empty(out_shape, dtype=x.dtype, device=x.device)
     single_pass, block_d, num_warps = _select_prologue_schedule(hidden_dim)
+    reloads_residual = (not single_pass) and (residual is not None) and apply_norm
+    fence_opts = lds_only_fence_options(
+        AcceleratorTarget.from_device(x.device), allow=not reloads_residual
+    )
     eps = 1e-6 if norm is None else norm._eps_value
     weight_offset = 0.0 if norm is None else norm._weight_offset_value
     has_weight = weight is not None
@@ -190,6 +196,7 @@ def _launch_hc_prologue_triton(
             block_d=block_d,
             apply_norm=apply_norm,
             num_warps=num_warps,
+            **fence_opts,
         )
     return output
 
@@ -476,6 +483,7 @@ def _launch_hc_prepare_m1(
     )
     grid_down = (triton.cdiv(ops.n_down, plan_m1.down_block_n), plan_m1.split_k)
     grid_up = (triton.cdiv(ops.hidden_dim, plan_m1.up_block_h),)
+    fence_opts = lds_only_fence_options(device)
     pdl_opts: dict[str, object] = {"launch_pdl": True} if plan_m1.use_pdl else {}
     with device_context(device):
         # Primary-only PDL producer: emit gdc_launch_dependents without launch_pdl=True so
@@ -497,6 +505,7 @@ def _launch_hc_prepare_m1(
             use_pdl=plan_m1.use_pdl,
             num_warps=plan_m1.down_num_warps,
             num_stages=plan_m1.down_num_stages,
+            **fence_opts,
         )
         hc_up_mix_m1_kernel[grid_up](
             partials,
@@ -526,6 +535,7 @@ def _launch_hc_prepare_m1(
             use_pdl=plan_m1.use_pdl,
             num_warps=plan_m1.up_num_warps,
             num_stages=plan_m1.up_num_stages,
+            **fence_opts,
             **pdl_opts,
         )
     return (branch_in, inject_out) if ops.has_inj else branch_in
@@ -572,6 +582,7 @@ def _launch_hc_prepare_tc(
         else branch_in
     )
 
+    fence_opts = lds_only_fence_options(target)
     pdl_opts: dict[str, object] = {"launch_pdl": True} if plan_tc.use_pdl else {}
     with device_context(device):
         done_cnt = acquire_last_cta_counters(device, m_tiles * n_tiles) if use_splitk else partials
@@ -607,6 +618,7 @@ def _launch_hc_prepare_tc(
             use_pdl=plan_tc.use_pdl,
             num_warps=plan_tc.down_num_warps,
             num_stages=plan_tc.down_num_stages,
+            **fence_opts,
         )
         hc_up_mix_packed_tc_kernel[grid_up](
             h_act,
@@ -630,6 +642,7 @@ def _launch_hc_prepare_tc(
             use_pdl=plan_tc.use_pdl,
             num_warps=plan_tc.up_num_warps,
             num_stages=plan_tc.up_num_stages,
+            **fence_opts,
             **pdl_opts,
         )
     return (branch_in, inject_out) if ops.has_inj else branch_in
@@ -832,6 +845,15 @@ def mhc_prepare_triton(
         total_rows, hidden_dim=hidden_dim, device=device
     )
 
+    fence_opts = lds_only_fence_options(target)
+    gather_h_tiles = triton.cdiv(hidden_dim, gather_block_h)
+    gather_grid_x = dodge_rdna4_wave_cliff(
+        total_rows,
+        gather_warps,
+        grid_other=gather_h_tiles,
+        target=target,
+        num_wgps=device_multiprocessor_count(device),
+    )
     with device_context(device):
         mhc_rms_proj_kernel[(triton.cdiv(total_rows, proj_plan.block_m),)](
             x,
@@ -850,6 +872,7 @@ def mhc_prepare_triton(
             block_k=proj_plan.block_k,
             num_warps=proj_plan.num_warps,
             num_stages=proj_plan.num_stages,
+            **fence_opts,
         )
         mhc_sinkhorn_kernel[(triton.cdiv(total_rows, block_s),)](
             phi,
@@ -867,8 +890,9 @@ def mhc_prepare_triton(
             block_s=block_s,
             block_g=block_g,
             num_warps=4,
+            **fence_opts,
         )
-        stream_combine_kernel[(total_rows, triton.cdiv(hidden_dim, gather_block_h))](
+        stream_combine_kernel[(gather_grid_x, gather_h_tiles)](
             x,
             h_pre,
             layer_in,
@@ -883,6 +907,7 @@ def mhc_prepare_triton(
             static_streams=num_streams,
             block_h=gather_block_h,
             num_warps=gather_warps,
+            **fence_opts,
         )
     return layer_in, h_res, h_post
 

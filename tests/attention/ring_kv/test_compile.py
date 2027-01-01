@@ -222,7 +222,7 @@ def _compile_split_reduce(  # noqa: PLR0913 - offline compile probe parameters
     return compile_fn(
         src,
         target,
-        {"num_warps": num_warps, **lds_only_fence_options(plan.lds_only_fences)},
+        {"num_warps": num_warps, **lds_only_fence_options(target.backend == "hip")},
     )
 
 

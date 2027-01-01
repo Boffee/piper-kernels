@@ -14,7 +14,6 @@ class NvidiaBackend:
 
     accelerator_backend: Literal["cuda"] = "cuda"
     reciprocal_scale: bool = False
-    lds_only_fences: bool = False
     pass_fused_rotate_rows: bool = False
     prefer_last_cta_head_epilogue: bool = False
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import ClassVar, Protocol
+from typing import Protocol
 
 from piper_kernels._triton.targets import (
     AcceleratorTarget,
@@ -83,7 +83,6 @@ def build_ring_kv_plan(
     inputs: RingKVInputs,
     *,
     num_multiprocessors: int = 0,
-    lds_only_fences: bool = False,
 ) -> RingKVPlan:
     """Resolve tile geometry, Split-KV degree, and reduce config from a V2 arch table."""
     gqa = inputs.q_heads // inputs.kv_heads
@@ -135,14 +134,11 @@ def build_ring_kv_plan(
         split_k=split_k,
         reduce_block_s=reduce_block_s,
         reduce_num_warps=reduce_num_warps,
-        lds_only_fences=lds_only_fences,
     )
 
 
 class RingKVPlannerBase[ArchT: _RingKVArchTable]:
     """Shared 1-shot CPU planner base for vendor ``ring_kv_attention`` backends."""
-
-    _lds_only_fences: ClassVar[bool] = False
 
     def __init__(self, arch: ArchT | None = None) -> None:
         self._arch = arch
@@ -163,7 +159,6 @@ class RingKVPlannerBase[ArchT: _RingKVArchTable]:
             target,
             inputs,
             num_multiprocessors=num_multiprocessors,
-            lds_only_fences=self._lds_only_fences,
         )
 
 

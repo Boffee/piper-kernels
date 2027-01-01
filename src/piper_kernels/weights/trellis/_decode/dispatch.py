@@ -10,6 +10,7 @@ from collections.abc import Callable
 import torch
 import triton
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.weights._storage import is_slot_contiguous
@@ -137,6 +138,7 @@ def decode_variable_rows_int8_out(
             has_row_indices=row_indices_arg is not None,
             has_row_offsets=has_row_offsets,
             num_warps=num_warps,
+            **lds_only_fence_options(bitstreams.device),
         )
 
 
@@ -214,6 +216,7 @@ def decode_slots_int8_out(
             use_rdna4_dot4=use_rdna4_dot4,
             has_row_offsets=meta.has_row_offsets,
             num_warps=num_warps,
+            **lds_only_fence_options(bitstreams.device),
         )
 
 

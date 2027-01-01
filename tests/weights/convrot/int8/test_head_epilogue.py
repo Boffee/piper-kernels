@@ -31,7 +31,6 @@ def test_plan_convrot_head_epilogue_nvidia_pdl_and_caps() -> None:
     assert p_def.use_last_cta is False
     assert p_def.use_pdl is True
     assert p_def.reciprocal_scale is False
-    assert p_def.lds_only_fences is False
     assert p_def.reduce_constexprs() == {
         "convrot_h4_groups": 128,
         "needs_stride64": True,
@@ -166,7 +165,6 @@ def test_plan_convrot_head_epilogue_static_amd_and_fallbacks() -> None:
     assert p_small.num_heads_pad == 16
     assert p_small.use_pdl is False
     assert p_small.reciprocal_scale is True
-    assert p_small.lds_only_fences is True
     assert p_small.quant_launch_kwargs() == {}
     p_cpu = plan_convrot_head_epilogue(
         batch=1,
@@ -182,8 +180,7 @@ def test_plan_convrot_head_epilogue_static_amd_and_fallbacks() -> None:
         p_cpu.use_last_cta,
         p_cpu.use_pdl,
         p_cpu.reciprocal_scale,
-        p_cpu.lds_only_fences,
-    ) == ("cuda", False, False, False, False)
+    ) == ("cuda", False, False, False)
 
     p_large_s64 = plan_convrot_head_epilogue(
         batch=2,

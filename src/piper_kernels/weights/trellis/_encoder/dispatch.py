@@ -34,6 +34,7 @@ from dataclasses import dataclass
 import torch
 import triton
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import device_multiprocessor_count
 
@@ -131,6 +132,7 @@ def _estimate_initial_scales(
 
     best_s = torch.empty(num_blocks, dtype=torch.float32, device=device)
     cap_amax = torch.empty(num_blocks, dtype=torch.float32, device=device)
+    fence_opts = lds_only_fence_options(device)
     with device_context(device):
         trellis_encode_estimate_scales_kernel[(num_blocks,)](
             w,
@@ -141,6 +143,7 @@ def _estimate_initial_scales(
             row_c_q,
             block_size=block_size,
             num_warps=4,
+            **fence_opts,
         )
 
     s_from_rms = best_s.view(rows, blocks_per_row).amax(-1) / _MAX_STD_Q
@@ -162,6 +165,7 @@ def _estimate_initial_scales(
             block_size=block_size,
             num_mults=len(_ROW_MULTIPLIERS),
             num_warps=4,
+            **fence_opts,
         )
     best_m = blk_errs.view(rows, blocks_per_row, len(_ROW_MULTIPLIERS)).double().sum(1).argmin(-1)
     row_scale = sc_all.gather(1, best_m[:, None]).squeeze(1)
@@ -241,6 +245,7 @@ def _refit_block_scale_l2(
             radius=_SCALE_REFIT_RADIUS,
             write_delta=write_delta,
             num_warps=4,
+            **lds_only_fence_options(w_flat.device),
         )
     return final_codes
 
@@ -346,6 +351,7 @@ def refit_block_scale_schur(
             write_delta=write_delta,
             num_warps=num_warps,
             num_stages=1,
+            **lds_only_fence_options(w_col_c.device),
         )
     return codes_dst, q_dst
 
@@ -629,6 +635,7 @@ def _encode_ldlq_chunk(
                 row_c_q_flat,
                 block_size=block_size,
                 num_warps=4,
+                **lds_only_fence_options(device),
             )
         init_codes_flat = _round_block_scale_positive((best_s / row_scale_flat) * CODE_RECIPROCAL)
         states_col, mb0_u8 = _viterbi_column(

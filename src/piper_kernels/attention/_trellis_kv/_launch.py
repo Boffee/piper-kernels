@@ -12,6 +12,7 @@ from functools import cache
 import torch
 import triton
 
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights._convrot.int8.dispatch import ConvRotHeadEpilogue
 
@@ -281,6 +282,7 @@ def launch_encode_pages(
             scale_mult=scale_mult,
             fuse_kv=fuse_kv,
             num_warps=plan.rht_num_warps,
+            **lds_only_fence_options(dev),
         )
         plan.run_fused(
             EncoderOperands(
@@ -386,6 +388,7 @@ def _build_sparse_union_buffers(
                 sparse_per_query=inp.sparse_per_query,
                 **common_kwargs,
                 num_warps=plan.bitonic_union_warps,
+                **lds_only_fence_options(dev),
             )
     g_dim = 2 if ctx.sparse_per_head else 1
     return _SparseRouteLaunch(

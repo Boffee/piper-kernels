@@ -473,7 +473,7 @@ def _launch_int8_tc(  # noqa: PLR0913
     block_g_up = triton.next_power_of_2(num_streams)
     block_g_inj = max(2, block_g_up)
     pdl_opts: dict[str, object] = {"launch_pdl": True} if plan.use_pdl else {}
-    hip_opts = lds_only_fence_options(plan.lds_only_fences)
+    hip_opts = lds_only_fence_options(target)
 
     block_h_prep = max(256, triton.next_power_of_2(hidden_dim))
     use_warp32, prep_warps, prep_grid_x = warp32_launch_config(

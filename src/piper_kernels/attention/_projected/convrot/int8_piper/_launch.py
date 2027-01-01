@@ -87,7 +87,7 @@ def launch_triton_query(
                 emit_summaries=operands.emit_summaries,
                 num_warps=plan.num_warps,
                 num_stages=plan.num_stages,
-                **lds_only_fence_options(plan.lds_only_fences),
+                **lds_only_fence_options(operands.input_qdata.device),
             )
 
 
@@ -156,7 +156,7 @@ def launch_triton_key(
                 num_warps=plan.num_warps,
                 num_stages=plan.num_stages,
                 enable_fp_fusion=False,
-                **lds_only_fence_options(plan.lds_only_fences),
+                **lds_only_fence_options(operands.input_qdata.device),
             )
 
 
@@ -211,7 +211,7 @@ def launch_triton_value(
                 group_m=plan.group_m,
                 num_warps=plan.num_warps,
                 num_stages=plan.num_stages,
-                **lds_only_fence_options(plan.lds_only_fences),
+                **lds_only_fence_options(operands.input_qdata.device),
             )
 
 

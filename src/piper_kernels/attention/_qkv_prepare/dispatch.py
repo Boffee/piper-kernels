@@ -9,6 +9,7 @@ import torch
 import triton
 
 from piper_kernels._norm.validation import Norm
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import (
     device_context,
     device_multiprocessor_count,
@@ -57,7 +58,10 @@ def select_plan(
 
 
 def launch_prepare_attention_qkv(  # noqa: PLR0915 - flat stride unpacking for kernel ABI
-    operands: QKVPrepareOperands, plan: QKVPreparePlan
+    operands: QKVPrepareOperands,
+    plan: QKVPreparePlan,
+    *,
+    target: AcceleratorTarget | None = None,
 ) -> None:
     """Launch ``qkv_prepare_kernel`` in ``device_context`` for validated operands."""
     query = operands.query
@@ -159,7 +163,10 @@ def launch_prepare_attention_qkv(  # noqa: PLR0915 - flat stride unpacking for k
 
     tokens_per_cta = max(plan.tokens_per_cta, triton.cdiv(total_tokens, MAX_GRID_DIM_Y))
     grid = (total_heads, triton.cdiv(total_tokens, tokens_per_cta))
-    launch_opts: dict[str, int | bool] = {"num_warps": plan.num_warps}
+    launch_opts: dict[str, object] = {
+        "num_warps": plan.num_warps,
+        **lds_only_fence_options(device if target is None else target),
+    }
     if plan.use_pdl:
         launch_opts["launch_pdl"] = True
 
@@ -319,7 +326,7 @@ def prepare_attention_qkv_dispatch(  # noqa: PLR0913 - mirrors validated custom_
         paged=paged,
         return_k=return_k,
     )
-    launch_prepare_attention_qkv(operands, plan)
+    launch_prepare_attention_qkv(operands, plan, target=resolved_target)
     return q_out, k_out
 
 

@@ -11,7 +11,7 @@ import torch
 import triton
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
-from piper_kernels._triton.grid import rdna4_wave32_grid_x, warp32_row_chunks
+from piper_kernels._triton.grid import dodge_rdna4_wave_cliff, warp32_row_chunks
 from piper_kernels._triton.runtime import acquire_last_cta_counters, device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._validation import autocast_disabled
@@ -181,7 +181,6 @@ def _launch_router_stage2_topk(  # noqa: PLR0913 - validated Stage-2 router ABI
     scaling_factor: float,
     topk_plan: MoERouterTopKPlan,
     use_pdl: bool,
-    wave32_prep_grid: bool,
     fence_opts: dict[str, object],
     target: AcceleratorTarget,
     prep_qdata: torch.Tensor | None = None,
@@ -242,15 +241,11 @@ def _launch_router_stage2_topk(  # noqa: PLR0913 - validated Stage-2 router ABI
     )
 
     pdl_opts = {"launch_pdl": True} if use_pdl else {}
-    grid_x = (
-        rdna4_wave32_grid_x(
-            rows,
-            topk_plan.num_warps,
-            target=target,
-            num_wgps=device_multiprocessor_count(device),
-        )
-        if (prep_chunks > 0 and wave32_prep_grid)
-        else rows
+    grid_x = dodge_rdna4_wave_cliff(
+        rows,
+        topk_plan.num_warps,
+        target=target,
+        num_wgps=device_multiprocessor_count(device),
     )
 
     with device_context(device):
@@ -558,7 +553,6 @@ def _launch_router_splitk(  # noqa: PLR0913 - Split-K router orchestration
         scaling_factor=scaling_factor,
         topk_plan=plan.topk,
         use_pdl=plan.use_pdl,
-        wave32_prep_grid=plan.wave32_prep_grid,
         fence_opts=fence_opts,
         target=target,
     )
@@ -638,7 +632,7 @@ def moe_router_dispatch(  # noqa: PLR0913 - validated custom_op tensor surface
         num_multiprocessors=device_multiprocessor_count(device),
         backend=backend,
     )
-    fence_opts = lds_only_fence_options(plan.lds_only_fences)
+    fence_opts = lds_only_fence_options(target)
     q_arg = prep_qdata if convrot_group_size > 0 else None
     sc_arg = prep_scale if convrot_group_size > 0 else None
 
@@ -699,7 +693,6 @@ def moe_router_dispatch(  # noqa: PLR0913 - validated custom_op tensor surface
                     scaling_factor=scaling_factor,
                     topk_plan=plan.topk,
                     use_pdl=False,
-                    wave32_prep_grid=plan.wave32_prep_grid,
                     fence_opts=fence_opts,
                     target=target,
                     prep_qdata=q_arg,

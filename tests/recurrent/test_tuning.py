@@ -75,9 +75,9 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
     rec_256 = be.plan_gdn_recurrent(
         target, GdnRecurrentInputs(block_k=256, d_v=128, parallel_heads=32)
     )
-    assert rec_64 == GdnRecurrentPlan(block_v=64, num_warps=4, lds_only_fences=True)
-    assert rec_128 == GdnRecurrentPlan(block_v=128, num_warps=16, lds_only_fences=True)
-    assert rec_256 == GdnRecurrentPlan(block_v=32, num_warps=8, lds_only_fences=True)
+    assert rec_64 == GdnRecurrentPlan(block_v=64, num_warps=4)
+    assert rec_128 == GdnRecurrentPlan(block_v=128, num_warps=16)
+    assert rec_256 == GdnRecurrentPlan(block_v=32, num_warps=8)
 
     # d_v == 32 keeps full warp width (block_v=32 -> inline norm); low-head-count d_v >= 64
     # clamps down to block_v=16 to fill all RDNA4 WGPs.
@@ -85,12 +85,11 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
         target, GdnRecurrentInputs(block_k=128, d_v=32, parallel_heads=1)
     )
     assert rec_v32.block_v == 32
-    assert rec_v32.lds_only_fences is True
     for bk, dv, heads in ((128, 128, 2), (128, 64, 4), (256, 128, 2)):
         low_h = be.plan_gdn_recurrent(
             target, GdnRecurrentInputs(block_k=bk, d_v=dv, parallel_heads=heads)
         )
-        assert low_h == GdnRecurrentPlan(block_v=16, num_warps=8, lds_only_fences=True)
+        assert low_h == GdnRecurrentPlan(block_v=16, num_warps=8)
 
     # Chunked GDN prefill plans across BF16, FP16, and FP32.
     dtypes_16: tuple[GdnDtypeKey, ...] = ("bfloat16", "float16")
@@ -108,7 +107,6 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
             out_block_v=128,
             out_warps=8,
             out_stages=1,
-            lds_only_fences=True,
         )
         s64 = be.plan_gdn_chunk(target, GdnChunkInputs(dtype=dtype, block_k=64, d_v=64))
         assert s64 == GdnChunkPlan(
@@ -123,21 +121,12 @@ def test_gdn_rdna4_production_plans(arch: str) -> None:
             out_block_v=64,
             out_warps=8,
             out_stages=1,
-            lds_only_fences=True,
         )
 
     s_fp32_32 = be.plan_gdn_chunk(target, GdnChunkInputs(dtype="float32", block_k=128, d_v=32))
-    assert (s_fp32_32.lds_only_fences, s_fp32_32.out_block_k, s_fp32_32.out_block_v) == (
-        True,
-        32,
-        32,
-    )
+    assert (s_fp32_32.out_block_k, s_fp32_32.out_block_v) == (32, 32)
     s_fp32_128 = be.plan_gdn_chunk(target, GdnChunkInputs(dtype="float32", block_k=128, d_v=128))
-    assert (s_fp32_128.lds_only_fences, s_fp32_128.out_block_k, s_fp32_128.out_block_v) == (
-        True,
-        32,
-        64,
-    )
+    assert (s_fp32_128.out_block_k, s_fp32_128.out_block_v) == (32, 64)
 
 
 @pytest.mark.parametrize("arch", ["sm80", "sm86", "sm89", "sm120", "sm121"])
@@ -157,7 +146,6 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
     assert hi_64 == GdnRecurrentPlan(
         block_v=64,
         num_warps=expected_w64,
-        lds_only_fences=False,
         maxnreg=None,
         use_pdl=is_sm12x,
     )
@@ -169,7 +157,6 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
     assert lo_64 == GdnRecurrentPlan(
         block_v=16,
         num_warps=expected_w64,
-        lds_only_fences=False,
         maxnreg=255,
         use_pdl=is_sm12x,
     )
@@ -180,7 +167,6 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
         GdnRecurrentInputs(block_k=128, d_v=128, parallel_heads=32),
         num_sms=170,
     )
-    assert nv_128.lds_only_fences is False
     assert nv_128.maxnreg == 255
     if is_sm12x:
         assert (nv_128.block_v, nv_128.num_warps) == (32, 4)
@@ -198,7 +184,6 @@ def test_gdn_nvidia_production_plans(arch: str) -> None:
     assert nv_256 == GdnRecurrentPlan(
         block_v=16,
         num_warps=8 if arch == "sm80" else 4,
-        lds_only_fences=False,
         maxnreg=255,
         use_pdl=is_sm12x,
     )
@@ -259,7 +244,7 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     assert alt_nv_be.plan_gdn_recurrent(
         sm120,
         GdnRecurrentInputs(block_k=128, d_v=128, parallel_heads=32),
-    ) == GdnRecurrentPlan(block_v=16, num_warps=2, lds_only_fences=False, maxnreg=255, use_pdl=True)
+    ) == GdnRecurrentPlan(block_v=16, num_warps=2, maxnreg=255, use_pdl=True)
     assert alt_nv_be.plan_gdn_chunk(
         sm120, GdnChunkInputs(dtype="bfloat16", block_k=128, d_v=128)
     ) != nv_backend.BACKEND.plan_gdn_chunk(
@@ -303,7 +288,7 @@ def test_make_backend_overrides_produce_distinct_plans() -> None:
     assert amd_backend.make_backend(alt_amd_bv16).plan_gdn_recurrent(
         gfx1201,
         GdnRecurrentInputs(block_k=128, d_v=128, parallel_heads=32),
-    ) == GdnRecurrentPlan(block_v=16, num_warps=4, lds_only_fences=True)
+    ) == GdnRecurrentPlan(block_v=16, num_warps=4)
 
 
 def test_unsupported_targets_and_invalid_tunings_raise() -> None:

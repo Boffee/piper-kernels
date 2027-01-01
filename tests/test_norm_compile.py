@@ -16,6 +16,7 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from piper_kernels._norm import norm_kernel
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 
 # Tuple fields: single_pass, block_d, num_warps, is_grouped, fp32_to_fp16, is_layer_norm, modulated.
 _NORM_CONFIGS: dict[str, tuple[bool, int, int, bool, bool, bool, bool]] = {
@@ -90,6 +91,7 @@ def test_norm_kernel_compiles_zero_spills(
         "mt_ptr": out_ty,
         "mod_idx_ptr": "*i32" if is_modulated else out_ty,
         "y_ptr": out_ty,
+        "total_rows": "i32",
         "hidden_dim": "i32",
         "num_groups": "i32",
         "num_cond": "i32",
@@ -148,9 +150,19 @@ def test_norm_kernel_compiles_zero_spills(
         "has_input_norm_bias": is_layer_norm and not fp32_x_to_fp16,
         "store_out": True,
     }
+    reloads_residual = (not single_pass) and (not fp32_x_to_fp16)
+    opts: dict[str, object] = {
+        "num_warps": num_warps,
+        **lds_only_fence_options(target.backend == "hip", allow=not reloads_residual),
+    }
     source = ASTSource(norm_kernel, sig, constexprs=constexprs)
-    compiled = compile_and_assert_zero_spills(source, target, {"num_warps": num_warps})
-    if not single_pass and not fp32_x_to_fp16:
+    compiled = compile_and_assert_zero_spills(
+        source,
+        target,
+        opts,
+        check_lds_only_fences=target.backend == "hip" and not reloads_residual,
+    )
+    if reloads_residual:
         if target.backend == "hip":
             amdgcn = compiled.asm["amdgcn"]
             assert "s_wait_storecnt" in amdgcn

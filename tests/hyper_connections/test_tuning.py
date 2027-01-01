@@ -83,7 +83,7 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
         )
         assert tc.max_fused_rows == tbl.tc_max_rows.limit
         assert tc.use_pdl is exp_pdl
-        assert (tc.prep_default_warps, tc.reduce_num_stages, tc.lds_only_fences) == (8, 2, False)
+        assert (tc.prep_default_warps, tc.reduce_num_stages) == (8, 2)
 
         int8_m1 = nv_backend.BACKEND.plan_int8_m1(
             target,
@@ -120,8 +120,7 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
             int8_tc.use_pdl,
             int8_tc.prep_default_warps,
             int8_tc.reduce_num_stages,
-            int8_tc.lds_only_fences,
-        ) == (exp_pdl, 8, 2, False)
+        ) == (exp_pdl, 8, 2)
 
         for use_ieee, split_fp32, bn, dtype_key in (
             (False, False, 32, "bfloat16"),
@@ -204,9 +203,8 @@ def test_production_plans_across_all_seven_canonical_gpus() -> None:
             int8_tc.max_fused_rows,
             int8_tc.prep_default_warps,
             int8_tc.reduce_num_stages,
-            int8_tc.lds_only_fences,
             int8_tc.use_pdl,
-        ) == (tbl.int8_tc_max_rows.limit, 4, 1, True, False)
+        ) == (tbl.int8_tc_max_rows.limit, 4, 1, False)
 
 
 def test_hc_prepare_occupancy_and_stream_alignment_invariants() -> None:

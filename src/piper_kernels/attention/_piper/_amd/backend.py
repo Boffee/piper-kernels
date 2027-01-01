@@ -30,7 +30,6 @@ class AmdBackend(PiperBackendBase[AmdArchTuning]):
     """Flat 1-shot AMD RDNA4 (``gfx1200``/``gfx1201``) planner backend for Piper Attention."""
 
     _vendor_label = "AMD"
-    _lds_only_fences = True
 
     def __init__(self, arch: AmdArchTuning | None = None) -> None:
         super().__init__(

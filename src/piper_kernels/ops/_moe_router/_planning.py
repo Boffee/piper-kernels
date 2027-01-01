@@ -96,18 +96,10 @@ def build_router_plan(
     *,
     num_multiprocessors: int = 0,
     use_pdl: bool = False,
-    lds_only_fences: bool = False,
-    wave32_prep_grid: bool = False,
 ) -> MoERouterPlan:
     """Resolve Stage-1 Split-K TC/SIMT, Stage-2 top-k, and compiler flags from a V2 arch table."""
     if not fits_triton_topk(inputs.num_experts, inputs.top_k, inputs.num_shared_experts):
-        return MoERouterPlan(
-            splitk=None,
-            topk=None,
-            use_pdl=False,
-            lds_only_fences=lds_only_fences,
-            wave32_prep_grid=wave32_prep_grid,
-        )
+        return MoERouterPlan(splitk=None, topk=None, use_pdl=False)
 
     block_e = max(16, _next_pow2(inputs.num_experts))
     block_sg_k = (
@@ -133,13 +125,7 @@ def build_router_plan(
     if not use_fused_simt:
         splitk_thr = arch.tc_max_rows if use_tc else arch.simt_max_rows
         if not splitk_thr.allows(inputs.rows):
-            return MoERouterPlan(
-                splitk=None,
-                topk=topk_plan,
-                use_pdl=False,
-                lds_only_fences=lds_only_fences,
-                wave32_prep_grid=wave32_prep_grid,
-            )
+            return MoERouterPlan(splitk=None, topk=topk_plan, use_pdl=False)
 
     target_warps_per_cu = router_target_warps_per_cu(target)
     if use_tc:
@@ -203,17 +189,12 @@ def build_router_plan(
         splitk=splitk_plan,
         topk=topk_plan,
         use_pdl=use_pdl,
-        lds_only_fences=lds_only_fences,
-        wave32_prep_grid=wave32_prep_grid,
         fuse_topk=fuse_topk,
     )
 
 
 class MoERouterPlannerBase[ArchT: _MoERouterArchTable]:
     """Shared 1-shot CPU planner base for vendor ``moe_router`` backends."""
-
-    _lds_only_fences: bool = False
-    _wave32_prep_grid: bool = False
 
     def __init__(self, arch: ArchT | None = None) -> None:
         self._arch = arch
@@ -240,8 +221,6 @@ class MoERouterPlannerBase[ArchT: _MoERouterArchTable]:
             inputs,
             num_multiprocessors=num_multiprocessors,
             use_pdl=self._target_use_pdl(target),
-            lds_only_fences=self._lds_only_fences,
-            wave32_prep_grid=self._wave32_prep_grid,
         )
 
 

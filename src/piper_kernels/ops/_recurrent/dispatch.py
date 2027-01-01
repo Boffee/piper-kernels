@@ -158,9 +158,7 @@ def _launch_gdn_recurrent(
     # Single-CTA pending_* writeback (pk_multi_cta=False) separates intra-CTA global reads
     # from writes with gl.barrier(); stripping global waits there causes a WAR race on RDNA4.
     extra_opts: dict[str, object] = {
-        **lds_only_fence_options(
-            rec_plan.lds_only_fences, allow=pk_multi_cta or not do_update_pending
-        )
+        **lds_only_fence_options(spec.target, allow=pk_multi_cta or not do_update_pending)
     }
     if rec_plan.maxnreg is not None:
         extra_opts["maxnreg"] = rec_plan.maxnreg

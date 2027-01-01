@@ -110,7 +110,7 @@ def fused_rotate_quantize_input(
             rows=rows_arg,
             pdl_launch_dependents=backend.use_pdl(resolved),
             num_warps=launch_warps,
-            **lds_only_fence_options(backend.lds_only_fences),
+            **lds_only_fence_options(resolved),
         )
 
 
@@ -192,8 +192,7 @@ def split_rotate_quantize_input(
     up_first = False if activation is None else activation._up_first
     act_kwargs = activation_kernel_kwargs(activation)
     split_warp32 = supports_warp32_rotation(resolved, _SPLIT_K_BLOCK_K, group_size)
-    backend = select_vendor_backend(resolved)
-    fence_opts = lds_only_fence_options(backend.lds_only_fences)
+    fence_opts = lds_only_fence_options(resolved)
     with device_context(input.device):
         if has_static:
             convrot_int8_rotate_quantize_split_k_kernel[(m, num_tiles)](
@@ -280,6 +279,7 @@ def split_rotate_quantize_input(
                 reduce_block=_SPLIT_K_REDUCE_BLOCK,
                 accelerator_backend=resolved.backend,
                 num_warps=_SPLIT_K_NUM_WARPS,
+                **fence_opts,
             )
 
 
@@ -306,6 +306,7 @@ def quantize_input(
             reciprocal_scale=backend.reciprocal_scale,
             static_scale_ptr=input_scale,
             num_warps=num_warps,
+            **lds_only_fence_options(resolved),
         )
 
 
@@ -368,7 +369,6 @@ class ConvRotHeadEpiloguePlan:
     accel_backend: Literal["cuda", "hip"]
     use_pdl: bool
     reciprocal_scale: bool
-    lds_only_fences: bool
 
     def reduce_constexprs(self) -> dict[str, object]:
         """Return ConvRot epilogue constexpr kwargs for a head-per-CTA reduce kernel."""
@@ -392,7 +392,9 @@ class ConvRotHeadEpiloguePlan:
                 "pdl_launch_dependents": True,
                 "launch_pdl": True,
             }
-        return lds_only_fence_options(self.lds_only_fences, allow=self.needs_stride64)
+        return lds_only_fence_options(
+            AcceleratorTarget(self.accel_backend), allow=self.needs_stride64
+        )
 
 
 def plan_convrot_head_epilogue(
@@ -449,7 +451,6 @@ def plan_convrot_head_epilogue(
         accel_backend=backend.accelerator_backend,
         use_pdl=use_pdl,
         reciprocal_scale=backend.reciprocal_scale,
-        lds_only_fences=backend.lds_only_fences,
     )
 
 

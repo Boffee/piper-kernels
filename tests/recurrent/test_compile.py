@@ -251,17 +251,28 @@ def _make_spec(
     )
 
 
-def _prep_spec(*, n_h: int = 1) -> _CompileSpec:
+def _prep_spec(*, lds_only_fences: bool = False, n_h: int = 1) -> _CompileSpec:
     cx: dict[str, object] = {
         "use_qk_l2norm": True,
         "block_t": GDN_CHUNK_PREP_BLOCK_T,
         "block_k": 128,
     }
-    return _make_spec(gdn_prepare_qk_kernel, _PREP_SIG, cx, GDN_CHUNK_PREP_WARPS, n_h=n_h)
+    return _make_spec(
+        gdn_prepare_qk_kernel,
+        _PREP_SIG,
+        cx,
+        GDN_CHUNK_PREP_WARPS,
+        lds_only_fences=lds_only_fences,
+        n_h=n_h,
+    )
 
 
 def _kkt_spec(
-    sched: GdnChunkPlan, *, dl: bool = False, allow_neg_eigval: bool = False, n_h: int = 1
+    *,
+    lds_only_fences: bool = False,
+    dl: bool = False,
+    allow_neg_eigval: bool = False,
+    n_h: int = 1,
 ) -> _CompileSpec:
     cx: dict[str, object] = {
         "has_g": True,
@@ -274,11 +285,17 @@ def _kkt_spec(
         "block_k": 128,
     }
     return _make_spec(
-        gdn_chunk_kkt_cumsum_kernel, _KKT_SIG, cx, 4, lds_only_fences=sched.lds_only_fences, n_h=n_h
+        gdn_chunk_kkt_cumsum_kernel, _KKT_SIG, cx, 4, lds_only_fences=lds_only_fences, n_h=n_h
     )
 
 
-def _wy_spec(sched: GdnChunkPlan, *, allow_neg_eigval: bool = False, n_h: int = 1) -> _CompileSpec:
+def _wy_spec(
+    sched: GdnChunkPlan,
+    *,
+    lds_only_fences: bool = False,
+    allow_neg_eigval: bool = False,
+    n_h: int = 1,
+) -> _CompileSpec:
     cx: dict[str, object] = {
         "has_g": True,
         "fuse_softplus": True,
@@ -293,12 +310,14 @@ def _wy_spec(sched: GdnChunkPlan, *, allow_neg_eigval: bool = False, n_h: int = 
         cx,
         sched.wy_warps,
         sched.wy_stages,
-        sched.lds_only_fences,
+        lds_only_fences,
         n_h=n_h,
     )
 
 
-def _scan_spec(sched: GdnChunkPlan, slice_k: int, *, n_h: int = 1) -> _CompileSpec:
+def _scan_spec(
+    sched: GdnChunkPlan, slice_k: int, *, lds_only_fences: bool = False, n_h: int = 1
+) -> _CompileSpec:
     cx: dict[str, object] = {
         "has_g": True,
         "has_state": True,
@@ -316,7 +335,7 @@ def _scan_spec(sched: GdnChunkPlan, slice_k: int, *, n_h: int = 1) -> _CompileSp
         cx,
         sched.scan_warps,
         sched.scan_stages,
-        sched.lds_only_fences,
+        lds_only_fences,
         n_h=n_h,
     )
 
@@ -336,6 +355,7 @@ def _out_spec(
     sig: dict[str, str],
     sched: GdnChunkPlan,
     *,
+    lds_only_fences: bool = False,
     fused_norm: bool = False,
     norm_before_gate: bool = True,
     fuse_softplus: bool = True,
@@ -364,7 +384,7 @@ def _out_spec(
         cx,
         sched.out_warps,
         sched.out_stages,
-        sched.lds_only_fences,
+        lds_only_fences,
         n_h=n_h,
     )
 
@@ -491,7 +511,7 @@ def _build_rec_spec(
         sig["o_ptr"] = "*fp32"
     pdl_wait = sched.use_pdl and opts.seq_len <= 16
     pk_multi_cta = opts.update_pending if opts.pk_multi_cta is None else opts.pk_multi_cta
-    lds_only_fences = sched.lds_only_fences and (pk_multi_cta or not opts.update_pending)
+    lds_only_fences = accel.is_amd_hip and (pk_multi_cta or not opts.update_pending)
     cx: dict[str, object] = {
         "has_g": True,
         "fuse_softplus": opts.has_rms_norm or opts.has_decay_lower_bound,
@@ -575,26 +595,35 @@ def _gdn_zero_spill_spec_groups(target: GPUTarget) -> dict[str, list[_CompileSpe
         _rec(256),
         _rec(256, d_v=32, has_rms_norm=True),
     ]
+    is_hip = accel.is_amd_hip
     chunk_prep_specs = [
-        _prep_spec(),
-        _kkt_spec(s_bf16),
+        _prep_spec(lds_only_fences=is_hip),
+        _kkt_spec(lds_only_fences=is_hip),
         _CompileSpec(
             source=ASTSource(gdn_chunk_solve_tril_kernel, _TRIL_SIG, constexprs={}),
             num_warps=GDN_CHUNK_TRIL_WARPS,
-            lds_only_fences=s_bf16.lds_only_fences,
+            lds_only_fences=is_hip,
         ),
-        _wy_spec(s_bf16),
+        _wy_spec(s_bf16, lds_only_fences=is_hip),
         _gate_spec(),
     ]
     chunk_scan_out_specs = [
-        _scan_spec(s_bf16, 128),
+        _scan_spec(s_bf16, 128, lds_only_fences=is_hip),
         _state_transfer_spec(to_carry=True),
         _state_transfer_spec(to_carry=False),
-        _out_spec(_OUT_SIG, s_bf16, fused_norm=True),
-        _out_spec(_OUT_SIG, s_bf16, fused_norm=True, norm_before_gate=False),
-        _out_spec(_OUT_SIG, s_bf16, fused_norm=False, fuse_softplus=False),
-        *([_out_spec(_OUT_FP16_SIG, s_fp16, fused_norm=True)] if s_fp16.out_block_v >= 128 else []),
-        _out_spec({**_OUT_FP16_SIG, "o_ptr": "*fp32"}, s_fp16, fused_norm=False),
+        _out_spec(_OUT_SIG, s_bf16, lds_only_fences=is_hip, fused_norm=True),
+        _out_spec(
+            _OUT_SIG, s_bf16, lds_only_fences=is_hip, fused_norm=True, norm_before_gate=False
+        ),
+        _out_spec(_OUT_SIG, s_bf16, lds_only_fences=is_hip, fused_norm=False, fuse_softplus=False),
+        *(
+            [_out_spec(_OUT_FP16_SIG, s_fp16, lds_only_fences=is_hip, fused_norm=True)]
+            if s_fp16.out_block_v >= 128
+            else []
+        ),
+        _out_spec(
+            {**_OUT_FP16_SIG, "o_ptr": "*fp32"}, s_fp16, lds_only_fences=is_hip, fused_norm=False
+        ),
     ]
     dp_rec_specs = [
         _rec(128, d_v=64, has_pending=True, allow_neg_eigval=True, **dp_norm_kw),
@@ -606,16 +635,37 @@ def _gdn_zero_spill_spec_groups(target: GPUTarget) -> dict[str, list[_CompileSpe
         _rec(128, d_v=64, has_rms_norm=True, n_h=3, use_qk_l2norm=False),
     ]
     dp_chunk_specs = [
-        _prep_spec(n_h=3),
-        _kkt_spec(s_dp_v64, dl=True, allow_neg_eigval=True, n_h=3),
-        _wy_spec(s_dp_v64, allow_neg_eigval=True, n_h=3),
-        _scan_spec(s_dp_v64, 128, n_h=3),
-        _out_spec(_OUT_SIG, s_dp_v64, fused_norm=True, norm_before_gate=False, dl=True, n_h=3),
-        _scan_spec(s_bf16, 128, n_h=3),
+        _prep_spec(lds_only_fences=is_hip, n_h=3),
+        _kkt_spec(lds_only_fences=is_hip, dl=True, allow_neg_eigval=True, n_h=3),
+        _wy_spec(s_dp_v64, lds_only_fences=is_hip, allow_neg_eigval=True, n_h=3),
+        _scan_spec(s_dp_v64, 128, lds_only_fences=is_hip, n_h=3),
         _out_spec(
-            dp_v128_sig, s_bf16, fused_norm=dp_v128_fused, norm_before_gate=False, dl=True, n_h=3
+            _OUT_SIG,
+            s_dp_v64,
+            lds_only_fences=is_hip,
+            fused_norm=True,
+            norm_before_gate=False,
+            dl=True,
+            n_h=3,
         ),
-        _out_spec({**_OUT_FP16_SIG, "o_ptr": "*fp32"}, s_fp16, fused_norm=False, dl=True, n_h=3),
+        _scan_spec(s_bf16, 128, lds_only_fences=is_hip, n_h=3),
+        _out_spec(
+            dp_v128_sig,
+            s_bf16,
+            lds_only_fences=is_hip,
+            fused_norm=dp_v128_fused,
+            norm_before_gate=False,
+            dl=True,
+            n_h=3,
+        ),
+        _out_spec(
+            {**_OUT_FP16_SIG, "o_ptr": "*fp32"},
+            s_fp16,
+            lds_only_fences=is_hip,
+            fused_norm=False,
+            dl=True,
+            n_h=3,
+        ),
         _gate_spec(dl=True, allow_neg_eigval=True),
     ]
     if target.backend == "hip":
@@ -628,7 +678,10 @@ def _gdn_zero_spill_spec_groups(target: GPUTarget) -> dict[str, list[_CompileSpe
             [_rec(64), _rec(128, has_rms_norm=True, seq_len=4), bv16_128, bv16_256]
         )
         chunk_scan_out_specs.extend(
-            [_scan_spec(s_d64, 64), _out_spec(_OUT_SIG, s_d64, fused_norm=True)]
+            [
+                _scan_spec(s_d64, 64, lds_only_fences=True),
+                _out_spec(_OUT_SIG, s_d64, lds_only_fences=True, fused_norm=True),
+            ]
         )
 
     return {

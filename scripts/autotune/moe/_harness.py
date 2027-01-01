@@ -574,7 +574,9 @@ def launch_int8_grouped_probe(
         out_features=ops.out_features,
         in_features=ops.in_features,
         schedule=schedule,
-        compiler_options=moe_launch.int8_prefill_compiler_options(schedule),
+        compiler_options=moe_launch.int8_prefill_compiler_options(
+            schedule, AcceleratorTarget.from_device(ops.x_q.device)
+        ),
         aligned_nk=(
             ops.out_features % schedule.block_n == 0 and ops.in_features % schedule.block_k == 0
         ),
@@ -692,9 +694,7 @@ def build_int8_gemm_wave_harness(
     target: AcceleratorTarget,
 ) -> StageHarness[tuple[int, int], TileConfig]:
     """Build a 2-term ``ColdWeightRing`` ``StageHarness`` for ``moe.int8_gemm``."""
-    backend = moe_dispatch.select_backend(target)
-    assert backend is not None
-    use_amd_opts = backend.lds_only_fences(target)
+    use_iterative_ilp = target.is_amd_hip and target.is_known_architecture
     spill_bm, spill_slots = _SPILL_BM_SLOTS
     spill_variants = (
         make_int8_grouped_operands(
@@ -724,8 +724,7 @@ def build_int8_gemm_wave_harness(
             block_k=cfg.block_k,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
-            lds_only_fences=use_amd_opts,
-            use_iterative_ilp=use_amd_opts,
+            use_iterative_ilp=use_iterative_ilp,
         )
 
     def spills(_shape: tuple[int, int], cfg: TileConfig) -> int:

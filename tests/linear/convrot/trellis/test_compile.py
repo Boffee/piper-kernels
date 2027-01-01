@@ -285,7 +285,7 @@ def test_rdna4_trellis_policy_contract() -> None:
     assert amd_plan.name == "gemv"
     amd_cfg: Any = amd_plan.config
     assert type(amd_cfg).__name__ == "AmdGemvLaunch"
-    assert amd_cfg.grid_n == 2304
+    assert amd_cfg.grid_n == 2080
     pinned_amd = amd_backend.make_backend(amd_tuning.ARCH_TUNINGS["gfx1200"]).plan_prepared(
         LinearPlanInputs(
             target=AcceleratorTarget("hip", "gfx1201"),
