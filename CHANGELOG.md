@@ -36,6 +36,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   unused `LinearExecutionPlan.*_num_warps` fields) and pre-rotated LoRA `mat2` once on host
   (2.75× faster `addmm_` on RX 9070 XT); split overloaded `_input_activations` and
   `weights/_convrot` kernel modules to break the 37-stage autotune source-hash cascade.
+- **AMD RDNA4 ConvRot INT8 linear & SwiGLU scheduling:** generalized RDNA4 paired and fused
+  SwiGLU projections to execute at the exact selected `WaveSchedule` tile (removing the hardcoded
+  `128x(128*2)x64` override and small-M `block_k`/`num_stages` heuristics), unbundled partial-M
+  and N/K alignment in shared INT8 GEMM, and re-tuned `gfx1201` on RX 9070 XT—eliminating the
+  ~2.1× `M=96..128` SwiGLU FFN cliff (1.57–1.67× faster at `M=96..128`, 1.15–1.20× at
+  `M=192..256`, and 1.04–1.05× at `M=1024..2048` with fused SwiGLU down to `M=1..32`).
 
 ## [0.14.2] - 2027-01-01
 

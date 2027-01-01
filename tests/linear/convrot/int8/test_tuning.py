@@ -587,11 +587,10 @@ def test_validate_tuning_rejects_empty_duplicate_missing_triton_or_bad_threshold
         (TileConfig(128, 256, 64, 4, 2, 8), "VGPRs/lane"),
         (TileConfig(128, 256, 256, 8, 2, 8), "32 KiB LDS"),
         (TileConfig(128, 128, 128, 8, 3, 8), "32 KiB LDS"),
-        (TileConfig(64, 128, 256, 8, 3, 0), "64 KiB LDS"),
-        (TileConfig(16, 64, 256, 4, 3, 8), "block_m >= 128"),
-        (TileConfig(128, 128, 128, 8, 2, 0), "block_m >= 128"),
-        (TileConfig(16, 64, 128, 4, 3, 0), "block_k=256 and num_stages=3"),
-        (TileConfig(16, 64, 256, 4, 2, 0), "block_k=256 and num_stages=3"),
+        (TileConfig(64, 128, 256, 8, 3, 8), "64 KiB LDS"),
+        (TileConfig(16, 64, 256, 4, 3, 8), "block_m < 64"),
+        (TileConfig(64, 64, 256, 8, 3, 0), "block_m >= 64"),
+        (TileConfig(128, 128, 128, 8, 2, 0), "block_m >= 64"),
     ],
 )
 def test_amd_validate_gemm_config_rejects_physical_overflows(
@@ -599,6 +598,16 @@ def test_amd_validate_gemm_config_rejects_physical_overflows(
 ) -> None:
     with pytest.raises(ValueError, match=match):
         _validate_amd_tile(bad_cfg, arch="gfx1201")
+
+
+def test_amd_validate_gemm_config_accepts_non_hardcoded_k_and_stages() -> None:
+    for valid_cfg in (
+        TileConfig(16, 64, 128, 4, 2, 0),
+        TileConfig(32, 64, 256, 4, 3, 0),
+        TileConfig(64, 64, 256, 8, 3, 8),
+        TileConfig(64, 128, 128, 4, 3, 8),
+    ):
+        _validate_amd_tile(valid_cfg, arch="gfx1201")
 
 
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])

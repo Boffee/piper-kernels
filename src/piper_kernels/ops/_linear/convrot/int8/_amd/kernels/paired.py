@@ -67,6 +67,10 @@ def int8_paired_gemm_amd_kernel(
     up_bias,
     n: tl.constexpr,
     k: tl.constexpr,
+    block_m: tl.constexpr,
+    half_n: tl.constexpr,
+    block_k: tl.constexpr,
+    group_m: tl.constexpr,
     has_bias: tl.constexpr,
     second_has_bias: tl.constexpr,
     full_rows: tl.constexpr,
@@ -75,35 +79,42 @@ def int8_paired_gemm_amd_kernel(
     is_clamped: tl.constexpr = _FALSE,
     has_affine: tl.constexpr = _FALSE,
 ):
-    """Project one prepared input into two adjacent 128-column-tiled weights."""
+    """Project one prepared input into two adjacent ``half_n``-column-tiled weights."""
     # Caller validates that 32-bit element indexing fits inputs, weights, and outputs.
     pid = tl.program_id(0)
-    row_tiles = tl.cdiv(m, 128)
-    col_tiles: tl.constexpr = n // 128
-    group_n: tl.constexpr = tl.constexpr(4)
-    first_col = pid // (row_tiles * group_n) * group_n
-    cols_in_group = tl.minimum(group_n, col_tiles - first_col)
-    local = pid % (row_tiles * group_n)
-    rows = local // cols_in_group * 128 + tl.arange(0, 128)
-    cols = (first_col + local % cols_in_group) * 128 + tl.arange(0, 128)
+    row_tiles = tl.cdiv(m, block_m)
+    col_tiles: tl.constexpr = n // half_n
+    if group_m > 0:
+        num_pid_in_group = group_m * col_tiles
+        group_id = pid // num_pid_in_group
+        pid_in_group = pid % num_pid_in_group
+        first_pid_m = group_id * group_m
+        actual_group_m = tl.minimum(row_tiles - first_pid_m, group_m)
+        pid_m = first_pid_m + pid_in_group % actual_group_m
+        pid_n = pid_in_group // actual_group_m
+    else:
+        pid_m = pid // col_tiles
+        pid_n = pid % col_tiles
+    rows = pid_m * block_m + tl.arange(0, block_m)
+    cols = pid_n * half_n + tl.arange(0, half_n)
     # Repeat the final valid input row on partial tiles; stores mask out-of-range rows.
     source_rows = rows if full_rows else tl.minimum(rows, m - 1)
-    offsets_k = tl.arange(0, 64)
+    offsets_k = tl.arange(0, block_k)
     activation_pointers = input_ptr + source_rows[:, None] * k + offsets_k[None, :]
     weight_offsets = cols[None, :] * k + offsets_k[:, None]
     first_weight_pointers = weight_ptr + weight_offsets
     second_weight_pointers = second_weight_ptr + weight_offsets
-    first_accumulator = tl.full((128, 128), accumulator_seed, tl.int32)
-    second_accumulator = tl.full((128, 128), accumulator_seed, tl.int32)
-    for _ in range(k // 64):
+    first_accumulator = tl.full((block_m, half_n), accumulator_seed, tl.int32)
+    second_accumulator = tl.full((block_m, half_n), accumulator_seed, tl.int32)
+    for _ in range(k // block_k):
         activation = tl.load(activation_pointers)
         first_weight = tl.load(first_weight_pointers)
         second_weight = tl.load(second_weight_pointers)
         first_accumulator = tl.dot(activation, first_weight, first_accumulator)
         second_accumulator = tl.dot(activation, second_weight, second_accumulator)
-        activation_pointers += 64
-        first_weight_pointers += 64
-        second_weight_pointers += 64
+        activation_pointers += block_k
+        first_weight_pointers += block_k
+        second_weight_pointers += block_k
     row_scale = tl.load(input_scale_ptr + source_rows)
     first_result = (
         (first_accumulator - accumulator_seed).to(tl.float32)

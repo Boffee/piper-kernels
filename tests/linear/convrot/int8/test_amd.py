@@ -31,7 +31,7 @@ from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference
 from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_mod
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
-from piper_kernels.ops._linear.convrot.int8.contracts import GemmOperands
+from piper_kernels.ops._linear.convrot.int8.contracts import GemmOperands, LinearExecutionPlan
 from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.int8.dispatch import fused_preparation_chunks
 
@@ -200,18 +200,19 @@ def test_rdna4_preparation_matmul_and_seed_policies() -> None:
         assert p.gemm_num_stages >= 1
 
     # 2-term occupancy-wave selection scales smoothly from short batches to 128-row swizzled tiles.
-    small = sel(t1, in_features=5376, rows=1, out_features=2048)
+    small = sel(t1, in_features=16384, rows=1, out_features=512)
     assert (small.gemm_block_m, small.gemm_block_n, small.gemm_group_m) == (32, 32, 0)
+    assert small.gemm_split_k > 1
     wide = sel(t1, in_features=5376, rows=1, out_features=4096)
     assert (wide.gemm_block_m, wide.gemm_block_n, wide.gemm_group_m) == (32, 64, 0)
     medium = sel(t1, in_features=5376, rows=256, out_features=1024)
-    assert (medium.gemm_block_m, medium.gemm_block_n, medium.gemm_group_m) == (64, 64, 0)
+    assert (medium.gemm_block_m, medium.gemm_group_m) == (64, 8)
     prefill = sel(t1, in_features=5376, rows=512, out_features=2048)
     assert (prefill.gemm_block_m, prefill.gemm_group_m) == (128, 8)
     large = sel(t1, in_features=5376, rows=4096, out_features=14336)
     assert (large.gemm_block_m, large.gemm_group_m) == (128, 8)
     assert large.gemm_block_n in (128, 256)
-    # Physical WGP scaling: num_sms=32 stays on 64x64 at 256x1024; 16 WGPs (or gfx1200) promotes.
+    # Physical WGP scaling: num_sms=32 stays on 64-row at 256x1024; 16 WGPs (or gfx1200) promotes.
     assert sel(t1, in_features=5376, rows=256, out_features=1024, num_sms=32) == medium
     half_gpu = sel(t1, in_features=5376, rows=256, out_features=1024, num_sms=16)
     assert (half_gpu.gemm_block_m, half_gpu.gemm_group_m) == (128, 8)
@@ -237,13 +238,65 @@ def test_rdna4_paired_and_swiglu_selection_boundaries() -> None:
         ("gfx1201", _BF16, 20480, 8192, 2048, 16384, None, True),
         ("gfx1201", _BF16, 20480, 14336, 5376, 28672, None, True),
         ("gfx1201", _BF16, 4096, 14336, 5376, 28672, {"gemm_block_n": 128}, True),
+        (
+            "gfx1201",
+            _BF16,
+            4096,
+            14336,
+            5376,
+            28672,
+            {"gemm_block_m": 64, "gemm_block_n": 128, "gemm_num_warps": 8},
+            True,
+        ),
+        (
+            "gfx1201",
+            _BF16,
+            32,
+            14336,
+            4096,
+            28672,
+            {"gemm_block_m": 32, "gemm_block_n": 64, "gemm_block_k": 256, "gemm_num_warps": 4},
+            True,
+        ),
         ("gfx1201", _BF16, 40960, 14336, 5376, 28672, None, False),
         ("gfx1201", _FP32, 20480, 14336, 5376, 28672, None, False),
         ("gfx1200", _BF16, 4096, 14336, 5376, 28672, None, True),
-        ("gfx1201", _BF16, 4096, 320, 512, 640, None, False),
+        # Generalized paired half_n = block_n // 2 = 64 accepts n=320 and rejects n=288.
+        ("gfx1201", _BF16, 4096, 320, 512, 640, None, True),
+        ("gfx1201", _BF16, 4096, 288, 512, 576, None, False),
         ("gfx1201", _BF16, 4096, 512, 224, 1024, None, False),
         ("gfx1201", _BF16, 100000, 14336, 5376, 28672, None, False),
-        ("gfx1201", _BF16, 4096, 14336, 5376, 28672, {"gemm_block_m": 64}, False),
+        # WMMA tile-per-warp floor: (block_m // 16) * (half_n // 16) >= num_warps.
+        (
+            "gfx1201",
+            _BF16,
+            64,
+            14336,
+            4096,
+            28672,
+            {"gemm_block_m": 64, "gemm_block_n": 32, "gemm_block_k": 256, "gemm_num_warps": 8},
+            False,
+        ),
+        (
+            "gfx1201",
+            _BF16,
+            16,
+            14336,
+            4096,
+            28672,
+            {"gemm_block_m": 16, "gemm_block_n": 64, "gemm_block_k": 256, "gemm_num_warps": 4},
+            False,
+        ),
+        (
+            "gfx1201",
+            _BF16,
+            4096,
+            14336,
+            5376,
+            28672,
+            {"gemm_group_m": 0, "gemm_split_k": 2},
+            False,
+        ),
     ):
         t = AcceleratorTarget("hip", arch)
         p = sel(t, in_features=k, rows=r, out_features=n)
@@ -282,7 +335,7 @@ def test_rdna4_paired_and_swiglu_selection_boundaries() -> None:
         ("gfx1201", _BF16, 200000, 14336, 5376, False),
         ("gfx1201", _FP32, None, 14336, 5376, False),
         ("gfx1200", _BF16, None, 14336, 5376, True),
-        ("gfx1201", _BF16, 4096, 320, 512, False),
+        ("gfx1201", _BF16, 4096, 288, 512, False),
         ("gfx1201", _BF16, 4096, 512, 224, False),
     )
     for arch, dt, r, n, k, exp in swiglu_cases:
@@ -494,10 +547,14 @@ def test_amd_short_batch_projections_match_reference(rows: int, paired: bool) ->
 @pytest.mark.parametrize(
     "spec",
     [
+        (32, 256, 2048, True),
+        (64, 256, 2048, True),
         (64, 256, 2560, False),
-        (128, 256, 2560, True),
+        (96, 256, 2048, True),
+        (128, 256, 2048, True),
         (1024, 8192, 2048, True),
-        (1024, 256, 320, False),
+        (1024, 256, 288, False),
+        (1024, 192, 2048, False),
     ],
 )
 def test_rdna4_swiglu_fallback_boundaries_match_reference(
@@ -519,6 +576,62 @@ def test_rdna4_swiglu_fallback_boundaries_match_reference(
         (2 * torch.finfo(_BF16).eps, torch.finfo(_BF16).smallest_normal) if exp_fused else (0, 0)
     )
     torch.testing.assert_close(got, exp, rtol=rtol, atol=atol)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not rdna4_available(), reason="requires AMD RDNA4 GPU")
+@pytest.mark.parametrize(
+    ("tile", "rows"),
+    [
+        ((32, 64, 256, 4, 3, 0), 31),
+        ((64, 64, 256, 8, 3, 8), 97),
+        ((64, 128, 128, 4, 3, 8), 97),
+        ((128, 128, 128, 8, 2, 8), 193),
+        ((128, 256, 64, 8, 2, 8), 193),
+    ],
+)
+def test_rdna4_generalized_paired_tiles_match_reference(
+    tile: tuple[int, int, int, int, int, int], rows: int
+) -> None:
+    """Verify generalized (block_m, half_n, block_k, group_m) paired & SwiGLU parity on RDNA4."""
+    bm, bn, bk, warps, stages, gm = tile
+    width, cols = 512, 512
+    torch.manual_seed(951 + rows + bm + bn)
+    q = torch.randint(-127, 128, (rows, width), device="cuda", dtype=torch.int8)
+    s = torch.rand(rows, device="cuda") * 0.01
+    ws = _make_weights(cols, width, 2, sf=0.02, bdt=_BF16)
+    target = AcceleratorTarget.from_device(q.device)
+    plan = LinearExecutionPlan(
+        fuse_rotation_quantization=True,
+        gemm_block_m=bm,
+        gemm_block_n=bn,
+        gemm_block_k=bk,
+        gemm_num_warps=warps,
+        gemm_num_stages=stages,
+        gemm_group_m=gm,
+    )
+    amd = int8_dispatch.require_linear_backend(q)
+    with capture_triton_launches() as launched_paired:
+        got_paired = amd.execute_prepared_linear(
+            q, s, *ws[0], _BF16, plan, second_projection=ws[1], target=target
+        )
+    assert launched_paired == ["int8_paired_gemm_amd_kernel"]
+    w0, sw0, b0 = ws[0]
+    w1, sw1, b1 = ws[1]
+    ref0 = reference.linear_prepared(q, s, w0, sw0, _BF16, b0)
+    ref1 = reference.linear_prepared(q, s, w1, sw1, _BF16, b1)
+    rtol = 2 * torch.finfo(_BF16).eps
+    torch.testing.assert_close(got_paired, torch.cat((ref0, ref1), dim=-1), rtol=rtol, atol=1e-5)
+
+    with capture_triton_launches() as launched_swiglu:
+        got_swiglu = amd.linear_prepared_swiglu(
+            q, s, *ws[0], ws[1], _BF16, execution_plan=plan, target=target
+        )
+    assert launched_swiglu == ["int8_paired_gemm_amd_kernel"]
+    ref_swiglu = (ref0.float() * F.silu(ref1.float())).to(_BF16)
+    torch.testing.assert_close(
+        got_swiglu, ref_swiglu, rtol=rtol, atol=torch.finfo(_BF16).smallest_normal
+    )
 
 
 def _run_guarded_wide_k(
