@@ -19,10 +19,14 @@ from piper_kernels.ops._linear.convrot.int8 import dispatch as linear_backend
 from piper_kernels.ops._linear.convrot.int8.dispatch import LinearBackend
 from piper_kernels.weights._convrot.int8._norm import norm_rotate_quantize_input
 
-from ... import _pipeline as output_pipeline
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
 from ._config import SparseOutputOperands
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
+from ._pipeline import (
+    ChunkProjector,
+    run_chunked_attention_output,
+    select_workspace_query_chunk_rows,
+)
 from ._projection_validation import (
     allocate_key_storage,
     allocate_query_storage,
@@ -49,10 +53,7 @@ from .validation import (
     validate_sparse_output_residual_add,
 )
 
-select_workspace_query_chunk_rows = output_pipeline.select_workspace_query_chunk_rows
 _MIN_PROJECTED_GATE_PIPELINE_CHUNKS = 8
-
-ChunkProjector = output_pipeline.ChunkProjector
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,6 +487,7 @@ def _run_validated_output_pipeline(
             operands.value_mean,
             logical_sequence_length=operands.logical_sequence_length,
             num_query_heads=validated.heads,
+            validate=False,
         )
     else:
         assert operands.key_summary is not None
@@ -517,6 +519,7 @@ def _run_validated_output_pipeline(
             force_block_counts=operands.force_block_counts,
             start_head=validated.start_head,
             end_head=validated.end_head,
+            validate=False,
         )
     validated_shape = (
         validated.batch,
@@ -596,7 +599,8 @@ def _run_validated_output_pipeline(
             query_scale,
             query_summary,
             global_block_offset=start // TILE_ROWS,
-            logical_sequence_length=rows,
+            logical_sequence_length=rows if cfg.is_dense else None,
+            validate=False,
         )
         attention_backend.launch_quantized_sparse_piper_attention(
             local_attention,
@@ -607,7 +611,7 @@ def _run_validated_output_pipeline(
             dense=validated.dense_launch,
         )
 
-    return output_pipeline.run_chunked_attention_output(
+    return run_chunked_attention_output(
         validated_shape,
         operands.key.device,
         operands.weight_qdata.shape[0],
@@ -651,10 +655,12 @@ __all__ = [
     "prepare_chunk_projector",
     "require_output_backend",
     "require_projection_backend",
+    "run_chunked_attention_output",
     "run_projected_query_attention_output",
     "run_projected_query_attention_residual_add",
     "select_output_backend",
     "select_projection_backend",
+    "select_workspace_query_chunk_rows",
     "supports_output_target",
     "supports_projection_target",
 ]

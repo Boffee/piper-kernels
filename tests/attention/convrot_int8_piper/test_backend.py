@@ -311,7 +311,15 @@ def test_output_fusion_rejects_before_attention_preparation_or_allocation(monkey
 
     with FakeTensorMode():
         operands = _operands(device=dev)
-        storage = torch.empty((2, 3, 256, 128), device=dev, dtype=torch.int8)
+        key = torch.empty((2, 3, 256, 128), device=dev, dtype=torch.int8)
+        key_scale = torch.empty((2, 3, 256), device=dev, dtype=torch.float32)
+        key_center = torch.empty((2, 3, 4, 2, 128), device=dev, dtype=torch.int8)
+        key_center_scale = torch.empty((2, 3, 4, 2), device=dev, dtype=torch.float32)
+        value = torch.empty((2, 3, 4, 128, 64), device=dev, dtype=torch.int8)
+        value_scale = torch.empty((2, 3, 256), device=dev, dtype=torch.float32)
+        value_mean = torch.empty((2, 3, 4, 128), device=dev, dtype=torch.bfloat16)
+        key_summary = torch.empty((2, 3, 4, 128), device=dev, dtype=torch.float32)
+        key_aux = torch.empty((2, 3, 4, 128), device=dev, dtype=torch.float32)
         w_q = torch.empty((384, 3 * 128), device=dev, dtype=torch.int8)
         w_s = torch.empty((384, 1), device=dev, dtype=torch.float32)
         allocate = Mock(side_effect=AssertionError("allocated unsupported workspace"))
@@ -322,7 +330,13 @@ def test_output_fusion_rejects_before_attention_preparation_or_allocation(monkey
         ):
             ops.projected_query_attention_output_op._init_fn(
                 *operands[:4],
-                *([storage] * 7),
+                key,
+                key_scale,
+                key_center,
+                key_center_scale,
+                value,
+                value_scale,
+                value_mean,
                 w_q,
                 w_s,
                 ops.AttentionOutputConfig(
@@ -333,13 +347,13 @@ def test_output_fusion_rejects_before_attention_preparation_or_allocation(monkey
                 ),
                 _DEFAULT_PROFILE,
                 193,
-                4,
+                3,
                 128,
                 query_norm_weight=operands[4],
                 cos=operands[5],
                 sin=operands[6],
-                key_summary=storage,
-                key_aux=storage,
+                key_summary=key_summary,
+                key_aux=key_aux,
             )
     allocate.assert_not_called()
 
@@ -411,7 +425,7 @@ def test_workspace_query_chunk_rows_and_cpu_overlap_rejection() -> None:
     assert two_slot % 64 == 0
 
     with pytest.raises(ValueError, match="stream overlap requires a CUDA or HIP device"):
-        dispatch.output_pipeline.run_chunked_attention_output(
+        dispatch.run_chunked_attention_output(
             (1, 128, 4, 64),
             torch.device("cpu"),
             256,

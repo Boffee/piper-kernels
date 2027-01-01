@@ -29,6 +29,7 @@ from piper_kernels.attention._piper import (
 )
 from piper_kernels.attention._piper._amd import backend as amd_backend
 from piper_kernels.attention._piper._nvidia import backend as nv_backend
+from piper_kernels.attention._piper.reference import prepare_reference_sparse_attention
 
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
@@ -744,3 +745,308 @@ def test_route_metadata_survives_graph_capture_and_host_allocation_reuse() -> No
         graph.replay()
     for actual, want in zip(outputs, expected, strict=True):
         torch.testing.assert_close(actual, want, atol=0, rtol=0)
+
+
+def test_quantized_context_and_query_prep_validation_contracts(monkeypatch) -> None:
+    """Validate coarse_scale, key_summary/key_aux, per_query_routes, and non-full-keep layout."""
+    # 1. Context creation validates coarse_scale upfront (including per-query-routes mode).
+    for ratio in (0.5, 0.0):
+        args = _quantized_context_arguments()
+        args["ratio_profile"] = SparsePiperConfig((ratio,))._ratio_profile
+        extra = (
+            {
+                "force_block_indices": torch.zeros((2, 1), dtype=torch.int32),
+                "force_block_counts": torch.ones((2,), dtype=torch.int32),
+            }
+            if ratio == 0.0
+            else {}
+        )
+        with pytest.raises(ValueError, match="coarse attention scale"):
+            dispatch.prepare_quantized_sparse_piper_context(
+                **args,
+                coarse_scale=0.0,
+                coarse_key_blocks=2,
+                backend=nv_backend.BACKEND,
+                **extra,
+            )
+
+    # 2. Context creation validates key_summary and key_aux once upfront.
+    bad_summary_cases: tuple[tuple[dict[str, object], str], ...] = (
+        (
+            {
+                "key_summary": torch.zeros(1, 1, 1, 128),
+                "key_aux": torch.zeros(1, 1, 1, 128),
+            },
+            "contain query and key blocks",
+        ),
+        (
+            {
+                "key_summary": torch.zeros(1, 2, 2, 128),
+                "key_aux": torch.zeros(1, 2, 2, 128),
+            },
+            "batch/head/feature",
+        ),
+        (
+            {
+                "key_summary": torch.zeros(1, 1, 2, 128, dtype=torch.bfloat16),
+                "key_aux": torch.zeros(1, 1, 2, 128, dtype=torch.bfloat16),
+            },
+            "FP32",
+        ),
+        (
+            {
+                "key_summary": torch.zeros(1, 1, 2, 128, device="meta"),
+                "key_aux": torch.zeros(1, 1, 2, 128, device="meta"),
+            },
+            "share a device",
+        ),
+        (
+            {
+                "routing_mode": contracts.MEAN_ROUTING,
+                "key_aux": torch.zeros(1, 1, 2, 128),
+            },
+            "block-empty auxiliary summary",
+        ),
+    )
+    for overrides, message in bad_summary_cases:
+        args = _quantized_context_arguments()
+        args.update(overrides)
+        with pytest.raises(ValueError, match=message):
+            dispatch.prepare_quantized_sparse_piper_context(**args, backend=nv_backend.BACKEND)
+
+    # 2b. Context creation validates K/V storage, summaries, and budgets with zero tensor ops.
+    class _ForbidAllOps(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            raise AssertionError(f"context rejection executed unexpected op {func}")
+
+    for overrides, message in (
+        ({"value": torch.zeros(1, 1, 128, 128, dtype=torch.int8)}, "K64,D,64"),
+        ({"value_mean": torch.zeros(128, dtype=torch.bfloat16)}, "V mean"),
+        (
+            {"key_summary": torch.zeros(1, 1, 1, 128), "key_aux": torch.zeros(1, 1, 1, 128)},
+            "contain query and key blocks",
+        ),
+    ):
+        args = _quantized_context_arguments()
+        args.update(overrides)
+        with _ForbidAllOps(), pytest.raises(ValueError, match=message):
+            dispatch.prepare_quantized_sparse_piper_context(
+                **args,
+                coarse_scale=0.125,
+                coarse_key_blocks=2,
+                backend=nv_backend.BACKEND,
+            )
+
+    with FakeTensorMode():
+        huge_blocks = 65_537
+        huge_seq = huge_blocks * 64
+        huge_args = {
+            "key": torch.empty((1, 1, huge_seq, 128), dtype=torch.int8),
+            "key_scale": torch.empty((1, 1, huge_seq)),
+            "key_center": torch.empty((1, 1, huge_blocks, 2, 128), dtype=torch.int8),
+            "key_center_scale": torch.empty((1, 1, huge_blocks, 2)),
+            "key_summary": torch.empty((1, 1, huge_blocks, 128)),
+            "key_aux": torch.empty((1, 1, huge_blocks, 128)),
+            "value": torch.empty((1, 1, huge_blocks, 128, 64), dtype=torch.int8),
+            "value_scale_multiplier": torch.empty((1, 1, huge_seq)),
+            "value_mean": torch.empty((1, 1, huge_blocks, 128), dtype=torch.bfloat16),
+            "ratio_profile": SparsePiperConfig((0.5,))._ratio_profile,
+            "sparse_key_blocks": huge_blocks,
+            "logical_sequence_length": huge_seq,
+            "routing_mode": contracts.MINMAX_ROUTING,
+        }
+        with _ForbidAllOps(), pytest.raises(ValueError, match="65,536"):
+            dispatch.prepare_quantized_sparse_piper_context(
+                **huge_args,
+                coarse_scale=0.125,
+                coarse_key_blocks=huge_blocks,
+                backend=nv_backend.BACKEND,
+            )
+
+    # 2c. Zero-ratio non-scalar profiles also reject out-of-range head slices.
+    for start_head, end_head in ((0, 4), (-1, 1)):
+        zero_args = _quantized_context_arguments()
+        zero_args["ratio_profile"] = SparsePiperConfig((0.0, 0.0))._ratio_profile
+        with pytest.raises(ValueError, match="head slice range"):
+            dispatch.prepare_quantized_sparse_piper_context(
+                **zero_args,
+                force_block_indices=torch.zeros((2, 1), dtype=torch.int32),
+                force_block_counts=torch.ones((2,), dtype=torch.int32),
+                start_head=start_head,
+                end_head=end_head,
+                backend=nv_backend.BACKEND,
+            )
+
+    # 3. Query preparation validates query_summary upfront (routed and per-query-routes modes).
+    context = dispatch.prepare_quantized_sparse_piper_context(
+        **_quantized_context_arguments(),
+        backend=nv_backend.BACKEND,
+    )
+    q = torch.zeros(1, 1, 128, 128, dtype=torch.int8)
+    q_scale = torch.ones(1, 1, 128)
+    with pytest.raises(ValueError, match="requires query_summary"):
+        dispatch.prepare_quantized_sparse_piper_query(
+            context, q, q_scale, None, global_block_offset=0
+        )
+    with pytest.raises(ValueError, match="match Q batch, heads, and blocks"):
+        dispatch.prepare_quantized_sparse_piper_query(
+            context, q, q_scale, torch.zeros(1, 1, 1, 128), global_block_offset=0
+        )
+
+    pqr_args = _quantized_context_arguments()
+    pqr_args["ratio_profile"] = SparsePiperConfig((0.0,))._ratio_profile
+    force_kw = {
+        "force_block_indices": torch.zeros((2, 1), dtype=torch.int32),
+        "force_block_counts": torch.ones((2,), dtype=torch.int32),
+    }
+    pqr_no_coarse = dispatch.prepare_quantized_sparse_piper_context(
+        **pqr_args, backend=nv_backend.BACKEND, **force_kw
+    )
+    prepared_pqr, coarse_pqr = dispatch.prepare_quantized_sparse_piper_query(
+        pqr_no_coarse, q, q_scale, None, global_block_offset=0
+    )
+    assert coarse_pqr is None
+    assert prepared_pqr.query.route_counts is not None
+
+    pqr_coarse = dispatch.prepare_quantized_sparse_piper_context(
+        **pqr_args,
+        coarse_scale=0.125,
+        coarse_key_blocks=2,
+        backend=nv_backend.BACKEND,
+        **force_kw,
+    )
+    with pytest.raises(ValueError, match="requires query_summary"):
+        dispatch.prepare_quantized_sparse_piper_query(
+            pqr_coarse, q, q_scale, None, global_block_offset=0
+        )
+
+    # 4. Non-full-keep packed_routes_from_sequences rejects mismatched layout before launching.
+    mock_cuda_target(monkeypatch, (12, 0))
+    with (
+        forbid_triton_driver("mismatched route layout must reject before Triton launch"),
+        FakeTensorMode(),
+    ):
+        qkv = torch.empty((1, 1, 128, 128), device="cuda:0", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="does not match the attention head count"):
+            prepare_reference_sparse_attention(
+                qkv, qkv, qkv, head_keep_ratios=(0.5, 0.5), sparse_key_blocks=2, scale=128**-0.5
+            )
+
+
+@pytest.mark.parametrize("is_amd", [False, True])
+@pytest.mark.parametrize("multi_chunk", [False, True])
+def test_quantized_query_prep_forwards_context_backend_and_avoids_reprobing(
+    monkeypatch, is_amd: bool, multi_chunk: bool
+) -> None:
+    """Guard CPU minmax fallback, forward context.backend on NVIDIA/AMD, and probe once."""
+    base_cls = amd_backend.AmdBackend if is_amd else nv_backend.NvidiaBackend
+    cpu_sum = torch.zeros(1, 1, 2, 128)
+    assert (
+        dispatch.select_minmax_scores(
+            cpu_sum,
+            cpu_sum,
+            cpu_sum,
+            backend=amd_backend.BACKEND if is_amd else nv_backend.BACKEND,
+        )
+        is None
+    )
+
+    if is_amd:
+        monkeypatch.setattr(sys, "platform", "linux")
+        mock_rocm_target(monkeypatch, "gfx1201")
+    else:
+        mock_cuda_target(monkeypatch, (12, 0))
+
+    plan_calls: list[contracts.MinmaxScoreInputs] = []
+
+    class _RecordingBackend(base_cls):
+        def plan_minmax_score(
+            self,
+            target: AcceleratorTarget,
+            inputs: contracts.MinmaxScoreInputs,
+        ) -> contracts.MinmaxScorePlan | None:
+            plan_calls.append(inputs)
+            return None
+
+    heads, kv_heads, q_blocks, k_blocks = (32, 8, 1024, 512) if multi_chunk else (1, 1, 2, 2)
+    total_blocks = max(q_blocks, k_blocks)
+    storage = total_blocks * 64
+    with forbid_triton_driver("mocked routing must not launch Triton"), FakeTensorMode():
+        gpu_context = dispatch.prepare_quantized_sparse_piper_context(
+            torch.empty((1, kv_heads, storage, 128), device="cuda:0", dtype=torch.int8),
+            torch.empty((1, kv_heads, storage), device="cuda:0"),
+            torch.empty((1, kv_heads, total_blocks, 2, 128), device="cuda:0", dtype=torch.int8),
+            torch.empty((1, kv_heads, total_blocks, 2), device="cuda:0"),
+            torch.empty((1, kv_heads, k_blocks, 128), device="cuda:0"),
+            torch.empty((1, kv_heads, k_blocks, 128), device="cuda:0"),
+            torch.empty((1, kv_heads, total_blocks, 128, 64), device="cuda:0", dtype=torch.int8),
+            torch.empty((1, kv_heads, storage), device="cuda:0"),
+            torch.empty((1, kv_heads, total_blocks, 128), device="cuda:0", dtype=torch.bfloat16),
+            SparsePiperConfig((1.0,) * heads)._ratio_profile,
+            k_blocks,
+            storage,
+            contracts.MINMAX_ROUTING,
+            coarse_scale=0.125,
+            coarse_key_blocks=k_blocks,
+            backend=_RecordingBackend(),
+        )
+        _, coarse_output = dispatch.prepare_quantized_sparse_piper_query(
+            gpu_context,
+            torch.empty((1, heads, q_blocks * 64, 128), device="cuda:0", dtype=torch.int8),
+            torch.empty((1, heads, q_blocks * 64), device="cuda:0"),
+            torch.empty((1, heads, q_blocks, 128), device="cuda:0"),
+            global_block_offset=0,
+        )
+    assert coarse_output is not None
+    assert len(plan_calls) == 1
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not sparse_piper_native_available(), reason="requires native sparse attention")
+@pytest.mark.parametrize(("q_blocks", "expected_probes"), [(256, 2), (260, 3)])
+def test_native_multi_chunk_score_chunks_reuses_full_chunk_plan(
+    q_blocks: int, expected_probes: int
+) -> None:
+    """Native multi-chunk minmax scoring probes once for full chunks and once for a ragged tail."""
+    device = torch.device("cuda", 0)
+    base_backend = dispatch.require_attention_backend(
+        torch.empty((1, 1, 64, 128), device=device, dtype=torch.bfloat16)
+    )
+    plan_calls: list[contracts.MinmaxScoreInputs] = []
+
+    class _NativeRecordingBackend(type(base_backend)):  # type: ignore[misc]
+        def plan_minmax_score(
+            self,
+            target: AcceleratorTarget,
+            inputs: contracts.MinmaxScoreInputs,
+        ) -> contracts.MinmaxScorePlan | None:
+            plan_calls.append(inputs)
+            return super().plan_minmax_score(target, inputs)
+
+    heads, kv_heads, k_blocks = 32, 8, 8048
+    storage = k_blocks * 64
+    ctx = dispatch.prepare_quantized_sparse_piper_context(
+        torch.empty((1, kv_heads, storage, 128), device=device, dtype=torch.int8),
+        torch.empty((1, kv_heads, storage), device=device),
+        torch.empty((1, kv_heads, k_blocks, 2, 128), device=device, dtype=torch.int8),
+        torch.empty((1, kv_heads, k_blocks, 2), device=device),
+        torch.randn((1, kv_heads, k_blocks, 128), device=device),
+        torch.randn((1, kv_heads, k_blocks, 128), device=device),
+        torch.empty((1, kv_heads, k_blocks, 128, 64), device=device, dtype=torch.int8),
+        torch.empty((1, kv_heads, storage), device=device),
+        torch.empty((1, kv_heads, k_blocks, 128), device=device, dtype=torch.bfloat16),
+        SparsePiperConfig((0.125,) * heads)._ratio_profile,
+        k_blocks,
+        storage,
+        contracts.MINMAX_ROUTING,
+        backend=_NativeRecordingBackend(),
+    )
+    prepared, _ = dispatch.prepare_quantized_sparse_piper_query(
+        ctx,
+        torch.empty((1, heads, q_blocks * 64, 128), device=device, dtype=torch.int8),
+        torch.empty((1, heads, q_blocks * 64), device=device),
+        torch.randn((1, heads, q_blocks, 128), device=device),
+        global_block_offset=0,
+    )
+    assert prepared.query.routes is not None
+    assert len(plan_calls) == expected_probes
