@@ -1,5 +1,6 @@
 """Sparse fusion owns tensor contracts; selected operations own execution."""
 
+import pickle
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
@@ -73,7 +74,12 @@ def _call(operation, operands, routing=_MINMAX, *, bias=None, use_dispatch: bool
         if use_dispatch:
             return dispatch.launch_key_projection(*operands, 1e-6, routing, bias=bias)
         return torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-            *operands, 1e-6, routing, None, head_dim=d, bias=bias
+            *operands[:4],
+            ops.KeyProjectionConfig(norm_epsilon=1e-6, routing_mode=routing, head_dim=d),
+            norm_weight=operands[4],
+            cos=operands[5],
+            sin=operands[6],
+            bias=bias,
         )
     fn = (
         dispatch.launch_value_projection
@@ -315,19 +321,25 @@ def test_output_fusion_rejects_before_attention_preparation_or_allocation(monkey
             pytest.raises(ValueError, match=msg),
         ):
             ops.projected_query_attention_output_op._init_fn(
-                *operands,
-                1e-6,
-                128**-0.5,
-                *([storage] * 9),
-                _DEFAULT_PROFILE,
-                4,
-                193,
-                _MINMAX,
+                *operands[:4],
+                *([storage] * 7),
                 w_q,
                 w_s,
-                None,
-                64,
+                ops.AttentionOutputConfig(
+                    softmax_scale=128**-0.5,
+                    group_size=64,
+                    query_norm_epsilon=1e-6,
+                    routing_mode=_MINMAX,
+                ),
+                _DEFAULT_PROFILE,
+                193,
+                4,
                 128,
+                query_norm_weight=operands[4],
+                cos=operands[5],
+                sin=operands[6],
+                key_summary=storage,
+                key_aux=storage,
             )
     allocate.assert_not_called()
 
@@ -779,7 +791,13 @@ def test_dense_mode_validation_and_empty_summary_allocations(monkeypatch):
     with FakeTensorMode():
         operands = _operands(sequence=17, heads=4, head_dim=64, input_features=128, device="cuda:0")
         q_key, q_scale, q_center, q_cs, q_sum, q_aux = ops._project_key_op_fake(
-            *operands, 1e-5, 0, head_dim=64, emit_summaries=False
+            *operands[:4],
+            ops.KeyProjectionConfig(
+                norm_epsilon=1e-5, routing_mode=0, head_dim=64, emit_summaries=False
+            ),
+            norm_weight=operands[4],
+            cos=operands[5],
+            sin=operands[6],
         )
         assert [t.shape for t in (q_key, q_scale, q_center, q_cs, q_sum, q_aux)] == [
             (2, 4, 64, 64),
@@ -802,89 +820,98 @@ def test_dense_mode_validation_and_empty_summary_allocations(monkeypatch):
             summaries=(None, None),
             profile=contracts.DENSE_RATIO_PROFILE,
             sparse_blocks=0,
-            **kw,
+            **cfg_kw,
         ):
             return ops._projected_query_attention_output_op_fake(
-                *cur_ops,
-                1e-5,
-                64**-0.5,
+                *cur_ops[:4],
                 q_key,
                 q_scale,
                 q_center,
                 q_cs,
-                *summaries,
                 *v_out,
-                profile,
-                sparse_blocks,
-                17,
-                0,
                 w_o,
                 w_os,
-                None,
-                64,
-                output_dtype=torch.bfloat16,
-                **kw,
+                ops.AttentionOutputConfig(
+                    softmax_scale=64**-0.5,
+                    group_size=64,
+                    query_norm_epsilon=1e-5,
+                    routing_mode=0,
+                    output_dtype=torch.bfloat16,
+                    **cfg_kw,
+                ),
+                profile,
+                17,
+                sparse_blocks,
+                query_norm_weight=cur_ops[4],
+                cos=cur_ops[5],
+                sin=cur_ops[6],
+                key_summary=summaries[0],
+                key_aux=summaries[1],
             )
 
         out = _fake_out(q_ops, is_dense=True, window_left=8, window_right=4)
         assert (out.shape, out.dtype) == ((2, 23, 256), torch.bfloat16)
 
+        with pytest.raises(ValueError, match="head_slice_index=0"):
+            _fake_out(q_ops, is_dense=True, head_slice_index=1, num_head_slices=2)
+        with pytest.raises(ValueError, match="python_indexing=False"):
+            _fake_out(q_ops, is_dense=True, python_indexing=True)
+
         # Optional norm and optional RoPE propagate cleanly through fake key/output kernels.
         k_none = ops._project_key_op_fake(
-            *operands[:4], None, None, None, None, 0, head_dim=64, emit_summaries=False
+            *operands[:4],
+            ops.KeyProjectionConfig(
+                norm_epsilon=None, routing_mode=0, head_dim=64, emit_summaries=False
+            ),
         )
         assert k_none[0].shape == (2, 4, 64, 64)
-        for bad_args, bad_kw, msg in (
+        for bad_cfg, bad_kw, msg in (
             (
-                (*operands[:5], None, None, None, 0),
-                {"head_dim": 64, "emit_summaries": False},
+                ops.KeyProjectionConfig(
+                    norm_epsilon=None, routing_mode=0, head_dim=64, emit_summaries=False
+                ),
+                {"norm_weight": operands[4]},
                 "RMSNorm weight requires norm_epsilon",
             ),
             (
-                (*operands[:4], None, operands[5], None, None, 0),
-                {"head_dim": 64, "emit_summaries": False},
+                ops.KeyProjectionConfig(
+                    norm_epsilon=None, routing_mode=0, head_dim=64, emit_summaries=False
+                ),
+                {"cos": operands[5]},
                 "cos and sin must both be provided or both None",
             ),
             (
-                (*operands[:4], None, None, None, None, 99),
-                {"head_dim": 64, "emit_summaries": True},
+                ops.KeyProjectionConfig(
+                    norm_epsilon=None, routing_mode=99, head_dim=64, emit_summaries=True
+                ),
+                {},
                 "routing mode",
             ),
             (
-                (
-                    *operands[:4],
-                    None,
-                    None,
-                    None,
-                    None,
-                    0,
-                    torch.empty(1, device="cuda:0", dtype=torch.int32),
+                ops.KeyProjectionConfig(
+                    norm_epsilon=None, routing_mode=0, head_dim=64, emit_summaries=False
                 ),
-                {"head_dim": 64, "emit_summaries": False},
+                {"block_lengths": torch.empty(1, device="cuda:0", dtype=torch.int32)},
                 "dense K projection does not accept block_lengths",
             ),
         ):
             with pytest.raises(ValueError, match=msg):
-                ops._project_key_op_fake(*bad_args, **bad_kw)
-        q_none = (*q_ops[:4], None, None, None)
+                ops._project_key_op_fake(*operands[:4], bad_cfg, **bad_kw)
         out_none = ops._projected_query_attention_output_op_fake(
-            *q_none,
-            None,
-            64**-0.5,
+            *q_ops[:4],
             *k_none[:4],
-            None,
-            None,
             *v_out,
-            contracts.DENSE_RATIO_PROFILE,
-            0,
-            17,
-            0,
             w_o,
             w_os,
-            None,
-            64,
-            output_dtype=torch.bfloat16,
-            is_dense=True,
+            ops.AttentionOutputConfig(
+                softmax_scale=64**-0.5,
+                group_size=64,
+                query_norm_epsilon=None,
+                output_dtype=torch.bfloat16,
+                is_dense=True,
+            ),
+            contracts.DENSE_RATIO_PROFILE,
+            17,
         )
         assert (out_none.shape, out_none.dtype) == ((2, 23, 256), torch.bfloat16)
 
@@ -902,3 +929,161 @@ def test_dense_mode_validation_and_empty_summary_allocations(monkeypatch):
         ):
             with pytest.raises(ValueError, match=msg):
                 _fake_out(cur_ops, **kw)
+
+
+def test_opaque_config_fake_validation_rejects_invalid_types_and_modes(monkeypatch) -> None:
+    """Fake ops reject wrong PyObject types, non-bool/non-int config fields, and invalid routing."""
+    mock_cuda_target(monkeypatch, (12, 0))
+    with FakeTensorMode():
+        dense_ops = _operands(
+            sequence=17, heads=4, head_dim=64, input_features=128, device="cuda:0"
+        )
+        sparse_ops = _operands(
+            sequence=64, heads=4, head_dim=64, input_features=128, device="cuda:0"
+        )
+        k_dense = ops._project_key_op_fake(
+            *dense_ops[:4],
+            ops.KeyProjectionConfig(head_dim=64, emit_summaries=False),
+        )
+        v_dense = ops._project_value_op_fake(*dense_ops[:4], None, 64)
+        k_sparse = ops._project_key_op_fake(
+            *sparse_ops[:4],
+            ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=0, head_dim=64),
+            norm_weight=sparse_ops[4],
+            cos=sparse_ops[5],
+            sin=sparse_ops[6],
+        )
+        v_sparse = ops._project_value_op_fake(*sparse_ops[:4], head_dim=64)
+        w_o = torch.empty((256, 256), device="cuda:0", dtype=torch.int8)
+        w_os = torch.empty((256, 1), device="cuda:0", dtype=torch.float32)
+        valid_cfg = ops.AttentionOutputConfig(softmax_scale=64**-0.5, group_size=64, is_dense=True)
+        dense_base_args = (*dense_ops[:4], *k_dense[:4], *v_dense, w_o, w_os)
+
+        for cfg_arg, exc, msg in (
+            (_DEFAULT_PROFILE, TypeError, "KeyProjectionConfig"),
+            (
+                ops.KeyProjectionConfig(head_dim=64, emit_summaries="no"),
+                TypeError,
+                "emit_summaries",
+            ),  # type: ignore[arg-type]
+        ):
+            with pytest.raises(exc, match=msg):
+                ops._project_key_op_fake(*dense_ops[:4], cfg_arg)  # type: ignore[arg-type]
+
+        for cfg_arg, profile_arg, exc, msg in (
+            (_DEFAULT_PROFILE, contracts.DENSE_RATIO_PROFILE, TypeError, "AttentionOutputConfig"),
+            (valid_cfg, valid_cfg, TypeError, "_SparsePiperRatioProfile"),
+            (
+                replace(valid_cfg, python_indexing=0),
+                contracts.DENSE_RATIO_PROFILE,
+                TypeError,
+                "python_indexing",
+            ),  # type: ignore[arg-type]
+            (
+                replace(valid_cfg, head_slice_index=False),
+                contracts.DENSE_RATIO_PROFILE,
+                TypeError,
+                "head_slice_index",
+            ),  # type: ignore[arg-type]
+            (
+                replace(valid_cfg, window_left=False),
+                contracts.DENSE_RATIO_PROFILE,
+                TypeError,
+                "window bounds",
+            ),  # type: ignore[arg-type]
+        ):
+            with pytest.raises(exc, match=msg):
+                ops._projected_query_attention_output_op_fake(
+                    *dense_base_args,
+                    cfg_arg,
+                    profile_arg,
+                    17,  # type: ignore[arg-type]
+                )
+
+        res_base = torch.empty((2, 17, 256), device="cuda:0", dtype=torch.bfloat16)
+        res_gate = torch.empty((1, 256), device="cuda:0", dtype=torch.bfloat16)
+        res_idx = torch.empty((34,), device="cuda:0", dtype=torch.int64)
+        for bad_cfg, exc, msg in (
+            (replace(valid_cfg, output_dtype=torch.float16), ValueError, r"config\.output_dtype"),
+            (replace(valid_cfg, python_indexing="yes"), TypeError, "python_indexing"),  # type: ignore[arg-type]
+            (
+                replace(valid_cfg, head_slice_index=0.5, num_head_slices=2),
+                TypeError,
+                "head_slice_index",
+            ),  # type: ignore[arg-type]
+        ):
+            with pytest.raises(exc, match=msg):
+                ops._projected_query_attention_residual_add_op_fake(
+                    res_base,
+                    res_gate,
+                    res_idx,
+                    *dense_base_args,
+                    bad_cfg,
+                    contracts.DENSE_RATIO_PROFILE,
+                    17,
+                )
+
+        with pytest.raises(ValueError, match="routing"):
+            ops._projected_query_attention_output_op_fake(
+                *sparse_ops[:4],
+                *k_sparse[:4],
+                *v_sparse,
+                w_o,
+                w_os,
+                ops.AttentionOutputConfig(
+                    softmax_scale=64**-0.5,
+                    group_size=64,
+                    query_norm_epsilon=1e-5,
+                    routing_mode=99,
+                    output_dtype=torch.bfloat16,
+                ),
+                _DEFAULT_PROFILE,
+                64,
+                1,
+                query_norm_weight=sparse_ops[4],
+                cos=sparse_ops[5],
+                sin=sparse_ops[6],
+                key_summary=k_sparse[4],
+                key_aux=k_sparse[5],
+            )
+
+
+def test_opaque_projection_configs_round_trip_fx_repr() -> None:
+    """Constant custom-class FX reprs reconstruct identical configs, including non-finite floats."""
+    configs = (
+        ops.KeyProjectionConfig(),
+        ops.KeyProjectionConfig(
+            norm_epsilon=1e-5, routing_mode=_MEAN, head_dim=64, emit_summaries=False
+        ),
+        ops.KeyProjectionConfig(norm_epsilon=float("inf"), head_dim=128),
+        ops.AttentionOutputConfig(softmax_scale=128**-0.5, group_size=64),
+        ops.AttentionOutputConfig(
+            softmax_scale=64**-0.5,
+            group_size=128,
+            query_norm_epsilon=1e-6,
+            routing_mode=_MEAN,
+            coarse_scale=0.125,
+            output_dtype=torch.float16,
+            is_dense=True,
+            is_causal=True,
+            window_left=8,
+            window_right=4,
+            python_indexing=True,
+            head_slice_index=1,
+            num_head_slices=2,
+        ),
+        ops.AttentionOutputConfig(
+            softmax_scale=float("-inf"), group_size=64, coarse_scale=float("nan")
+        ),
+    )
+    for cfg in configs:
+        expr, env = cfg.__fx_repr__()
+        assert all(isinstance(v, type) for v in env.values())
+        assert pickle.loads(pickle.dumps(env)) == env
+        rebuilt = eval(expr, {"__builtins__": {"float": float}, "torch": torch}, env)
+        if isinstance(cfg, ops.AttentionOutputConfig) and cfg.coarse_scale != cfg.coarse_scale:
+            assert rebuilt.softmax_scale == cfg.softmax_scale
+            assert rebuilt.coarse_scale != rebuilt.coarse_scale
+        else:
+            assert rebuilt == cfg
+            assert hash(rebuilt) == hash(cfg)

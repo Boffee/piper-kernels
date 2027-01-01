@@ -377,7 +377,14 @@ def test_h3_projections_match_sampled_fp64_math_through_100k(
             head_dim=head_dim,
         )
         k = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-            qdata, scale, weights[1], scales[1], norm, cos, sin, 1e-5, 0, head_dim=head_dim
+            qdata,
+            scale,
+            weights[1],
+            scales[1],
+            ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=0, head_dim=head_dim),
+            norm_weight=norm,
+            cos=cos,
+            sin=sin,
         )
         v = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             qdata,
@@ -454,7 +461,14 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
     query_args = qdata, scale, weights[0], scales[0], norm, cos, sin, 1e-5, head_dim**-0.5
     q = dispatch.launch_query_projection_range(*query_args, 0, head_dim=head_dim)
     k = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-        qdata, scale, weights[1], scales[1], norm, cos, sin, 1e-5, 0, head_dim=head_dim
+        qdata,
+        scale,
+        weights[1],
+        scales[1],
+        ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=0, head_dim=head_dim),
+        norm_weight=norm,
+        cos=cos,
+        sin=sin,
     )
     v = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
         qdata,
@@ -464,7 +478,6 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
         head_dim=head_dim,
     )
     sparse_attention = SparsePiperConfig((0.25,) * heads)
-    attention_tail = *k, *v, sparse_attention._ratio_profile, sequence // 64, sequence, 0
     attention = _run_sparse_piper_attention_from_quantized(
         q,
         k,
@@ -495,7 +508,30 @@ def test_h3_chunked_output_matches_materialized_boundary_with_bounded_workspace(
         with torch.cuda.stream(stream):
             actual = (
                 torch.ops.piper_kernels.convrot_int8_piper_projected_query_attention_output.default(
-                    *query_args, *attention_tail, *projection_args, workspace_bytes
+                    qdata,
+                    scale,
+                    weights[0],
+                    scales[0],
+                    *k[:4],
+                    *v,
+                    out_weight,
+                    out_scale,
+                    ops.AttentionOutputConfig(
+                        softmax_scale=head_dim**-0.5,
+                        group_size=256,
+                        query_norm_epsilon=1e-5,
+                        routing_mode=0,
+                    ),
+                    sparse_attention._ratio_profile,
+                    sequence,
+                    sequence // 64,
+                    workspace_bytes=workspace_bytes,
+                    query_norm_weight=norm,
+                    cos=cos,
+                    sin=sin,
+                    key_summary=k[4],
+                    key_aux=k[5],
+                    bias=bias,
                 )
             )
         stream.synchronize()
@@ -902,7 +938,14 @@ def test_amd_triton_fallbacks_cover_odd_d64_heads_unaligned_width_and_rotary():
             qdata, scale, w, ws, norm, cos, sin, 1e-5, head_dim**-0.5, 0, head_dim=head_dim
         )
         k_out = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-            qdata, scale, w, ws, norm, cos, sin, 1e-5, 0, head_dim=head_dim
+            qdata,
+            scale,
+            w,
+            ws,
+            ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=0, head_dim=head_dim),
+            norm_weight=norm,
+            cos=cos,
+            sin=sin,
         )
         v_out = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             qdata, scale, w, ws, head_dim=head_dim

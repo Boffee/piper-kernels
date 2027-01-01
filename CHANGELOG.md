@@ -5,6 +5,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Changed
+
+- `piper_kernels.attention`: simplified internal `convrot_int8_piper` `custom_op` schemas
+  with constant opaque config dataclasses (`KeyProjectionConfig`, `AttentionOutputConfig`)
+  in `tests/public_api_snapshot.txt`, unified dense/sparse ConvRot INT8 fast paths and
+  live/fake key/value projection validation (closing a missing fake-kernel validation check
+  on `convrot_int8_piper_project_value`), and removed unused internal wrapper layers.
+
 ## [0.14.0] - 2026-12-31
 
 ### Changed

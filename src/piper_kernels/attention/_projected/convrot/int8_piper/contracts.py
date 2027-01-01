@@ -102,60 +102,6 @@ class SparseValueOperands:
 
 
 @dataclass(frozen=True, slots=True)
-class SparseOutputOperands:
-    """Shared operands for bounded sparse projected-query attention-output ops."""
-
-    query_input: torch.Tensor
-    query_input_scale: torch.Tensor
-    query_weight_qdata: torch.Tensor
-    query_weight_scale: torch.Tensor
-    query_norm_weight: torch.Tensor | None
-    cos: torch.Tensor | None
-    sin: torch.Tensor | None
-    query_norm_epsilon: float | None
-    softmax_scale: float
-    key: torch.Tensor
-    key_scale: torch.Tensor
-    key_center: torch.Tensor
-    key_center_scale: torch.Tensor
-    key_summary: torch.Tensor | None
-    key_aux: torch.Tensor | None
-    value: torch.Tensor
-    value_scale_multiplier: torch.Tensor
-    value_mean: torch.Tensor
-    ratio_profile: _SparsePiperRatioProfile
-    sparse_key_blocks: int
-    logical_sequence_length: int
-    routing_mode: int
-    weight_qdata: torch.Tensor
-    weight_scale: torch.Tensor
-    bias: torch.Tensor | None
-    group_size: int
-    output_dtype: torch.dtype
-    workspace_bytes: int | None = None
-    block_lengths: torch.Tensor | None = None
-    coarse_gate: torch.Tensor | None = None
-    coarse_scale: float | None = None
-    coarse_key_blocks: int | None = None
-    sparse_query_blocks: int | None = None
-    gate_input: torch.Tensor | None = None
-    gate_input_scale: torch.Tensor | None = None
-    gate_weight_qdata: torch.Tensor | None = None
-    gate_weight_scale: torch.Tensor | None = None
-    gate_bias: torch.Tensor | None = None
-    query_bias: torch.Tensor | None = None
-    output_input_scale: torch.Tensor | None = None
-    force_block_indices: torch.Tensor | None = None
-    force_block_counts: torch.Tensor | None = None
-    sinks: torch.Tensor | None = None
-    attn_gate: torch.Tensor | None = None
-    is_dense: bool = False
-    is_causal: bool = False
-    window_left: int = -1
-    window_right: int = -1
-
-
-@dataclass(frozen=True, slots=True)
 class SparseProjectionPlan:
     """Resolved vendor kernel choice and launch geometry for one sparse projection."""
 
@@ -268,7 +214,6 @@ __all__ = [
     "ProjectionOperation",
     "QueryOutput",
     "SparseKeyOperands",
-    "SparseOutputOperands",
     "SparseProjectionBackend",
     "SparseProjectionInputs",
     "SparseProjectionPlan",

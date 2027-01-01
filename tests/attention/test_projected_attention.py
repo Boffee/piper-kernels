@@ -13,6 +13,7 @@ from _accelerators import mock_cuda_target, sparse_piper_native_available
 from _oracles import make_rope
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
+from torch._dynamo.utils import counters
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional
@@ -2200,3 +2201,54 @@ def test_projected_attention_symint_workspace_bytes_in_fake_tensor_mode(
                 workspace_bytes=wb,
             )
         assert tuple(out_i8.shape) == (1, 64, 256)
+
+
+@_gpu
+@pytest.mark.gpu
+def test_gpu_convrot_int8_dynamic_compile_accepts_symbolic_scalar_args() -> None:
+    """Passing scale/window scalars as dynamic compiled args guards into opaque configs cleanly."""
+    torch.manual_seed(671)
+    fix = _make_fixture(256, 4, 4, 64, seed=673)
+
+    def _run(
+        inp: torch.Tensor,
+        c: torch.Tensor,
+        sn: torch.Tensor,
+        scale: float,
+        window_left: int,
+    ) -> torch.Tensor:
+        return fix.call(
+            inp,
+            cos=c,
+            sin=sn,
+            scale=scale,
+            window_left=window_left,
+            window_right=4,
+            workspace_bytes=1,
+        )
+
+    calls = [
+        (
+            (
+                torch.randn(1, seq, 256, device="cuda", dtype=torch.bfloat16) * 0.4,
+                *make_rope(seq, 64, device="cuda"),
+                scale,
+                wl,
+            ),
+        )
+        * 2
+        for seq, scale, wl in ((128, 0.125, 16), (192, 0.25, 8))
+    ]
+    with (
+        torch._inductor.utils.fresh_inductor_cache(),
+        torch._inductor.config.patch(fx_graph_cache=True),
+    ):
+        counters["inductor"].clear()
+        _assert_dynamic_compile(_run, _run, "inductor", calls, check_no_recompile=False)
+        assert counters["inductor"]["fxgraph_cache_pickle_error"] == 0
+        # Reloading after a compiler reset must hit the pickled FxGraphCache entries.
+        torch.compiler.reset()
+        counters["inductor"].clear()
+        _assert_dynamic_compile(_run, _run, "inductor", calls, check_no_recompile=False)
+        assert counters["inductor"]["fxgraph_cache_pickle_error"] == 0
+        assert counters["inductor"]["fxgraph_cache_hit"] >= 2

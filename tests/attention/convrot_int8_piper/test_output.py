@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -69,7 +70,7 @@ def _projected_coarse_gate(
     heads: int = _HEADS,
     gate_in: torch.Tensor | None = None,
     gate_in_scale: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, dict[str, object]]:
+) -> tuple[torch.Tensor, float, dict[str, object]]:
     features = heads * _HEAD_DIM
     if gate_in is None:
         gate_in = torch.randint(-127, 128, (1, seq, features), device="cuda", dtype=torch.int8)
@@ -83,18 +84,21 @@ def _projected_coarse_gate(
     ref_gate = torch.ops.piper_kernels.convrot_int8_linear_prepared(
         gate_in, gate_in_scale, gw, gs, gb, torch.bfloat16
     ).unflatten(-1, (heads, _HEAD_DIM))
-    return ref_gate, {
-        "coarse_scale": _HEAD_DIM**-0.5,
-        "coarse_key_blocks": (seq + 63) // 64,
-        "gate_input": gate_in,
-        "gate_input_scale": gate_in_scale,
-        "gate_weight_qdata": gw,
-        "gate_weight_scale": gs,
-        "gate_bias": gb,
-    }
+    return (
+        ref_gate,
+        _HEAD_DIM**-0.5,
+        {
+            "coarse_key_blocks": (seq + 63) // 64,
+            "gate_input": gate_in,
+            "gate_input_scale": gate_in_scale,
+            "gate_weight_qdata": gw,
+            "gate_weight_scale": gs,
+            "gate_bias": gb,
+        },
+    )
 
 
-def _arguments(
+def _arguments(  # noqa: PLR0913
     *,
     batch: int,
     sequence_length: int,
@@ -104,38 +108,47 @@ def _arguments(
     block_lengths: torch.Tensor | None = None,
     sparse_query_blocks: int | None = None,
     coarse: tuple[torch.Tensor, float, int] | None = None,
+    coarse_scale: float | None = None,
     force_blocks: dict[str, torch.Tensor] | None = None,
     compute_expected: bool = True,
-) -> tuple[tuple[object, ...], torch.Tensor | None]:
+) -> tuple[tuple[object, ...], dict[str, object], torch.Tensor | None]:
     operands = _operands(batch=batch, sequence_length=sequence_length)
     pq, pk, pv = _prepare(operands, block_lengths=block_lengths)
     attention = SparsePiperConfig((0.5, 1.0))
     sk_blocks = max(1, sequence_length // 64)
     weight, scale, proj_bias = _projection(bias=bias, bias_dtype=bias_dtype)
-    c_gate, c_scale, c_blocks = coarse if coarse is not None else (None, None, None)
+    c_gate, c_scale, c_blocks = coarse if coarse is not None else (None, coarse_scale, None)
+    cfg = output_fusion.AttentionOutputConfig(
+        softmax_scale=_HEAD_DIM**-0.5,
+        group_size=_HEADS * _HEAD_DIM,
+        query_norm_epsilon=1e-5,
+        routing_mode=attention._routing_mode,
+        coarse_scale=c_scale,
+    )
     op_args: tuple[object, ...] = (
         operands.input_qdata,
         operands.input_scale,
         operands.query_weight,
         operands.query_weight_scale,
-        operands.query_norm,
-        operands.cos,
-        operands.sin,
-        1e-5,
-        _HEAD_DIM**-0.5,
-        *pk,
+        *pk[:4],
         *pv,
-        attention._ratio_profile,
-        sk_blocks,
-        sequence_length,
-        attention._routing_mode,
         weight,
         scale,
-        proj_bias,
-        _HEADS * _HEAD_DIM,
+        cfg,
+        attention._ratio_profile,
+        sequence_length,
+        sk_blocks,
     )
+    op_kwargs: dict[str, object] = {
+        "query_norm_weight": operands.query_norm,
+        "cos": operands.cos,
+        "sin": operands.sin,
+        "key_summary": pk[4],
+        "key_aux": pk[5],
+        "bias": proj_bias,
+    }
     if not compute_expected:
-        return op_args, None
+        return op_args, op_kwargs, None
     with torch.no_grad():
         mat = _run_sparse_piper_attention_from_quantized(
             pq,
@@ -155,7 +168,7 @@ def _arguments(
         expected = torch.ops.piper_kernels.convrot_int8_linear(
             mat.flatten(2), weight, scale, proj_bias, _HEADS * _HEAD_DIM, input_scale
         )
-    return op_args, expected
+    return op_args, op_kwargs, expected
 
 
 def _gqa_setup(
@@ -183,45 +196,55 @@ def _gqa_setup(
     return gqa, pq, pk, pv, w, sc
 
 
-def _gqa_op_args(
+def _gqa_op_call(
     gqa: Any,
     kv_state: tuple[tuple[Any, ...], tuple[Any, ...]],
-    profile: torch.Tensor,
+    profile: Any,
     seq: int,
     out_proj: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
     *,
     q_proj: tuple[torch.Tensor, torch.Tensor] | None = None,
-    extra: tuple[object, ...] = (),
-) -> tuple[object, ...]:
+    coarse_scale: float | None = None,
+    extra_kw: dict[str, object] | None = None,
+) -> tuple[tuple[object, ...], dict[str, object]]:
     pk, pv = kv_state
     q_w, q_s = (gqa.query_weight, gqa.query_weight_scale) if q_proj is None else q_proj
     weight, scale, bias = out_proj
-    return (
+    cfg = output_fusion.AttentionOutputConfig(
+        softmax_scale=_HEAD_DIM**-0.5,
+        group_size=256,
+        query_norm_epsilon=1e-5,
+        routing_mode=0,
+        coarse_scale=coarse_scale,
+    )
+    args: tuple[object, ...] = (
         gqa.input_qdata,
         gqa.input_scale,
         q_w,
         q_s,
-        gqa.query_norm,
-        gqa.cos,
-        gqa.sin,
-        1e-5,
-        _HEAD_DIM**-0.5,
-        *pk,
+        *pk[:4],
         *pv,
-        profile,
-        seq // 64,
-        seq,
-        0,
         weight,
         scale,
-        bias,
-        256,
+        cfg,
+        profile,
+        seq,
+        seq // 64,
         64,
-        *extra,
     )
+    kwargs: dict[str, object] = {
+        "query_norm_weight": gqa.query_norm,
+        "cos": gqa.cos,
+        "sin": gqa.sin,
+        "key_summary": pk[4],
+        "key_aux": pk[5],
+        "bias": bias,
+        **(extra_kw or {}),
+    }
+    return args, kwargs
 
 
-def _meta_args(
+def _meta_call(
     *,
     logical_seq: int = 191,
     block_lengths: torch.Tensor | None = None,
@@ -229,7 +252,11 @@ def _meta_args(
     kv_heads: int = 3,
     in_feats: int = 256,
     profile_heads: int | None = None,
-) -> tuple[object, ...]:
+    output_dtype: torch.dtype = torch.bfloat16,
+    query_norm_epsilon: float | None = 1e-5,
+    head_slice_index: int = 0,
+    num_head_slices: int = 1,
+) -> tuple[tuple[object, ...], dict[str, object]]:
     seq = int(block_lengths.numel()) * 64 if block_lengths is not None else logical_seq
     qw = q_heads * 128
 
@@ -237,48 +264,63 @@ def _meta_args(
         return torch.empty(shape, dtype=dtype, device="meta")
 
     ratio = SparsePiperConfig((0.5,) * (profile_heads or q_heads))._ratio_profile
-    return (
+    cfg = output_fusion.AttentionOutputConfig(
+        softmax_scale=128**-0.5,
+        group_size=64,
+        query_norm_epsilon=query_norm_epsilon,
+        routing_mode=0,
+        output_dtype=output_dtype,
+        head_slice_index=head_slice_index,
+        num_head_slices=num_head_slices,
+    )
+    args: tuple[object, ...] = (
         _me((2, seq, in_feats), torch.int8),
         _me((2, seq), torch.float32),
         _me((qw, in_feats), torch.int8),
         _me((qw, 1), torch.float32),
-        None,
-        _me((seq, 96), torch.float32),
-        _me((seq, 96), torch.float32),
-        1e-5,
-        128**-0.5,
         _me((2, kv_heads, 192, 128), torch.int8),
         _me((2, kv_heads, 192), torch.float32),
         _me((2, kv_heads, 3, 2, 128), torch.int8),
         _me((2, kv_heads, 3, 2), torch.float32),
-        _me((2, kv_heads, 3, 128), torch.float32),
-        _me((2, kv_heads, 3, 128), torch.float32),
         _me((2, kv_heads, 3, 128, 64), torch.int8),
         _me((2, kv_heads, 192), torch.float32),
         _me((2, kv_heads, 3, 128), torch.bfloat16),
-        ratio,
-        2,
-        logical_seq,
-        0,
         _me((_OUTPUT_FEATURES, qw), torch.int8),
         _me((_OUTPUT_FEATURES, 1), torch.float32),
-        None,
+        cfg,
+        ratio,
+        logical_seq,
+        2,
         64,
-        64,
-        block_lengths,
     )
+    kwargs: dict[str, object] = {
+        "cos": _me((seq, 96), torch.float32),
+        "sin": _me((seq, 96), torch.float32),
+        "key_summary": _me((2, kv_heads, 3, 128), torch.float32),
+        "key_aux": _me((2, kv_heads, 3, 128), torch.float32),
+        "block_lengths": block_lengths,
+    }
+    return args, kwargs
 
 
-def _meta_residual_args(base: torch.Tensor, *, profile_heads: int = 3) -> tuple[object, ...]:
+def _meta_residual_call(
+    base: torch.Tensor,
+    *,
+    profile_heads: int = 3,
+    head_slice_index: int = 0,
+    num_head_slices: int = 1,
+) -> tuple[tuple[object, ...], dict[str, object]]:
     gate = torch.empty((5, _OUTPUT_FEATURES), dtype=base.dtype, device="meta")
     idx = torch.empty(base.shape[0] * base.shape[1], dtype=torch.int64, device="meta")
-    tail = _meta_args(
+    tail_args, tail_kw = _meta_call(
         logical_seq=132,
         block_lengths=torch.empty(3, dtype=torch.int32, device="meta"),
         in_feats=384,
         profile_heads=profile_heads,
+        head_slice_index=head_slice_index,
+        num_head_slices=num_head_slices,
     )
-    return (base, gate, idx, False, *tail)
+    return (base, gate, idx, *tail_args), tail_kw
 
 
 # ---------------------------------------------------------------------------
@@ -310,12 +352,12 @@ def test_projected_query_attention_output_matches_materialized_boundary(
     static: bool,
 ) -> None:
     input_scale = torch.tensor(0.04, device="cuda") if static else None
-    arguments, expected = _arguments(
+    op_args, op_kw, expected = _arguments(
         batch=batch, sequence_length=seq, bias=bias, bias_dtype=bias_dtype, input_scale=input_scale
     )
     with torch.no_grad():
         actual = output_fusion.projected_query_attention_output_op(
-            *arguments, workspace_bytes, output_input_scale=input_scale
+            *op_args, workspace_bytes, **op_kw, output_input_scale=input_scale
         )
     assert expected is not None
     assert (actual.shape, actual.dtype) == ((batch, seq, _OUTPUT_FEATURES), torch.bfloat16)
@@ -339,11 +381,13 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
         if forced
         else {}
     )
-    arguments, expected = _arguments(
+    op_args, op_kw, expected = _arguments(
         batch=1, sequence_length=193, bias=True, force_blocks=force_blocks
     )
     with torch.no_grad():
-        actual = output_fusion.projected_query_attention_output_op(*arguments, 1, **force_blocks)
+        actual = output_fusion.projected_query_attention_output_op(
+            *op_args, 1, **op_kw, **force_blocks
+        )
     assert expected is not None
     assert_fusion_output_close(actual, expected)
 
@@ -351,13 +395,13 @@ def test_projected_query_attention_output_matches_multiple_materialized_q_window
 @pytest.mark.gpu
 @_REQUIRE_OUTPUT
 def test_projected_query_attention_output_obeys_a_nondefault_current_stream() -> None:
-    arguments, _ = _arguments(batch=1, sequence_length=193, bias=False, compute_expected=False)
+    op_args, op_kw, _ = _arguments(batch=1, sequence_length=193, bias=False, compute_expected=False)
     with torch.no_grad():
-        expected = output_fusion.projected_query_attention_output_op(*arguments, 1)
+        expected = output_fusion.projected_query_attention_output_op(*op_args, 1, **op_kw)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.no_grad(), torch.cuda.stream(stream):
-        actual = output_fusion.projected_query_attention_output_op(*arguments, 1)
+        actual = output_fusion.projected_query_attention_output_op(*op_args, 1, **op_kw)
     stream.synchronize()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -375,7 +419,7 @@ def test_projected_query_attention_output_supports_bounded_attention_features(
         if coarse
         else None
     )
-    op_args, expected = _arguments(
+    op_args, op_kw, expected = _arguments(
         batch=1,
         sequence_length=192,
         bias=True,
@@ -383,10 +427,16 @@ def test_projected_query_attention_output_supports_bounded_attention_features(
         sparse_query_blocks=sparse_query_blocks,
         coarse=coarse_spec,
     )
-    c_gate, c_scale, c_blocks = coarse_spec if coarse_spec is not None else (None, None, None)
+    c_gate, _c_scale, c_blocks = coarse_spec if coarse_spec is not None else (None, None, None)
     with torch.no_grad():
         actual = output_fusion.projected_query_attention_output_op(
-            *op_args, 1, block_lengths, c_gate, c_scale, c_blocks, sparse_query_blocks
+            *op_args,
+            1,
+            sparse_query_blocks=sparse_query_blocks,
+            coarse_key_blocks=c_blocks,
+            block_lengths=block_lengths,
+            coarse_gate=c_gate,
+            **op_kw,
         )
     assert expected is not None
     assert actual.shape == expected.shape == (1, 192, _OUTPUT_FEATURES)
@@ -399,16 +449,15 @@ def test_projected_query_attention_output_supports_bounded_attention_features(
 def test_projected_query_attention_output_projects_a_bounded_coarse_gate(
     seq: int, nondefault_stream: bool
 ) -> None:
-    ref_gate, gate_kw = _projected_coarse_gate(seq)
-    c_scale: Any = gate_kw["coarse_scale"]
+    ref_gate, c_scale, gate_kw = _projected_coarse_gate(seq)
     c_blocks: Any = gate_kw["coarse_key_blocks"]
-    op_args, expected = _arguments(
+    op_args, op_kw, expected = _arguments(
         batch=1, sequence_length=seq, bias=False, coarse=(ref_gate, c_scale, c_blocks)
     )
     stream = torch.cuda.Stream() if nondefault_stream else torch.cuda.current_stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        actual = output_fusion.projected_query_attention_output_op(*op_args, 1, **gate_kw)
+        actual = output_fusion.projected_query_attention_output_op(*op_args, 1, **op_kw, **gate_kw)
     stream.synchronize()
     assert expected is not None
     assert_fusion_output_close(actual, expected)
@@ -417,16 +466,19 @@ def test_projected_query_attention_output_projects_a_bounded_coarse_gate(
 @pytest.mark.gpu
 @_REQUIRE_OUTPUT
 def test_sparse_output_custom_ops_pass_opcheck_and_reject_bad_workspace_bytes() -> None:
-    arguments, _ = _arguments(batch=1, sequence_length=128, bias=True, compute_expected=False)
+    op_args, op_kw, _ = _arguments(batch=1, sequence_length=128, bias=True, compute_expected=False)
     with torch.no_grad():
         for static in (False, True):
             _assert_opcheck(
                 output_fusion.projected_query_attention_output_op,
-                (*arguments, 1),
-                {"output_input_scale": torch.tensor(0.04, device="cuda") if static else None},
+                (*op_args, 1),
+                {
+                    **op_kw,
+                    "output_input_scale": torch.tensor(0.04, device="cuda") if static else None,
+                },
             )
-        assert isinstance(arguments[9], torch.Tensor)
-        heads = arguments[9].shape[1]
+        assert isinstance(op_args[4], torch.Tensor)
+        heads = op_args[4].shape[1]
         base = torch.randn(1, 128, _OUTPUT_FEATURES, device="cuda", dtype=torch.bfloat16)
         gate = torch.full((2, _OUTPUT_FEATURES), 0.5, device="cuda", dtype=torch.bfloat16)
         gate_idx = torch.zeros(128, device="cuda", dtype=torch.int64)
@@ -436,19 +488,23 @@ def test_sparse_output_custom_ops_pass_opcheck_and_reject_bad_workspace_bytes() 
             )
             _assert_opcheck(
                 output_fusion.projected_query_attention_output_op,
-                (*arguments, 1),
-                {"attn_gate": attn_gate},
+                (*op_args, 1),
+                {**op_kw, "attn_gate": attn_gate},
             )
             _assert_opcheck(
                 output_fusion.projected_query_attention_residual_add_op,
-                (base, gate, gate_idx, False, *arguments, 1),
-                {"attn_gate": attn_gate},
+                (base, gate, gate_idx, *op_args, 1),
+                {**op_kw, "attn_gate": attn_gate},
             )
     for bad_budget in (0, -64):
         with pytest.raises(ValueError, match="workspace_bytes"):
-            output_fusion.projected_query_attention_output_op(*arguments, bad_budget)
+            output_fusion.projected_query_attention_output_op(*op_args, bad_budget, **op_kw)
     with pytest.raises(RuntimeError, match="workspace_bytes"):
-        output_fusion.projected_query_attention_output_op(*arguments, 1.5)  # type: ignore[arg-type]
+        output_fusion.projected_query_attention_output_op(
+            *op_args,
+            1.5,  # type: ignore[arg-type]
+            **op_kw,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -471,39 +527,29 @@ def test_projected_query_attention_output_gqa_parity_and_opcheck(
     c_scale, c_blocks = _HEAD_DIM**-0.5, seq // 64
 
     if projected_coarse_gate:
-        ref_gate, gkw = _projected_coarse_gate(
+        ref_gate, c_scale, extra_kw = _projected_coarse_gate(
             seq, heads=q_heads, gate_in=gqa.input_qdata, gate_in_scale=gqa.input_scale
-        )
-        gate_tail: tuple[object, ...] = (
-            None,
-            c_scale,
-            c_blocks,
-            None,
-            gkw["gate_input"],
-            gkw["gate_input_scale"],
-            gkw["gate_weight_qdata"],
-            gkw["gate_weight_scale"],
-            gkw["gate_bias"],
         )
     else:
         ref_gate = torch.randn(
             (batch, seq, q_heads, _HEAD_DIM), device="cuda", dtype=torch.bfloat16
         )
-        gate_tail = (ref_gate, c_scale, c_blocks, None, None, None, None, None, None)
+        extra_kw = {"coarse_gate": ref_gate, "coarse_key_blocks": c_blocks}
 
-    op_args = _gqa_op_args(
+    op_args, op_kw = _gqa_op_call(
         gqa,
         (pk, pv),
         attention._ratio_profile,
         seq,
         (weight, scale, bias),
-        extra=(None, *gate_tail),
+        coarse_scale=c_scale,
+        extra_kw=extra_kw,
     )
     with torch.no_grad():
         actual = output_fusion.projected_query_attention_output_op(
-            *op_args, sinks=sinks, attn_gate=attn_gate
+            *op_args, **op_kw, sinks=sinks, attn_gate=attn_gate
         )
-        actual_no_sinks = output_fusion.projected_query_attention_output_op(*op_args)
+        actual_no_sinks = output_fusion.projected_query_attention_output_op(*op_args, **op_kw)
         mat = _run_sparse_piper_attention_from_quantized(
             pq,
             pk,
@@ -526,41 +572,52 @@ def test_projected_query_attention_output_gqa_parity_and_opcheck(
         _assert_opcheck(
             output_fusion.projected_query_attention_output_op,
             op_args,
-            {"sinks": sinks, "attn_gate": attn_gate},
+            {**op_kw, "sinks": sinks, "attn_gate": attn_gate},
         )
         base = torch.randn(batch, seq, _OUTPUT_FEATURES, device="cuda", dtype=torch.bfloat16)
         res_gate = torch.full((2, _OUTPUT_FEATURES), 0.5, device="cuda", dtype=torch.bfloat16)
         res_idx = torch.zeros(seq, device="cuda", dtype=torch.int64)
         _assert_opcheck(
             output_fusion.projected_query_attention_residual_add_op,
-            (base, res_gate, res_idx, False, *op_args),
-            {"sinks": sinks, "attn_gate": attn_gate},
+            (base, res_gate, res_idx, *op_args),
+            {**op_kw, "sinks": sinks, "attn_gate": attn_gate},
         )
         if not projected_coarse_gate:
-            no_transform_args = (*op_args[:4], None, None, None, None, *op_args[8:])
-            _assert_opcheck(output_fusion.projected_query_attention_output_op, no_transform_args)
+            assert isinstance(op_args[13], output_fusion.AttentionOutputConfig)
+            no_transform_cfg = replace(op_args[13], query_norm_epsilon=None)
+            no_transform_args = (*op_args[:13], no_transform_cfg, *op_args[14:])
+            no_transform_kw = {
+                k: v for k, v in op_kw.items() if k not in ("query_norm_weight", "cos", "sin")
+            }
+            _assert_opcheck(
+                output_fusion.projected_query_attention_output_op,
+                no_transform_args,
+                no_transform_kw,
+            )
             _assert_opcheck(
                 output_fusion.projected_query_attention_residual_add_op,
-                (base, res_gate, res_idx, False, *no_transform_args),
+                (base, res_gate, res_idx, *no_transform_args),
+                no_transform_kw,
             )
+            dense_cfg = replace(no_transform_cfg, is_dense=True, coarse_scale=None)
             dense_args = (
                 *no_transform_args[:13],
-                None,
-                None,
-                *no_transform_args[15:18],
+                dense_cfg,
                 output_fusion.DENSE_RATIO_PROFILE,
+                seq,
                 0,
-                *no_transform_args[20:26],
+                64,
             )
+            dense_kw = {"bias": bias}
             _assert_opcheck(
                 output_fusion.projected_query_attention_output_op,
                 dense_args,
-                {"is_dense": True},
+                dense_kw,
             )
             _assert_opcheck(
                 output_fusion.projected_query_attention_residual_add_op,
-                (base, res_gate, res_idx, False, *dense_args),
-                {"is_dense": True},
+                (base, res_gate, res_idx, *dense_args),
+                dense_kw,
             )
 
 
@@ -576,25 +633,24 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
     # 1) Non-divisible Q heads (3) vs KV heads (2).
     bad_q = 3 * _HEAD_DIM
     out_proj = (weight, scale, None)
+    bad_q_args, bad_q_kw = _gqa_op_call(
+        gqa,
+        (pk, pv),
+        prof2,
+        seq,
+        out_proj,
+        q_proj=(
+            gqa.query_weight[:bad_q].contiguous(),
+            gqa.query_weight_scale[:bad_q].contiguous(),
+        ),
+    )
     with pytest.raises(ValueError, match="divisible by sparse attention key heads"):
-        output_fusion.projected_query_attention_output_op(
-            *_gqa_op_args(
-                gqa,
-                (pk, pv),
-                prof2,
-                seq,
-                out_proj,
-                q_proj=(
-                    gqa.query_weight[:bad_q].contiguous(),
-                    gqa.query_weight_scale[:bad_q].contiguous(),
-                ),
-            )
-        )
+        output_fusion.projected_query_attention_output_op(*bad_q_args, **bad_q_kw)
 
     # 2) Mismatched ratio profile head count (2 vs Q=4) fails before mutating base.
-    bad_prof_args = _gqa_op_args(gqa, (pk, pv), prof2, seq, out_proj)
+    bad_prof_args, bad_prof_kw = _gqa_op_call(gqa, (pk, pv), prof2, seq, out_proj)
     with pytest.raises(ValueError, match="ratio profile must cover"):
-        output_fusion.projected_query_attention_output_op(*bad_prof_args)
+        output_fusion.projected_query_attention_output_op(*bad_prof_args, **bad_prof_kw)
     base = torch.ones((batch, seq, _OUTPUT_FEATURES), device="cuda", dtype=torch.bfloat16)
     base_before = base.clone()
     with pytest.raises(ValueError, match="ratio profile must cover"):
@@ -602,8 +658,8 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
             base,
             torch.ones((2, _OUTPUT_FEATURES), device="cuda", dtype=torch.bfloat16),
             torch.zeros(seq, device="cuda", dtype=torch.int64),
-            False,
             *bad_prof_args,
+            **bad_prof_kw,
         )
     assert torch.equal(base, base_before)
 
@@ -613,28 +669,23 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
         -127, 128, (kv_rows, gqa.input_qdata.shape[-1]), device="cuda", dtype=torch.int8
     )
     bad_gs = torch.ones((kv_rows, 1), device="cuda", dtype=torch.float32)
+    bad_gate_args, bad_gate_kw = _gqa_op_call(
+        gqa,
+        (pk, pv),
+        prof4,
+        seq,
+        out_proj,
+        coarse_scale=0.125,
+        extra_kw={
+            "coarse_key_blocks": 2,
+            "gate_input": gqa.input_qdata,
+            "gate_input_scale": gqa.input_scale,
+            "gate_weight_qdata": bad_gw,
+            "gate_weight_scale": bad_gs,
+        },
+    )
     with pytest.raises(ValueError, match="one D64/D128 vector per head"):
-        output_fusion.projected_query_attention_output_op(
-            *_gqa_op_args(
-                gqa,
-                (pk, pv),
-                prof4,
-                seq,
-                out_proj,
-                extra=(
-                    None,
-                    None,
-                    0.125,
-                    2,
-                    None,
-                    gqa.input_qdata,
-                    gqa.input_scale,
-                    bad_gw,
-                    bad_gs,
-                    None,
-                ),
-            )
-        )
+        output_fusion.projected_query_attention_output_op(*bad_gate_args, **bad_gate_kw)
 
 
 @pytest.mark.gpu
@@ -642,11 +693,21 @@ def test_projected_query_attention_output_gqa_validation_rejects_mismatches() ->
 @pytest.mark.parametrize("seq", [193, 512])
 @pytest.mark.parametrize("coarse", [False, True])
 def test_residual_add_matches_materialized_projected_query_output(seq: int, coarse: bool) -> None:
-    op_args, _ = _arguments(batch=1, sequence_length=seq, bias=True, compute_expected=False)
-    attn_operands = (*op_args, 1)
-    optional = _projected_coarse_gate(seq)[1] if coarse else {}
+    if coarse:
+        _ref_gate, c_scale, optional = _projected_coarse_gate(seq)
+    else:
+        c_scale, optional = None, {}
+    op_args, op_kw, _ = _arguments(
+        batch=1,
+        sequence_length=seq,
+        bias=True,
+        coarse_scale=c_scale,
+        compute_expected=False,
+    )
+    attn_args = (*op_args, 1)
+    all_kw = {**op_kw, **optional}
     with torch.no_grad():
-        projected = output_fusion.projected_query_attention_output_op(*attn_operands, **optional)
+        projected = output_fusion.projected_query_attention_output_op(*attn_args, **all_kw)
     torch.manual_seed(911)
     base = torch.randn_like(projected)
     gate_storage = torch.randn(5, 3 * _OUTPUT_FEATURES, device="cuda", dtype=base.dtype)
@@ -655,9 +716,12 @@ def test_residual_add_matches_materialized_projected_query_output(seq: int, coar
     expected = (base.float() + gate[gate_indices].view(base.shape).float() * projected.float()).to(
         base.dtype
     )
+    assert isinstance(op_args[13], output_fusion.AttentionOutputConfig)
+    res_cfg = replace(op_args[13], python_indexing=True)
+    res_args = (*op_args[:13], res_cfg, *op_args[14:], 1)
     with torch.no_grad():
         result = output_fusion.projected_query_attention_residual_add_op(
-            base, gate, gate_indices, True, *attn_operands, **optional
+            base, gate, gate_indices, *res_args, **all_kw
         )
     assert result is None
     torch.testing.assert_close(base, expected, atol=2e-2, rtol=2**-7)
@@ -672,14 +736,16 @@ def test_projected_query_output_and_residual_fake_kernels() -> None:
     ids = torch.empty((3, 1), device="meta", dtype=torch.int32)
     counts = torch.empty(3, device="meta", dtype=torch.int32)
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        m_args, m_kw = _meta_call(output_dtype=dtype)
         out = output_fusion.projected_query_attention_output_op(
-            *_meta_args(), output_dtype=dtype, force_block_indices=ids, force_block_counts=counts
+            *m_args, **m_kw, force_block_indices=ids, force_block_counts=counts
         )
         assert (out.shape, out.dtype) == ((2, 191, _OUTPUT_FEATURES), dtype)
 
-    padded = output_fusion.projected_query_attention_output_op(
-        *_meta_args(logical_seq=132, block_lengths=torch.empty(3, device="meta", dtype=torch.int32))
+    pad_args, pad_kw = _meta_call(
+        logical_seq=132, block_lengths=torch.empty(3, device="meta", dtype=torch.int32)
     )
+    padded = output_fusion.projected_query_attention_output_op(*pad_args, **pad_kw)
     assert padded.shape == (2, 192, _OUTPUT_FEATURES)
 
     class _OutputOnly(TorchDispatchMode):
@@ -687,54 +753,55 @@ def test_projected_query_output_and_residual_fake_kernels() -> None:
             assert func is torch.ops.aten.new_empty.default
             return func(*args, **(kwargs or {}))
 
-    args = _meta_args()
-    gqa_args = _meta_args(q_heads=6, kv_heads=2)
+    args, kw = _meta_call()
+    no_tx_args, no_tx_kw = _meta_call(query_norm_epsilon=None)
+    no_tx_kw = {k: v for k, v in no_tx_kw.items() if k not in ("cos", "sin")}
+    gqa_args, gqa_kw = _meta_call(q_heads=6, kv_heads=2)
     gqa_sinks = torch.empty(6, device="meta", dtype=torch.float32)
     gqa_gate = torch.empty((2, 191, 6, 1), device="meta", dtype=torch.bfloat16)
     wrong_counts = torch.empty(1, device="meta", dtype=torch.int32)
-    bad_gqa_args = _meta_args(q_heads=3, kv_heads=2)
+    bad_gqa_args, bad_gqa_kw = _meta_call(q_heads=3, kv_heads=2)
     meta_norm = torch.empty(128, device="meta", dtype=torch.bfloat16)
     with _OutputOnly():
-        assert out_fake(*args, force_block_indices=ids, force_block_counts=counts).shape == (
+        assert out_fake(*args, **kw, force_block_indices=ids, force_block_counts=counts).shape == (
             2,
             191,
             _OUTPUT_FEATURES,
         )
-        assert out_fake(*args[:4], None, None, None, None, *args[8:]).shape == (
-            2,
-            191,
-            _OUTPUT_FEATURES,
-        )
-        assert out_fake(*gqa_args, sinks=gqa_sinks, attn_gate=gqa_gate).shape == (
+        assert out_fake(*no_tx_args, **no_tx_kw).shape == (2, 191, _OUTPUT_FEATURES)
+        assert out_fake(*gqa_args, **gqa_kw, sinks=gqa_sinks, attn_gate=gqa_gate).shape == (
             2,
             191,
             _OUTPUT_FEATURES,
         )
         with pytest.raises(ValueError, match="forced blocks require"):
-            out_fake(*args, force_block_indices=ids, force_block_counts=wrong_counts)
+            out_fake(*args, **kw, force_block_indices=ids, force_block_counts=wrong_counts)
         with pytest.raises(ValueError, match="divisible by sparse attention key heads"):
-            out_fake(*bad_gqa_args)
+            out_fake(*bad_gqa_args, **bad_gqa_kw)
         with pytest.raises(ValueError, match="RMSNorm weight requires norm_epsilon"):
-            out_fake(*args[:4], meta_norm, *args[5:7], None, *args[8:])
+            out_fake(*no_tx_args, **no_tx_kw, query_norm_weight=meta_norm)
         with pytest.raises(ValueError, match="cos and sin must both be provided or both None"):
-            out_fake(*args[:6], None, *args[7:])
+            out_fake(*args, **{**kw, "sin": None})
 
     # Residual-add fake contracts: padded rows, mismatched base shapes, and head-slice checks.
     good_base = torch.empty((2, 192, _OUTPUT_FEATURES), device="meta", dtype=torch.bfloat16)
-    assert res_fake(*_meta_residual_args(good_base)) is None
+    res_args, res_kw = _meta_residual_call(good_base)
+    assert res_fake(*res_args, **res_kw) is None
     for bad_shape in ((2, 132, _OUTPUT_FEATURES), (1, 192, _OUTPUT_FEATURES)):
+        bad_args, bad_kw = _meta_residual_call(
+            torch.empty(bad_shape, device="meta", dtype=torch.bfloat16)
+        )
         with pytest.raises(ValueError, match="one row per output row"):
-            res_fake(
-                *_meta_residual_args(torch.empty(bad_shape, device="meta", dtype=torch.bfloat16))
-            )
+            res_fake(*bad_args, **bad_kw)
 
-    slice_args = _meta_residual_args(good_base, profile_heads=6)
     for idx in range(2):
-        assert res_fake(*slice_args, head_slice_index=idx, num_head_slices=2) is None
+        s_args, s_kw = _meta_residual_call(
+            good_base, profile_heads=6, head_slice_index=idx, num_head_slices=2
+        )
+        assert res_fake(*s_args, **s_kw) is None
     for p_heads, s_idx, msg in ((3, 0, "cover every head slice"), (6, 2, "head slice index")):
+        bad_s_args, bad_s_kw = _meta_residual_call(
+            good_base, profile_heads=p_heads, head_slice_index=s_idx, num_head_slices=2
+        )
         with pytest.raises(ValueError, match=msg):
-            res_fake(
-                *_meta_residual_args(good_base, profile_heads=p_heads),
-                head_slice_index=s_idx,
-                num_head_slices=2,
-            )
+            res_fake(*bad_s_args, **bad_s_kw)

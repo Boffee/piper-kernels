@@ -277,17 +277,24 @@ def test_public_sparse_ops_dispatch_gluon_and_tail_launches_on_hardware(
         else None
     )
 
-    def run_op(ops, lengths):
+    def run_op(op_inputs, lengths):
         if operation == "query":
             return dispatch.launch_query_projection_range(
-                *ops, 1e-5, 128**-0.5, _MINMAX_ROUTING, lengths, head_dim=128
+                *op_inputs, 1e-5, 128**-0.5, _MINMAX_ROUTING, lengths, head_dim=128
             )
         if operation == "key":
             return torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-                *ops, 1e-5, _MINMAX_ROUTING, lengths, head_dim=128
+                *op_inputs[:4],
+                ops.KeyProjectionConfig(
+                    norm_epsilon=1e-5, routing_mode=_MINMAX_ROUTING, head_dim=128
+                ),
+                norm_weight=op_inputs[4],
+                cos=op_inputs[5],
+                sin=op_inputs[6],
+                block_lengths=lengths,
             )
         return torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
-            *ops[:4], lengths, head_dim=128
+            *op_inputs[:4], lengths, head_dim=128
         )
 
     def trace(ops, lengths):

@@ -171,11 +171,10 @@ def test_fused_key_projection_matches_the_tile_centered_contract(
     ops, bias = _qk_contract_setup(seq, d, affine, bias_dtype, width, seed=197)
     ak, asc, ac, acs, amax, amin = projection_ops.project_key_op(
         *ops.as_tuple()[:4],
-        ops.norm_weight if affine else None,
-        *ops.as_tuple()[5:],
-        1e-5,
-        _MINMAX,
-        head_dim=d,
+        projection_ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=_MINMAX, head_dim=d),
+        norm_weight=ops.norm_weight if affine else None,
+        cos=ops.cos,
+        sin=ops.sin,
         bias=bias,
     )
     ek, esc, ec, ecs, emax, emin = reference_project_key(
@@ -228,7 +227,11 @@ def test_mean_pool_qk_projections_emit_exact_valid_prefix_means(kind: str, seq: 
         assert (aq.dtype, asc.dtype) == (torch.int8, torch.float32)
     else:
         ak, asc, ac, acs, actual_mean, aux = projection_ops.project_key_op(
-            *ops.as_tuple(), 1e-5, _MEAN
+            *ops.as_tuple()[:4],
+            projection_ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=_MEAN),
+            norm_weight=ops.norm_weight,
+            cos=ops.cos,
+            sin=ops.sin,
         )
         expected = reference_project_key(
             *ops.as_tuple(), head_dim=128, norm_epsilon=1e-5, routing_mode=_MEAN
@@ -252,8 +255,13 @@ def test_fused_qkv_projections_support_multi_block_batches_and_odd_heads() -> No
     assert [t.shape for t in q_res] == [(1, 3, 128, 128), (1, 3, 128), (1, 3, 2, 128)]
 
     # S=192 is K64-aligned with a half-M128 tail whose nonexistent rows must not read past RoPE.
+    k_ops = _rand_qk(batch=2, seq=192, width=256, heads=3, seed=197)
     k_res = projection_ops.project_key_op(
-        *_rand_qk(batch=2, seq=192, width=256, heads=3, seed=197).as_tuple(), 1e-5, _MINMAX
+        *k_ops.as_tuple()[:4],
+        projection_ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=_MINMAX),
+        norm_weight=k_ops.norm_weight,
+        cos=k_ops.cos,
+        sin=k_ops.sin,
     )
     assert [t.shape for t in k_res] == [
         (2, 3, 192, 128),
@@ -315,9 +323,19 @@ def test_fused_qk_projections_ignore_internal_padding(kind: str, routing: int, w
         actual = projection_dispatch.launch_query_projection_range(bad_q, bad_s, *tail)
         _assert_equal_all(actual, expected)
     else:
-        tail = (*ops.as_tuple()[2:], 1e-5, routing, blens)
-        expected = projection_ops.project_key_op(ops.input_qdata, ops.input_scale, *tail)
-        actual = projection_ops.project_key_op(bad_q, bad_s, *tail)
+        key_cfg = projection_ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=routing)
+        key_kw = {
+            "norm_weight": ops.norm_weight,
+            "cos": ops.cos,
+            "sin": ops.sin,
+            "block_lengths": blens,
+        }
+        expected = projection_ops.project_key_op(
+            ops.input_qdata, ops.input_scale, ops.weight_qdata, ops.weight_scale, key_cfg, **key_kw
+        )
+        actual = projection_ops.project_key_op(
+            bad_q, bad_s, ops.weight_qdata, ops.weight_scale, key_cfg, **key_kw
+        )
         _assert_equal_all(actual, expected)
         ref_k, ref_sc, *_ = reference_project_key(
             *ops.as_tuple(),
@@ -399,7 +417,13 @@ def test_constant_transformed_keys_are_centered_to_fp32_roundoff(routing: int, s
     ops.input_scale[:, 1:] = ops.input_scale[:, :1].clone()
     ops.cos.fill_(1)
     ops.sin.zero_()
-    key, scale, _, _, summary, _ = projection_ops.project_key_op(*ops.as_tuple(), 1e-5, routing)
+    key, scale, _, _, summary, _ = projection_ops.project_key_op(
+        *ops.as_tuple()[:4],
+        projection_ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=routing),
+        norm_weight=ops.norm_weight,
+        cos=ops.cos,
+        sin=ops.sin,
+    )
     bound = 4 * torch.finfo(torch.float32).eps * key.shape[-1] ** 0.5 * summary.abs().max()
     assert (key.float() * scale[..., None]).abs().max() <= bound
     assert (scale > 0).all()
@@ -415,7 +439,17 @@ def test_sparse_keys_are_token_shard_invariant_and_cuda_graph_compatible(d: int,
         pytest.skip("requires sparse fused projections at this width")
     ops = _rand_qk(batch=2, seq=seq, heads=3, d=d, seed=197)
     bias = torch.randn(3 * d, device="cuda")
-    sparse = projection_ops.project_key_op(*ops.as_tuple(), 1e-5, _MINMAX, bias=bias, head_dim=d)
+    key_cfg = projection_ops.KeyProjectionConfig(
+        norm_epsilon=1e-5, routing_mode=_MINMAX, head_dim=d
+    )
+    sparse = projection_ops.project_key_op(
+        *ops.as_tuple()[:4],
+        key_cfg,
+        norm_weight=ops.norm_weight,
+        cos=ops.cos,
+        sin=ops.sin,
+        bias=bias,
+    )
     # Leading K64-aligned token shards must produce identical outputs without global reductions.
     prows = (seq // 64) * 64
     ptiles = prows // 64
@@ -424,13 +458,11 @@ def test_sparse_keys_are_token_shard_invariant_and_cuda_graph_compatible(d: int,
         ops.input_scale[:, :prows].contiguous(),
         ops.weight_qdata,
         ops.weight_scale,
-        ops.norm_weight,
-        ops.cos[:prows].contiguous(),
-        ops.sin[:prows].contiguous(),
-        1e-5,
-        _MINMAX,
+        key_cfg,
+        norm_weight=ops.norm_weight,
+        cos=ops.cos[:prows].contiguous(),
+        sin=ops.sin[:prows].contiguous(),
         bias=bias,
-        head_dim=d,
     )
     assert torch.equal(sharded[0], sparse[0][:, :, :prows])
     assert torch.equal(sharded[1], sparse[1][:, :, :prows])
@@ -441,7 +473,12 @@ def test_sparse_keys_are_token_shard_invariant_and_cuda_graph_compatible(d: int,
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
         replayed = projection_ops.project_key_op(
-            *ops.as_tuple(), 1e-5, _MINMAX, bias=bias, head_dim=d
+            *ops.as_tuple()[:4],
+            key_cfg,
+            norm_weight=ops.norm_weight,
+            cos=ops.cos,
+            sin=ops.sin,
+            bias=bias,
         )
     graph.replay()
     for actual, expected in zip(replayed, sparse, strict=True):
@@ -598,14 +635,16 @@ def test_fused_qk_projections_support_optional_norm_and_rope(
 
     ak, ak_sc, ac, acs, amax, amin = projection_ops.project_key_op(
         *ops.as_tuple()[:4],
-        norm_w,
-        cos,
-        sin,
-        norm_eps,
-        routing,
-        head_dim=d,
+        projection_ops.KeyProjectionConfig(
+            norm_epsilon=norm_eps,
+            routing_mode=routing,
+            head_dim=d,
+            emit_summaries=emit_summaries,
+        ),
+        norm_weight=norm_w,
+        cos=cos,
+        sin=sin,
         bias=bias,
-        emit_summaries=emit_summaries,
     )
     ek, ek_sc, ec, ecs, emax, emin = reference_project_key(
         *ops.as_tuple()[:4],
@@ -642,13 +681,28 @@ def test_kv_projection_custom_ops_pass_opcheck(with_bias: bool) -> None:
     bias = torch.randn(256, device="cuda") if with_bias else None
     for routing in (_MINMAX, _MEAN):
         res = torch.library.opcheck(
-            projection_ops.project_key_op, (*k_ops.as_tuple(), 1e-5, routing), kwargs={"bias": bias}
+            projection_ops.project_key_op,
+            (
+                *k_ops.as_tuple()[:4],
+                projection_ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=routing),
+            ),
+            kwargs={
+                "norm_weight": k_ops.norm_weight,
+                "cos": k_ops.cos,
+                "sin": k_ops.sin,
+                "bias": bias,
+            },
         )
         assert set(res.values()) == {"SUCCESS"}
     res_no_transform = torch.library.opcheck(
         projection_ops.project_key_op,
-        (*k_ops.as_tuple()[:4], None, None, None, None, _MINMAX),
-        kwargs={"bias": bias, "head_dim": 128},
+        (
+            *k_ops.as_tuple()[:4],
+            projection_ops.KeyProjectionConfig(
+                norm_epsilon=None, routing_mode=_MINMAX, head_dim=128
+            ),
+        ),
+        kwargs={"bias": bias},
     )
     assert set(res_no_transform.values()) == {"SUCCESS"}
     for v_args in (
@@ -662,23 +716,62 @@ def test_kv_projection_custom_ops_pass_opcheck(with_bias: bool) -> None:
 @pytest.mark.gpu
 @_REQUIRE_PROJ
 def test_kv_projections_run_under_fullgraph_compile() -> None:
-    k_ops, v_ops = _rand_qk(seed=197), _rand_v(seed=193)
+    # Avoid seq == head_dim (128) on the first call so Dynamo does not unify seq and
+    # norm_weight.shape[0] into one SymInt and specialize seq == 128 in resolve_head_dim.
+    k_ops_1, k_ops_2 = _rand_qk(seq=192, seed=197), _rand_qk(seq=320, seed=211)
+    v_ops_1, v_ops_2 = _rand_v(seq=192, seed=193), _rand_v(seq=320, seed=223)
 
-    def _run_key(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return projection_ops.project_key_op(*args, 1e-5, _MINMAX)
+    def _run_key(
+        *args: torch.Tensor, config: projection_ops.KeyProjectionConfig
+    ) -> tuple[torch.Tensor, ...]:
+        return projection_ops.project_key_op(
+            *args[:4],
+            config,
+            norm_weight=args[4],
+            cos=args[5],
+            sin=args[6],
+        )
 
     def _run_value(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
         return projection_ops.project_value_op(*args)
 
+    cfg_minmax_1 = projection_ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=_MINMAX)
+    cfg_minmax_2 = projection_ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=_MINMAX)
+    cfg_mean = projection_ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=_MEAN)
+
+    torch.compiler.reset()
     try:
+        k_counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        compiled_key = torch.compile(_run_key, backend=k_counter, fullgraph=True, dynamic=True)
         _assert_equal_all(
-            torch.compile(_run_key, backend="eager", fullgraph=True)(*k_ops.as_tuple()),
-            _run_key(*k_ops.as_tuple()),
+            compiled_key(*k_ops_1.as_tuple(), config=cfg_minmax_1),
+            _run_key(*k_ops_1.as_tuple(), config=cfg_minmax_1),
+        )
+        assert k_counter.frame_count == 1
+        # Distinct equal-value KeyProjectionConfig reuses the compiled graph across lengths.
+        _assert_equal_all(
+            compiled_key(*k_ops_2.as_tuple(), config=cfg_minmax_2),
+            _run_key(*k_ops_2.as_tuple(), config=cfg_minmax_2),
+        )
+        assert k_counter.frame_count == 1
+        # Changing a field on KeyProjectionConfig guards and recompiles cleanly.
+        _assert_equal_all(
+            compiled_key(*k_ops_1.as_tuple(), config=cfg_mean),
+            _run_key(*k_ops_1.as_tuple(), config=cfg_mean),
+        )
+        assert k_counter.frame_count == 2
+
+        v_counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        compiled_value = torch.compile(_run_value, backend=v_counter, fullgraph=True, dynamic=True)
+        _assert_equal_all(
+            compiled_value(*v_ops_1.as_tuple()),
+            _run_value(*v_ops_1.as_tuple()),
         )
         _assert_equal_all(
-            torch.compile(_run_value, backend="eager", fullgraph=True)(*v_ops.as_tuple()),
-            _run_value(*v_ops.as_tuple()),
+            compiled_value(*v_ops_2.as_tuple()),
+            _run_value(*v_ops_2.as_tuple()),
         )
+        assert v_counter.frame_count == 1
     finally:
         torch.compiler.reset()
 
@@ -692,11 +785,10 @@ def test_kv_projection_fake_kernels_propagate_shapes() -> None:
         _me((2, 128), torch.float32),
         _me((384, 272), torch.int8),
         _me((384, 1), torch.float32),
-        _me((128,), torch.bfloat16),
-        _me((128, 96), torch.float32),
-        _me((128, 96), torch.float32),
-        1e-5,
-        _MINMAX,
+        projection_ops.KeyProjectionConfig(norm_epsilon=1e-5, routing_mode=_MINMAX),
+        norm_weight=_me((128,), torch.bfloat16),
+        cos=_me((128, 96), torch.float32),
+        sin=_me((128, 96), torch.float32),
     )
     assert [t.shape for t in k_res] == [
         (2, 3, 128, 128),
@@ -724,6 +816,35 @@ def test_kv_projection_fake_kernels_propagate_shapes() -> None:
         assert [t.dtype for t in v_res] == [torch.int8, torch.float32, torch.bfloat16]
 
 
+def test_value_projection_fake_kernel_validates_inputs() -> None:
+    def _me(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        return torch.empty(shape, device="meta", dtype=dtype)
+
+    x = _me((2, 128, 256), torch.int8)
+    xs = _me((2, 128), torch.float32)
+    w = _me((256, 256), torch.int8)
+    ws = _me((256, 1), torch.float32)
+
+    with pytest.raises(ValueError, match="head_dim=64 or 128"):
+        projection_ops.project_value_op(
+            x, xs, _me((192, 256), torch.int8), _me((192, 1), torch.float32), head_dim=96
+        )
+    with pytest.raises(ValueError, match="input scale"):
+        projection_ops.project_value_op(x, _me((2, 64), torch.float32), w, ws, head_dim=128)
+    with pytest.raises(ValueError, match="weight scale"):
+        projection_ops.project_value_op(x, xs, w, _me((256,), torch.float32), head_dim=128)
+    with pytest.raises(ValueError, match="bias"):
+        projection_ops.project_value_op(
+            x, xs, w, ws, head_dim=128, bias=_me((128,), torch.bfloat16)
+        )
+    with pytest.raises(ValueError, match="block lengths"):
+        projection_ops.project_value_op(
+            x, xs, w, ws, block_lengths=_me((3,), torch.int32), head_dim=128
+        )
+    with pytest.raises(ValueError, match="weight must map"):
+        projection_ops.project_value_op(x, xs, _me((256, 128), torch.int8), ws, head_dim=128)
+
+
 @pytest.mark.gpu
 @_REQUIRE_PROJ
 @pytest.mark.parametrize("d", [64, 128])
@@ -742,7 +863,14 @@ def test_dense_no_summary_projections_match_sparse_and_handle_empty_batch(d: int
             *ops.as_tuple(), 1e-5, d**-0.5, 0, head_dim=d, bias=bias, emit_summaries=emit
         )
         k_out = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-            *ops.as_tuple(), 1e-5, 0, None, bias, head_dim=d, emit_summaries=emit
+            *ops.as_tuple()[:4],
+            projection_ops.KeyProjectionConfig(
+                norm_epsilon=1e-5, routing_mode=0, head_dim=d, emit_summaries=emit
+            ),
+            norm_weight=ops.norm_weight,
+            cos=ops.cos,
+            sin=ops.sin,
+            bias=bias,
         )
         return q_out, k_out
 
@@ -772,47 +900,52 @@ def test_dense_no_summary_projections_match_sparse_and_handle_empty_batch(d: int
         eq = torch.empty((0, seq, width), device="cuda", dtype=torch.int8)
         es = torch.empty((0, seq), device="cuda", dtype=torch.float32)
         k0 = torch.ops.piper_kernels.convrot_int8_piper_project_key.default(
-            eq, es, w, ws, norm, cos, sin, 1e-5, 0, None, bias, head_dim=d, emit_summaries=False
+            eq,
+            es,
+            w,
+            ws,
+            projection_ops.KeyProjectionConfig(
+                norm_epsilon=1e-5, routing_mode=0, head_dim=d, emit_summaries=False
+            ),
+            norm_weight=norm,
+            cos=cos,
+            sin=sin,
+            bias=bias,
         )
         v0 = torch.ops.piper_kernels.convrot_int8_piper_project_value.default(
             eq, es, w, ws, None, d, bias
         )
         w_o = torch.randint(-128, 128, (width, heads * d), device="cuda", dtype=torch.int8)
         w_os = torch.rand((width, 1), device="cuda") * 0.01 + 0.001
+        out_cfg = projection_ops.AttentionOutputConfig(
+            softmax_scale=d**-0.5,
+            group_size=64,
+            query_norm_epsilon=1e-5,
+            output_dtype=torch.bfloat16,
+            is_dense=True,
+        )
         shared = (
             eq,
             es,
             w,
             ws,
-            norm,
-            cos,
-            sin,
-            1e-5,
-            d**-0.5,
             *k0[:4],
-            None,
-            None,
             *v0,
-            projection_contracts.DENSE_RATIO_PROFILE,
-            0,
-            seq,
-            0,
             w_o,
             w_os,
-            None,
-            64,
+            out_cfg,
+            projection_contracts.DENSE_RATIO_PROFILE,
+            seq,
         )
-        out0 = projection_ops.projected_query_attention_output_op(
-            *shared, output_dtype=torch.bfloat16, is_dense=True
-        )
+        shared_kw = {"query_norm_weight": norm, "cos": cos, "sin": sin}
+        out0 = projection_ops.projected_query_attention_output_op(*shared, **shared_kw)
         assert (out0.shape, out0.dtype) == ((0, seq, width), torch.bfloat16)
         base0 = torch.empty((0, seq, width), device="cuda", dtype=torch.bfloat16)
         projection_ops.projected_query_attention_residual_add_op(
             base0,
             torch.ones((1, width), device="cuda", dtype=torch.bfloat16),
             torch.zeros((0,), device="cuda", dtype=torch.int64),
-            False,
             *shared,
-            is_dense=True,
+            **shared_kw,
         )
         assert base0.shape == (0, seq, width)
