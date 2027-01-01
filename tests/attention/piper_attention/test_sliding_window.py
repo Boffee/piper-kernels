@@ -433,12 +433,12 @@ def test_merge_attention_lse_torch_compile_single_triton_launch() -> None:
     assert "lse_merge_waves_kernel" in launches[0]
 
 
-# --- ConvRot INT8 Piper FX guard safety ---
+# --- Compiled projection + windowed/LSE piper_attention safety ---
 
 
 @pytest.mark.gpu
 @_REQUIRES_NATIVE_PIPER
-def test_convrot_int8_piper_compile_does_not_fuse_window_or_lse() -> None:
+def test_piper_attention_compile_with_matmul_window_and_lse() -> None:
     torch.manual_seed(999)
     hidden = torch.randn(1, 65, 256, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)

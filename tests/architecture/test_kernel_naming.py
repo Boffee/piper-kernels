@@ -42,7 +42,6 @@ KERNEL_PREFIXES_BY_OWNER: dict[str, tuple[str, ...]] = {
     "ops/_sampling": ("sampling_",),
     "attention/_lse_merge": ("lse_merge_",),
     "attention/_piper": ("piper_", "sparse_piper_"),
-    "attention/_projected/convrot/int8_piper": ("int8_piper_",),
     "attention/_qkv_prepare": ("qkv_prepare_",),
     "attention/_ring_kv": ("ring_kv_",),
     "attention/_sparse_indexer": ("sparse_indexer_",),

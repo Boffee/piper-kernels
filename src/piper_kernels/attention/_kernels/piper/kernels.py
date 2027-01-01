@@ -20,12 +20,6 @@ _GL_LOG2_E = gl.constexpr(1.4426950408889634)
 
 
 @triton.jit
-def pack_amd_wmma_token(token):
-    """Exchange token bits 3 and 4 within a K64 tile for RDNA4 WMMA reduction order."""
-    return (token & ~24) | ((token & 8) << 1) | ((token & 16) >> 1)
-
-
-@triton.jit
 def piper_int8_scale(maximum):
     """Map a group's absolute maximum onto symmetric INT8 with ``1e-7`` epsilon."""
     return maximum / 127.0 + 1e-7
@@ -438,7 +432,6 @@ __all__ = [
     "conservative_value_log_scale_bound",
     "fold_attention_sink_log2",
     "max_propagate_nan",
-    "pack_amd_wmma_token",
     "pair_tile_max",
     "pair_tile_max_safe",
     "piper_int8_scale",

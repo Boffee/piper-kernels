@@ -6,7 +6,7 @@ from _accelerators import sparse_piper_native_available
 from lib.sparse_piper import reference_value_storage
 
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
-from piper_kernels.attention._piper import contracts, dispatch, validation
+from piper_kernels.attention._piper import contracts, dispatch
 from piper_kernels.attention._piper.contracts import TILE_ROWS
 from piper_kernels.attention._piper.reference import (
     apply_coarse_attention_residual,
@@ -71,9 +71,7 @@ def _run_quantized_sparse_piper_attention(  # noqa: PLR0913, PLR0917
     prepared, coarse_output = dispatch.prepare_quantized_sparse_piper_query(
         context, query, query_scale, query_summary, global_block_offset=0
     )
-    sequence_length = validation.quantized_attention_output_sequence_length(
-        query, logical_sequence_length, block_lengths
-    )
+    sequence_length = query.shape[2] if block_lengths is not None else logical_sequence_length
     output = query.new_empty(
         (query.shape[0], sequence_length, query.shape[1], query.shape[3]), dtype=output_dtype
     )

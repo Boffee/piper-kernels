@@ -70,10 +70,6 @@ REGISTERED_CUSTOM_OPS: frozenset[str] = frozenset(
         "piper_kernels::convrot_int8_linear_prepared",
         "piper_kernels::convrot_int8_linear_projections",
         "piper_kernels::convrot_int8_prepare_input",
-        "piper_kernels::convrot_int8_piper_project_key",
-        "piper_kernels::convrot_int8_piper_project_value",
-        "piper_kernels::convrot_int8_piper_projected_query_attention_output",
-        "piper_kernels::convrot_int8_piper_projected_query_attention_residual_add_",
         "piper_kernels::convrot_trellis_linear",
         "piper_kernels::convrot_trellis_linear_projections",
         "piper_kernels::gated_delta_net",
@@ -692,19 +688,19 @@ def _child_to_parent_router_targets(
 def test_convrot_children_do_not_import_parent_routers() -> None:
     """Enforce one-way parent-router -> convrot child containment with an exact allowlist."""
     synthetic = _child_to_parent_router_targets(
-        "piper_kernels.attention._projected",
+        "piper_kernels.ops._linear",
         {
-            "piper_kernels.attention._projected",
-            "piper_kernels.attention._projected._pipeline",
-            "piper_kernels.attention._projected._pipeline.run_chunked_attention_output",
-            "piper_kernels.attention._projected.convrot.int8_piper.dispatch",
-            "piper_kernels.attention._projected.convrot",
+            "piper_kernels.ops._linear",
+            "piper_kernels.ops._linear._storage",
+            "piper_kernels.ops._linear._storage.helper",
+            "piper_kernels.ops._linear.convrot.int8.dispatch",
+            "piper_kernels.ops._linear.convrot",
             "piper_kernels.attention._piper.dispatch",
         },
     )
     assert synthetic == {
-        "piper_kernels.attention._projected",
-        "piper_kernels.attention._projected._pipeline",
+        "piper_kernels.ops._linear",
+        "piper_kernels.ops._linear._storage",
     }
 
     actual: set[tuple[str, str]] = set()

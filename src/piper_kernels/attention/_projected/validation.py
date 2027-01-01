@@ -354,16 +354,12 @@ def _validate_residual_and_out(
             gate_indices=residual_gate_indices,
         )
     out_aliases = False
-    out_aliases_residual = False
     if out is not None:
         _validate_out_storage(out, device=device, dtype=dtype, out_shape=out_shape)
         out_aliases = any(
             operand is not None and _tensors_may_overlap(out, operand)
             for operand in non_residual_operands
-        )
-        out_aliases_residual = (
-            residual is not None and out is not residual and _tensors_may_overlap(out, residual)
-        )
+        ) or (residual is not None and out is not residual and _tensors_may_overlap(out, residual))
     return ResidualSpec(
         residual=residual,
         gate=residual_gate,
@@ -371,7 +367,6 @@ def _validate_residual_and_out(
         python_indexing=python_indexing,
         out=out,
         out_aliases_operand=out_aliases,
-        out_aliases_residual=out_aliases_residual,
     )
 
 

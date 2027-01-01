@@ -1,4 +1,4 @@
-"""Pipeline comparisons preserve operation identity, graph evidence, and bounded storage."""
+"""Pipeline comparisons preserve operation identity and bounded storage."""
 
 from dataclasses import replace
 from unittest.mock import Mock
@@ -10,8 +10,6 @@ from _accelerators import mock_cuda_target
 from lib import suite_pipeline as pipeline
 from lib.cases import PipelineCase
 from torch._subclasses.fake_tensor import FakeTensorMode
-
-from piper_kernels.attention._projected.convrot.int8_piper import ops as fused_output
 
 
 def _case(**overrides):
@@ -52,10 +50,15 @@ def test_pipeline_uses_case_dimensions_and_query_head_budget(keep_ratio):
     angles = torch.randn(case.sequence, case.rotary_dim, device=device)
     with torch.no_grad():
         result = model(hidden, angles.cos(), angles.sin())
+        fused = model.fused(hidden, angles.cos(), angles.sin())
     assert result.shape == hidden.shape
     assert result.dtype == hidden.dtype
+    assert fused.shape == hidden.shape
+    assert fused.dtype == hidden.dtype
     assert model.key.weight.shape == (case.kv_heads * case.head_dim, case.width)
     assert torch.isfinite(result).all()
+    assert torch.isfinite(fused).all()
+    torch.testing.assert_close(fused, result, atol=5e-2, rtol=5e-2)
 
 
 def test_unsupported_device_does_not_allocate_inputs_or_models(monkeypatch):
@@ -68,53 +71,16 @@ def test_unsupported_device_does_not_allocate_inputs_or_models(monkeypatch):
     unexpected.assert_not_called()
 
 
-def test_sparse_gqa_fusion_is_not_advertised_as_native(monkeypatch):
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_sparse_gqa_and_d256_streaming_pipeline_supported(monkeypatch, head_dim):
     mock_cuda_target(monkeypatch, (12, 0))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     with FakeTensorMode():
-        implementations = pipeline.implementations(_case(keep_ratio=0.5), torch.device("cuda:0"))
-    assert implementations[0].unsupported_reason is None
-    assert "equal Q/KV heads" in implementations[1].unsupported_reason
-
-
-def _fused_graph(argument_style):
-    target = fused_output.projected_query_attention_output_op._opoverload
-    index = next(
-        i
-        for i, argument in enumerate(target._schema.arguments)
-        if argument.name == "workspace_bytes"
-    )
-    graph = torch.fx.Graph()
-    operand = graph.placeholder("operand")
-    args = (operand,) * index
-    kwargs = {}
-    if argument_style == "positional":
-        args += (64 * 1024 * 1024,)
-    elif argument_style == "keyword":
-        kwargs["workspace_bytes"] = 64 * 1024 * 1024
-    node = graph.call_function(target, args=args, kwargs=kwargs)
-    graph.output(node)
-    return graph, node
-
-
-@pytest.mark.parametrize("sparse", [False, True])
-@pytest.mark.parametrize("argument_style", ["positional", "keyword", "default"])
-def test_capture_reports_actual_window_without_rewriting_graph(sparse, argument_style):
-    graph, node = _fused_graph(argument_style)
-    args, kwargs = node.args, node.kwargs.copy()
-    capture = pipeline.CaptureFusion(sparse=sparse)
-    capture(graph, True)
-    assert capture.workspace_bytes == (None if argument_style == "default" else 64 * 1024 * 1024)
-    assert node.args == args
-    assert node.kwargs == kwargs
-    # Projection producers are required too; a lone output node is insufficient evidence.
-    with pytest.raises(AssertionError):
-        capture.check()
-    capture.targets.extend(f"{capture.prefix}_project_{name}.default" for name in ("key", "value"))
-    capture.check()
-    capture(graph, True)
-    with pytest.raises(AssertionError, match="one compiled graph"):
-        capture.check()
+        implementations = pipeline.implementations(
+            _case(keep_ratio=0.5, head_dim=head_dim, width=2 * head_dim, rotary_dim=head_dim),
+            torch.device("cuda:0"),
+        )
+    assert [item.unsupported_reason for item in implementations] == [None, None]
 
 
 def test_build_samples_reference_then_releases_full_output(monkeypatch):
@@ -134,40 +100,21 @@ def test_build_samples_reference_then_releases_full_output(monkeypatch):
         def __call__(self, hidden, cos, sin):
             return forward(hidden, cos, sin)
 
+        def fused(self, hidden, cos, sin):
+            return forward(hidden, cos, sin)
+
     monkeypatch.setattr(pipeline, "Pipeline", lambda *args: _FakeModel())
     case = _case(sequence=8193)
-    operation = pipeline._build(case, torch.device("cpu"), fused=False)
-    assert outputs[0]() is None
-    actual = operation.run()
-    quality = operation.check(actual)
-    assert quality.sample_count == 64 * case.width
-    assert quality.total_count == case.sequence * case.width
-    assert quality.metrics.relative_l2_error == 0
-    actual[:, -1] += 1
-    assert operation.check(actual).metrics.relative_l2_error > 0
-    actual[:, -1] = float("nan")
-    assert operation.check(actual).metrics.actual_nonfinite_count == case.width
-
-
-def test_fused_pipeline_build_resets_dynamo_across_cases(monkeypatch):
-    original_compile = torch.compile
-
-    def compile_eager(fn, *, fullgraph=False, options=None, **_kwargs):
-        return original_compile(fn, fullgraph=fullgraph, backend="eager")
-
-    monkeypatch.setattr(
-        pipeline.Pipeline, "forward", lambda self, hidden, cos, sin: torch.zeros_like(hidden)
-    )
-    monkeypatch.setattr(
-        pipeline.Pipeline, "fused", lambda self, hidden, cos, sin: torch.zeros_like(hidden)
-    )
-    monkeypatch.setattr(torch, "compile", compile_eager)
-    monkeypatch.setattr(pipeline.CaptureFusion, "check", lambda self: None)
-
-    torch.compiler.reset()
-    try:
-        with torch._dynamo.config.patch(recompile_limit=1):
-            pipeline._build(_case(id="rotary-32", rotary_dim=32), torch.device("cpu"), fused=True)
-            pipeline._build(_case(id="rotary-64", rotary_dim=64), torch.device("cpu"), fused=True)
-    finally:
-        torch.compiler.reset()
+    for fused in (False, True):
+        outputs.clear()
+        operation = pipeline._build(case, torch.device("cpu"), fused=fused)
+        assert outputs[0]() is None
+        actual = operation.run()
+        quality = operation.check(actual)
+        assert quality.sample_count == 64 * case.width
+        assert quality.total_count == case.sequence * case.width
+        assert quality.metrics.relative_l2_error == 0
+        actual[:, -1] += 1
+        assert operation.check(actual).metrics.relative_l2_error > 0
+        actual[:, -1] = float("nan")
+        assert operation.check(actual).metrics.actual_nonfinite_count == case.width

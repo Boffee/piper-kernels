@@ -103,16 +103,6 @@ def sparse_piper_native_available(head_dim: int = 128) -> bool:
     return head_dim in (64, 128, 256) and (sm80_plus_available() or rdna4_available())
 
 
-def convrot_int8_dense_projection_available(head_dim: int = 128) -> bool:
-    """Return whether the default device supports fused ConvRot INT8 dense Q/K/V projections."""
-    return head_dim in (64, 128) and (sm12x_available() or sm89_available() or rdna4_available())
-
-
-def convrot_int8_sparse_output_available(head_dim: int = 128) -> bool:
-    """Return whether the default device supports fused ConvRot INT8 sparse attention output."""
-    return sparse_piper_native_available(head_dim) and convrot_int8_w8a8_available()
-
-
 def ensure_convrot_int8_linear_ops() -> None:
     """Register ConvRot INT8 linear custom ops via public ``F.linear`` if not yet loaded."""
     if hasattr(torch.ops.piper_kernels, "convrot_int8_linear"):

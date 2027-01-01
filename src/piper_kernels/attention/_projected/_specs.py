@@ -107,7 +107,6 @@ class ResidualSpec:
     python_indexing: bool
     out: torch.Tensor | None
     out_aliases_operand: bool
-    out_aliases_residual: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +124,7 @@ class PrimaryInput:
 
 @dataclass(frozen=True, slots=True)
 class ProjectedAttentionPlan:
-    """Complete validated execution plan shared by dispatch and reference paths."""
+    """Complete validated execution plan consumed by ``dispatch_projected_attention``."""
 
     batch: int | torch.SymInt
     seq_q: int | torch.SymInt

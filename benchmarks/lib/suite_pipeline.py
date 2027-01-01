@@ -1,19 +1,17 @@
 """Complete ConvRot INT8 projection/attention/output pipeline comparisons.
 
 Compares materialized ConvRot INT8 projections + standalone Piper attention against
-the direct ``projected_attention`` fast path that bounds query/output scratch.
+the direct streaming ``projected_attention`` path that bounds query/output scratch.
 Quality checks sample the materialized output outside timing, without retaining a
 second full output or constructing quadratic FP references.
 """
 
 from __future__ import annotations
 
-import uuid
 from functools import partial
-from typing import Any, cast
+from typing import Any
 
 import torch
-from torch._inductor.custom_graph_pass import CustomInferenceAwareGraphPass
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._triton.targets import AcceleratorTarget
@@ -30,7 +28,7 @@ from .inputs import normal_tensor, sample_indices
 from .providers import Implementation, Operation, supports_native_backend
 from .quality import QualityCheck, measure_quality, validate_output_metadata
 
-# Resolve native fusion backends only after device and shape support checks.
+# Lazily import quantized weight wrappers only when building resident models.
 # ruff: noqa: PLC0415
 
 _GROUP_SIZE = 64
@@ -148,7 +146,7 @@ class Pipeline(torch.nn.Module):
         return self.output(attended.reshape(batch, sequence, self.heads * self.head_dim))
 
     def fused(self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        """Direct fused ``projected_attention`` path with bounded query/output scratch."""
+        """Direct streaming ``projected_attention`` path with bounded query/output scratch."""
         return projected_attention(
             hidden,
             self.query.weight,
@@ -165,57 +163,13 @@ class Pipeline(torch.nn.Module):
         )
 
 
-class CaptureFusion(CustomInferenceAwareGraphPass):
-    """Require the advertised direct fused projection/output ops, and report the window."""
-
-    def __init__(self, *, sparse: bool = False) -> None:
-        self.sparse = sparse
-        self.prefix = "piper_kernels.convrot_int8_piper"
-        self.output_target = f"{self.prefix}_projected_query_attention_output.default"
-        self.calls = 0
-        self.targets: list[str] = []
-        self.workspace_bytes: int | None = None
-        self._uuid = uuid.uuid4().bytes
-
-    def __call__(self, graph: torch.fx.Graph, is_inference: bool) -> None:
-        assert is_inference
-        self.calls += 1
-        self.targets = [str(node.target) for node in graph.nodes if node.op == "call_function"]
-        for node in graph.nodes:
-            if str(node.target) != self.output_target:
-                continue
-            # FX targets expose their schema dynamically; contain that introspection here.
-            schema = node.target._schema
-            index = next(
-                i
-                for i, argument in enumerate(schema.arguments)
-                if argument.name == "workspace_bytes"
-            )
-            budget = (
-                node.args[index]
-                if index < len(node.args)
-                else node.kwargs.get("workspace_bytes", schema.arguments[index].default_value)
-            )
-            assert budget is None or isinstance(budget, int)
-            self.workspace_bytes = budget
-
-    def uuid(self) -> bytes:
-        return self._uuid
-
-    def check(self) -> None:
-        assert self.calls == 1, f"expected one compiled graph, got {self.calls}"
-        assert self.targets.count(self.output_target) == 1, self.targets
-        for name in ("key", "value"):
-            assert self.targets.count(f"{self.prefix}_project_{name}.default") == 1, self.targets
-
-
 def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:  # noqa: PLR0911
     if device.type != "cuda" or not torch.cuda.is_available():
         return "requires native projection and attention backends on a supported accelerator"
     if case.dtype not in ("float16", "bfloat16"):
         return "pipeline projections require FP16 or BF16"
-    if case.head_dim not in (64, 128) or case.width % _GROUP_SIZE:
-        return "requires D64/D128 and hidden width divisible by the rotation group size 64"
+    if case.head_dim not in (64, 128, 256) or case.width % _GROUP_SIZE:
+        return "requires D64/D128/D256 and hidden width divisible by the rotation group size 64"
     if case.rotary_dim % 2 or not 0 < case.rotary_dim <= case.head_dim:
         return "rotary dimension must be positive, even, and at most head dimension"
     if case.keep_ratio is not None and (case.sequence < 64 or case.sequence // 64 > 65536):
@@ -223,17 +177,11 @@ def _unsupported_reason(case: PipelineCase, device: torch.device) -> str | None:
 
     target = AcceleratorTarget.from_device(device)
     has_linear = supports_native_backend("convrot_int8_linear", target)
-    if not supports_native_backend("convrot_int8_piper", target):
-        return "native projection backend is unavailable for this device/head dimension"
     if case.keep_ratio is not None:
         if not (supports_native_backend("sparse_piper", target) and has_linear):
             return "native sparse attention/output backend is unavailable"
         return None
-    if not (
-        supports_native_backend("piper", target)
-        and supports_native_backend("sparse_piper", target)
-        and has_linear
-    ):
+    if not (supports_native_backend("piper", target) and has_linear):
         return "native dense attention/output backend is unavailable"
     return None
 
@@ -267,30 +215,13 @@ def _build(case: PipelineCase, device: torch.device, *, fused: bool) -> Operatio
         "is_causal": False,
         "rotary_dim": case.rotary_dim,
         "compile_time_included": False,
-        "compiled": fused,
+        "compiled": False,
         "quality_rows": rows.cpu().tolist(),
     }
-    capture: CaptureFusion | None = None
-    if fused:
-        capture = CaptureFusion(sparse=case.keep_ratio is not None)
-        options: dict[str, Any] = {"post_grad_custom_pre_pass": capture}
-        torch.compiler.reset()
-        compiled = torch.compile(model.fused, fullgraph=True, options=cast(Any, options))
-        run = partial(compiled, hidden, cos, sin)
-        run()
-        capture.check()
-        configuration.update(
-            graph_targets=capture.targets,
-            compile_calls=capture.calls,
-            workspace_bytes=capture.workspace_bytes,
-        )
-    else:
-        run = partial(model, hidden, cos, sin)
+    run = partial(model.fused if fused else model, hidden, cos, sin)
 
     def check(actual: torch.Tensor) -> QualityCheck:
         validate_output_metadata(actual, hidden.shape, model.dtype)
-        if capture is not None:
-            capture.check()
         return QualityCheck(
             metrics=measure_quality(actual.index_select(1, rows).cpu(), reference),
             reference="materialized ConvRot INT8 pipeline",
@@ -305,9 +236,6 @@ def _build(case: PipelineCase, device: torch.device, *, fused: bool) -> Operatio
 def implementations(case: PipelineCase, device: torch.device) -> list[Implementation]:
     """List native providers without constructing their resident inputs or weights."""
     reason = _unsupported_reason(case, device)
-    fused_reason = reason
-    if reason is None and case.keep_ratio is not None and case.heads != case.kv_heads:
-        fused_reason = "sparse projected_attention fast path requires equal Q/KV heads"
     return [
         Implementation(
             "convrot_int8_materialized",
@@ -318,7 +246,7 @@ def implementations(case: PipelineCase, device: torch.device) -> list[Implementa
         Implementation(
             "convrot_int8_fused",
             partial(_build, case, device, fused=True),
-            fused_reason,
-            configuration={"compiled": True},
+            reason,
+            configuration={"compiled": False},
         ),
     ]

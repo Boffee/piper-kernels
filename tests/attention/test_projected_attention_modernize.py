@@ -9,7 +9,6 @@ from typing import Any, Literal
 import pytest
 import torch
 from _accelerators import (
-    convrot_int8_dense_projection_available,
     mock_cuda_target,
     piper_attention_native_available,
     trellis_encoder_available,
@@ -33,10 +32,6 @@ from piper_kernels.weights.trellis import TrellisLayout
 _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 _native_piper = pytest.mark.skipif(
     not piper_attention_native_available(), reason="requires native Piper Attention GPU"
-)
-_convrot_dense = pytest.mark.skipif(
-    not convrot_int8_dense_projection_available(128),
-    reason="requires fused ConvRot INT8 dense Piper GPU",
 )
 
 
@@ -265,7 +260,7 @@ def test_modernize_validation_mutability_and_meta(monkeypatch: pytest.MonkeyPatc
         out_g = torch.full_like(xg, 7.0)
 
         # Inference tensor out outside inference_mode & non-inference view out inside inference_mode
-        # must raise before mutating out on both general and int8_piper paths.
+        # must raise before mutating out on both unquantized and ConvRot INT8 weights.
         with torch.inference_mode():
             inf_out = torch.full_like(xg, 9.0)
         for ws_run in ((wg, wg, wg, wg), (i8w, i8w, i8w, i8w)):
@@ -300,13 +295,13 @@ def test_modernize_validation_mutability_and_meta(monkeypatch: pytest.MonkeyPatc
 
 
 # ---------------------------------------------------------------------------
-# 2. Pre-Attention Norm Parity & Fusion (int8_piper + D=256 Dense/INT8)
+# 2. Pre-Attention Norm Parity & Fusion (D=128 & D=256 Dense/INT8)
 # ---------------------------------------------------------------------------
 
 
 @_gpu
 @pytest.mark.gpu
-@_convrot_dense
+@_native_piper
 @pytest.mark.parametrize(
     ("head_dim", "kind", "norm_kind"),
     [
@@ -379,7 +374,7 @@ def test_gpu_pre_attention_norm_variants_and_fusion(
 
 @_gpu
 @pytest.mark.gpu
-@_convrot_dense
+@_native_piper
 @pytest.mark.parametrize(
     ("head_dim", "kind", "gate_kind"),
     [
@@ -416,27 +411,24 @@ def test_gpu_attn_gate_weight_fusion_and_budget_routing(
         **biases,
     }
     with torch.inference_mode():
-        with _CapturePiperOps() as cap, capture_triton_launches() as launched:
+        with capture_triton_launches() as launched:
             out = projected_attention(x, *ws, attn_gate_weight=ag_w, **kw)
             torch.cuda.synchronize()
+        assert any("piper_attention_" in n for n in launched), launched
+        assert sum("piper_prepare_key" in n for n in launched) == 1, launched
+        assert sum("piper_prepare_value" in n for n in launched) == 1, launched
+        if kind != "dense":
+            assert sum("convrot_int8_norm_rotate_quantize_rows_kernel" in n for n in launched) >= 2
         if head_dim in (64, 128) and kind == "int8":
-            assert any(
-                "convrot_int8_piper_projected_query_attention_output" in op for op in cap.ops
-            )
-            assert any("convrot_int8_norm_rotate_quantize_rows_kernel" in n for n in launched)
-            with _CapturePiperOps() as cap_tight, capture_triton_launches() as launched_tight:
+            with capture_triton_launches() as launched_tight:
                 out_tight = projected_attention(
                     x, *ws, attn_gate_weight=ag_w, workspace_bytes=1, **kw
                 )
                 torch.cuda.synchronize()
-            assert not any("convrot_int8_piper" in op for op in cap_tight.ops)
-            assert any("piper_attention_" in n for n in launched_tight), launched_tight
+            assert sum("piper_attention_" in n for n in launched_tight) > 1, launched_tight
             assert sum("piper_prepare_key" in n for n in launched_tight) == 1, launched_tight
             assert sum("piper_prepare_value" in n for n in launched_tight) == 1, launched_tight
             torch.testing.assert_close(out_tight, out, rtol=3e-2, atol=3e-2)
-        elif kind != "dense":
-            assert any("piper_attention_" in n for n in launched), launched
-            assert sum("convrot_int8_norm_rotate_quantize_rows_kernel" in n for n in launched) >= 2
         ref = projected_attention_sdpa_oracle(x, *refs, attn_gate_weight=ag_r, **kw)
     torch.testing.assert_close(out, ref, rtol=9e-2, atol=9e-2)
 
@@ -452,25 +444,29 @@ def test_gpu_attn_gate_weight_fusion_and_budget_routing(
             "sparse_key_blocks": 2,
             "coarse_scale": head_dim**-0.5,
         }
-        with torch.inference_mode(), _CapturePiperOps() as cap_sp:
-            out_sp = projected_attention(
-                x[:1],
-                *ws,
-                coarse_gate_weight=cg_w,
-                attn_gate_weight=ag_w,
-                workspace_bytes=1,
-                **sp_kw,
-            )
+        with torch.inference_mode():
+            with capture_triton_launches() as launched_sp:
+                out_sp = projected_attention(
+                    x[:1],
+                    *ws,
+                    coarse_gate_weight=cg_w,
+                    attn_gate_weight=ag_w,
+                    workspace_bytes=1,
+                    **sp_kw,
+                )
+                torch.cuda.synchronize()
             ref_sp = projected_attention(
                 x[:1], *refs, coarse_gate_weight=cg_hp, attn_gate_weight=ag_r, **sp_kw
             )
-        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap_sp.ops)
+        assert sum("piper_prepare_key" in n for n in launched_sp) == 1, launched_sp
+        assert sum("piper_prepare_value" in n for n in launched_sp) == 1, launched_sp
+        assert sum("piper_attention_" in n for n in launched_sp) > 1, launched_sp
         torch.testing.assert_close(out_sp, ref_sp, rtol=8e-2, atol=8e-2)
 
 
 @_gpu
 @pytest.mark.gpu
-@_convrot_dense
+@_native_piper
 def test_gpu_mixed_unquantized_fp32_bias_and_autocast_consistency() -> None:
     """Lock Codex P2 regressions: mixed unquantized FP32 bias cast & autocast dtype consistency."""
     torch.manual_seed(891)
@@ -1229,7 +1225,7 @@ def test_gpu_streaming_8192_cap_single_window_spec_and_inplace_residual() -> Non
 
 @_gpu
 @pytest.mark.gpu
-@_convrot_dense
+@_native_piper
 @pytest.mark.parametrize(("head_dim", "kind"), [(128, "int8"), (256, "int8"), (256, "trellis")])
 def test_gpu_dynamic_compile_single_frame_and_cudagraph(
     head_dim: int, kind: Literal["int8", "trellis"]
@@ -1288,7 +1284,7 @@ def test_gpu_dynamic_compile_single_frame_and_cudagraph(
 
 @_gpu
 @pytest.mark.gpu
-@_convrot_dense
+@_native_piper
 def test_gpu_neg_views_noncollapsible_input_and_shared_scale_views() -> None:
     """Lock asymmetric _neg_view (eager + compile), non-collapsible norm fusion, and scale views."""
     torch.manual_seed(1071)

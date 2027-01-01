@@ -7,8 +7,7 @@ import math
 import pytest
 import torch
 from _accelerators import (
-    convrot_int8_dense_projection_available,
-    convrot_int8_sparse_output_available,
+    convrot_int8_w8a8_available,
     piper_attention_native_available,
     sparse_piper_native_available,
 )
@@ -41,11 +40,11 @@ _REQUIRES_NATIVE_SPARSE = pytest.mark.skipif(
     reason="requires native sparse Piper Attention GPU",
 )
 _REQUIRES_CONVROT_DENSE = pytest.mark.skipif(
-    not convrot_int8_dense_projection_available(128),
+    not (piper_attention_native_available() and convrot_int8_w8a8_available()),
     reason="requires native ConvRot INT8 dense projected attention GPU",
 )
 _REQUIRES_CONVROT_SPARSE = pytest.mark.skipif(
-    not convrot_int8_sparse_output_available(128),
+    not (sparse_piper_native_available(128) and convrot_int8_w8a8_available()),
     reason="requires native ConvRot INT8 sparse projected attention GPU",
 )
 

@@ -25,12 +25,6 @@ from torch.nn import functional
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels.attention import SparsePiperConfig, projected_attention
-from piper_kernels.attention._projected.reference import run_general_projected_attention
-from piper_kernels.attention._projected.validation import (
-    SparseSpec,
-    WeightsSpec,
-    validate_projected_attention,
-)
 from piper_kernels.ops import Norm, prepare_input
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
@@ -207,47 +201,6 @@ class _AttnFixture:
             **kw,
         )
 
-    def general_ref(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        """Invoke canonical ``reference.run_general_projected_attention`` on this fixture."""
-        plan = validate_projected_attention(
-            x,
-            WeightsSpec(self.qw, self.kw, self.vw, self.ow, self.qb, self.kb, self.vb, self.ob),
-            SparseSpec(
-                config=kwargs.get("sparse"),
-                key_blocks=kwargs.get("sparse_key_blocks"),
-                query_blocks=None,
-                block_lengths=kwargs.get("block_lengths"),
-                force_block_indices=None,
-                force_block_counts=None,
-                coarse_gate=None,
-                coarse_gate_weight=kwargs.get("coarse_gate_weight"),
-                coarse_gate_bias=kwargs.get("coarse_gate_bias"),
-                coarse_scale=kwargs.get("coarse_scale"),
-                coarse_key_blocks=None,
-            ),
-            head_dim=self.head_dim,
-            kv_input=None,
-            q_norm=None if self.qn is None else Norm.rms(self.qn, eps=1e-5),
-            k_norm=None if self.kn is None else Norm.rms(self.kn, eps=1e-5),
-            cos=kwargs.get("cos"),
-            sin=kwargs.get("sin"),
-            kv_cos=None,
-            kv_sin=None,
-            scale=None,
-            is_causal=False,
-            window_left=None,
-            window_right=None,
-            residual=kwargs.get("residual"),
-            residual_gate=kwargs.get("residual_gate"),
-            residual_gate_indices=kwargs.get("residual_gate_indices"),
-            python_indexing=True,
-            out=None,
-            workspace_bytes=None,
-            sinks=None,
-            attn_gate=None,
-        )
-        return run_general_projected_attention(x, plan)
-
 
 def _make_fixture(  # noqa: PLR0913
     in_features: int,
@@ -343,8 +296,10 @@ def _assert_dynamic_compile(
     backend_name: str,
     calls: Sequence[tuple[tuple[Any, ...], tuple[Any, ...]]],
     *,
-    rtol: float = 1e-2,
-    atol: float = 1e-2,
+    # Eager streaming fuses QK-norm/RoPE in FP32 inside Piper prep while compile traces
+    # prepare_attention_qkv (BF16 intermediate) -> piper_attention (1-2 BF16 ULPs).
+    rtol: float = 2e-2,
+    atol: float = 2e-2,
     ptr_arg_idx: int | None = None,
     check_no_recompile: bool = True,
     reset: bool = False,
@@ -741,8 +696,8 @@ def test_gpu_convrot_int8_dense_cross_attn_and_residuals() -> None:
 @_gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize("is_sparse", [False, True], ids=["dense", "sparse"])
-def test_gpu_convrot_int8_dispatches_fused_residual_add(is_sparse: bool) -> None:
-    """Verify dense & sparse ``projected_attention`` hit fused residual-add and match reference."""
+def test_gpu_convrot_int8_streaming_indexed_residual_parity(is_sparse: bool) -> None:
+    """Verify dense & sparse ConvRot INT8 streaming projected_attention with indexed residual."""
     torch.manual_seed(241 if is_sparse else 141)
     b, s, dim, head_dim = 1, 256, 512, 128
     x = torch.randn(b, s, dim, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -753,33 +708,47 @@ def test_gpu_convrot_int8_dispatches_fused_residual_add(is_sparse: bool) -> None
     cos, sin = make_rope(s, head_dim, device="cuda")
 
     sp_kw: dict[str, Any] = {}
+    ref_sp_kw: dict[str, Any] = {}
     block_lengths: torch.Tensor | None = None
     if is_sparse:
-        cgw = _quantize_int8(
-            torch.randn(dim, dim, device="cuda", dtype=torch.bfloat16) * (0.2 / math.sqrt(dim))
-        )
+        cg_hp = torch.randn(dim, dim, device="cuda", dtype=torch.bfloat16) * (0.2 / math.sqrt(dim))
+        cgw = _quantize_int8(cg_hp)
         cgb = torch.randn(dim, device="cuda", dtype=torch.bfloat16) * 0.05
         block_lengths = torch.tensor([64, 60, 64, 58], dtype=torch.int32, device="cuda")
-        sp_kw = {
+        common_sp = {
             "sparse": SparsePiperConfig([0.5, 0.5, 0.75, 0.75], routing="minmax"),
             "sparse_key_blocks": 4,
             "block_lengths": block_lengths,
-            "coarse_gate_weight": cgw,
-            "coarse_gate_bias": cgb,
             "coarse_scale": 0.25,
+        }
+        sp_kw = {**common_sp, "coarse_gate_weight": cgw, "coarse_gate_bias": cgb}
+        ref_sp_kw = {
+            **common_sp,
+            "coarse_gate": functional.linear(x, cg_hp, cgb).view(b, s, 4, head_dim),
         }
 
     with torch.no_grad():
-        ref_out = fix.general_ref(
-            x,
-            cos=cos,
-            sin=sin,
-            residual=residual.clone(),
-            residual_gate=gate,
-            residual_gate_indices=gate_idx,
-            **sp_kw,
-        )
-        with _CapturePiperOps() as cap:
+        if is_sparse:
+            ref_out = fix.call(
+                x,
+                dense=True,
+                cos=cos,
+                sin=sin,
+                residual=residual.clone(),
+                residual_gate=gate,
+                residual_gate_indices=gate_idx,
+                **ref_sp_kw,
+            )
+        else:
+            ref_out = fix.sdpa_ref(
+                x,
+                cos=cos,
+                sin=sin,
+                residual=residual.clone(),
+                residual_gate=gate,
+                residual_gate_indices=gate_idx,
+            )
+        with capture_triton_launches() as launched:
             direct_out = fix.call(
                 x,
                 cos=cos,
@@ -789,23 +758,27 @@ def test_gpu_convrot_int8_dispatches_fused_residual_add(is_sparse: bool) -> None
                 residual_gate_indices=gate_idx,
                 **sp_kw,
             )
-    assert any("convrot_int8_piper_projected_query_attention_residual_add" in op for op in cap.ops)
+            torch.cuda.synchronize()
+    assert sum("piper_prepare_key" in name for name in launched) == 1, launched
+    assert sum("piper_prepare_value" in name for name in launched) == 1, launched
+    assert any("piper_attention_" in name for name in launched), launched
+    assert not any("qkv_prepare_kernel" in name for name in launched), launched
     if block_lengths is not None:
-        _assert_block_parity(direct_out, ref_out, block_lengths, cos_min=None, rtol=5e-2, atol=5e-2)
+        _assert_block_parity(direct_out, ref_out, block_lengths, cos_min=None, rtol=1e-1, atol=1e-1)
     else:
-        torch.testing.assert_close(direct_out, ref_out, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(direct_out, ref_out, rtol=8e-2, atol=8e-2)
 
 
 @_gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_gpu_convrot_int8_dense_k64_window_short_and_cross_attention(head_dim: int) -> None:
-    """Verify unified K64 dense ConvRot fast path covers windows, S<64, and cross-attention."""
+    """Verify unified K64 dense ConvRot path covers windows, S<64, and cross-attention."""
     torch.manual_seed(149 + head_dim)
     dim = 4 * head_dim
     fix = _make_fixture(dim, 4, 2, head_dim, seed=151 + head_dim)
 
-    # 1) Sliding window + causal + multi-chunk (workspace_bytes=1) must stay on fused K64 op.
+    # 1) Sliding window + causal + multi-chunk (workspace_bytes=1) stays on streaming Piper K64.
     x_win = torch.randn(1, 193, dim, device="cuda", dtype=torch.bfloat16) * 0.5
     c_win, s_win = make_rope(193, head_dim, device="cuda")
     for is_causal, wl, wr in ((False, 32, 16), (True, 48, None), (False, 0, 0)):
@@ -816,13 +789,17 @@ def test_gpu_convrot_int8_dense_k64_window_short_and_cross_attention(head_dim: i
             "window_left": wl,
             "window_right": wr,
         }
-        with _CapturePiperOps() as cap:
+        with _CapturePiperOps() as cap, capture_triton_launches() as launched:
             actual = fix.call(x_win, workspace_bytes=1, **kw)
-        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap.ops)
+            torch.cuda.synchronize()
+        assert sum("piper_prepare_key" in name for name in launched) == 1, launched
+        assert sum("piper_prepare_value" in name for name in launched) == 1, launched
+        assert sum("piper_attention_" in name for name in launched) > 1, launched
+        assert not any("qkv_prepare_kernel" in name for name in launched), launched
         assert not any(op.endswith("piper_attention.default") for op in cap.ops)
         torch.testing.assert_close(actual, fix.sdpa_ref(x_win, **kw), rtol=8e-2, atol=8e-2)
 
-    # 2) Short sequences S < 64 (self-attn & cross-attn) hit the fused K64 op cleanly.
+    # 2) Short sequences S < 64 (self-attn & cross-attn) execute cleanly on unified Piper K64.
     for sq, sk in ((1, 1), (17, 17), (63, 63), (19, 85), (77, 29)):
         xq = torch.randn(2, sq, dim, device="cuda", dtype=torch.bfloat16) * 0.5
         xk = (
@@ -838,9 +815,10 @@ def test_gpu_convrot_int8_dense_k64_window_short_and_cross_attention(head_dim: i
             "kv_sin": sk_sin,
             "is_causal": (sq == sk == 17),
         }
-        with _CapturePiperOps() as cap:
+        with capture_triton_launches() as launched:
             actual = fix.call(xq, **kw)
-        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap.ops)
+            torch.cuda.synchronize()
+        assert any("piper_attention_" in name for name in launched), launched
         torch.testing.assert_close(actual, fix.sdpa_ref(xq, **kw), rtol=8e-2, atol=8e-2)
 
     # 3) Dynamic torch.compile over short and windowed dense fused K64 shapes.
@@ -917,7 +895,7 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
         "residual_gate": gate,
         "residual_gate_indices": gate_idx,
     }
-    with _CapturePiperOps() as cap:
+    with _CapturePiperOps() as cap, capture_triton_launches() as launched:
         actual = fix.call(
             x,
             coarse_gate=cg_t,
@@ -928,12 +906,14 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
             workspace_bytes=1,
             **common,
         )
+        torch.cuda.synchronize()
     assert actual is res_buf
     assert actual.data_ptr() == ptr_before
-    assert (
-        sum("convrot_int8_piper_projected_query_attention_residual_add" in op for op in cap.ops)
-        == 1
-    )
+    assert sum("piper_prepare_key" in name for name in launched) == 1, launched
+    assert sum("piper_prepare_value" in name for name in launched) == 1, launched
+    assert sum("piper_prepare_query" in name for name in launched) == 4, launched
+    assert sum("piper_attention_" in name for name in launched) == 4, launched
+    assert not any("qkv_prepare_kernel" in name for name in launched), launched
     assert not any(op.endswith("sparse_piper_attention.default") for op in cap.ops)
 
     ref_cg = (
@@ -995,8 +975,8 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
         atol=8e-2,
     )
 
-    # 3) ConvRot INT8 fast-path (differing eps, non-zero weight_offset, mixed weighted/weightless,
-    #    single-side/no norm, no RoPE) vs general fallbacks (LayerNorm, zero eps).
+    # 3) ConvRot INT8 fused QK-prep (differing eps, non-zero weight_offset, mixed weighted/
+    #    weightless, single-side/no norm, no RoPE) vs unfused norm fallbacks (LayerNorm, zero eps).
     fix_i8 = _make_fixture(256, 4, 4, 64, seed=307, with_bias=False, with_norm=False)
     nw = torch.randn(64, device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0
     nb = torch.randn(64, device="cuda", dtype=torch.bfloat16) * 0.1
@@ -1008,11 +988,11 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
         (None, None, False),
     ):
         rope_kw = {"cos": cos, "sin": sin} if use_rope else {}
-        with torch.no_grad(), _CapturePiperOps() as cap_fast:
+        with torch.no_grad(), capture_triton_launches() as launched_fast:
             out_fast = fix_i8.call(x, q_norm=qn_fast, k_norm=kn_fast, **rope_kw)
-        assert any(
-            "convrot_int8_piper_projected_query_attention_output" in op for op in cap_fast.ops
-        )
+            torch.cuda.synchronize()
+        assert any("piper_attention_" in name for name in launched_fast), launched_fast
+        assert not any("qkv_prepare_kernel" in name for name in launched_fast), launched_fast
         _assert_close_cos(
             out_fast,
             fix_i8.sdpa_ref(x, q_norm=qn_fast, k_norm=kn_fast, **rope_kw),
@@ -1024,9 +1004,10 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
         (Norm.layer(nw, nb, eps=1e-5), Norm.layer(nw, nb, eps=1e-5)),
         (Norm.rms(nw, eps=0.0), Norm.rms(nw, eps=1e-5)),
     ):
-        with torch.no_grad(), _CapturePiperOps() as cap_fb:
+        with torch.no_grad(), capture_triton_launches() as launched_fb:
             out_fb = fix_i8.call(x, q_norm=qn_fb, k_norm=kn_fb, cos=cos, sin=sin)
-        assert not any("convrot_int8_piper" in op for op in cap_fb.ops)
+            torch.cuda.synchronize()
+        assert any("piper_attention_" in name for name in launched_fb), launched_fb
         _assert_close_cos(
             out_fb,
             fix_i8.sdpa_ref(x, q_norm=qn_fb, k_norm=kn_fb, cos=cos, sin=sin),
@@ -1040,7 +1021,7 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
 @pytest.mark.gpu
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_gpu_convrot_int8_optional_norm_and_rope_fast_path_and_compile(head_dim: int) -> None:
-    """Verify optional norm and RoPE stay on fused ConvRot INT8 across dense/cross/sparse."""
+    """Verify optional norm and RoPE run on unified streaming ConvRot INT8 across dense/sparse."""
     torch.manual_seed(331 + head_dim)
     dim = 4 * head_dim
     fix = _make_fixture(dim, 4, 2, head_dim, seed=337 + head_dim, with_norm=False)
@@ -1051,15 +1032,15 @@ def test_gpu_convrot_int8_optional_norm_and_rope_fast_path_and_compile(head_dim:
     cos_k, sin_k = make_rope(96, head_dim, device="cuda")
     res = torch.randn_like(x) * 0.2
 
-    # 1) Dense self-attention + fused in-place residual add, causal, sinks, attn_gate,
+    # 1) Dense self-attention + in-place residual add, causal, sinks, attn_gate,
     #    and asymmetric self-attention RoPE (cos=None, kv_cos!=None).
     out_res = res.clone()
-    with torch.no_grad(), _CapturePiperOps() as cap_res:
+    with torch.no_grad(), capture_triton_launches() as launched_res:
         got_res = fix.call(x, residual=res, out=out_res)
+        torch.cuda.synchronize()
     assert got_res is out_res
-    assert any(
-        "convrot_int8_piper_projected_query_attention_residual_add_" in op for op in cap_res.ops
-    )
+    assert any("piper_attention_" in name for name in launched_res), launched_res
+    assert not any("qkv_prepare_kernel" in name for name in launched_res), launched_res
     _assert_close_cos(got_res, fix.sdpa_ref(x, residual=res), cos_min=0.99, rtol=8e-2, atol=8e-2)
     sinks = torch.randn(4, device="cuda", dtype=torch.float32) * 0.2
     attn_gate = torch.randn(1, 128, 4, 1, device="cuda", dtype=torch.bfloat16)
@@ -1067,9 +1048,11 @@ def test_gpu_convrot_int8_optional_norm_and_rope_fast_path_and_compile(head_dim:
         {"is_causal": True, "sinks": sinks, "attn_gate": attn_gate},
         {"kv_cos": cos_q, "kv_sin": sin_q},
     ):
-        with torch.no_grad(), _CapturePiperOps() as cap_self:
+        with torch.no_grad(), capture_triton_launches() as launched_self:
             got_self = fix.call(x, **self_kw)
-        assert any("convrot_int8_piper_projected_query_attention" in op for op in cap_self.ops)
+            torch.cuda.synchronize()
+        assert any("piper_attention_" in name for name in launched_self), launched_self
+        assert not any("qkv_prepare_kernel" in name for name in launched_self), launched_self
         _assert_close_cos(got_self, fix.sdpa_ref(x, **self_kw), cos_min=0.99, rtol=8e-2, atol=8e-2)
 
     # 2) Cross-attention with asymmetric RoPE (Q-only, K-only, neither) and single-side norm.
@@ -1078,12 +1061,14 @@ def test_gpu_convrot_int8_optional_norm_and_rope_fast_path_and_compile(head_dim:
         {"kv_input": kv, "kv_cos": cos_k, "kv_sin": sin_k, "k_norm": Norm.rms(nw, eps=1e-5)},
         {"kv_input": kv},
     ):
-        with torch.no_grad(), _CapturePiperOps() as cap_x:
+        with torch.no_grad(), capture_triton_launches() as launched_x:
             got_x = fix.call(x, **kw)
-        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap_x.ops)
+            torch.cuda.synchronize()
+        assert any("piper_attention_" in name for name in launched_x), launched_x
+        assert not any("qkv_prepare_kernel" in name for name in launched_x), launched_x
         _assert_close_cos(got_x, fix.sdpa_ref(x, **kw), cos_min=0.99, rtol=8e-2, atol=8e-2)
 
-    # 3) Sparse attention (minmax & mean) with no norm and no RoPE stays on fused fast path.
+    # 3) Sparse attention (minmax & mean) with no norm and no RoPE stays on streaming Piper.
     x_sp = torch.randn(1, 192, dim, device="cuda", dtype=torch.bfloat16) * 0.4
     bl = torch.tensor([64, 48, 52], device="cuda", dtype=torch.int32)
     cg = torch.randn(1, 192, 4, head_dim, device="cuda", dtype=torch.bfloat16) * 0.2
@@ -1101,9 +1086,11 @@ def test_gpu_convrot_int8_optional_norm_and_rope_fast_path_and_compile(head_dim:
             "coarse_gate": cg,
             "coarse_scale": head_dim**-0.5,
         }
-        with torch.no_grad(), _CapturePiperOps() as cap_sp:
+        with torch.no_grad(), capture_triton_launches() as launched_sp:
             got_sp = fix.call(x_sp, **sp_kw)
-        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap_sp.ops)
+            torch.cuda.synchronize()
+        assert any("piper_attention_" in name for name in launched_sp), launched_sp
+        assert not any("qkv_prepare_kernel" in name for name in launched_sp), launched_sp
         with torch.no_grad():
             ref_sp = fix.call(x_sp, dense=True, **sp_kw)
         _assert_block_parity(got_sp, ref_sp, bl)
@@ -1303,7 +1290,7 @@ def test_gpu_convrot_int8_head_group_split_with_shared_prepare_and_residual() ->
 def test_gpu_convrot_int8_qk_norm_weight_offset_fast_path_parity(
     head_dim: int,
 ) -> None:
-    """Non-zero Q/K RMSNorm weight_offset stays on fused int8_piper across dense and sparse."""
+    """Non-zero Q/K RMSNorm weight_offset fuses into Piper Q/K prep across dense and sparse."""
     torch.manual_seed(451 + head_dim)
     dim = 4 * head_dim
     x = torch.randn(1, 192, dim, device="cuda", dtype=torch.bfloat16) * 0.4
@@ -1316,14 +1303,14 @@ def test_gpu_convrot_int8_qk_norm_weight_offset_fast_path_parity(
     qn_off = Norm.rms(qw, eps=1e-6, weight_offset=1.0)
     kn_off = Norm.rms(kw, eps=1e-5, weight_offset=1.0)
 
-    # 1) Dense fast path launches fused int8_piper kernels (not general fallback) and matches SDPA.
+    # 1) Dense streaming path fuses QK-norm/RoPE into Piper prep (no qkv_prepare) and matches SDPA.
     with torch.no_grad():
         for q_spec, k_spec in (
             (qn_off, kn_off),
             (Norm.rms(qw_f32, eps=1e-6, weight_offset=-0.5), Norm.rms(kw, eps=1e-5)),
             (qn_off, None),
         ):
-            with _CapturePiperOps() as cap_ops, capture_triton_launches() as launched:
+            with capture_triton_launches() as launched:
                 got = fix.call(
                     x,
                     q_norm=q_spec,
@@ -1334,11 +1321,10 @@ def test_gpu_convrot_int8_qk_norm_weight_offset_fast_path_parity(
                     workspace_bytes=1,
                 )
                 torch.cuda.synchronize()
-            assert any(
-                "convrot_int8_piper_projected_query_attention_output" in op for op in cap_ops.ops
-            )
-            assert any("int8_piper_project_query" in name for name in launched), launched
-            assert any("int8_piper_project_key" in name for name in launched), launched
+            assert any("piper_prepare_query" in name for name in launched), launched
+            assert any("piper_prepare_key" in name for name in launched), launched
+            assert any("piper_attention_" in name for name in launched), launched
+            assert not any("qkv_prepare_kernel" in name for name in launched), launched
             _assert_close_cos(
                 got,
                 fix.sdpa_ref(x, q_norm=q_spec, k_norm=k_spec, cos=cos, sin=sin, is_causal=True),
@@ -1347,9 +1333,9 @@ def test_gpu_convrot_int8_qk_norm_weight_offset_fast_path_parity(
                 atol=8e-2,
             )
 
-        # 2) Sparse fast path with weight_offset=1.0 hits fused int8_piper and matches general ref.
+        # 2) Sparse streaming path with weight_offset=1.0 fuses QK-prep and matches dense ref.
         sp = SparsePiperConfig([0.5, 0.5, 1.0, 1.0], routing="minmax")
-        with _CapturePiperOps() as cap_sp, capture_triton_launches() as launched_sp:
+        with capture_triton_launches() as launched_sp:
             got_sp = fix.call(
                 x,
                 q_norm=qn_off,
@@ -1361,9 +1347,10 @@ def test_gpu_convrot_int8_qk_norm_weight_offset_fast_path_parity(
                 workspace_bytes=1,
             )
             torch.cuda.synchronize()
-        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap_sp.ops)
-        assert any("int8_piper_project_query" in name for name in launched_sp), launched_sp
-        assert any("int8_piper_project_key" in name for name in launched_sp), launched_sp
+        assert any("piper_prepare_query" in name for name in launched_sp), launched_sp
+        assert any("piper_prepare_key" in name for name in launched_sp), launched_sp
+        assert any("piper_attention_" in name for name in launched_sp), launched_sp
+        assert not any("qkv_prepare_kernel" in name for name in launched_sp), launched_sp
         ref_sp = projected_attention(
             x,
             fix.qw_hp,
@@ -1384,19 +1371,20 @@ def test_gpu_convrot_int8_qk_norm_weight_offset_fast_path_parity(
         )
         _assert_close_cos(got_sp, ref_sp, cos_min=0.995, rtol=8e-2, atol=8e-2)
 
-        # 3) Fused in-place residual-add op also preserves weight_offset=1.0 on the fast path.
+        # 3) In-place residual add preserves weight_offset=1.0 with fused Piper QK-prep.
         res_buf = torch.randn_like(x) * 0.2
         ref_res = fix.sdpa_ref(
             x, q_norm=qn_off, k_norm=kn_off, cos=cos, sin=sin, residual=res_buf.clone()
         )
-        with _CapturePiperOps() as cap_res:
+        with capture_triton_launches() as launched_res:
             got_res = fix.call(
                 x, q_norm=qn_off, k_norm=kn_off, cos=cos, sin=sin, residual=res_buf, out=res_buf
             )
+            torch.cuda.synchronize()
         assert got_res is res_buf
-        assert any(
-            "convrot_int8_piper_projected_query_attention_residual_add_" in op for op in cap_res.ops
-        )
+        assert any("piper_prepare_query" in name for name in launched_res), launched_res
+        assert any("piper_prepare_key" in name for name in launched_res), launched_res
+        assert not any("qkv_prepare_kernel" in name for name in launched_res), launched_res
         _assert_close_cos(got_res, ref_res, cos_min=0.995, rtol=8e-2, atol=8e-2)
 
 
@@ -1431,7 +1419,7 @@ def test_gpu_convrot_int8_qk_norm_weight_offset_compile_and_cudagraph(
     ]
     _assert_dynamic_compile(_run_captured, _run_captured, "inductor", calls_captured, reset=True)
 
-    # 2) Dynamic float weight_offset traces guard-free in 1 eager frame (locking _unpack_fast_norm)
+    # 2) Dynamic float weight_offset traces guard-free in 1 eager frame
     #    and runs fullgraph=True, dynamic=True under Inductor across 0.0, 1.0, and -0.5.
     def _run_sym_offset(
         inp: torch.Tensor, c: torch.Tensor, s: torch.Tensor, offset: float
@@ -1640,7 +1628,7 @@ def test_gpu_sparse_vsa_projected_attention_out_inductor_single_compile(
 def test_gpu_convrot_int8_sparse_gqa_output_op_and_dynamic_compile(
     head_dim: int, q_heads: int, kv_heads: int, out_dim: int, gate_last_dim: int
 ) -> None:
-    """Verify fused ConvRot INT8 sparse GQA/MQA dispatches fast path and compiles dynamically."""
+    """Verify ConvRot INT8 sparse GQA/MQA streams chunks and compiles dynamically."""
     torch.manual_seed(361)
     q_width = q_heads * head_dim
     fix = _make_fixture(q_width, q_heads, kv_heads, head_dim, out_features=out_dim, seed=363)
@@ -1668,11 +1656,15 @@ def test_gpu_convrot_int8_sparse_gqa_output_op_and_dynamic_compile(
         "sinks": sinks,
         "attn_gate": ag_e,
     }
-    with torch.no_grad(), _CapturePiperOps() as cap:
+    with torch.no_grad(), _CapturePiperOps() as cap, capture_triton_launches() as launched:
         actual_e = fix.call(
             x_e, coarse_gate_weight=cgw, coarse_gate_bias=cgb, workspace_bytes=1, **sp_e
         )
-    assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap.ops)
+        torch.cuda.synchronize()
+    assert sum("piper_prepare_key" in name for name in launched) == 1, launched
+    assert sum("piper_prepare_value" in name for name in launched) == 1, launched
+    assert sum("piper_attention_" in name for name in launched) == 3, launched
+    assert not any("qkv_prepare_kernel" in name for name in launched), launched
     assert not any(op.endswith("sparse_piper_attention.default") for op in cap.ops)
     with torch.no_grad():
         ref_e = fix.call(
@@ -1817,12 +1809,11 @@ def test_gpu_sparse_d256_projected_attention_parity_and_dynamic_compile(
         "coarse_scale": 256**-0.5,
         "sinks": sinks,
     }
-    with torch.inference_mode(), _CapturePiperOps() as cap, capture_triton_launches() as launched:
+    with torch.inference_mode(), capture_triton_launches() as launched:
         actual = fix.call(x, **sp_kw)
         torch.cuda.synchronize()
     assert any("piper_attention_" in name for name in launched), launched
     assert not any("qkv_prepare" in name for name in launched), launched
-    assert not any("convrot_int8_piper_projected_query" in op for op in cap.ops), cap.ops
     with torch.inference_mode():
         expected = fix.call(x, dense=True, **sp_kw)
     _assert_block_parity(actual, expected, bl)

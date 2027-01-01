@@ -1,8 +1,7 @@
 """Shared NVIDIA INT8 Gluon ``cp.async`` and 2D TMA accumulation helpers.
 
-Pure ``@gluon.jit`` tile accumulation primitives shared across
-``ops/_linear/convrot/int8/_nvidia/`` and
-``attention/_projected/convrot/int8_piper/_nvidia/`` with zero runtime overhead.
+Pure ``@gluon.jit`` tile accumulation primitives for
+``ops/_linear/convrot/int8/_nvidia/`` with zero runtime overhead.
 """
 
 # Gluon exposes low-level signatures that are not fully modeled by type checkers.
@@ -20,13 +19,11 @@ _TMA_BLOCK_M = 128
 _TMA_BLOCK_N = 256
 _TMA_BLOCK_K = 64
 _TMA_MMA_K = 64
-_TMA_MAX_STAGES = 3
 
 _GL_TMA_BLOCK_M = gl.constexpr(_TMA_BLOCK_M)
 _GL_TMA_BLOCK_N = gl.constexpr(_TMA_BLOCK_N)
 _GL_TMA_BLOCK_K = gl.constexpr(_TMA_BLOCK_K)
 _GL_TMA_MMA_K = gl.constexpr(_TMA_MMA_K)
-_GL_TMA_MAX_STAGES = gl.constexpr(_TMA_MAX_STAGES)
 
 
 @gluon.jit
@@ -503,42 +500,3 @@ def _accumulate_tma(
         False,
     )
     return accumulator
-
-
-@gluon.jit
-def accumulate_tma(
-    input_descriptor,
-    weight_descriptor,
-    row_m,
-    row_n,
-    input_features: gl.constexpr,
-    mma_layout: gl.constexpr,
-    block_n: gl.constexpr,
-    mma_k: gl.constexpr,
-):
-    """Accumulate one ``[128, block_n]`` INT32 tile for a compile-time ``input_features``.
-
-    Supports any ``input_features`` divisible by 64 using ``min(3, k_tiles)``
-    shared-memory ring stages and exact ring-order tail refilling and draining.
-    """
-    gl.static_assert(input_features >= _GL_TMA_BLOCK_K and input_features % _GL_TMA_BLOCK_K == 0)
-    num_k_tiles: gl.constexpr = input_features // _GL_TMA_BLOCK_K
-    stages: gl.constexpr = _GL_TMA_MAX_STAGES if num_k_tiles >= _GL_TMA_MAX_STAGES else num_k_tiles
-    refill_tiles: gl.constexpr = num_k_tiles - stages
-    full_groups: gl.constexpr = refill_tiles // stages
-    tail_refills: gl.constexpr = refill_tiles % stages
-    return _accumulate_tma(
-        input_descriptor,
-        weight_descriptor,
-        weight_descriptor,
-        row_m,
-        row_n,
-        full_groups,
-        mma_layout,
-        stages,
-        tail_refills,
-        False,
-        False,
-        block_n,
-        mma_k,
-    )

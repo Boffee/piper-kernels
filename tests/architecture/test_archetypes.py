@@ -24,7 +24,6 @@ from ._helpers import (
 FOUR_ROLE_FEATURES: frozenset[str] = frozenset(
     {
         "attention/_piper",
-        "attention/_projected/convrot/int8_piper",
         "attention/_qkv_prepare",
         "attention/_ring_kv",
         "attention/_sparse_indexer",
@@ -57,9 +56,6 @@ _FOUR_ROLE_COMMON_PRIVATE_FILES: frozenset[str] = frozenset(
 )
 FOUR_ROLE_EXTRA_PRIVATE_FILES: dict[str, frozenset[str]] = {
     "attention/_piper": frozenset({"_budget.py", "_coarse.py", "_prepared.py", "_routing.py"}),
-    "attention/_projected/convrot/int8_piper": frozenset(
-        {"_config.py", "_pipeline.py", "_projection_validation.py"}
-    ),
     "attention/_sparse_indexer": frozenset({"_cache.py"}),
     "attention/_trellis_kv": frozenset({"_overlap.py", "_pool.py"}),
     "ops/_hyper_connections": frozenset({"_hc_int8_dispatch.py", "_stream_dispatch.py"}),
@@ -84,7 +80,7 @@ THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         frozenset({"_common.py", "_norm_dispatch.py", "_prepare_dispatch.py", "_storage.py"}),
     ),
     "attention/_projected": (
-        frozenset({"convrot"}),
+        frozenset(),
         frozenset({"_sparse_validation.py", "_specs.py"}),
     ),
 }
@@ -163,7 +159,6 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
     "attention/_kernels/piper": ("shared_toolbox", frozenset({"_amd", "_nvidia"})),
     "attention/_kernels/piper/_amd": ("shared_vendor_toolbox", frozenset()),
     "attention/_kernels/piper/_nvidia": ("shared_vendor_toolbox", frozenset()),
-    "attention/_projected/convrot": ("format_namespace", frozenset({"int8_piper"})),
     "weights/_convrot": ("weight_format", frozenset({"int8", "kernels", "trellis"})),
     "weights/_convrot/kernels": ("weight_format", frozenset()),
     "weights/_convrot/int8": ("weight_format", frozenset({"_amd", "_nvidia", "kernels"})),

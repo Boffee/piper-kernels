@@ -28,9 +28,6 @@ def _check_environment() -> None:
         AcceleratorTarget,
     )
     from piper_kernels.attention._piper import dispatch as attention  # noqa: PLC0415
-    from piper_kernels.attention._projected.convrot.int8_piper import (  # noqa: PLC0415
-        dispatch as fusion,
-    )
     from piper_kernels.ops._conv3d.convrot.int8 import dispatch as convolution  # noqa: PLC0415
     from piper_kernels.ops._linear.convrot.int8 import dispatch as linear  # noqa: PLC0415
 
@@ -56,16 +53,12 @@ def _check_environment() -> None:
         raise SystemExit("ROCm regressions require a native Piper Attention backend.")
     if not convolution.supports_target(target):
         raise SystemExit("ROCm regressions require a native ConvRot INT8 Conv3D backend.")
-    if linear.select_linear_backend(probe) is None or fusion.select_output_backend(probe) is None:
-        raise SystemExit("ROCm regressions require native INT8 linear and sparse output backends.")
+    if linear.select_linear_backend(probe) is None:
+        raise SystemExit("ROCm regressions require a native INT8 linear backend.")
     for head_dim in (64, 128, 256):
         query = torch.empty(0, 0, 0, head_dim, device="cuda")
         if attention.select_attention_backend(query) is None:
             raise SystemExit(f"ROCm regressions require native D{head_dim} sparse attention.")
-        if head_dim in (64, 128) and (
-            fusion.select_projection_backend(probe, head_dim=head_dim) is None
-        ):
-            raise SystemExit(f"ROCm regressions require native D{head_dim} sparse projections.")
     environment = {
         "checkout": str(_ROOT),
         "python": platform.python_version(),

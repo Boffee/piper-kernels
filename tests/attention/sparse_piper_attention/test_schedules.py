@@ -1,21 +1,14 @@
-"""Numerical, chunk-boundary, paired-PV, and large-address checks for NVIDIA schedules."""
+"""Numerical, chunk-boundary, and paired-PV checks for NVIDIA schedules."""
 
 from dataclasses import replace
 
 import pytest
 import torch
 from _accelerators import exact_sm120_available
-from _triton_inspection import capture_triton_launches
 from lib.sparse_piper import reference_prepared_query
 
 from piper_kernels.attention import SparsePiperConfig, sparse_piper_attention
 from piper_kernels.attention._piper import contracts, dispatch
-from piper_kernels.attention._projected.convrot.int8_piper import (
-    contracts as projection_contracts,
-)
-from piper_kernels.attention._projected.convrot.int8_piper import (
-    dispatch as projection_dispatch,
-)
 
 requires_sm120 = pytest.mark.skipif(
     not exact_sm120_available(), reason="requires exact NVIDIA SM120"
@@ -399,144 +392,3 @@ def test_output_dtypes_and_cuda_graph_match_fp64(head_dim, dtype):
     replayed.fill_(float("nan"))
     graph.replay()
     torch.testing.assert_close(replayed, output, atol=0, rtol=0)
-
-
-# --- 64-bit operand offset addressing regression tests ---
-
-
-def _run_large_address_projection(
-    backend,
-    kind: str,
-    storage_length: int,
-    *,
-    heads: int,
-    head_dim: int,
-    inputs: tuple[torch.Tensor, ...],
-) -> torch.Tensor:
-    input_qdata, input_scale, weight_qdata, weight_scale, norm_weight, cos, sin = inputs
-    storage_tiles = storage_length // 64
-    if kind == "query":
-        data = torch.full((1, heads, storage_length, head_dim), -7, device="cuda", dtype=torch.int8)
-        scales = torch.empty((1, heads, storage_length), device="cuda", dtype=torch.float32)
-        summary = torch.empty(
-            (1, heads, storage_tiles, head_dim), device="cuda", dtype=torch.float32
-        )
-        backend.project_query(
-            projection_contracts.SparseQueryOperands(
-                input_qdata=input_qdata,
-                input_scale=input_scale,
-                weight_qdata=weight_qdata,
-                weight_scale=weight_scale,
-                norm_weight=norm_weight,
-                cos=cos,
-                sin=sin,
-                norm_epsilon=1e-5,
-                softmax_scale=head_dim**-0.5,
-                routing_mode=contracts.MEAN_ROUTING,
-                block_lengths=None,
-                chunk_start=0,
-                chunk_rows=64,
-                out=(data, scales, summary),
-            )
-        )
-        return data
-    if kind == "key":
-        data = torch.full((1, heads, storage_length, head_dim), -7, device="cuda", dtype=torch.int8)
-        scales = torch.empty((1, heads, storage_length), device="cuda", dtype=torch.float32)
-        centers = torch.empty(
-            (1, heads, storage_tiles, 2, head_dim), device="cuda", dtype=torch.int8
-        )
-        center_scales = torch.empty(
-            (1, heads, storage_tiles, 2), device="cuda", dtype=torch.float32
-        )
-        summary = torch.empty(
-            (1, heads, storage_tiles, head_dim), device="cuda", dtype=torch.float32
-        )
-        aux = torch.empty((1, heads, 0, head_dim), device="cuda", dtype=torch.float32)
-        backend.project_key(
-            projection_contracts.SparseKeyOperands(
-                input_qdata=input_qdata,
-                input_scale=input_scale,
-                weight_qdata=weight_qdata,
-                weight_scale=weight_scale,
-                norm_weight=norm_weight,
-                cos=cos,
-                sin=sin,
-                norm_epsilon=1e-5,
-                routing_mode=contracts.MEAN_ROUTING,
-                block_lengths=None,
-                out=(data, scales, centers, center_scales, summary, aux),
-            )
-        )
-        return data
-    data = torch.full((1, heads, storage_tiles, head_dim, 64), -7, device="cuda", dtype=torch.int8)
-    scales = torch.empty((1, heads, storage_length), device="cuda", dtype=torch.float32)
-    means = torch.empty((1, heads, storage_tiles, head_dim), device="cuda", dtype=torch.bfloat16)
-    backend.project_value(
-        projection_contracts.SparseValueOperands(
-            input_qdata=input_qdata,
-            input_scale=input_scale,
-            weight_qdata=weight_qdata,
-            weight_scale=weight_scale,
-            block_lengths=None,
-            out=(data, scales, means),
-        )
-    )
-    return data
-
-
-@pytest.mark.usefixtures("large_device_memory")
-@pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("kind", ["query", "key", "value"])
-def test_store_last_head_uses_full_address(kind):
-    heads = 56
-    head_dim = 128
-    length = 400_000
-    tiles = length // 64
-    probe = torch.empty((1,), device="cuda", dtype=torch.int8)
-    backend = projection_dispatch.select_projection_backend(probe, head_dim=head_dim)
-    if backend is None:
-        pytest.skip("requires native sparse projection backend")
-    required = heads * length * head_dim + 1024 * 1024**2
-    if torch.cuda.mem_get_info()[0] < required:
-        pytest.skip("Not enough free device memory for the large-address regression")
-
-    # input_features=32 selects the shared Triton projection kernel exercising store_*_tile.
-    generator = torch.Generator(device="cuda").manual_seed(911)
-    inputs = (
-        torch.randint(-32, 32, (1, 128, 32), device="cuda", dtype=torch.int8, generator=generator),
-        torch.full((1, 128), 0.05, device="cuda", dtype=torch.float32),
-        torch.randint(
-            -32, 32, (heads * head_dim, 32), device="cuda", dtype=torch.int8, generator=generator
-        ),
-        torch.full((heads * head_dim, 1), 0.05, device="cuda", dtype=torch.float32),
-        torch.ones((head_dim,), device="cuda", dtype=torch.bfloat16),
-        torch.ones((128, 64), device="cuda", dtype=torch.float32),
-        torch.zeros((128, 64), device="cuda", dtype=torch.float32),
-    )
-
-    assert (heads - 1) * tiles * 64 * head_dim > (1 << 31)
-    with capture_triton_launches() as launched:
-        data = _run_large_address_projection(
-            backend, kind, length, heads=heads, head_dim=head_dim, inputs=inputs
-        )
-    torch.cuda.synchronize()
-    assert any(f"int8_piper_project_{kind}_kernel" in name for name in launched), launched
-    reference = _run_large_address_projection(
-        backend, kind, 128, heads=heads, head_dim=head_dim, inputs=inputs
-    )
-    torch.cuda.synchronize()
-    if kind == "value":
-        written = data[0, 55, 0]
-        expected = reference[0, 55, 0]
-        untouched = data[0, 55, 2]
-        prev_tail = data[0, 54, -1]
-    else:
-        written = data[0, 55, :64]
-        expected = reference[0, 55, :64]
-        untouched = data[0, 55, 128:192]
-        prev_tail = data[0, 54, -64:]
-    torch.testing.assert_close(written, expected, rtol=0, atol=0)
-    assert bool((untouched == -7).all())
-    assert bool((prev_tail == -7).all())
