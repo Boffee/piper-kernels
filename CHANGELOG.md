@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.14.2] - 2027-01-01
+
 ### Changed
 
 - **Breaking (`HostMailbox`):** unified `HostMailbox` fault signaling onto a dedicated 64-byte
@@ -4230,7 +4232,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.14.2...HEAD
+[0.14.2]: https://github.com/Boffee/piper-kernels/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/Boffee/piper-kernels/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/Boffee/piper-kernels/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/Boffee/piper-kernels/compare/v0.12.0...v0.13.0
