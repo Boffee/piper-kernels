@@ -39,6 +39,7 @@ from .contracts import (
     PreparedSparseOperands,
     PreparedValueOperands,
     PrepInputs,
+    QKPrepInputs,
     SparsePiperBackend,
     WindowMode,
     validate_routing_mode,
@@ -160,7 +161,7 @@ def run_sparse_piper_attention(  # noqa: PLR0913
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    layout: _ResolvedRouteLayout | None,
+    ratio_profile: _SparsePiperRatioProfile,
     *,
     sparse_key_blocks: int,
     sparse_query_blocks: int | None,
@@ -170,6 +171,8 @@ def run_sparse_piper_attention(  # noqa: PLR0913
     force_block_indices: torch.Tensor | None = None,
     force_block_counts: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    query_transform: QKPrepInputs | None = None,
+    key_transform: QKPrepInputs | None = None,
     backend: SparsePiperBackend | None = None,
 ) -> torch.Tensor:
     """Execute validated sparse routing and native attention outside Dynamo tracing."""
@@ -178,6 +181,15 @@ def run_sparse_piper_attention(  # noqa: PLR0913
         raise ValueError(
             f"Sparse Piper Attention requires a supported CUDA or ROCm GPU, got {query.device}"
         )
+    layout = (
+        None
+        if ratio_profile.is_zero
+        else _resolve_route_layout(
+            ratio_profile.expand_units(query.shape[2]),
+            sparse_key_blocks,
+            query.device,
+        )
+    )
     query_bhsd = query.transpose(1, 2)
     key_bhsd = key.transpose(1, 2)
     value_bhsd = value.transpose(1, 2)
@@ -195,28 +207,33 @@ def run_sparse_piper_attention(  # noqa: PLR0913
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=False,
+            query_transform=query_transform,
+            key_transform=key_transform,
         ).with_per_query_routes(routes_4d, counts_3d, backend=resolved_backend)
         resolved_backend.launch_attention(
             prepared.context, prepared.query, output.transpose(1, 2), sinks=sinks
         )
         return output
+    full_keep = layout.keeps_all_blocks(sparse_key_blocks)
     sparse_key_rows = sparse_key_blocks * TILE_ROWS
     sparse_key = key_bhsd[:, :, :sparse_key_rows]
     force_block_mask = None
-    if force_block_indices is not None and not layout.keeps_all_blocks(sparse_key_blocks):
+    if force_block_indices is not None and not full_keep:
         assert force_block_counts is not None
         force_block_mask = build_force_block_bitmask(
             force_block_indices, force_block_counts, sparse_key_blocks
         )
-    fuse_summaries = not layout.keeps_all_blocks(
-        sparse_key_blocks
-    ) and use_fused_operand_preparation(
+    fuse_summaries = not full_keep and use_fused_operand_preparation(
         query_bhsd,
         key_bhsd,
         routing_mode,
         backend=resolved_backend,
     )
     if not fuse_summaries:
+        if not full_keep and (query_transform is not None or key_transform is not None):
+            raise ValueError(
+                "Fused Q/K transforms in sparse Piper require fused summaries or full keep"
+            )
         routes = packed_routes_from_sequences(
             query_bhsd,
             sparse_key,
@@ -236,6 +253,8 @@ def run_sparse_piper_attention(  # noqa: PLR0913
             combined_value=value_bhsd,
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
+            query_transform=query_transform,
+            key_transform=key_transform,
         ).with_routes(
             routes.indices,
             routes.head_keep_blocks,
@@ -252,6 +271,8 @@ def run_sparse_piper_attention(  # noqa: PLR0913
             block_lengths=block_lengths,
             sparse_query_blocks=sparse_query_blocks,
             emit_summaries=True,
+            query_transform=query_transform,
+            key_transform=key_transform,
         )
         assert operands.query_summary is not None
         assert operands.key_summary is not None

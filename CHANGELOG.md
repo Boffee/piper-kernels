@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`: fused optional per-head FP32 RMSNorm (weighted, `weight_offset`,
+  or weightless) and full/partial split-half RoPE directly into NVIDIA Triton and AMD RDNA4
+  Gluon unified Piper Q/K preparation kernels (`0 B` register spills across `sm80`–`sm121` and
+  `gfx1200`/`gfx1201`), and wired streaming dense and eager sparse `projected_attention`
+  general paths to skip separate `prepare_attention_qkv` launches and intermediate BF16/FP16
+  Q/K buffers.
 - `piper_kernels.attention`: unified NVIDIA Piper Q/K/V preparation kernels with symmetric
   per-operand preparation across NVIDIA and AMD RDNA4, removed legacy `qk_quantization`
   internals, and upgraded the general `projected_attention` dense GPU path to stream K and V

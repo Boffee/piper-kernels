@@ -21,7 +21,9 @@ from .contracts import (
     PreparedKeyOperands,
     PreparedQueryOperands,
     PreparedValueOperands,
+    QKPrepInputs,
     padded_sequence_length,
+    unpack_qk_prep_inputs,
     value_storage_shape,
 )
 from .kernels import (
@@ -36,17 +38,27 @@ from .kernels import (
     sparse_piper_single_load_radix_select_packed_routes_kernel,
     sparse_piper_tiled_radix_select_packed_routes_kernel,
 )
-from .validation import normalize_shared_force_blocks
+from .validation import normalize_shared_force_blocks, validate_qk_prep_inputs
 
 _DEFAULT_SCORE_PLAN = MinmaxScorePlan(32, 64, 16)
 _DENSE_QUERY_BLOCK_M = 32
 _DENSE_QUERY_BLOCK_M_D256 = 16
 
 type LaunchQueryPrepFn = Callable[
-    [torch.Tensor, float, PreparedQueryOperands, torch.Tensor | None, torch.Tensor | None],
+    [
+        torch.Tensor,
+        float,
+        PreparedQueryOperands,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        QKPrepInputs | None,
+    ],
     None,
 ]
-type LaunchKeyPrepFn = Callable[[torch.Tensor, PreparedKeyOperands], None]
+type LaunchKeyPrepFn = Callable[
+    [torch.Tensor, PreparedKeyOperands, QKPrepInputs | None],
+    None,
+]
 type LaunchValuePrepFn = Callable[[torch.Tensor, PreparedValueOperands], None]
 
 
@@ -291,10 +303,11 @@ def _launch_triton_query(
     operands: PreparedQueryOperands,
     query_summary: torch.Tensor | None,
     block_lengths: torch.Tensor | None,
+    transform: QKPrepInputs | None = None,
     *,
     num_warps: int,
 ) -> None:
-    """Launch unified Triton per-token Q quantization with optional min/max summary."""
+    """Launch unified Triton per-token Q quantization with optional norm, RoPE, and summary."""
     _batch, heads, logical_length, head_dim = query.shape
     storage_length = operands.data.shape[2]
     emit_summaries = query_summary is not None
@@ -306,6 +319,17 @@ def _launch_triton_query(
     resolved_warps = num_warps if emit_summaries else 2
     tiles = storage_length // block_m
     query_grid, query_heads_inner = select_block_grid(query, tiles)
+    (
+        norm_weight,
+        cos,
+        sin,
+        norm_eps,
+        rotary_dim,
+        has_norm,
+        has_norm_weight,
+        has_rope,
+        partial_rope,
+    ) = unpack_qk_prep_inputs(transform, head_dim)
     with device_context(query.device):
         piper_prepare_query_kernel[query_grid](
             query,
@@ -313,6 +337,9 @@ def _launch_triton_query(
             operands.scale,
             query_summary if query_summary is not None else operands.scale,
             block_lengths if block_lengths is not None else operands.scale,
+            norm_weight,
+            cos,
+            sin,
             logical_length,
             storage_length,
             query.stride(0),
@@ -321,11 +348,17 @@ def _launch_triton_query(
             heads,
             query_heads_inner,
             float(scale),
+            norm_eps,
+            rotary_dim,
             head_dim=head_dim,
             block_m=block_m,
             tile_rows=TILE_ROWS,
             emit_summaries=emit_summaries,
             mask_block_lengths=block_lengths is not None,
+            has_norm=has_norm,
+            has_norm_weight=has_norm_weight,
+            has_rope=has_rope,
+            partial_rope=partial_rope,
             num_warps=resolved_warps,
             **lds_only_fence_options(query.device),
         )
@@ -334,16 +367,28 @@ def _launch_triton_query(
 def _launch_triton_key(
     key: torch.Tensor,
     operands: PreparedKeyOperands,
+    transform: QKPrepInputs | None = None,
     *,
     num_warps: int,
 ) -> None:
-    """Launch unified Triton K64-centered per-token K quantization with optional summaries."""
+    """Launch unified Triton K64-centered K quantization with optional norm, RoPE, and summaries."""
     _batch, kv_heads, logical_length, head_dim = key.shape
     storage_length = operands.key.shape[2]
     tile_count = storage_length // TILE_ROWS
     emit_summaries = operands.key_summary is not None
     block_lengths = operands.block_lengths
     key_grid, key_heads_inner = select_block_grid(key, tile_count)
+    (
+        norm_weight,
+        cos,
+        sin,
+        norm_eps,
+        rotary_dim,
+        has_norm,
+        has_norm_weight,
+        has_rope,
+        partial_rope,
+    ) = unpack_qk_prep_inputs(transform, head_dim)
     with device_context(key.device):
         piper_prepare_key_kernel[key_grid](
             key,
@@ -354,6 +399,9 @@ def _launch_triton_key(
             operands.key_summary if operands.key_summary is not None else operands.key_scale,
             operands.key_aux if operands.key_aux is not None else operands.key_scale,
             block_lengths if block_lengths is not None else operands.key_scale,
+            norm_weight,
+            cos,
+            sin,
             logical_length,
             storage_length,
             tile_count,
@@ -363,10 +411,16 @@ def _launch_triton_key(
             key.stride(2),
             kv_heads,
             key_heads_inner,
+            norm_eps,
+            rotary_dim,
             head_dim=head_dim,
             block_n=TILE_ROWS,
             emit_summaries=emit_summaries,
             mask_block_lengths=block_lengths is not None,
+            has_norm=has_norm,
+            has_norm_weight=has_norm_weight,
+            has_rope=has_rope,
+            partial_rope=partial_rope,
             num_warps=num_warps,
             **lds_only_fence_options(key.device),
         )
@@ -411,11 +465,18 @@ def prepare_query_operand(
     emit_summaries: bool = False,
     launch_query: LaunchQueryPrepFn | None = None,
     prep_num_warps: int = 4,
+    transform: QKPrepInputs | None = None,
 ) -> tuple[PreparedQueryOperands, torch.Tensor | None]:
     """Allocate Unified K64 Q storage and quantize one BHSD query tensor (or Q chunk)."""
     if global_block_offset < 0:
         raise ValueError(f"global_block_offset must be non-negative, got {global_block_offset}")
     batch, heads, logical_length, head_dim = query.shape
+    resolved_transform = validate_qk_prep_inputs(
+        transform,
+        head_dim=head_dim,
+        logical_sequence_length=logical_length,
+        device=query.device,
+    )
     storage_length = padded_sequence_length(logical_length)
     tile_count = storage_length // TILE_ROWS
     chunk_block_lengths = block_lengths
@@ -456,7 +517,9 @@ def prepare_query_operand(
     )
     if batch > 0 and heads > 0 and tile_count > 0:
         if launch_query is not None:
-            launch_query(query, scale, operands, query_summary, chunk_block_lengths)
+            launch_query(
+                query, scale, operands, query_summary, chunk_block_lengths, resolved_transform
+            )
         else:
             _launch_triton_query(
                 query,
@@ -464,6 +527,7 @@ def prepare_query_operand(
                 operands,
                 query_summary,
                 chunk_block_lengths,
+                resolved_transform,
                 num_warps=prep_num_warps,
             )
     return operands, query_summary
@@ -477,9 +541,16 @@ def prepare_key_operand(
     emit_summaries: bool = False,
     launch_key: LaunchKeyPrepFn | None = None,
     prep_num_warps: int = 4,
+    transform: QKPrepInputs | None = None,
 ) -> PreparedKeyOperands:
     """Allocate Unified K64 K storage and quantize one BHSD key tensor."""
     batch, kv_heads, logical_length, head_dim = key.shape
+    resolved_transform = validate_qk_prep_inputs(
+        transform,
+        head_dim=head_dim,
+        logical_sequence_length=logical_length,
+        device=key.device,
+    )
     storage_length = padded_sequence_length(logical_length)
     tile_count = storage_length // TILE_ROWS
     key_int8 = torch.empty(
@@ -525,9 +596,9 @@ def prepare_key_operand(
     )
     if batch > 0 and kv_heads > 0 and tile_count > 0:
         if launch_key is not None:
-            launch_key(key, operands)
+            launch_key(key, operands, resolved_transform)
         else:
-            _launch_triton_key(key, operands, num_warps=prep_num_warps)
+            _launch_triton_key(key, operands, resolved_transform, num_warps=prep_num_warps)
     return operands
 
 

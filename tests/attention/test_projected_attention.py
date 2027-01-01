@@ -972,7 +972,9 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
         fullgraph=True,
         dynamic=True,
     )
-    torch.testing.assert_close(compiled_t(x), out_t, rtol=0, atol=0)
+    # Eager streaming fuses QK-norm/RoPE into FP32 Piper prep (no intermediate BF16 round),
+    # while compile traces prepare_attention_qkv -> piper_attention (1-2 BF16 ULPs difference).
+    torch.testing.assert_close(compiled_t(x), out_t, rtol=1e-2, atol=1e-2)
 
     # 2) Mixed ConvRotInt8 + dense weights + sliding window + no RoPE
     fix_d = _make_fixture(256, 4, 4, 64, kind="dense", seed=303, with_bias=False, with_norm=False)
@@ -1509,7 +1511,10 @@ def test_gpu_dense_weights_piper_attention_and_compile(head_dim: int, dtype: tor
             torch.cuda.synchronize()
         assert out_p is res_p
         assert any("piper_attention_" in name for name in launched_p), launched_p
-        assert any("prepare_attention_qkv" in op for op in cap_p.ops)
+        assert any("piper_prepare_query" in name for name in launched_p), launched_p
+        assert any("piper_prepare_key" in name for name in launched_p), launched_p
+        assert not any("prepare_attention_qkv" in op for op in cap_p.ops), cap_p.ops
+        assert not any("qkv_prepare_kernel" in name for name in launched_p), launched_p
         _assert_close_cos(out_p, ref_sdpa, cos_min=0.995, rtol=8e-2, atol=8e-2)
 
     out_sentinel = torch.full_like(x, 3.0)

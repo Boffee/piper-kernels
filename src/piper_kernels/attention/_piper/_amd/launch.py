@@ -24,6 +24,8 @@ from ..contracts import (
     PreparedKeyOperands,
     PreparedQueryOperands,
     PreparedValueOperands,
+    QKPrepInputs,
+    unpack_qk_prep_inputs,
 )
 from .kernels import (
     piper_attention_amd_kernel,
@@ -74,6 +76,7 @@ def launch_query_preparation(
     operands: PreparedQueryOperands,
     query_summary: torch.Tensor | None,
     block_lengths: torch.Tensor | None,
+    transform: QKPrepInputs | None = None,
 ) -> None:
     """Populate preallocated Piper Q storage via the vectorized 8-warp RDNA4 Gluon kernel."""
     batch, query_heads, query_logical_length, head_dim = query.shape
@@ -88,6 +91,17 @@ def launch_query_preparation(
     query_grid, query_heads_inner = select_block_grid(
         query, query_tiles, cols_per_program=heads_per_program
     )
+    (
+        norm_weight,
+        cos,
+        sin,
+        norm_eps,
+        rotary_dim,
+        has_norm,
+        has_norm_weight,
+        has_rope,
+        partial_rope,
+    ) = unpack_qk_prep_inputs(transform, head_dim)
     with device_context(query.device):
         piper_prepare_query_amd_kernel[query_grid](
             query,
@@ -95,6 +109,9 @@ def launch_query_preparation(
             operands.scale,
             query_summary if query_summary is not None else operands.scale,
             block_lengths if block_lengths is not None else operands.scale,
+            norm_weight,
+            cos,
+            sin,
             query_logical_length,
             query_tiles,
             query.stride(0),
@@ -103,12 +120,18 @@ def launch_query_preparation(
             query_heads,
             query_heads_inner,
             float(scale),
+            norm_eps,
+            rotary_dim,
             head_dim,
             emit_summaries,
             mask_block_lengths,
             query_mask_rows,
             head_dim == 64 and (query_heads % 2 != 0),
             _is_aligned_16b(query),
+            has_norm,
+            has_norm_weight,
+            has_rope,
+            partial_rope,
             num_warps=8,
             num_stages=1,
             **lds_only_fence_options(True),
@@ -118,6 +141,7 @@ def launch_query_preparation(
 def launch_key_preparation(
     key: torch.Tensor,
     operands: PreparedKeyOperands,
+    transform: QKPrepInputs | None = None,
 ) -> None:
     """Populate preallocated Piper K storage via the vectorized 8-warp RDNA4 Gluon kernel."""
     batch, kv_heads, kv_logical_length, head_dim = key.shape
@@ -132,6 +156,17 @@ def launch_key_preparation(
     heads_per_program = 2 if head_dim == 64 else 1
     mask_kv_heads = head_dim == 64 and (kv_heads % 2 != 0)
     key_grid, key_heads_inner = select_block_grid(key, kv_tiles, cols_per_program=heads_per_program)
+    (
+        norm_weight,
+        cos,
+        sin,
+        norm_eps,
+        rotary_dim,
+        has_norm,
+        has_norm_weight,
+        has_rope,
+        partial_rope,
+    ) = unpack_qk_prep_inputs(transform, head_dim)
     with device_context(key.device):
         piper_prepare_key_amd_kernel[key_grid](
             key,
@@ -142,6 +177,9 @@ def launch_key_preparation(
             operands.key_summary if operands.key_summary is not None else operands.key_scale,
             operands.key_aux if operands.key_aux is not None else operands.key_scale,
             block_lengths if block_lengths is not None else operands.key_scale,
+            norm_weight,
+            cos,
+            sin,
             kv_logical_length,
             kv_tiles,
             operands.sparse_key_blocks,
@@ -150,12 +188,18 @@ def launch_key_preparation(
             key.stride(2),
             kv_heads,
             key_heads_inner,
+            norm_eps,
+            rotary_dim,
             head_dim,
             emit_summaries,
             mask_block_lengths,
             kv_mask_rows,
             mask_kv_heads,
             _is_aligned_16b(key),
+            has_norm,
+            has_norm_weight,
+            has_rope,
+            partial_rope,
             num_warps=8,
             num_stages=1,
             enable_fp_fusion=False,

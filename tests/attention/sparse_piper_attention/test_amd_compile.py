@@ -303,7 +303,7 @@ def test_output_dtype_amd_compilation(dtype, head_dim, apply_coarse_residual):
     assert f'!tt.ptr<{dtype.replace("fp", "f")}> loc("output_ptr"' in compiled.asm["ttgir"]
 
 
-def _compile_preparation(
+def _compile_preparation(  # noqa: PLR0913
     architecture,
     kind,
     *,
@@ -314,6 +314,11 @@ def _compile_preparation(
     mask_rows=False,
     mask_heads=False,
     aligned_16b=True,
+    has_norm=False,
+    has_norm_weight=False,
+    has_rope=False,
+    partial_rope=False,
+    rope_dtype=None,
 ):
     kernels = {
         "query": piper_prepare_query_amd_kernel,
@@ -330,7 +335,18 @@ def _compile_preparation(
     }
     if "emit_summaries" in kernel.arg_names:
         constants["emit_summaries"] = emit_summaries
+    if "has_norm" in kernel.arg_names:
+        constants["has_norm"] = has_norm
+        constants["has_norm_weight"] = has_norm_weight
+        constants["has_rope"] = has_rope
+        constants["partial_rope"] = partial_rope
+        if not has_norm_weight:
+            constants["norm_weight_ptr"] = None
+        if not has_rope:
+            constants["cos_ptr"] = None
+            constants["sin_ptr"] = None
 
+    resolved_rope_dtype = input_dtype if rope_dtype is None else rope_dtype
     pointer_types = {
         "query_ptr": f"*{input_dtype}",
         "key_ptr": f"*{input_dtype}",
@@ -341,6 +357,9 @@ def _compile_preparation(
         "value_int8_ptr": "*i8",
         "block_lengths_ptr": "*i32",
         "value_mean_ptr": "*bf16",
+        "norm_weight_ptr": "*fp32",
+        "cos_ptr": f"*{resolved_rope_dtype}",
+        "sin_ptr": f"*{resolved_rope_dtype}",
     }
     signature = {}
     for name in kernel.arg_names:
@@ -350,7 +369,7 @@ def _compile_preparation(
             signature[name] = pointer_types[name]
         elif name.endswith("_ptr"):
             signature[name] = "*fp32"
-        elif name == "softmax_scale":
+        elif name in ("softmax_scale", "norm_eps"):
             signature[name] = "fp32"
         else:
             signature[name] = "i32"
@@ -450,5 +469,74 @@ def test_vectorized_preparation_odd_heads_unaligned_and_fp32_smoke(kind, archite
         mask_rows=True,
         mask_heads=(head_dim == 64),
         aligned_16b=False,
+    )
+    assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
+
+
+@pytest.mark.parametrize("architecture", ["gfx1200", "gfx1201"])
+@pytest.mark.parametrize("kind", ["query", "key"])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("emit_summaries", [False, True], ids=["dense", "sparse"])
+@pytest.mark.parametrize("partial_rope", [False, True], ids=["full-rope", "partial-rope"])
+def test_vectorized_fused_qk_norm_rope_preparation_compiles_zero_spills_rdna4(
+    architecture,
+    kind,
+    head_dim,
+    emit_summaries,
+    partial_rope,
+):
+    """Verify fused RMSNorm + full/partial RoPE Q/K prep compiles zero-spill across RDNA4."""
+    kernel, compiled = _compile_preparation(
+        architecture,
+        kind,
+        head_dim=head_dim,
+        input_dtype="bf16",
+        emit_summaries=emit_summaries,
+        mask_block_lengths=True,
+        mask_rows=True,
+        mask_heads=(head_dim == 64),
+        aligned_16b=True,
+        has_norm=True,
+        has_norm_weight=True,
+        has_rope=True,
+        partial_rope=partial_rope,
+    )
+    amdgcn = assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
+    assert "global_load_b128" in amdgcn
+    assert "ds_swizzle_b32" in amdgcn
+    assert "norm_eps" in kernel.do_not_specialize
+    assert "rotary_dim" in kernel.do_not_specialize
+
+
+@pytest.mark.parametrize(
+    ("input_dtype", "rope_dtype", "emit_summaries", "partial_rope"),
+    [
+        pytest.param("bf16", "fp32", False, False, id="bf16-fp32rope-dense-full"),
+        pytest.param("bf16", "fp32", True, True, id="bf16-fp32rope-sparse-partial"),
+        pytest.param("fp32", "fp32", False, False, id="fp32-fp32rope-dense-full"),
+    ],
+)
+def test_vectorized_fused_qk_d256_fp32_rope_zero_spills_rdna4(
+    input_dtype,
+    rope_dtype,
+    emit_summaries,
+    partial_rope,
+):
+    """Regression: dense ragged D=256 key prep with FP32 RoPE tables must compile zero-spill."""
+    _kernel, compiled = _compile_preparation(
+        "gfx1201",
+        "key",
+        head_dim=256,
+        input_dtype=input_dtype,
+        rope_dtype=rope_dtype,
+        emit_summaries=emit_summaries,
+        mask_block_lengths=emit_summaries,
+        mask_rows=True,
+        mask_heads=False,
+        aligned_16b=True,
+        has_norm=True,
+        has_norm_weight=True,
+        has_rope=True,
+        partial_rope=partial_rope,
     )
     assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)

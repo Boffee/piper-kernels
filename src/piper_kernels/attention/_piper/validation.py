@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import torch
 
-from piper_kernels._validation import validate_nonnegative_int, validate_positive_finite_float
+from piper_kernels._validation import (
+    require_strided,
+    validate_nonnegative_int,
+    validate_positive_finite_float,
+)
 from piper_kernels.attention._validation import (
     decode_op_window_bound,
     normalize_window_bounds,
@@ -20,6 +24,7 @@ from .contracts import (
     SUPPORTED_HEAD_DIMS,
     TILE_ROWS,
     PreparedContextOperands,
+    QKPrepInputs,
     padded_sequence_length,
     value_storage_shape,
 )
@@ -710,6 +715,84 @@ def validate_sparse_attention_inputs(
     )
 
 
+def validate_qk_prep_inputs(
+    transform: QKPrepInputs | None,
+    *,
+    head_dim: int,
+    logical_sequence_length: int,
+    device: torch.device,
+) -> QKPrepInputs | None:
+    """Validate optional fused RMSNorm + split-half RoPE inputs for Q/K preparation.
+
+    Returns ``None`` when ``transform`` is ``None`` or an identity no-op transform.
+    """
+    if transform is None:
+        return None
+    if not isinstance(transform, QKPrepInputs):
+        raise TypeError("QKPrepInputs must be a QKPrepInputs instance or None")
+    if transform.norm_eps is None:
+        if transform.norm_weight is not None:
+            raise ValueError("QKPrepInputs norm_weight requires norm_eps")
+    else:
+        validate_positive_finite_float(
+            transform.norm_eps, "QKPrepInputs norm_eps must be finite and positive"
+        )
+        if transform.norm_weight is not None:
+            w = transform.norm_weight
+            require_strided(w, name="QKPrepInputs norm_weight", allow_neg_conj=False)
+            if (
+                w.ndim != 1
+                or w.shape[0] != head_dim
+                or w.dtype not in SUPPORTED_DTYPES
+                or w.device != device
+                or not w.is_contiguous()
+            ):
+                raise ValueError(
+                    f"QKPrepInputs norm_weight must be a contiguous 1-D FP16/BF16/FP32 "
+                    f"tensor of shape ({head_dim},) on {device}"
+                )
+    if (transform.cos is None) != (transform.sin is None):
+        raise ValueError("QKPrepInputs cos and sin must both be provided or both None")
+    if transform.cos is not None:
+        assert transform.sin is not None
+        cos, sin = transform.cos, transform.sin
+        require_strided(cos, name="QKPrepInputs cos", allow_neg_conj=False)
+        require_strided(sin, name="QKPrepInputs sin", allow_neg_conj=False)
+        if (
+            cos.ndim != 2
+            or sin.ndim != 2
+            or cos.shape != sin.shape
+            or cos.dtype not in SUPPORTED_DTYPES
+            or sin.dtype is not cos.dtype
+            or cos.device != device
+            or sin.device != device
+            or not cos.is_contiguous()
+            or not sin.is_contiguous()
+        ):
+            raise ValueError(
+                f"QKPrepInputs cos/sin must be matching contiguous 2-D FP16/BF16/FP32 "
+                f"tensors on {device}"
+            )
+        seq_len, rotary_dim = cos.shape
+        if (
+            isinstance(rotary_dim, bool)
+            or not isinstance(rotary_dim, int)
+            or rotary_dim < 2
+            or rotary_dim > head_dim
+            or rotary_dim % 2 != 0
+        ):
+            raise ValueError(
+                f"QKPrepInputs rotary_dim must be an even integer in [2, {head_dim}], "
+                f"got {rotary_dim}"
+            )
+        if seq_len < logical_sequence_length:
+            raise ValueError(
+                f"QKPrepInputs cos/sin length ({seq_len}) must cover "
+                f"logical_sequence_length ({logical_sequence_length})"
+            )
+    return None if transform.is_identity else transform
+
+
 def quantized_attention_output_sequence_length(
     query: torch.Tensor,
     logical_sequence_length: int,
@@ -737,6 +820,7 @@ __all__ = [
     "validate_op_window_bound",
     "validate_output_dtype",
     "validate_piper_attention_inputs",
+    "validate_qk_prep_inputs",
     "validate_quantized_kv_storage",
     "validate_quantized_sparse_piper_query",
     "validate_query_summary",

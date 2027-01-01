@@ -13,7 +13,6 @@ from ._budget import (
     _RATIO_SCALE,
     _normalize_ratio_profile,
     _resolve_head_keep_blocks,
-    _resolve_route_layout,
     _SparsePiperRatioProfile,
 )
 from ._coarse import _apply_coarse_attention_residual_unchecked
@@ -490,20 +489,11 @@ def _sparse_piper_attention_op(  # noqa: PLR0913, PLR0917
             routing_mode=routing_mode,
             block_lengths=block_lengths,
         )
-    layout = (
-        None
-        if ratio_profile.is_zero
-        else _resolve_route_layout(
-            ratio_profile.expand_units(query.shape[2]),
-            sparse_key_blocks,
-            query.device,
-        )
-    )
     return dispatch.run_sparse_piper_attention(
         query,
         key,
         value,
-        layout,
+        ratio_profile,
         sparse_key_blocks=sparse_key_blocks,
         sparse_query_blocks=sparse_query_blocks,
         scale=scale,
