@@ -1,12 +1,44 @@
-"""Portable reference for Sage-style per-token INT8 Q/K quantization."""
+"""Portable PyTorch reference helpers for Piper signed-Hadamard Q/K quantization."""
 
 from __future__ import annotations
 
+import math
+
 import torch
 
-from ._rotation import rotate_signed_hadamard_heads
+from . import SIGNED_HADAMARD_MASK, SUPPORTED_HEAD_DIMS
 
 SCALE_EPSILON = 1e-7
+
+
+def rotate_signed_hadamard_heads(value: torch.Tensor) -> torch.Tensor:
+    """Apply the fixed signed, normalized Hadamard rotation to D64, D128, or D256 heads."""
+    head_dim = value.shape[-1]
+    if head_dim not in SUPPORTED_HEAD_DIMS:
+        supported = ", ".join(map(str, SUPPORTED_HEAD_DIMS))
+        raise ValueError(
+            f"signed Hadamard head dimension must be one of {supported}, got {head_dim}"
+        )
+
+    offsets = torch.arange(head_dim, device=value.device)
+    word_index = offsets // 32
+    selected = torch.full_like(word_index, SIGNED_HADAMARD_MASK[-1], dtype=torch.int64)
+    for index in range(len(SIGNED_HADAMARD_MASK) - 2, -1, -1):
+        selected = torch.where(word_index == index, SIGNED_HADAMARD_MASK[index], selected)
+    signs = 2 * ((selected >> (offsets % 32)) & 1) - 1
+    rotated = value.float() * signs
+    butterfly_distance = 1
+    while butterfly_distance < head_dim:
+        grouped = rotated.reshape(
+            *rotated.shape[:-1],
+            -1,
+            2,
+            butterfly_distance,
+        )
+        low, high = grouped.unbind(dim=-2)
+        rotated = torch.stack((low + high, low - high), dim=-2).flatten(-3)
+        butterfly_distance *= 2
+    return rotated * (1.0 / math.sqrt(head_dim))
 
 
 def _pad_sequence(value: torch.Tensor, multiple: int) -> tuple[torch.Tensor, int]:
@@ -35,46 +67,12 @@ def quantize_per_token(
     return quantized, scale
 
 
-def quantize_centered_query_key(
-    query: torch.Tensor,
-    key_centered: torch.Tensor,
-    *,
-    quantization_range: int = 127,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Rotate and per-token quantize Q and already-centered K without global mean subtraction."""
-    query_int8, query_scale = quantize_per_token(
-        rotate_signed_hadamard_heads(query.float()),
-        quantization_range,
-    )
-    key_int8, key_scale = quantize_per_token(
-        rotate_signed_hadamard_heads(key_centered.float()),
-        quantization_range,
-    )
-    return query_int8, key_int8, query_scale, key_scale
-
-
-def quantize_query_key(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    *,
-    quantization_range: int = 127,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Center and smooth K, then per-token quantize signed-Hadamard Q/K."""
-    key_float = key.float()
-    key_centered = key_float - key_float.mean(dim=2, keepdim=True)
-    return quantize_centered_query_key(
-        query,
-        key_centered,
-        quantization_range=quantization_range,
-    )
-
-
 def encode_residual_int8(
     values: torch.Tensor,
     *,
     quantization_range: int = 127,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Encode an FP32 vector as a two-term INT8 residual expansion along dim=-1."""
+    """Encode an FP32 vector as a two-term INT8 residual expansion along ``dim=-1``."""
     values_float = values.float()
     scale_0 = values_float.abs().amax(dim=-1, keepdim=True) / quantization_range + SCALE_EPSILON
     quantized_0 = (
@@ -136,8 +134,7 @@ def quantize_tile_centered_query_key(
 __all__ = [
     "SCALE_EPSILON",
     "encode_residual_int8",
-    "quantize_centered_query_key",
     "quantize_per_token",
-    "quantize_query_key",
     "quantize_tile_centered_query_key",
+    "rotate_signed_hadamard_heads",
 ]

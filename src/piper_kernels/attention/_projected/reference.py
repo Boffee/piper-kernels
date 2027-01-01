@@ -1,4 +1,4 @@
-"""General format-polymorphic GPU execution and Q-chunking for ``projected_attention``."""
+"""General format-polymorphic GPU execution and streaming INT8 K/V for ``projected_attention``."""
 
 from __future__ import annotations
 
@@ -18,12 +18,21 @@ from piper_kernels._validation import (
     balance_chunk_size,
 )
 from piper_kernels.attention._piper import (
+    dispatch as piper_dispatch,
+)
+from piper_kernels.attention._piper import (
     piper_attention,
     sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
-from piper_kernels.attention._piper.contracts import TILE_ROWS as _PIPER_TILE_ROWS
+from piper_kernels.attention._piper.contracts import (
+    TILE_ROWS as _PIPER_TILE_ROWS,
+)
+from piper_kernels.attention._piper.contracts import (
+    SparsePiperBackend,
+)
 from piper_kernels.attention._qkv_prepare import prepare_attention_qkv
+from piper_kernels.ops._linear import dispatch as linear_dispatch
 from piper_kernels.ops._linear.ops import linear_projections, prepare_input
 from piper_kernels.ops._linear.validation import (
     is_convrot_int8,
@@ -34,6 +43,11 @@ from piper_kernels.weights._dispatch import QuantizedWeight
 
 from ._specs import QUANTIZED_PARAM_DTYPES, is_static_int, optional_contiguous, resolve_neg_conj
 from .validation import ProjectedAttentionPlan
+
+DEFAULT_QUERY_CHUNK_ROWS = 8192
+# Keep tiny decode/short-batch calls on unchunked linear_projections so sibling Q/K/V
+# projections retain multi-GEMV / multi-GEMM fusion and joint qkv_prepare.
+_SMALL_BATCH_UNCHUNKED_ROWS = 16
 
 
 def contiguous_for_convrot_norm(tensor: torch.Tensor) -> torch.Tensor:
@@ -192,6 +206,27 @@ def _all_share_convrot_prep(weights: Sequence[torch.Tensor]) -> bool:
     )
 
 
+def _format_gate(
+    attn_gate: torch.Tensor | None,
+    *,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    q_heads: int,
+    head_dim: int,
+    batch_idx: int | None = None,
+) -> torch.Tensor | None:
+    if attn_gate is None:
+        return None
+    sliced = attn_gate if batch_idx is None else attn_gate[batch_idx]
+    if attn_gate.ndim == 4:
+        is_per_head = sliced.shape[-1] == 1
+        raw = sliced.squeeze(-1) if is_per_head else sliced
+        width = q_heads if is_per_head else q_heads * head_dim
+    else:
+        raw = sliced
+        width = sliced.shape[-1]
+    return resolve_neg_conj(raw).reshape(*leading_shape, width).contiguous()
+
+
 def _project_output(
     attended: torch.Tensor,
     weight: torch.Tensor,
@@ -200,20 +235,13 @@ def _project_output(
     attn_gate: torch.Tensor | None,
 ) -> torch.Tensor:
     batch, seq_len, q_heads, head_dim = attended.shape
-    width = q_heads * head_dim
-    merged = attended.reshape(batch, seq_len, width)
-    gate_3d: torch.Tensor | None = None
-    if attn_gate is not None:
-        gate_raw = (
-            (
-                attn_gate.squeeze(-1)
-                if attn_gate.shape[-1] == 1
-                else attn_gate.reshape(batch, seq_len, width)
-            )
-            if attn_gate.ndim == 4
-            else attn_gate
-        )
-        gate_3d = resolve_neg_conj(gate_raw).contiguous()
+    merged = attended.reshape(batch, seq_len, q_heads * head_dim)
+    gate_3d = _format_gate(
+        attn_gate,
+        leading_shape=(batch, seq_len),
+        q_heads=q_heads,
+        head_dim=head_dim,
+    )
     (proj,) = linear_projections(
         merged,
         [_projection_spec(weight, bias)],
@@ -221,6 +249,68 @@ def _project_output(
         input_gate_type="sigmoid",
     )
     return proj
+
+
+def _project_output_into_target(
+    attended_chunk: torch.Tensor,
+    target_slice: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    attn_gate: torch.Tensor | None,
+) -> None:
+    """Project one attention chunk directly into ``target_slice`` (no ``proj_chunk`` copy).
+
+    When ``weight`` is a quantized ConvRot weight, ``attended_chunk`` may safely alias
+    ``target_slice`` because ``prepare_input`` reads the full contiguous slice into a
+    separate INT8 buffer before the GEMM writes ``target_slice``. For unquantized
+    ``weight``, ``attended_chunk`` must be disjoint from ``target_slice``.
+    """
+    batch, chunk_rows, q_heads, head_dim = attended_chunk.shape
+    q_width = q_heads * head_dim
+    out_features = target_slice.shape[-1]
+    single_flat = target_slice.is_contiguous() and attended_chunk.is_contiguous()
+    slices: Sequence[tuple[int | None, int, torch.Tensor, torch.Tensor]] = (
+        (
+            (
+                None,
+                batch * chunk_rows,
+                attended_chunk.view(batch * chunk_rows, q_width),
+                target_slice.view(batch * chunk_rows, out_features),
+            ),
+        )
+        if single_flat
+        else tuple(
+            (
+                b,
+                chunk_rows,
+                attended_chunk[b].view(chunk_rows, q_width),
+                target_slice[b].view(chunk_rows, out_features),
+            )
+            for b in range(batch)
+        )
+    )
+    canonical_bias = optional_contiguous(bias)
+    for batch_idx, rows, merged_2d, target_2d in slices:
+        gate_2d = _format_gate(
+            attn_gate,
+            leading_shape=(rows,),
+            q_heads=q_heads,
+            head_dim=head_dim,
+            batch_idx=batch_idx,
+        )
+        prepared_o = prepare_input(
+            merged_2d,
+            weight,
+            input_gate=gate_2d,
+            input_gate_type="sigmoid",
+        )
+        linear_dispatch.execute_validated_linear_prepared(
+            prepared_o,
+            weight,
+            canonical_bias,
+            out=target_2d,
+        )
 
 
 def _slice_seq_broadcast(
@@ -294,12 +384,11 @@ def _slice_seq_residual(
     return chunk_res, _slice_seq_broadcast(res.gate, start, stop), None
 
 
-def _plan_general_q_chunk_rows(plan: ProjectedAttentionPlan, *, pre_prepared_primary: bool) -> int:
-    """Return bounded Q chunk length for general dense attention, or ``0`` to run unchunked."""
+def _can_use_streaming_dense(plan: ProjectedAttentionPlan) -> bool:
     if (
         plan.sparse.config is not None
         or plan.is_meta_or_fake
-        or (torch.compiler.is_compiling() and plan.workspace_bytes is None)
+        or torch.compiler.is_compiling()
         or not is_static_int(plan.batch)
         or not is_static_int(plan.seq_q)
         or not is_static_int(plan.seq_kv)
@@ -308,103 +397,151 @@ def _plan_general_q_chunk_rows(plan: ProjectedAttentionPlan, *, pre_prepared_pri
         or (plan.window_left is not None and not is_static_int(plan.window_left))
         or (plan.window_right is not None and not is_static_int(plan.window_right))
     ):
-        return 0
+        return False
+    return plan.batch * plan.seq_q > _SMALL_BATCH_UNCHUNKED_ROWS and plan.seq_kv > 0
+
+
+def _plan_streaming_q_chunk_rows(
+    plan: ProjectedAttentionPlan,
+    *,
+    pre_prepared_primary: bool,
+    reuse_target_for_attention: bool,
+) -> int:
+    """Choose an aligned Q chunk length capped at ``DEFAULT_QUERY_CHUNK_ROWS`` and budget."""
+    assert isinstance(plan.batch, int)
+    assert isinstance(plan.seq_q, int)
+    assert isinstance(plan.in_features, int)
     batch, seq_q = plan.batch, plan.seq_q
-    if seq_q <= _PIPER_TILE_ROWS:
-        return 0
     q_width = plan.q_heads * plan.head_dim
     elem_bytes = plan.dtype.itemsize
     w = plan.weights
     has_q_transform = plan.transform.q_norm is not None or plan.transform.cos is not None
 
-    # Live per-Q-row scratch (tiled K64 Piper never materializes O(S^2) scores):
-    # Q (+ QK-norm/RoPE), Piper Q quant scratch, attention output, optional projected gate,
-    # and ConvRot/norm prep scratch.
-    per_row = batch * q_width * (elem_bytes * (3 if has_q_transform else 2) + 1)
-    if w.attn_gate is not None:
-        per_row += batch * w.attn_gate.shape[0] * elem_bytes
-    if isinstance(w.o, QuantizedWeight):
-        per_row += batch * q_width
-    if not pre_prepared_primary:
-        if isinstance(w.q, QuantizedWeight):
-            per_row += batch * plan.in_features
-        elif plan.norm is not None:
-            per_row += batch * plan.in_features * elem_bytes
+    attn_buf_bytes = 0 if reuse_target_for_attention else batch * q_width * elem_bytes
+    gate_bytes = 0 if w.attn_gate is None else batch * w.attn_gate.shape[0] * elem_bytes
+    if pre_prepared_primary:
+        primary_chunk_bytes = 0
+    elif isinstance(w.q, QuantizedWeight):
+        primary_chunk_bytes = batch * plan.in_features
+    elif plan.norm is not None:
+        primary_chunk_bytes = batch * plan.in_features * elem_bytes
+    else:
+        primary_chunk_bytes = 0
+
+    q_prep_bytes = batch * q_width * max(elem_bytes * (2 if has_q_transform else 1), elem_bytes + 1)
+    # attended_chunk is allocated only after Q prep frees BF16 Q/norm scratch, so it never
+    # coexists with prep_peak; PyTorch's caching allocator reuses the freed Q block in O(1).
+    prep_peak = gate_bytes + primary_chunk_bytes + q_prep_bytes
+    o_peak = (
+        attn_buf_bytes
+        + gate_bytes
+        + (batch * q_width if isinstance(w.o, QuantizedWeight) else 0)
+        + (batch * plan.out_features * elem_bytes if plan.residual.residual is not None else 0)
+    )
+    per_row = max(prep_peak, o_peak)
 
     budget = DEFAULT_WORKSPACE_BYTES if plan.workspace_bytes is None else plan.workspace_bytes
-    if seq_q * per_row <= budget:
-        return 0
-    fit_rows = max(
-        _PIPER_TILE_ROWS, (budget // max(1, per_row) // _PIPER_TILE_ROWS) * _PIPER_TILE_ROWS
-    )
+    assert isinstance(budget, int)
+    if seq_q <= DEFAULT_QUERY_CHUNK_ROWS and seq_q * per_row <= budget:
+        return seq_q
+
+    raw_rows = max(_PIPER_TILE_ROWS, budget // max(1, per_row))
     granularity = 2 * _PIPER_TILE_ROWS
-    alignment = granularity if fit_rows >= granularity else _PIPER_TILE_ROWS
-    max_rows = max(alignment, (fit_rows // alignment) * alignment)
-    resolved = balance_chunk_size(seq_q, max_rows, alignment=alignment)
-    return 0 if seq_q <= resolved else resolved
+    alignment = granularity if raw_rows >= granularity else _PIPER_TILE_ROWS
+    cap = max(alignment, (min(DEFAULT_QUERY_CHUNK_ROWS, raw_rows) // alignment) * alignment)
+    return balance_chunk_size(seq_q, cap, alignment=alignment) if seq_q > cap else seq_q
 
 
-def _run_dense_attention_chunk(
-    q_chunk: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    plan: ProjectedAttentionPlan,
+def _project_kv_operand(
+    source: torch.Tensor | PreparedActivation,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
     *,
-    q_start: int,
-    q_end: int,
+    norm: Norm | None,
+    chunk_rows: int,
+    batch: int,
     seq_kv: int,
+    device: torch.device,
+    dtype: torch.dtype,
 ) -> torch.Tensor:
-    eff_left = plan.window_left
-    eff_right = 0 if plan.is_causal else plan.window_right
-    k_lo = 0 if eff_left is None else max(0, q_start - eff_left)
-    k_hi = seq_kv if eff_right is None else min(seq_kv, q_end + eff_right)
-    if k_lo >= k_hi:
-        zero_out = torch.zeros_like(q_chunk)
-        if plan.sinks is None:
-            return zero_out
-        bad_sink = torch.isnan(plan.sinks) | torch.isposinf(plan.sinks)
-        return torch.where(bad_sink.view(1, 1, -1, 1), float("nan"), zero_out)
-
-    shift = q_start - k_lo
-    chunk_wl = None if eff_left is None else eff_left - shift
-    chunk_wr = None if eff_right is None else eff_right + shift
-    k_slice = k if (k_lo == 0 and k_hi == seq_kv) else k[:, k_lo:k_hi]
-    v_slice = v if (k_lo == 0 and k_hi == seq_kv) else v[:, k_lo:k_hi]
-    use_causal = (
-        plan.is_causal and chunk_wl is None and chunk_wr == 0 and (q_end - q_start) == (k_hi - k_lo)
-    )
-    return piper_attention(
-        q_chunk,
-        k_slice,
-        v_slice,
-        scale=plan.eff_scale,
-        is_causal=use_causal,
-        window_left=chunk_wl,
-        window_right=None if use_causal else chunk_wr,
-        sinks=plan.sinks,
-    )
+    """Project one K or V operand, chunking unquantized pre-norm to avoid full BF16 norm bloat."""
+    if norm is None or isinstance(source, PreparedActivation) or seq_kv <= chunk_rows:
+        return _project_siblings(source, [(weight, bias)], norm=norm)[0]
+    projected = torch.empty((batch, seq_kv, weight.shape[0]), device=device, dtype=dtype)
+    for start in range(0, seq_kv, chunk_rows):
+        stop = min(start + chunk_rows, seq_kv)
+        chunk_in = source[:, start:stop].contiguous()
+        chunk_norm = _slice_seq_norm(norm, batch=batch, seq_q=seq_kv, start=start, stop=stop)
+        (chunk_out,) = _project_siblings(chunk_in, [(weight, bias)], norm=chunk_norm)
+        projected[:, start:stop].copy_(chunk_out)
+    return projected
 
 
-def _run_chunked_dense_general(
+def _prepare_streaming_primary(
     input: torch.Tensor | PreparedActivation,  # noqa: A002
     plan: ProjectedAttentionPlan,
     *,
-    chunk_q: int,
-    prepared_primary: PreparedActivation | None,
-) -> torch.Tensor:
-    assert isinstance(plan.batch, int)
+    reuse_target_for_attention: bool,
+) -> tuple[int, torch.Tensor | PreparedActivation, Norm | None]:
+    """Plan Q chunk size and prepare shared primary input (ConvRot INT8 or single-chunk norm)."""
     assert isinstance(plan.seq_q, int)
-    assert isinstance(plan.seq_kv, int)
-    batch, seq_q, seq_kv = plan.batch, plan.seq_q, plan.seq_kv
-    w, t, res = plan.weights, plan.transform, plan.residual
-
-    kv_source = (
-        prepared_primary
-        if (prepared_primary is not None and plan.kv_is_primary)
-        else plan.kv_source
+    w = plan.weights
+    shared_self_weights: list[torch.Tensor] = [w.q, w.k, w.v]
+    if w.attn_gate is not None:
+        shared_self_weights.append(w.attn_gate)
+    can_pre_prepare_primary = (
+        plan.kv_is_primary
+        and not isinstance(input, PreparedActivation)
+        and _all_share_convrot_prep(shared_self_weights)
     )
-    kv_norm = plan.norm if (plan.kv_is_primary and prepared_primary is None) else None
-    k_proj, v_proj = _project_siblings(kv_source, [(w.k, w.k_bias), (w.v, w.v_bias)], norm=kv_norm)
+    chunk_q = _plan_streaming_q_chunk_rows(
+        plan,
+        pre_prepared_primary=(isinstance(input, PreparedActivation) or can_pre_prepare_primary),
+        reuse_target_for_attention=reuse_target_for_attention,
+    )
+
+    if isinstance(input, PreparedActivation):
+        return chunk_q, input, None
+    if can_pre_prepare_primary:
+        prep_in = contiguous_for_convrot_norm(input) if plan.norm is not None else input
+        return chunk_q, prepare_input(prep_in, w.q, norm=plan.norm), None
+    if plan.kv_is_primary and plan.norm is not None and chunk_q == plan.seq_q:
+        unq_weight = next(
+            (wt for wt in shared_self_weights if not isinstance(wt, QuantizedWeight)), None
+        )
+        if unq_weight is not None:
+            normed = prepare_input(
+                contiguous_for_convrot_norm(input), unq_weight, norm=plan.norm
+            ).data
+            return chunk_q, normed, None
+    return chunk_q, input, plan.norm
+
+
+def _prepare_streaming_kv_context(
+    kv_source: torch.Tensor | PreparedActivation,
+    kv_norm: Norm | None,
+    plan: ProjectedAttentionPlan,
+    *,
+    chunk_rows: int,
+    backend: SparsePiperBackend,
+) -> piper_dispatch.PreparedQuantizedSparsePiperContext:
+    """Stream K -> Piper INT8 (free BF16 K), then V -> Piper INT8 (free BF16 V)."""
+    assert isinstance(plan.batch, int)
+    assert isinstance(plan.seq_kv, int)
+    batch, seq_kv = plan.batch, plan.seq_kv
+    w, t = plan.weights, plan.transform
+
+    k_proj = _project_kv_operand(
+        kv_source,
+        w.k,
+        w.k_bias,
+        norm=kv_norm,
+        chunk_rows=chunk_rows,
+        batch=batch,
+        seq_kv=seq_kv,
+        device=plan.device,
+        dtype=plan.dtype,
+    )
     k = _prepare_single_qk(
         k_proj.view(batch, seq_kv, plan.kv_heads, plan.head_dim),
         is_query=False,
@@ -413,7 +550,115 @@ def _run_chunked_dense_general(
         sin=t.k_sin,
     )
     del k_proj
-    v = v_proj.view(batch, seq_kv, plan.kv_heads, plan.head_dim)
+    prepared_k = backend.prepare_key(k.transpose(1, 2))
+    del k
+
+    v_proj = _project_kv_operand(
+        kv_source,
+        w.v,
+        w.v_bias,
+        norm=kv_norm,
+        chunk_rows=chunk_rows,
+        batch=batch,
+        seq_kv=seq_kv,
+        device=plan.device,
+        dtype=plan.dtype,
+    )
+    prepared_v = backend.prepare_value(
+        v_proj.view(batch, seq_kv, plan.kv_heads, plan.head_dim).transpose(1, 2)
+    )
+    del v_proj
+    return piper_dispatch.build_dense_context(
+        prepared_k,
+        prepared_v,
+        num_query_heads=plan.q_heads,
+        backend=backend,
+        validate=False,
+    )
+
+
+def _project_streaming_q_chunk(
+    q_source: torch.Tensor | PreparedActivation,
+    q_norm: Norm | None,
+    plan: ProjectedAttentionPlan,
+    *,
+    q_start: int,
+    q_end: int,
+    q_specs: Sequence[tuple[torch.Tensor, torch.Tensor | None]],
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Project one query chunk (and optional projected gate) from ``q_source``."""
+    assert isinstance(plan.batch, int)
+    assert isinstance(plan.seq_q, int)
+    full_seq = (q_end - q_start) == plan.seq_q
+    if full_seq:
+        q_in_chunk, chunk_norm = q_source, q_norm
+    elif isinstance(q_source, PreparedActivation):
+        q_in_chunk, chunk_norm = _slice_prepared_seq(q_source, q_start, q_end), None
+    else:
+        q_in_chunk = q_source[:, q_start:q_end].contiguous()
+        chunk_norm = (
+            None
+            if q_norm is None
+            else _slice_seq_norm(
+                q_norm, batch=plan.batch, seq_q=plan.seq_q, start=q_start, stop=q_end
+            )
+        )
+    projected_q = _project_siblings(q_in_chunk, q_specs, norm=chunk_norm)
+    if plan.weights.attn_gate is None:
+        chunk_gate = None if plan.attn_gate is None else plan.attn_gate[:, q_start:q_end]
+        return projected_q[0], chunk_gate
+    return projected_q[0], projected_q[1]
+
+
+def _finalize_streaming_chunk(
+    attended_chunk: torch.Tensor,
+    target_slice: torch.Tensor,
+    plan: ProjectedAttentionPlan,
+    *,
+    q_start: int,
+    q_end: int,
+    chunk_gate: torch.Tensor | None,
+) -> None:
+    """Project one attention chunk and apply any residual/gate into ``target_slice``."""
+    assert isinstance(plan.batch, int)
+    assert isinstance(plan.seq_q, int)
+    w, res = plan.weights, plan.residual
+    if res.residual is None:
+        _project_output_into_target(
+            attended_chunk,
+            target_slice,
+            w.o,
+            w.o_bias,
+            attn_gate=chunk_gate,
+        )
+        return
+    proj_chunk = _project_output(attended_chunk, w.o, w.o_bias, attn_gate=chunk_gate)
+    chunk_res, chunk_res_gate, chunk_res_idx = _slice_seq_residual(
+        plan, batch=plan.batch, seq_q=plan.seq_q, start=q_start, stop=q_end
+    )
+    apply_optional_residual(
+        proj_chunk,
+        residual=chunk_res,
+        residual_gate=chunk_res_gate,
+        residual_gate_indices=chunk_res_idx,
+        python_indexing=res.python_indexing,
+        out=target_slice,
+    )
+
+
+def _run_streaming_dense_general(
+    input: torch.Tensor | PreparedActivation,  # noqa: A002
+    plan: ProjectedAttentionPlan,
+    *,
+    backend: SparsePiperBackend,
+) -> torch.Tensor:
+    """Stream K -> Piper INT8, V -> Piper INT8, then chunked Q -> attention -> O into target."""
+    assert isinstance(plan.batch, int)
+    assert isinstance(plan.seq_q, int)
+    assert isinstance(plan.seq_kv, int)
+    batch, seq_q, seq_kv = plan.batch, plan.seq_q, plan.seq_kv
+    q_width = plan.q_heads * plan.head_dim
+    w, t, res = plan.weights, plan.transform, plan.residual
 
     direct_out = (
         res.out is not None
@@ -421,62 +666,99 @@ def _run_chunked_dense_general(
         and not res.out_aliases_operand
         and not res.out_aliases_residual
     )
-    target = (
-        res.out
-        if direct_out
-        else torch.empty((batch, seq_q, plan.out_features), device=plan.device, dtype=plan.dtype)
+    reuse_target_for_attention = (
+        res.residual is None and plan.out_features >= q_width and isinstance(w.o, QuantizedWeight)
     )
-    assert target is not None
+    chunk_q, q_source, q_norm = _prepare_streaming_primary(
+        input, plan, reuse_target_for_attention=reuse_target_for_attention
+    )
+    kv_source = q_source if plan.kv_is_primary else plan.kv_source
+    kv_norm = q_norm if plan.kv_is_primary else None
+    context = _prepare_streaming_kv_context(
+        kv_source,
+        kv_norm,
+        plan,
+        chunk_rows=chunk_q,
+        backend=backend,
+    )
+    del kv_source
 
+    target: torch.Tensor | None = res.out if direct_out else None
     q_specs: list[tuple[torch.Tensor, torch.Tensor | None]] = [(w.q, w.q_bias)]
     if w.attn_gate is not None:
         q_specs.append((w.attn_gate, w.attn_gate_bias))
-    q_source = prepared_primary if prepared_primary is not None else input
+    dense_launch = piper_dispatch.resolve_dense_launch_inputs(
+        query_end=seq_q,
+        key_length=seq_kv,
+        is_causal=plan.is_causal,
+        window_left=plan.window_left,
+        window_right=plan.window_right,
+    )
 
     for q_start in range(0, seq_q, chunk_q):
         q_end = min(q_start + chunk_q, seq_q)
-        if isinstance(q_source, PreparedActivation):
-            q_in_chunk: torch.Tensor | PreparedActivation = _slice_prepared_seq(
-                q_source, q_start, q_end
-            )
-            chunk_norm = None
-        else:
-            q_in_chunk = q_source[:, q_start:q_end].contiguous()
-            chunk_norm = (
-                None
-                if plan.norm is None
-                else _slice_seq_norm(plan.norm, batch=batch, seq_q=seq_q, start=q_start, stop=q_end)
-            )
-        projected_q = _project_siblings(q_in_chunk, q_specs, norm=chunk_norm)
+        chunk_rows = q_end - q_start
+        q_proj_chunk, chunk_gate = _project_streaming_q_chunk(
+            q_source,
+            q_norm,
+            plan,
+            q_start=q_start,
+            q_end=q_end,
+            q_specs=q_specs,
+        )
+        if q_end == seq_q and q_source is not input:
+            q_source = input
         q_chunk = _prepare_single_qk(
-            projected_q[0].view(batch, q_end - q_start, plan.q_heads, plan.head_dim),
+            q_proj_chunk.view(batch, chunk_rows, plan.q_heads, plan.head_dim),
             is_query=True,
             norm=t.q_norm,
             cos=None if t.cos is None else t.cos[q_start:q_end],
             sin=None if t.sin is None else t.sin[q_start:q_end],
         )
-        chunk_gate = (
-            projected_q[1]
-            if w.attn_gate is not None
-            else (None if plan.attn_gate is None else plan.attn_gate[:, q_start:q_end])
-        )
-        attended_chunk = _run_dense_attention_chunk(
-            q_chunk, k, v, plan, q_start=q_start, q_end=q_end, seq_kv=seq_kv
+        del q_proj_chunk
+        prepared_q = backend.prepare_query(
+            q_chunk.transpose(1, 2),
+            plan.eff_scale,
+            global_block_offset=q_start // _PIPER_TILE_ROWS,
         )
         del q_chunk
-        proj_chunk = _project_output(attended_chunk, w.o, w.o_bias, attn_gate=chunk_gate)
-        chunk_res, chunk_res_gate, chunk_res_idx = _slice_seq_residual(
-            plan, batch=batch, seq_q=seq_q, start=q_start, stop=q_end
-        )
-        apply_optional_residual(
-            proj_chunk,
-            residual=chunk_res,
-            residual_gate=chunk_res_gate,
-            residual_gate_indices=chunk_res_idx,
-            python_indexing=res.python_indexing,
-            out=target[:, q_start:q_end],
-        )
 
+        if target is None:
+            target = torch.empty(
+                (batch, seq_q, plan.out_features), device=plan.device, dtype=plan.dtype
+            )
+        target_slice = target[:, q_start:q_end]
+        if reuse_target_for_attention:
+            storage = target_slice.view(batch, chunk_rows * plan.out_features)
+            attended_chunk = storage[:, : chunk_rows * q_width].view(
+                batch, chunk_rows, plan.q_heads, plan.head_dim
+            )
+        else:
+            attended_chunk = torch.empty(
+                (batch, chunk_rows, plan.q_heads, plan.head_dim),
+                device=plan.device,
+                dtype=plan.dtype,
+            )
+
+        backend.launch_attention(
+            context.kernel_context,
+            prepared_q,
+            attended_chunk.transpose(1, 2),
+            sinks=plan.sinks,
+            dense=dense_launch,
+        )
+        del prepared_q
+        _finalize_streaming_chunk(
+            attended_chunk,
+            target_slice,
+            plan,
+            q_start=q_start,
+            q_end=q_end,
+            chunk_gate=chunk_gate,
+        )
+        del attended_chunk, chunk_gate
+
+    assert target is not None
     if res.out is not None and target is not res.out:
         res.out.copy_(target)
         return res.out
@@ -574,32 +856,17 @@ def run_general_projected_attention(
     plan: ProjectedAttentionPlan,
 ) -> torch.Tensor:
     """Run format-polymorphic projected attention across unquantized and quantized weights."""
-    w = plan.weights
-    shared_self_weights: list[torch.Tensor] = [w.q, w.k, w.v]
-    if w.attn_gate is not None:
-        shared_self_weights.append(w.attn_gate)
-    can_pre_prepare_primary = (
-        plan.sparse.config is None
-        and plan.kv_is_primary
-        and not isinstance(input, PreparedActivation)
-        and _all_share_convrot_prep(shared_self_weights)
-    )
-    chunk_q = _plan_general_q_chunk_rows(
-        plan,
-        pre_prepared_primary=(isinstance(input, PreparedActivation) or can_pre_prepare_primary),
-    )
     with autocast_disabled(plan.device):
-        if chunk_q > 0:
-            prepared_primary: PreparedActivation | None = None
-            if isinstance(input, PreparedActivation):
-                prepared_primary = input
-            elif can_pre_prepare_primary:
-                prep_in = contiguous_for_convrot_norm(input) if plan.norm is not None else input
-                prepared_primary = prepare_input(prep_in, w.q, norm=plan.norm)
-            return _run_chunked_dense_general(
-                input, plan, chunk_q=chunk_q, prepared_primary=prepared_primary
-            )
+        if _can_use_streaming_dense(plan):
+            ref_tensor = input.data if isinstance(input, PreparedActivation) else input
+            backend = piper_dispatch.select_attention_backend(ref_tensor)
+            if backend is not None:
+                return _run_streaming_dense_general(input, plan, backend=backend)
         return _run_unchunked_general(input, plan)
 
 
-__all__ = ["contiguous_for_convrot_norm", "run_general_projected_attention"]
+__all__ = [
+    "DEFAULT_QUERY_CHUNK_ROWS",
+    "contiguous_for_convrot_norm",
+    "run_general_projected_attention",
+]

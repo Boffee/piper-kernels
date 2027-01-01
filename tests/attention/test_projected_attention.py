@@ -1504,10 +1504,11 @@ def test_gpu_dense_weights_piper_attention_and_compile(head_dim: int, dtype: tor
 
     with torch.no_grad():
         res_p = residual.clone()
-        with _CapturePiperOps() as cap_p:
+        with _CapturePiperOps() as cap_p, capture_triton_launches() as launched_p:
             out_p = fix.call(x, cos=cos, sin=sin, residual=res_p, out=res_p)
+            torch.cuda.synchronize()
         assert out_p is res_p
-        assert any("piper_attention" in op for op in cap_p.ops)
+        assert any("piper_attention_" in name for name in launched_p), launched_p
         assert any("prepare_attention_qkv" in op for op in cap_p.ops)
         _assert_close_cos(out_p, ref_sdpa, cos_min=0.995, rtol=8e-2, atol=8e-2)
 

@@ -19,7 +19,9 @@ from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight
 
+from .convrot.int8 import dispatch as int8_dispatch
 from .convrot.int8 import ops as int8_ops
+from .convrot.trellis import dispatch as trellis_dispatch
 from .convrot.trellis import ops as trellis_ops
 from .kernels import linear_unquantized_multi_gemv_kernel
 from .validation import (
@@ -239,18 +241,89 @@ def execute_validated_linear_prepared(
     prepared: PreparedActivation,
     weight: torch.Tensor,
     canonical_bias: torch.Tensor | None,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Execute one validated prepared linear projection for unquantized, INT8, or Trellis weight."""
+    """Execute one validated prepared linear projection for unquantized, INT8, or Trellis weight.
+
+    When ``out`` is supplied (contiguous eager GPU ``(*leading_shape, out_features)`` buffer),
+    writes directly into caller storage and bumps autograd version counters for native Triton
+    launches.
+    """
+    if out is None:
+        if is_convrot_int8(weight):
+            return _execute_convrot_int8_prepared(prepared, weight, canonical_bias)
+
+        if is_convrot_trellis(weight):
+            assert prepared.scale is not None
+            return trellis_ops.run_prepared_linear(
+                prepared.data, prepared.scale, weight, canonical_bias
+            )
+
+        return F.linear(prepared.data, weight, canonical_bias)
+
+    expected_shape = (*prepared.leading_shape, weight.shape[0])
+    if (
+        out.shape != expected_shape
+        or out.dtype is not prepared.logical_dtype
+        or out.device != prepared.data.device
+        or not out.is_contiguous()
+        or out.is_neg()
+        or out.is_conj()
+    ):
+        raise ValueError(
+            f"Linear output buffer must be contiguous {expected_shape} "
+            f"({prepared.logical_dtype}) on {prepared.data.device}"
+        )
     if is_convrot_int8(weight):
-        return _execute_convrot_int8_prepared(prepared, weight, canonical_bias)
+        assert prepared.scale is not None
+        int8_dispatch.require_linear_backend(prepared.data).linear_prepared(
+            prepared.data,
+            prepared.scale,
+            weight.qdata,
+            weight.scale,
+            canonical_bias,
+            prepared.logical_dtype,
+            out=out,
+        )
+        torch.autograd.graph.increment_version(out)
+        return out
 
     if is_convrot_trellis(weight):
         assert prepared.scale is not None
-        return trellis_ops.run_prepared_linear(
-            prepared.data, prepared.scale, weight, canonical_bias
+        trellis_dispatch.linear_prepared(
+            prepared.data,
+            prepared.scale,
+            weight.bitstreams,
+            weight.block_scales,
+            weight.scale,
+            weight.row_offsets,
+            canonical_bias,
+            weight.block_size,
+            prepared.logical_dtype,
+            out=out,
         )
+        torch.autograd.graph.increment_version(out)
+        return out
 
-    return F.linear(prepared.data, weight, canonical_bias)
+    rows = math.prod(prepared.leading_shape)
+    in_2d = prepared.data.reshape(rows, prepared.in_features)
+    out_2d = out.view(rows, weight.shape[0])
+    weight_resolved = (
+        torch.resolve_neg(torch.resolve_conj(weight))
+        if (weight.is_neg() or weight.is_conj())
+        else weight
+    )
+    if canonical_bias is None:
+        torch.mm(in_2d, weight_resolved.T, out=out_2d)
+    else:
+        bias_cast = (
+            canonical_bias
+            if canonical_bias.dtype is prepared.logical_dtype
+            else canonical_bias.to(dtype=prepared.logical_dtype)
+        )
+        torch.addmm(bias_cast, in_2d, weight_resolved.T, out=out_2d)
+    return out
 
 
 def _group_batched_projections(

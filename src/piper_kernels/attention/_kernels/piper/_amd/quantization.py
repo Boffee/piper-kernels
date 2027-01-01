@@ -10,9 +10,7 @@ from __future__ import annotations
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels.attention._kernels.qk_quantization.int8.sage._rotation import (
-    SIGNED_HADAMARD_MASK,
-)
+from .. import SIGNED_HADAMARD_MASK
 
 TILE_ROWS = 64
 

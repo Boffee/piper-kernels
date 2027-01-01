@@ -15,7 +15,7 @@ from _accelerators import (
     trellis_encoder_available,
 )
 from _oracles import make_rope, projected_attention_sdpa_oracle
-from _triton_inspection import capture_triton_launches
+from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch.autograd import forward_ad
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -419,15 +419,18 @@ def test_gpu_attn_gate_weight_fusion_and_budget_routing(
                 "convrot_int8_piper_projected_query_attention_output" in op for op in cap.ops
             )
             assert any("convrot_int8_norm_rotate_quantize_rows_kernel" in n for n in launched)
-            with _CapturePiperOps() as cap_tight:
+            with _CapturePiperOps() as cap_tight, capture_triton_launches() as launched_tight:
                 out_tight = projected_attention(
                     x, *ws, attn_gate_weight=ag_w, workspace_bytes=1, **kw
                 )
+                torch.cuda.synchronize()
             assert not any("convrot_int8_piper" in op for op in cap_tight.ops)
-            assert any("piper_attention" in op for op in cap_tight.ops)
+            assert any("piper_attention_" in n for n in launched_tight), launched_tight
+            assert sum("piper_prepare_key" in n for n in launched_tight) == 1, launched_tight
+            assert sum("piper_prepare_value" in n for n in launched_tight) == 1, launched_tight
             torch.testing.assert_close(out_tight, out, rtol=3e-2, atol=3e-2)
         elif kind != "dense":
-            assert any("piper_attention" in op for op in cap.ops)
+            assert any("piper_attention_" in n for n in launched), launched
             assert sum("convrot_int8_norm_rotate_quantize_rows_kernel" in n for n in launched) >= 2
         ref = projected_attention_sdpa_oracle(x, *refs, attn_gate_weight=ag_r, **kw)
     torch.testing.assert_close(out, ref, rtol=9e-2, atol=9e-2)
@@ -559,17 +562,40 @@ def test_gpu_qkv_prepare_fusion_and_layernorm_fallback() -> None:
             out_u = projected_attention(x, *ws, **kw)
             torch.cuda.synchronize()
         assert any("prepare_attention_qkv" in op for op in cap_u.ops)
-        assert sum("qkv_prepare_kernel" in n for n in launched_u) == 1, launched_u
+        assert sum("qkv_prepare_kernel" in n for n in launched_u) == 2, launched_u
+        assert sum("piper_prepare_key" in n for n in launched_u) == 1, launched_u
+        assert sum("piper_prepare_value" in n for n in launched_u) == 1, launched_u
+        assert sum("piper_prepare_query" in n for n in launched_u) == 1, launched_u
+        assert sum("piper_attention_" in n for n in launched_u) == 1, launched_u
         assert any("convrot_int8_norm_rotate_quantize_rows_kernel" in n for n in launched_u)
 
-        with _CapturePiperOps() as cap_c, capture_triton_launches() as launched_c:
+        with capture_triton_launches() as launched_c:
             out_c = projected_attention(x, *ws, workspace_bytes=1, **kw)
             torch.cuda.synchronize()
-        assert sum("piper_attention" in op for op in cap_c.ops) == 4, cap_c.ops
+        assert sum("piper_prepare_key" in n for n in launched_c) == 1, launched_c
+        assert sum("piper_prepare_value" in n for n in launched_c) == 1, launched_c
+        assert sum("piper_prepare_query" in n for n in launched_c) == 4, launched_c
+        assert sum("piper_attention_" in n for n in launched_c) == 4, launched_c
         assert sum("qkv_prepare_kernel" in n for n in launched_c) == 5, launched_c
         ref = projected_attention_sdpa_oracle(x, *refs, **kw)
         torch.testing.assert_close(out_u, ref, rtol=9e-2, atol=9e-2)
         torch.testing.assert_close(out_c, out_u, rtol=2e-2, atol=2e-2)
+
+        # Tiny-batch decode retains joint Q/K fusion and unchunked piper_attention custom_op.
+        s_tiny = 16
+        kw_tiny = {
+            **kw,
+            "cos": cos[:s_tiny],
+            "sin": sin[:s_tiny],
+            "attn_gate": gate[:1, :s_tiny],
+        }
+        with _CapturePiperOps() as cap_tiny, capture_triton_launches() as launched_tiny:
+            out_tiny = projected_attention(x[:1, :s_tiny], *ws, **kw_tiny)
+            torch.cuda.synchronize()
+        assert any("piper_attention" in op for op in cap_tiny.ops), cap_tiny.ops
+        assert sum("qkv_prepare_kernel" in n for n in launched_tiny) == 1, launched_tiny
+        ref_tiny = projected_attention_sdpa_oracle(x[:1, :s_tiny], *refs, **kw_tiny)
+        torch.testing.assert_close(out_tiny, ref_tiny, rtol=9e-2, atol=9e-2)
 
         ln_kw = {
             **kw,
@@ -597,6 +623,7 @@ def test_gpu_qkv_prepare_fusion_and_layernorm_fallback() -> None:
         (False, 50, 40, False),
         (False, None, None, True),
         (False, 45, 30, True),
+        (False, None, 0, True),
         (False, 0, 0, True),
     ],
 )
@@ -722,6 +749,167 @@ def test_gpu_head_dim_256_workspace_bytes_bounds_peak_vram(
     )
 
 
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+@pytest.mark.parametrize(
+    ("head_dim", "kind", "dtype", "out_features_override"),
+    [
+        pytest.param(64, "dense", torch.float16, None, id="d64-fp16-eq"),
+        pytest.param(128, "int8", torch.bfloat16, 768, id="d128-int8-wider-out"),
+        pytest.param(256, "int8", torch.bfloat16, 512, id="d256-int8-narrow-out"),
+        pytest.param(256, "int8", torch.bfloat16, 1025, id="d256-int8-odd-wider-out"),
+        pytest.param(256, "trellis", torch.bfloat16, None, id="d256-trellis-eq"),
+        pytest.param(256, "trellis", torch.bfloat16, 1025, id="d256-trellis-odd-wider-out"),
+    ],
+)
+def test_gpu_streaming_target_reuse_and_noncontiguous_out_parity(
+    head_dim: int,
+    kind: Literal["dense", "int8", "trellis"],
+    dtype: torch.dtype,
+    out_features_override: int | None,
+) -> None:
+    """Verify streaming direct-target write, guard regions, odd wider O, and strided out."""
+    torch.manual_seed(971 + head_dim)
+    b, s, q_heads, kv_heads = 2, 195, 4, 2
+    q_width = q_heads * head_dim
+    out_features = q_width if out_features_override is None else out_features_override
+    x = _rand(b, s, q_width, dtype=dtype)
+    sc = 0.2 / math.sqrt(q_width)
+    q_hp = _rand(q_width, q_width, dtype=dtype, scale=sc)
+    k_hp = _rand(kv_heads * head_dim, q_width, dtype=dtype, scale=sc)
+    v_hp = _rand(kv_heads * head_dim, q_width, dtype=dtype, scale=sc)
+    o_hp = _rand(out_features, q_width, dtype=dtype, scale=sc)
+    o_bias = _rand(out_features, dtype=dtype, scale=0.02)
+    hp_ws = (q_hp, k_hp, v_hp, o_hp)
+    if kind == "int8":
+        ws: tuple[torch.Tensor, ...] = tuple(
+            ConvRotInt8Tensor.from_hp(w, group_size=64) for w in hp_ws
+        )
+        refs = hp_ws
+    elif kind == "trellis":
+        pairs = [_make_trellis(w, seed=971 + head_dim + i) for i, w in enumerate(hp_ws)]
+        ws, refs = tuple(p[0] for p in pairs), tuple(p[1] for p in pairs)
+    else:
+        ws = refs = hp_ws
+    cos, sin = make_rope(s, head_dim, device="cuda", dtype=dtype)
+    gate = _rand(b, s, q_heads, 1, dtype=dtype, scale=1.5)
+    kw: dict[str, Any] = {
+        "head_dim": head_dim,
+        "o_bias": o_bias,
+        "cos": cos,
+        "sin": sin,
+        "is_causal": True,
+        "attn_gate": gate,
+    }
+    with torch.inference_mode():
+        ref = projected_attention_sdpa_oracle(x, *refs, **kw)
+        out_u = projected_attention(x, *ws, **kw)
+        # Contiguous direct out slice with untouched guard regions (multi-chunk, B=2, target reuse).
+        backing_c = torch.full((3, b, s, out_features), -7.0, device="cuda", dtype=dtype)
+        out_contig = backing_c[1]
+        got_c = projected_attention(x, *ws, out=out_contig, workspace_bytes=1, **kw)
+        assert got_c is out_contig
+        assert bool((backing_c[0] == -7.0).all())
+        assert bool((backing_c[2] == -7.0).all())
+        torch.testing.assert_close(got_c, out_u, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(got_c, ref, rtol=9e-2, atol=9e-2)
+
+        # Non-contiguous strided out buffer (copy-back fallback preserves caller storage).
+        backing = torch.full((b, s * 2, out_features), -3.0, device="cuda", dtype=dtype)
+        out_strided = backing[:, ::2, :]
+        got_s = projected_attention(x, *ws, out=out_strided, workspace_bytes=1, **kw)
+        assert got_s is out_strided
+        torch.testing.assert_close(got_s, got_c, rtol=2e-2, atol=2e-2)
+        assert bool((backing[:, 1::2, :] == -3.0).all())
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+@pytest.mark.parametrize("kind", ["dense", "int8", "trellis"])
+def test_gpu_streaming_direct_out_increments_autograd_version(
+    kind: Literal["dense", "int8", "trellis"],
+) -> None:
+    """Direct streaming writes into ``out=`` must bump autograd version counters."""
+    torch.manual_seed(977)
+    x = _rand(1, 128, 1024)
+    ws, _, _ = _make_block(256, kind=kind, seed=979, with_bias=False)
+    buf = torch.randn(1, 128, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    loss = (buf * buf).sum()
+    v0 = buf._version
+    with torch.no_grad():
+        got = projected_attention(x, *ws, head_dim=256, out=buf.detach(), workspace_bytes=1)
+    assert got.data_ptr() == buf.data_ptr()
+    assert buf._version > v0
+    with pytest.raises(RuntimeError, match="inplace operation"):
+        loss.backward()
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+def test_gpu_streaming_8192_cap_single_window_spec_and_inplace_residual() -> None:
+    """Lock 8,192-row default Q cap, single causal/windowed specialization, and out-is-residual."""
+    torch.manual_seed(980)
+    # 1) Default workspace_bytes=None still caps Q chunks at 8,192 rows while prepping K/V once.
+    s_long, hd_cap, dim_cap = 8256, 64, 128
+    x_long = _rand(1, s_long, dim_cap, scale=0.2)
+    ws_cap, _, _ = _make_block(hd_cap, q_heads=2, kv_heads=1, seed=981, with_bias=False)
+    with torch.inference_mode():
+        with capture_triton_launches() as launched_long:
+            out_long = projected_attention(x_long, *ws_cap, head_dim=hd_cap, is_causal=True)
+            torch.cuda.synchronize()
+        assert sum("piper_prepare_key" in n for n in launched_long) == 1, launched_long
+        assert sum("piper_prepare_value" in n for n in launched_long) == 1, launched_long
+        assert sum("piper_prepare_query" in n for n in launched_long) == 2, launched_long
+        assert sum("piper_attention_" in n for n in launched_long) == 2, launched_long
+        out_tight = projected_attention(
+            x_long, *ws_cap, head_dim=hd_cap, is_causal=True, workspace_bytes=1
+        )
+        torch.testing.assert_close(out_long, out_tight, rtol=2e-2, atol=2e-2)
+
+    # 2) Cross-attention with seq_q > seq_kv and window_right=0 uses one attention binary across
+    #    all Q chunks (no dual causal + windowed specialization within a single call).
+    b, sq, sk, hd, dim = 2, 197, 131, 256, 1024
+    x = _rand(b, sq, dim, scale=0.2)
+    kv = _rand(b, sk, dim, scale=0.2)
+    ws, _, _ = _make_block(hd, kind="int8", seed=982, with_bias=False)
+    with torch.inference_mode():
+        expected = projected_attention(x, *ws, head_dim=hd, kv_input=kv, window_right=0)
+        with capture_triton_launch_metadata() as meta:
+            chunked = projected_attention(
+                x, *ws, head_dim=hd, kv_input=kv, window_right=0, workspace_bytes=1
+            )
+            torch.cuda.synchronize()
+        attn_fns = [
+            rec["function"] for rec in meta if "piper_attention_" in str(rec.get("name", ""))
+        ]
+        assert len(attn_fns) == 4
+        assert len(set(attn_fns)) == 1, "expected single windowed specialization across chunks"
+        torch.testing.assert_close(chunked, expected, rtol=2e-2, atol=2e-2)
+
+        # 3) out is residual (both contiguous and strided with guard slots) in chunked streaming.
+        res_base = _rand(b, sq, dim, scale=0.2)
+        exp_res = projected_attention(x, *ws, head_dim=hd, residual=res_base)
+        res_contig = res_base.clone()
+        got_rc = projected_attention(
+            x, *ws, head_dim=hd, residual=res_contig, out=res_contig, workspace_bytes=1
+        )
+        assert got_rc is res_contig
+        torch.testing.assert_close(got_rc, exp_res, rtol=2e-2, atol=2e-2)
+
+        backing_r = torch.full((b, sq * 2, dim), -5.0, device="cuda", dtype=torch.bfloat16)
+        backing_r[:, ::2, :].copy_(res_base)
+        res_strided = backing_r[:, ::2, :]
+        got_rs = projected_attention(
+            x, *ws, head_dim=hd, residual=res_strided, out=res_strided, workspace_bytes=1
+        )
+        assert got_rs is res_strided
+        assert bool((backing_r[:, 1::2, :] == -5.0).all())
+        torch.testing.assert_close(got_rs, exp_res, rtol=2e-2, atol=2e-2)
+
+
 # ---------------------------------------------------------------------------
 # 5. Dynamic Compile (1-Frame), CUDA Graph Replay & View/Storage Edge Cases
 # ---------------------------------------------------------------------------
@@ -766,7 +954,7 @@ def test_gpu_dynamic_compile_single_frame_and_cudagraph(
                 for sq, sk in ((128, 64), (128, 128), (192, 96))
             ],
         )
-    if (head_dim, kind) == (128, "int8"):
+    if kind == "int8" and head_dim in (128, 256):
         x_buf, nw_buf = _rand(1, 128, dim), in_nw.clone()
         c_g, s_g = make_rope(128, head_dim, device="cuda")
         out_buf = torch.empty_like(x_buf)

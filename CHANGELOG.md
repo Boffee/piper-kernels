@@ -7,6 +7,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`: unified NVIDIA Piper Q/K/V preparation kernels with symmetric
+  per-operand preparation across NVIDIA and AMD RDNA4, removed legacy `qk_quantization`
+  internals, and upgraded the general `projected_attention` dense GPU path to stream K and V
+  once into Piper INT8 with an 8,192-row query-chunk cap and direct output-buffer reuse—cutting
+  long-context `head_dim=256` and BF16 peak extra VRAM by ~2.3–3.4x and reducing tight-workspace
+  overhead.
 - **AMD RDNA4 wave-cliff & LDS-only fence unification:** collapsed `rdna4_wave32_grid_x`,
   `dodge_rdna4_wave_cliff`, and five ad-hoc `pad_ctas` overrides into one silicon-verified,
   SymInt-safe `dodge_rdna4_wave_cliff(grid_x, waves_per_cta, *, grid_other=1, target=None,

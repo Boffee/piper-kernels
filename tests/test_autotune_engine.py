@@ -1710,7 +1710,7 @@ def test_source_hash_files_tracks_real_shared_kernel_deps() -> None:
 
     assert {
         "attention/_kernels/piper/__init__.py",
-        "attention/_kernels/qk_quantization/int8/sage/_rotation.py",
+        "attention/_kernels/piper/storage.py",
         "attention/_piper/kernels/__init__.py",
         "_triton/grid.py",
     } <= _tracked(nv_piper_tuning)

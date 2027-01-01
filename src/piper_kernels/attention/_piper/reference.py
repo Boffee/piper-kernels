@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 import torch
 
-from piper_kernels.attention._kernels.qk_quantization.int8.sage.reference import (
+from piper_kernels.attention._kernels.piper.reference import (
     quantize_tile_centered_query_key,
 )
 from piper_kernels.attention._validation import fold_attention_sink
