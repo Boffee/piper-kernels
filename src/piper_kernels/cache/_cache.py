@@ -1047,6 +1047,11 @@ class HostMailboxSpecs:
     CPU->GPU ``ack_seq`` + ``status``, GPU->CPU ``done_seq``, CPU->GPU ``free_gen``), followed
     by 64-byte-aligned ``fetch_items``, ``evict_items``, ``promoted_flags`` (``uint8[max_items]``),
     ``src_ptrs[max_slabs, max_items]``, and ``dst_ptrs[max_slabs, max_items]`` arrays.
+
+    The ring ends with a dedicated 64-byte GPU->CPU fault trailer cacheline at ``off_fault``
+    (``num_slots * slot_bytes``) holding one ``int64`` word (``0`` when healthy; packed
+    ``(seq << 8) | fault_code`` on any GPU fault, with codes ``1=ack_timeout``,
+    ``2=free_gen_timeout``, ``3=host_status``, ``4=active_in_flight``, ``5=invalid_pending``).
     """
 
     num_slots: int
@@ -1074,6 +1079,7 @@ class HostMailboxSpecs:
     off_promoted_flags: int
     off_src_ptrs: int
     off_dst_ptrs: int
+    off_fault: int
 
 
 def host_mailbox_specs(
@@ -1089,13 +1095,14 @@ def host_mailbox_specs(
     off_evict, off_promoted, off_src, off_dst, slot_bytes = host_mailbox_slot_layout(
         m_items, m_slabs
     )
+    off_fault = n_slots * slot_bytes
     return HostMailboxSpecs(
         num_slots=n_slots,
         max_items=m_items,
         max_slabs=m_slabs,
         alignment_bytes=HOST_MAILBOX_ALIGNMENT,
         slot_bytes=slot_bytes,
-        ring_bytes=n_slots * slot_bytes,
+        ring_bytes=off_fault + HOST_MAILBOX_ALIGNMENT,
         state_shape=(HOST_MAILBOX_STATE_ELEMENTS,),
         state_dtype=torch.int64,
         scratch_ptrs_shape=(2 * m_slabs, m_items),
@@ -1115,6 +1122,7 @@ def host_mailbox_specs(
         off_promoted_flags=off_promoted,
         off_src_ptrs=off_src,
         off_dst_ptrs=off_dst,
+        off_fault=off_fault,
     )
 
 
@@ -1125,14 +1133,16 @@ class HostMailbox:
     zero-initialized; allocated with ``cudaHostAllocMapped`` on CUDA or ``hipHostMallocCoherent``
     on ROCm/HIP) and runs a host polling worker over it.
 
-    Single-stream ownership: a ``HostMailbox`` owns one GPU ``state[4]`` and one ``scratch_ptrs``
+    Single-stream ownership: a ``HostMailbox`` owns one GPU ``state[3]`` and one ``scratch_ptrs``
     buffer, so concurrent GPU streams must each own a separate ``HostMailbox``. Setting
     ``specs.num_slots >= 2`` pipelines back-to-back exchanges on that single stream against CPU
     post-``done_seq`` cleanup (bounce drain / pin release) on earlier ring slots.
 
-    Once ``status`` latches nonzero (timeout, host error sentinel, or single-in-flight
-    submit/complete misuse), the mailbox is permanently poisoned and subsequent launches
-    short-circuit immediately so captured CUDA/HIP Graphs never hang or trip Windows WDDM TDR.
+    On any GPU fault (poll timeout, nonzero host ``status``, or single-in-flight submit/complete
+    misuse), the mailbox poisons ``state[2]`` (``active_seq = -2``) and release-stores packed
+    ``(seq << 8) | fault_code`` into the ring's dedicated ``specs.off_fault`` cacheline so the
+    host observes the fault immediately with zero GPU synchronizations and subsequent launches
+    short-circuit cleanly so captured CUDA/HIP Graphs never hang or trip Windows WDDM TDR.
     """
 
     __slots__ = ("_device", "_ring_ptr", "_scratch_ptrs", "_specs", "_state", "_timeout_ns")
@@ -1225,13 +1235,8 @@ class HostMailbox:
 
     @property
     def state(self) -> torch.Tensor:
-        """Return local ``[seq, arrive, status, active_seq]`` GPU state."""
+        """Return local ``[seq, arrive, active_seq]`` GPU state."""
         return self._state
-
-    @property
-    def status(self) -> torch.Tensor:
-        """Return a zero-copy ``int64[1]`` device view of the fault/timeout poison latch slot."""
-        return self._state[2:3]
 
     @property
     def scratch_ptrs(self) -> torch.Tensor:

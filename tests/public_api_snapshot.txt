@@ -74,10 +74,9 @@ class HostMailbox:
   property scratch_ptrs -> torch.Tensor
   property specs -> HostMailboxSpecs
   property state -> torch.Tensor
-  property status -> torch.Tensor
   property timeout_ns -> int
 class HostMailboxSpecs:
-  def __init__(self, num_slots: int, max_items: int, max_slabs: int, alignment_bytes: int, slot_bytes: int, ring_bytes: int, state_shape: tuple[int], state_dtype: torch.dtype, scratch_ptrs_shape: tuple[int, int], scratch_ptrs_dtype: torch.dtype, off_req_seq: int, off_num_fetch: int, off_num_evict: int, off_num_slabs: int, off_tag: int, off_flags: int, off_ack_seq: int, off_status: int, off_done_seq: int, off_free_gen: int, off_fetch_items: int, off_evict_items: int, off_promoted_flags: int, off_src_ptrs: int, off_dst_ptrs: int) -> None
+  def __init__(self, num_slots: int, max_items: int, max_slabs: int, alignment_bytes: int, slot_bytes: int, ring_bytes: int, state_shape: tuple[int], state_dtype: torch.dtype, scratch_ptrs_shape: tuple[int, int], scratch_ptrs_dtype: torch.dtype, off_req_seq: int, off_num_fetch: int, off_num_evict: int, off_num_slabs: int, off_tag: int, off_flags: int, off_ack_seq: int, off_status: int, off_done_seq: int, off_free_gen: int, off_fetch_items: int, off_evict_items: int, off_promoted_flags: int, off_src_ptrs: int, off_dst_ptrs: int, off_fault: int) -> None
   field alignment_bytes: int
   field max_items: int
   field max_slabs: int
@@ -86,6 +85,7 @@ class HostMailboxSpecs:
   field off_done_seq: int
   field off_dst_ptrs: int
   field off_evict_items: int
+  field off_fault: int
   field off_fetch_items: int
   field off_flags: int
   field off_free_gen: int

@@ -52,6 +52,12 @@ from piper_kernels.cache._slot_cache.contracts import (
     EXCHANGE_PHASE_COMPLETE,
     EXCHANGE_PHASE_SUBMIT,
     EXCHANGE_PHASE_SYNC,
+    HOST_MAILBOX_FAULT_ACK_TIMEOUT,
+    HOST_MAILBOX_FAULT_ACTIVE_IN_FLIGHT,
+    HOST_MAILBOX_FAULT_FREE_GEN_TIMEOUT,
+    HOST_MAILBOX_FAULT_HOST_STATUS,
+    HOST_MAILBOX_FAULT_INVALID_PENDING,
+    HOST_MAILBOX_FAULT_SEQ_SHIFT,
     HOST_MAILBOX_MAX_ITEMS,
     ExchangeSlabOperands,
     SlotCacheInputs,
@@ -151,13 +157,13 @@ class _MailboxHostFixture:
         fail_on_seq: int | None = None,
         freeze: bool = False,
         exclusive_live: set[int] | None = None,
-        ack_gate: tuple[threading.Event, threading.Event] | None = None,
+        gate: tuple[str, threading.Event, threading.Event] | None = None,
     ) -> None:
         assert mode in ("pinned", "bounce")
         self._backend, self._rt = _load_runtime_ffi()
         self.specs, self.mode, self.fail_on_seq, self.freeze = specs, mode, fail_on_seq, freeze
         self.exclusive_live = None if exclusive_live is None else set(exclusive_live)
-        self._ack_gate = ack_gate
+        self._gate = gate
         self.reqs_handled, self.error = 0, None
         self.seen_tags, self.seen_flags, self.seen_num_slabs = [], [], []
         self.seen_promoted_flags: list[list[int]] = []
@@ -205,6 +211,15 @@ class _MailboxHostFixture:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+    def raw_gpu_fault(self) -> int:
+        return int(ctypes.c_int64.from_address(self._ring.host_ptr + self.specs.off_fault).value)
+
+    def gpu_fault(self) -> tuple[int, int] | None:
+        raw = self.raw_gpu_fault()
+        if raw == 0:
+            return None
+        return raw >> HOST_MAILBOX_FAULT_SEQ_SHIFT, raw & ((1 << HOST_MAILBOX_FAULT_SEQ_SHIFT) - 1)
 
     def _alloc(self, nbytes: int) -> _MappedHostBuffer:
         buf = _MappedHostBuffer(nbytes, backend=self._backend, rt=self._rt)
@@ -268,6 +283,21 @@ class _MailboxHostFixture:
                 for h_slab in self.host_store:
                     h_slab[fi].fill_(0xEE)
 
+    def _wait_gate(self, stage: str) -> bool:
+        if self._gate is not None and self._gate[0] == stage:
+            _, on_reached, release = self._gate
+            on_reached.set()
+            while not self._stop.is_set() and not release.wait(timeout=0.005):
+                pass
+            return not self._stop.is_set()
+        return True
+
+    def _wait_done_seq(self, done_field: ctypes.c_int64, seq: int) -> bool:
+        while not self._stop.is_set() and done_field.value != seq:
+            if self.raw_gpu_fault() != 0:
+                return done_field.value == seq
+        return not self._stop.is_set()
+
     def _handle_one_slot(self, addr: int, seq: int, s_idx: int, gen: int) -> bool:
         sp = self.specs
 
@@ -286,13 +316,8 @@ class _MailboxHostFixture:
         self.seen_num_slabs.append(n_slabs)
         self.seen_promoted_flags.append(pf)
 
-        if self._ack_gate is not None:
-            on_req_seen, release_ack = self._ack_gate
-            on_req_seen.set()
-            while not self._stop.is_set() and not release_ack.wait(timeout=0.005):
-                pass
-            if self._stop.is_set():
-                return False
+        if not self._wait_gate("pre_ack"):
+            return False
 
         if self.fail_on_seq is not None and seq == self.fail_on_seq:
             i32(sp.off_status).value = -7
@@ -311,9 +336,7 @@ class _MailboxHostFixture:
 
         i32(sp.off_status).value = 0
         i64(sp.off_ack_seq).value = seq
-        while not self._stop.is_set() and i64(sp.off_done_seq).value != seq:
-            pass
-        if self._stop.is_set():
+        if not self._wait_gate("post_ack") or not self._wait_done_seq(i64(sp.off_done_seq), seq):
             return False
 
         if self.mode == "bounce" and n_e > 0:
@@ -331,6 +354,8 @@ class _MailboxHostFixture:
                 if self.freeze:
                     time.sleep(0.001)
                     continue
+                if self.raw_gpu_fault() != 0:
+                    break
                 s_idx, gen = (seq - 1) % sp.num_slots, (seq - 1) // sp.num_slots
                 addr = base + s_idx * sp.slot_bytes
                 if ctypes.c_int64.from_address(addr + sp.off_req_seq).value != seq:
@@ -339,6 +364,8 @@ class _MailboxHostFixture:
                         time.sleep(0.00005)
                     continue
                 idle_spins = 0
+                if self.raw_gpu_fault() != 0:
+                    break
                 if not self._handle_one_slot(addr, seq, s_idx, gen):
                     break
                 seq += 1
@@ -414,6 +441,14 @@ def _wait_reqs(fix: _MailboxHostFixture, expected: int) -> None:
     assert fix.reqs_handled == expected
 
 
+def _wait_fault(fix: _MailboxHostFixture) -> tuple[int, int]:
+    deadline = time.monotonic() + 2.0
+    while (fault := fix.gpu_fault()) is None and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert fault is not None, "timed out waiting for host-visible GPU fault"
+    return fault
+
+
 def _assert_store_parity(
     dev_act: Sequence[torch.Tensor],
     dev_ref: Sequence[torch.Tensor],
@@ -477,7 +512,14 @@ def test_host_mailbox_specs_and_meta_fake_tracing() -> None:
     specs = host_mailbox_specs(num_slots=2, max_items=64, max_slabs=3)
     assert isinstance(specs, HostMailboxSpecs)
     assert (specs.num_slots, specs.max_items, specs.max_slabs) == (2, 64, 3)
-    off_seq = ("off_req_seq", "off_ack_seq", "off_done_seq", "off_free_gen", "slot_bytes")
+    off_seq = (
+        "off_req_seq",
+        "off_ack_seq",
+        "off_done_seq",
+        "off_free_gen",
+        "slot_bytes",
+        "off_fault",
+    )
     off_arr = (
         "off_fetch_items",
         "off_evict_items",
@@ -486,21 +528,24 @@ def test_host_mailbox_specs_and_meta_fake_tracing() -> None:
         "off_dst_ptrs",
     )
     assert all(getattr(specs, f) % 64 == 0 for f in (*off_seq, *off_arr))
-    assert specs.ring_bytes == specs.num_slots * specs.slot_bytes
+    assert specs.off_fault == specs.num_slots * specs.slot_bytes
+    assert specs.ring_bytes == specs.off_fault + specs.alignment_bytes
     assert specs.off_fetch_items == 256
     assert (
         specs.off_evict_items < specs.off_promoted_flags < specs.off_src_ptrs < specs.off_dst_ptrs
     )
-    assert (specs.state_shape, specs.scratch_ptrs_shape) == ((4,), (6, 64))
+    assert (specs.state_shape, specs.scratch_ptrs_shape) == ((3,), (6, 64))
 
     for m_items in (16, 32, 256, 2048):
         s = host_mailbox_specs(num_slots=2, max_items=m_items, max_slabs=16)
         assert all(getattr(s, f) % 64 == 0 for f in (*off_seq, *off_arr))
+        assert s.off_fault == s.num_slots * s.slot_bytes
+        assert s.ring_bytes == s.off_fault + 64
         assert s.off_src_ptrs - s.off_promoted_flags >= m_items
         assert s.scratch_ptrs_shape == (32, m_items)
 
     mb_meta = HostMailbox(device="meta", ring_ptr=_meta((1,), torch.int64), specs=specs)
-    assert (mb_meta.device.type, mb_meta.status.shape) == ("meta", (1,))
+    assert (mb_meta.device.type, mb_meta.state.shape) == ("meta", (3,))
     slab, put = _meta((8, 128), torch.uint8), _meta((4, 128), torch.uint8)
     ids, num, big = _meta((4,)), _meta((1,)), _meta((128,))
 
@@ -701,7 +746,7 @@ def test_gpu_exchange_zero_work_and_vram_only_put_skip_host_wakeup() -> None:
             put_sources=[put_src],
         )
         torch.cuda.synchronize()
-        assert (fix.reqs_handled, int(fix.mailbox.status.item())) == (0, 0)
+        assert (fix.reqs_handled, fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (0, None, 0)
         assert torch.equal(dev_slab[0:2], put_src[0:2])
         assert torch.equal(dev_slab[4:6], put_src[2:4])
         assert torch.all(dev_slab[2:4] == 0x55)
@@ -756,7 +801,7 @@ def test_gpu_exchange_full_duplex_swap_3_slabs_guards_tails_and_ring_wrap(mode: 
 
         torch.cuda.synchronize()
         _wait_reqs(fix, 10)
-        assert int(fix.mailbox.status.item()) == 0
+        assert (fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (None, 0)
         assert (fix.seen_tags, fix.seen_flags, fix.seen_num_slabs) == (
             list(range(100, 110)),
             [s & 7 for s in range(10)],
@@ -810,7 +855,7 @@ def test_gpu_exchange_6_slabs_single_rtt_vec16_odd_tails_and_4b_fallback() -> No
 
         torch.cuda.synchronize()
         _wait_reqs(fix, 3)
-        assert (fix.seen_num_slabs, int(fix.mailbox.status.item())) == ([6, 6, 6], 0)
+        assert (fix.seen_num_slabs, fix.gpu_fault()) == ([6, 6, 6], None)
         _assert_store_parity(dev_act, dev_ref, fix.host_store, host_ref)
         _assert_guards_0xab(((dev_act[3], guards3), (dev_act[5], guards5)))
 
@@ -833,7 +878,7 @@ def test_gpu_exchange_put_swap_direct_d2h_spill_and_offset_alignments() -> None:
         _exchange_with_ref(dev_act, dev_ref, fix, host_ref, plan=put_plan, put_sources=put_srcs)
         torch.cuda.synchronize()
         _wait_reqs(fix, 1)
-        assert int(fix.mailbox.status.item()) == 0
+        assert fix.gpu_fault() is None
         _assert_store_parity(dev_act, dev_ref, fix.host_store, host_ref)
 
     # Offset-indexed puts: 16B-aligned, 4B-aligned base ptr (raw_base[4:]), 72B put_source stride.
@@ -890,7 +935,7 @@ def test_gpu_exchange_auto_chunks_plans_exceeding_max_items() -> None:
             dev_act, dev_ref, fix, host_ref, plan=slice_plan, slot_start=4, slice_start=12
         )
         torch.cuda.synchronize()
-        assert int(fix.mailbox.status.item()) == 0
+        assert fix.gpu_fault() is None
         assert torch.equal(dev_act[0], dev_ref[0])
 
 
@@ -946,7 +991,7 @@ def test_gpu_exchange_auto_chunks_cuda_graph_and_dynamic_compile() -> None:
                 cache_exchange_slabs_reference_(dev_ref, host_ref, plan=plan_r)
         torch.cuda.synchronize()
         _wait_reqs(fix, reqs_before_compile + 6)  # 8->1, 24->2, 40->3 chunks
-        assert int(fix.mailbox.status.item()) == 0
+        assert fix.gpu_fault() is None
         _assert_store_parity(dev_act, dev_ref, fix.host_store, host_ref)
 
 
@@ -996,7 +1041,7 @@ def test_gpu_exchange_contiguous_wave_mode_and_ewma_wave_pipeline() -> None:
 @pytest.mark.gpu
 @_GPU
 def test_gpu_exchange_fault_error_sentinel_and_timeout_poison_latch() -> None:
-    """Worker error status and frozen timeout latch mailbox.status != 0 and short-circuit."""
+    """Worker error status and frozen timeout poison active_seq=-2 and ring[off_fault]."""
     gen = torch.Generator(device="cpu").manual_seed(5050)
     host_data = [_rand_bytes((8, 512), gen)]
     dev_slab = torch.full((4, 512), 0x33, dtype=torch.uint8, device=_DEV)
@@ -1008,24 +1053,40 @@ def test_gpu_exchange_fault_error_sentinel_and_timeout_poison_latch() -> None:
         cache_exchange_slabs_([dev_slab], fix.mailbox, p01)
         torch.cuda.synchronize()
         _wait_reqs(fix, 1)
-        assert int(fix.mailbox.status.item()) == 0
+        assert (fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (None, 0)
         assert torch.equal(dev_slab[0:2].cpu(), host_data[0][0:2])
 
         snap, s23 = dev_slab.clone(), _int32([2, 3])
         for fetch_ids, delta in ((_int32([2, 3]), 1), (_int32([4, 5]), 0)):
             before = fix.reqs_handled
-            cache_exchange_slabs_(
-                [dev_slab],
-                fix.mailbox,
-                ExchangePlan(num_ops=num2, fetch_items=fetch_ids, dst_slots=s23),
-            )
+            with capture_triton_launches() as launched:
+                cache_exchange_slabs_(
+                    [dev_slab],
+                    fix.mailbox,
+                    ExchangePlan(num_ops=num2, fetch_items=fetch_ids, dst_slots=s23),
+                )
+            assert launched == [_DOORBELL_KERNEL, _EXCHANGE_KERNEL]
             torch.cuda.synchronize()
             if delta:
                 _wait_reqs(fix, before + delta)
             else:
                 assert fix.reqs_handled == before
-            assert int(fix.mailbox.status.item()) == 2
+            assert fix.gpu_fault() == (2, HOST_MAILBOX_FAULT_HOST_STATUS)
+            assert int(fix.mailbox.state[2].item()) == -2
             assert torch.equal(dev_slab, snap)
+
+        # Sync and non-blocking VRAM-only put_sources also short-circuit once poisoned.
+        put_src = torch.full((2, 512), 0x99, dtype=torch.uint8, device=_DEV)
+        put_plan = ExchangePlan(num_ops=num2, dst_slots=s23)
+        cache_exchange_slabs_([dev_slab], fix.mailbox, put_plan, put_sources=[put_src])
+        cache_exchange_slabs_(
+            [dev_slab], fix.mailbox, put_plan, put_sources=[put_src], non_blocking=True
+        ).complete_()
+        torch.cuda.synchronize()
+        assert torch.equal(dev_slab, snap)
+        assert fix.gpu_fault() == (2, HOST_MAILBOX_FAULT_HOST_STATUS)
+        fix._thread.join(timeout=2.0)
+        assert not fix._thread.is_alive()
 
     # 2. Frozen worker with short timeout_ns=20 ms -> exits cleanly and latches poison.
     with _host_mailbox_fixture(host_data, timeout_ns=20_000_000, freeze=True) as fix_t:
@@ -1033,7 +1094,8 @@ def test_gpu_exchange_fault_error_sentinel_and_timeout_poison_latch() -> None:
             t0 = time.monotonic()
             cache_exchange_slabs_([dev_slab], fix_t.mailbox, p01)
             torch.cuda.synchronize()
-            assert int(fix_t.mailbox.status.item()) != 0
+            assert fix_t.gpu_fault() == (1, HOST_MAILBOX_FAULT_ACK_TIMEOUT)
+            assert int(fix_t.mailbox.state[2].item()) == -2
             assert (time.monotonic() - t0) * 1000.0 < max_ms
 
 
@@ -1065,7 +1127,7 @@ def test_gpu_exchange_opcheck_and_compile() -> None:
                         [dev_slab], mb, seed_plan, put_sources=put_arg or None, non_blocking=True
                     )
                     torch.cuda.synchronize()
-                    assert int(mb.state[3].item()) <= -5
+                    assert int(mb.state[2].item()) <= -5
                 torch.library.opcheck(
                     torch.ops.piper_kernels.cache_exchange_slabs_.default,
                     (
@@ -1194,7 +1256,7 @@ def test_gpu_exchange_opcheck_and_compile() -> None:
         for p in (p1, p2, p3, p4, p5, p6):
             cache_exchange_slabs_reference_(dev_ref, host_ref, p)
         assert torch.all(torch.cat((y1, y2)) == 1.0)
-        assert (int(mb_c.status.item()), int(mb_c.state[3].item())) == (0, 0)
+        assert (fix_c.gpu_fault(), int(mb_c.state[2].item())) == (None, 0)
         _assert_store_parity(dev_c, dev_ref, fix_c.host_store, host_ref)
 
 
@@ -1240,7 +1302,7 @@ def test_gpu_exchange_cuda_graph_2stream_overlap() -> None:
             cache_exchange_slabs_reference_(dev_g_ref, host_g_ref, ex_plan)
 
         _wait_reqs(fix_g, 7)
-        assert int(fix_g.mailbox.status.item()) == 0
+        assert fix_g.gpu_fault() is None
         _assert_store_parity(dev_g, dev_g_ref, fix_g.host_store, host_g_ref)
 
 
@@ -1329,7 +1391,7 @@ def test_gpu_exclusive_trellis_kv_page_pool_offload_end_to_end(page_tokens: int,
                 bf = trellis_attention(q, full_pool, block_indices=active.view(1, 1, -1), **b_kw)
                 torch.testing.assert_close(bc, bf, rtol=0.0, atol=0.0)
         torch.cuda.synchronize()
-        assert int(fix.mailbox.status.item()) == 0
+        assert fix.gpu_fault() is None
 
 
 @pytest.mark.gpu
@@ -1360,7 +1422,7 @@ def test_gpu_exchange_aliasing_and_autograd_guards() -> None:
     _expect_error(
         "must not alias",
         lambda: HostMailbox(
-            device=_DEV, ring_ptr=ring_ptr, specs=specs, state=shared[0, :4], scratch_ptrs=shared
+            device=_DEV, ring_ptr=ring_ptr, specs=specs, state=shared[0, :3], scratch_ptrs=shared
         ),
     )
     with torch.enable_grad():
@@ -1797,7 +1859,7 @@ def test_gpu_exchange_split_nonblocking_single_stream_overlap_proof() -> None:
     )
 
     with _host_mailbox_fixture(
-        host_init, max_items=16, mode="bounce", ack_gate=(on_req_seen, release_ack)
+        host_init, max_items=16, mode="bounce", gate=("pre_ack", on_req_seen, release_ack)
     ) as fix:
         try:
             with capture_triton_launches() as submit_launched:
@@ -1816,7 +1878,19 @@ def test_gpu_exchange_split_nonblocking_single_stream_overlap_proof() -> None:
             ev_compute.synchronize()
             torch.testing.assert_close(out, a @ b)
             assert torch.equal(dev_act[0], snap_before)
-            assert int(fix.mailbox.state[3].item()) <= -5
+            assert int(fix.mailbox.state[2].item()) <= -5
+
+            # Host-less VRAM-only put_sources runs cleanly while a non-blocking host op is pending.
+            vram_put_src = torch.full((1, 512), 0x7A, dtype=torch.uint8, device=_DEV)
+            cache_exchange_slabs_(
+                dev_act,
+                fix.mailbox,
+                ExchangePlan(num_ops=_int32([1]), dst_slots=_int32([3])),
+                put_sources=[vram_put_src],
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(dev_act[0][3:4], vram_put_src)
+            assert int(fix.mailbox.state[2].item()) <= -5
 
             release_ack.set()
             with capture_triton_launches() as complete_launched:
@@ -1826,9 +1900,10 @@ def test_gpu_exchange_split_nonblocking_single_stream_overlap_proof() -> None:
             _wait_reqs(fix, 1)
 
             cache_exchange_slabs_reference_(dev_ref, host_ref, plan)
+            dev_ref[0][3:4].copy_(vram_put_src)
             _assert_store_parity(dev_act, dev_ref, fix.host_store, host_ref)
             assert (fix.seen_tags, fix.seen_flags, fix.seen_promoted_flags) == ([17], [3], [[1, 1]])
-            assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+            assert (fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (None, 0)
         finally:
             release_ack.set()
 
@@ -1887,7 +1962,7 @@ def test_gpu_exchange_split_3_slabs_wraps_zero_work_and_sync_interleave(mode: st
         )
         torch.cuda.synchronize()
         assert fix.reqs_handled == 0
-        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        assert (fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (None, 0)
 
         # 2. 8 rounds (>4 wraps on num_slots=2) alternating non-blocking and sync exchanges.
         num6 = _int32([6])
@@ -1912,7 +1987,7 @@ def test_gpu_exchange_split_3_slabs_wraps_zero_work_and_sync_interleave(mode: st
             torch.cuda.synchronize()
 
         _wait_reqs(fix, 8)
-        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        assert (fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (None, 0)
         _assert_store_parity(dev_act, dev_ref, fix.host_store, host_ref)
         _assert_guards_0xab(((dev_act[1], guards1), (dev_act[2], guards2)))
 
@@ -1976,7 +2051,7 @@ def test_gpu_exchange_split_multi_chunk_slabs_put_evict_and_d2h_only() -> None:
 
         torch.cuda.synchronize()
         _wait_reqs(fix, len(plans))
-        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        assert (fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (None, 0)
         _assert_store_parity(dev_act, dev_ref, fix.host_store, host_ref)
 
 
@@ -2026,7 +2101,7 @@ def test_gpu_exchange_split_single_stream_cuda_graph() -> None:
 
         _wait_reqs(fix_g, exp_reqs)
         torch.testing.assert_close(comp_out, comp_a @ comp_b)
-        assert (int(fix_g.mailbox.status.item()), int(fix_g.mailbox.state[3].item())) == (0, 0)
+        assert (fix_g.gpu_fault(), int(fix_g.mailbox.state[2].item())) == (None, 0)
         _assert_store_parity(dev_g, dev_g_ref, fix_g.host_store, host_g_ref)
 
 
@@ -2045,7 +2120,7 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
         action: Callable[[torch.Tensor, _MailboxHostFixture], object],
         *,
         exp_reqs: int | None = 0,
-        exp_status: int | None = None,
+        exp_fault: tuple[int, int],
         **fix_kw: Any,
     ) -> None:
         with _host_mailbox_fixture(host_data, max_items=16, **fix_kw) as fix:
@@ -2056,16 +2131,19 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
                 _wait_reqs(fix, exp_reqs)
             elif exp_reqs == 0:
                 assert fix.reqs_handled == 0
-            status = int(fix.mailbox.status.item())
-            assert status == exp_status if exp_status is not None else status != 0
+            assert fix.gpu_fault() == exp_fault
+            assert int(fix.mailbox.state[2].item()) == -2
             assert torch.all(slab == 0x33)
+            # Worker thread must unblock cleanly on every GPU fault rather than hanging until close.
+            fix._thread.join(timeout=2.0)
+            assert not fix._thread.is_alive()
 
     # 1. Double submit, sync-while-pending, zero-work misuse, corrupted state, and host error.
     poison_cases: tuple[
         tuple[
             Callable[[torch.Tensor, _MailboxHostFixture], object],
             int | None,
-            int | None,
+            tuple[int, int],
             dict[str, Any],
         ],
         ...,
@@ -2077,16 +2155,17 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
                 p1.complete_(),
             ),
             None,
-            None,
+            (2, HOST_MAILBOX_FAULT_ACTIVE_IN_FLIGHT),
             {},
         ),
         (
             lambda sl, f: (
-                cache_exchange_slabs_([sl], f.mailbox, plan, non_blocking=True),
+                (p1 := cache_exchange_slabs_([sl], f.mailbox, plan, non_blocking=True)),
                 cache_exchange_slabs_([sl], f.mailbox, plan),
+                p1.complete_(),
             ),
             None,
-            None,
+            (2, HOST_MAILBOX_FAULT_ACTIVE_IN_FLIGHT),
             {},
         ),
         (
@@ -2095,7 +2174,7 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
                 cache_exchange_slabs_([sl], f.mailbox, plan, non_blocking=True),
             ),
             0,
-            None,
+            (1, HOST_MAILBOX_FAULT_ACTIVE_IN_FLIGHT),
             {},
         ),
         (
@@ -2104,27 +2183,27 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
                 cache_exchange_slabs_([sl], f.mailbox, plan),
             ),
             0,
-            None,
+            (1, HOST_MAILBOX_FAULT_ACTIVE_IN_FLIGHT),
             {},
         ),
         (
             lambda sl, f: (
                 (p := cache_exchange_slabs_([sl], f.mailbox, zero_plan, non_blocking=True)),
-                f.mailbox.state[3].fill_(0),  # unpaired GPU state (0) latches poison
+                f.mailbox.state[2].fill_(0),  # unpaired GPU state (0) latches poison
                 p.complete_(),
             ),
             0,
-            None,
+            (1, HOST_MAILBOX_FAULT_INVALID_PENDING),
             {},
         ),
         (
             lambda sl, f: (
                 (p := cache_exchange_slabs_([sl], f.mailbox, zero_plan, non_blocking=True)),
-                f.mailbox.state[3].fill_(-3),  # corrupted pending range (-4..-2)
+                f.mailbox.state[2].fill_(-3),  # corrupted pending range (-4..-3)
                 p.complete_(),
             ),
             0,
-            None,
+            (1, HOST_MAILBOX_FAULT_INVALID_PENDING),
             {},
         ),
         (
@@ -2132,12 +2211,12 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
                 [sl], f.mailbox, plan, non_blocking=True
             ).complete_(),
             1,
-            1,
+            (1, HOST_MAILBOX_FAULT_HOST_STATUS),
             {"fail_on_seq": 1},
         ),
     )
-    for action, exp_reqs, exp_status, fix_kw in poison_cases:
-        _check_poison(action, exp_reqs=exp_reqs, exp_status=exp_status, **fix_kw)
+    for action, exp_reqs, exp_fault, fix_kw in poison_cases:
+        _check_poison(action, exp_reqs=exp_reqs, exp_fault=exp_fault, **fix_kw)
 
     # 2. Frozen host times out in complete_ (with timeout_ns override), then short-circuits.
     with _host_mailbox_fixture(host_data, max_items=16, freeze=True) as fix:
@@ -2148,10 +2227,11 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
                 timeout_ns=override
             )
             torch.cuda.synchronize()
-            assert (int(fix.mailbox.status.item()), (time.monotonic() - t0) * 1000.0 < max_ms) == (
-                1,
-                True,
-            )
+            assert (
+                fix.gpu_fault(),
+                int(fix.mailbox.state[2].item()),
+                (time.monotonic() - t0) * 1000.0 < max_ms,
+            ) == ((1, HOST_MAILBOX_FAULT_ACK_TIMEOUT), -2, True)
 
     # 3. Mutated num_ops->0 still rings done_seq; stalled free_gen in submit (gen>0) times out.
     with _host_mailbox_fixture(host_data, num_slots=2, max_items=16) as fix:
@@ -2163,7 +2243,7 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
             mut_n.fill_(0)
             p.complete_()
             _wait_reqs(fix, exp_seq)
-        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        assert (fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (None, 0)
 
         ctypes.c_int64.from_address(fix._ring.host_ptr + fix.specs.off_free_gen).value = 0
         t0 = time.monotonic()
@@ -2172,11 +2252,14 @@ def test_gpu_exchange_split_misuse_and_host_fault_safety() -> None:
         ).complete_()
         torch.cuda.synchronize()
         assert (
-            int(fix.mailbox.status.item()),
+            fix.gpu_fault(),
+            int(fix.mailbox.state[2].item()),
             fix.reqs_handled,
             (time.monotonic() - t0) * 1000.0 < 2000.0,
             bool(torch.all(slab == 0x33)),
-        ) == (3, 2, True, True)
+        ) == ((3, HOST_MAILBOX_FAULT_FREE_GEN_TIMEOUT), -2, 2, True, True)
+        fix._thread.join(timeout=2.0)
+        assert not fix._thread.is_alive()
 
 
 @pytest.mark.gpu
@@ -2208,7 +2291,7 @@ def test_gpu_exchange_split_stale_handle_rejected_cleanly() -> None:
         p2.complete_()
         torch.cuda.synchronize()
         _wait_reqs(fix, 2)
-        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        assert (fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (None, 0)
         assert torch.equal(slab1, snap1)
         assert torch.equal(slab2[:2].cpu(), host_data[0][2:4])
 
@@ -2275,7 +2358,7 @@ def test_gpu_exchange_doorbell_waits_for_preceding_pdl_producer() -> None:
             torch.cuda.synchronize()
             assert torch.equal(dev_slab[0].cpu(), host_data[0][3]), f"complete race on step {step}"
 
-        assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+        assert (fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (None, 0)
 
 
 def _record_exchange_grids(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, ...]]:
@@ -2363,7 +2446,7 @@ def _assert_emulated_32mp_dispatch(
     assert torch.equal(slab.slab.cpu(), expected_bytes.cpu())
     assert (seen[-1].has_host, seen[-1].num_multiprocessors) == (has_host, expected_num_mps)
     assert grids == [(expected_grid,)]
-    assert (int(fix.mailbox.status.item()), int(fix.mailbox.state[3].item())) == (0, 0)
+    assert (fix.gpu_fault(), int(fix.mailbox.state[2].item())) == (None, 0)
 
 
 @pytest.mark.gpu
@@ -2463,3 +2546,117 @@ def test_gpu_exchange_grid_scales_by_live_mp_count_tile_size_and_host_mode(
             expected_num_mps=num_mps,
             expected_reqs=2,
         )
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_exchange_timeout_publishes_host_fault_and_unblocks_worker() -> None:
+    """GPU timeout publishes packed (seq, code) to ring[off_fault] without any GPU sync."""
+    gen = torch.Generator(device="cpu").manual_seed(961)
+    host_data = [_rand_bytes((8, 256), gen)]
+    dev_slab = torch.full((4, 256), 0x33, dtype=torch.uint8, device=_DEV)
+    plan = ExchangePlan(
+        num_ops=_int32([2]), fetch_items=_int32([0, 1]), dst_slots=_int32([0, 1]), num_resident=2
+    )
+    on_req_seen, release_ack = threading.Event(), threading.Event()
+    live = set(range(8))
+
+    with _host_mailbox_fixture(
+        host_data,
+        max_items=16,
+        timeout_ns=20_000_000,
+        gate=("pre_ack", on_req_seen, release_ack),
+        exclusive_live=live,
+    ) as fix:
+        try:
+            cache_exchange_slabs_([dev_slab], fix.mailbox, plan)
+            assert on_req_seen.wait(timeout=2.0)
+
+            # Even while the worker is still blocked before ack, main thread observes the GPU
+            # timeout in mapped host memory with zero GPU synchronizations.
+            assert _wait_fault(fix) == (1, HOST_MAILBOX_FAULT_ACK_TIMEOUT)
+
+            # Releasing ack late must unblock the worker cleanly without mutating exclusive_live.
+            release_ack.set()
+            fix._thread.join(timeout=2.0)
+            assert not fix._thread.is_alive(), "worker deadlocked waiting on done_seq after timeout"
+            assert fix.exclusive_live == set(range(8))
+            assert fix.reqs_handled == 0
+            assert int(fix.mailbox.state[2].item()) == -2
+            assert torch.all(dev_slab == 0x33)
+        finally:
+            release_ack.set()
+
+
+@pytest.mark.gpu
+@_GPU
+def test_gpu_exchange_completed_seq_commits_before_next_seq_fault_and_null_ring_guard() -> None:
+    """Verify seq N done_seq+D2H happen-before seq N+1 fault, and ring_ptr=0 faults safely."""
+    # 1. Back-to-back seq 1 (bounce swap + exclusive_live) and immediately-faulting seq 2:
+    # pause worker after ack_seq=1 until seq 2 latches ring[off_fault] with zero GPU syncs.
+    _, host_init, dev_act, host_ref, dev_ref = _make_store_pair((256,), 8, 4, 962, hi=250)
+    plan1 = ExchangePlan(
+        num_ops=_int32([2]),
+        fetch_items=_int32([0, 1]),
+        evict_items=_int32([4, 5]),
+        dst_slots=_int32([0, 1]),
+        num_resident=2,
+    )
+    plan2 = ExchangePlan(
+        num_ops=_int32([2]),
+        fetch_items=_int32([2, 3]),
+        dst_slots=_int32([2, 3]),
+        num_resident=2,
+    )
+    on_acked, release_done = threading.Event(), threading.Event()
+    live = {0, 1, 2, 3}
+    with _host_mailbox_fixture(
+        host_init,
+        max_items=16,
+        mode="bounce",
+        exclusive_live=live,
+        gate=("post_ack", on_acked, release_done),
+    ) as fix:
+        try:
+            cache_exchange_slabs_(dev_act, fix.mailbox, plan1)
+            cache_exchange_slabs_(dev_act, fix.mailbox, plan2, timeout_ns=0)
+            assert on_acked.wait(timeout=2.0)
+
+            assert _wait_fault(fix) == (2, HOST_MAILBOX_FAULT_ACK_TIMEOUT)
+            # Hardware release-acquire invariant: slot 0's done_seq=1 is already visible.
+            done0 = ctypes.c_int64.from_address(fix._ring.host_ptr + fix.specs.off_done_seq).value
+            assert done0 == 1
+
+            release_done.set()
+            fix._thread.join(timeout=2.0)
+            assert not fix._thread.is_alive()
+            torch.cuda.synchronize()
+
+            cache_exchange_slabs_reference_(dev_ref, host_ref, plan1)
+            assert fix.reqs_handled == 1
+            assert fix.exclusive_live == {2, 3, 4, 5}
+            assert int(fix.mailbox.state[2].item()) == -2
+            assert torch.equal(dev_act[0], dev_ref[0])
+            assert torch.equal(fix.host_store[0][4:6], host_ref[0][4:6])
+        finally:
+            release_done.set()
+
+    # 2. ring_ptr == 0 guard in _latch_doorbell_fault: poisons state[2]=-2 without NULL deref.
+    specs = host_mailbox_specs(num_slots=2, max_items=16, max_slabs=1)
+    slab = torch.full((4, 256), 0x44, dtype=torch.uint8, device=_DEV)
+    zero_plan = ExchangePlan(
+        num_ops=_int32([0]), fetch_items=_int32([0, 1]), dst_slots=_int32([0, 1])
+    )
+    for case in ("active_in_flight", "invalid_pending"):
+        mb = HostMailbox(
+            device=_DEV, ring_ptr=torch.zeros((1,), dtype=torch.int64, device=_DEV), specs=specs
+        )
+        p = cache_exchange_slabs_([slab], mb, zero_plan, non_blocking=True)
+        if case == "active_in_flight":
+            cache_exchange_slabs_([slab], mb, zero_plan, non_blocking=True)
+        else:
+            mb.state[2].fill_(0)
+        p.complete_()
+        torch.cuda.synchronize()
+        assert int(mb.state[2].item()) == -2
+        assert torch.all(slab == 0x44)
