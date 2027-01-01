@@ -17,6 +17,17 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights`: accelerated Hessian-calibrated Trellis v4 encoding with zero
+  quality loss by fusing intra-block Schur `m_b` refitting (and Block-LDLQ delta emission)
+  into a lower-triangular `tf32x3` Triton kernel (`trellis_encode_refit_scale_schur_kernel`,
+  0 register spills across SM80–SM120, ~2.7–11x faster across `block_size=16..256`),
+  simplifying `_refit_row_scale_hessian` via the exact Block-LDLQ residual identity
+  (halving `K x K` feedback GEMMs with batched block matmuls and zero-allocation FP64
+  reductions, ~2–2.9x faster), eliminating `[num_blocks, 29]` scale-scoring intermediates
+  in `trellis_encode_score_multipliers_kernel`, and optimizing `TrellisHessian.from_hessian`
+  with L2-aware chunking (up to 256 MiB for `K <= 2048`), zero-copy joint `amin`/`amax`
+  scaling, and streamlined out-of-place rotation/symmetrization (~1.85x faster on batched
+  `K=2048` MoE Hessians).
 - `piper_kernels.attention`: simplified internal `convrot_int8_piper` `custom_op` schemas
   with constant opaque config dataclasses (`KeyProjectionConfig`, `AttentionOutputConfig`)
   in `tests/public_api_snapshot.txt`, unified dense/sparse ConvRot INT8 fast paths and
