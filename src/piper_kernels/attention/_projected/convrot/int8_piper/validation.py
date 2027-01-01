@@ -1,4 +1,4 @@
-"""Validation and storage allocation for fused ConvRot INT8 sparse-Piper projections."""
+"""Sparse/dense output pipeline validation for fused ConvRot INT8 Piper projections."""
 
 from __future__ import annotations
 
@@ -9,17 +9,14 @@ import torch
 
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._residual import validate_residual_add as validate_residual_add_operands
-from piper_kernels._validation import validate_positive_finite_float, validate_workspace_bytes
-from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
+from piper_kernels._validation import validate_workspace_bytes
 from piper_kernels.attention._piper.contracts import (
     TILE_ROWS,
     DenseLaunchInputs,
     padded_sequence_length,
     validate_routing_mode,
-    value_storage_shape,
 )
 from piper_kernels.attention._piper.validation import (
-    validate_block_lengths,
     validate_coarse_scale,
     validate_force_blocks,
     validate_output_dtype,
@@ -33,22 +30,18 @@ from piper_kernels.attention._validation import (
     validate_attention_gate,
     validate_attention_sinks,
 )
-from piper_kernels.ops._linear._common import validate_bias_dtype
 from piper_kernels.weights._convrot.validation import validate_activation_scale
 
-from .._validation import (
-    resolve_head_dim,
-    validate_output_projection,
-    validate_projection_inputs,
-    validate_qk_projection_inputs,
-)
 from ._config import AttentionOutputConfig, SparseOutputOperands
-from .contracts import (
-    HEAD_DIM_VALUES,
-    KeyOutput,
-    QueryOutput,
-    ValueOutput,
+from ._projection_validation import (
+    allocate_key_storage,
+    allocate_query_storage,
+    allocate_value_storage,
+    validate_int8_linear_operands,
+    validate_output_projection,
+    validate_query_inputs,
 )
+from .contracts import HEAD_DIM_VALUES
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,39 +72,6 @@ def _has_optional_operands(
     return True
 
 
-def validate_optional_block_lengths(
-    block_lengths: torch.Tensor | None,
-    sequence_length: int,
-    device: torch.device,
-    context: str,
-) -> None:
-    """Validate optional trusted valid-prefix metadata for aligned K64 storage."""
-    if block_lengths is not None:
-        validate_block_lengths(
-            block_lengths,
-            sequence_length=sequence_length,
-            device=device,
-            context=context,
-            require_contiguous=True,
-            check_values=False,
-        )
-
-
-def validate_query_range(chunk_start: int, chunk_rows: int, sequence_length: int) -> None:
-    """Validate an aligned ``[chunk_start, chunk_start + chunk_rows)`` query window."""
-    if (
-        isinstance(chunk_start, bool)
-        or not isinstance(chunk_start, int)
-        or isinstance(chunk_rows, bool)
-        or not isinstance(chunk_rows, int)
-        or chunk_start < 0
-        or chunk_rows < 1
-        or chunk_start % TILE_ROWS
-        or chunk_start + chunk_rows > sequence_length
-    ):
-        raise ValueError("Q projection range must be a nonempty aligned sequence window")
-
-
 def _validate_coarse_gate(
     coarse_gate: torch.Tensor,
     *,
@@ -131,185 +91,6 @@ def _validate_coarse_gate(
         or coarse_gate.stride(-1) != 1
     ):
         raise ValueError("sparse Piper coarse gate must match the attention output")
-
-
-def allocate_query_storage(
-    template: torch.Tensor,
-    batch: int,
-    heads: int,
-    rows: int,
-    head_dim: int,
-    *,
-    emit_summaries: bool = True,
-) -> QueryOutput:
-    """Allocate tile-padded Q storage, per-token Q scales, and optional summary buffers."""
-    storage_sequence_length = padded_sequence_length(rows)
-    summary_shape = (
-        (batch, heads, storage_sequence_length // TILE_ROWS, head_dim) if emit_summaries else (0,)
-    )
-    return (
-        template.new_empty((batch, heads, storage_sequence_length, head_dim), dtype=torch.int8),
-        template.new_empty(
-            (batch, heads, storage_sequence_length),
-            dtype=torch.float32,
-        ),
-        template.new_empty(summary_shape, dtype=torch.float32),
-    )
-
-
-def allocate_key_storage(
-    template: torch.Tensor,
-    batch: int,
-    heads: int,
-    rows: int,
-    head_dim: int,
-    routing_mode: int,
-    *,
-    emit_summaries: bool = True,
-) -> KeyOutput:
-    """Allocate tile-padded sparse-Piper key storage, per-token scales, and tile metadata."""
-    storage_sequence_length = padded_sequence_length(rows)
-    storage_tiles = storage_sequence_length // TILE_ROWS
-    summary_shape = (batch, heads, storage_tiles, head_dim) if emit_summaries else (0,)
-    aux_shape = (
-        (batch, heads, 0 if routing_mode == _MEAN_ROUTING else storage_tiles, head_dim)
-        if emit_summaries
-        else (0,)
-    )
-    return (
-        template.new_empty((batch, heads, storage_sequence_length, head_dim), dtype=torch.int8),
-        template.new_empty((batch, heads, storage_sequence_length), dtype=torch.float32),
-        template.new_empty((batch, heads, storage_tiles, 2, head_dim), dtype=torch.int8),
-        template.new_empty((batch, heads, storage_tiles, 2), dtype=torch.float32),
-        template.new_empty(summary_shape, dtype=torch.float32),
-        template.new_empty(aux_shape, dtype=torch.float32),
-    )
-
-
-def allocate_value_storage(
-    template: torch.Tensor,
-    batch: int,
-    heads: int,
-    rows: int,
-    head_dim: int,
-) -> ValueOutput:
-    """Allocate 5-D tile-packed sparse-Piper value storage, per-token multipliers, and means."""
-    storage_sequence_length = padded_sequence_length(rows)
-    storage_tiles = storage_sequence_length // TILE_ROWS
-    return (
-        template.new_empty(
-            value_storage_shape(batch, heads, storage_sequence_length, head_dim),
-            dtype=torch.int8,
-        ),
-        template.new_empty((batch, heads, storage_sequence_length), dtype=torch.float32),
-        template.new_empty((batch, heads, storage_tiles, head_dim), dtype=torch.bfloat16),
-    )
-
-
-def validate_query_inputs(  # noqa: PLR0913
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor | None,
-    sin: torch.Tensor | None,
-    *,
-    norm_epsilon: float | None,
-    softmax_scale: float,
-    head_dim: int | None = None,
-    bias: torch.Tensor | None = None,
-) -> tuple[int, int, int]:
-    """Validate fused ConvRot INT8 Q projection tensors and return ``(batch, seq, heads)``."""
-    result = validate_qk_projection_inputs(
-        input_qdata,
-        input_scale,
-        weight_qdata,
-        weight_scale,
-        norm_weight,
-        cos,
-        sin,
-        norm_epsilon=norm_epsilon,
-        name="Q",
-        head_dim=head_dim,
-        bias=bias,
-    )
-    validate_positive_finite_float(
-        softmax_scale,
-        "Q projection softmax scale must be finite and positive",
-    )
-    return result
-
-
-def validate_key_projection(  # noqa: PLR0913
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    norm_weight: torch.Tensor | None,
-    cos: torch.Tensor | None,
-    sin: torch.Tensor | None,
-    *,
-    norm_epsilon: float | None,
-    routing_mode: int,
-    block_lengths: torch.Tensor | None = None,
-    head_dim: int | None = None,
-    bias: torch.Tensor | None = None,
-    emit_summaries: bool = True,
-) -> tuple[int, int, int, int]:
-    """Validate K projection operands for live and fake ops; return ``(B, S, H, D)``."""
-    if not isinstance(emit_summaries, bool):
-        raise TypeError("K projection emit_summaries must be boolean")
-    if emit_summaries:
-        validate_routing_mode(routing_mode)
-    elif block_lengths is not None:
-        raise ValueError("dense K projection does not accept block_lengths")
-    batch, sequence_length, heads = validate_qk_projection_inputs(
-        input_qdata,
-        input_scale,
-        weight_qdata,
-        weight_scale,
-        norm_weight,
-        cos,
-        sin,
-        norm_epsilon=norm_epsilon,
-        name="K",
-        head_dim=head_dim,
-        bias=bias,
-    )
-    if heads < 1 or input_qdata.shape[2] < 1:
-        raise ValueError("K projection requires nonempty head and input dimensions")
-    if emit_summaries and sequence_length < TILE_ROWS:
-        raise ValueError(f"K projection requires at least {TILE_ROWS} sequence rows")
-    resolved_head_dim = resolve_head_dim(norm_weight, head_dim)
-    validate_optional_block_lengths(
-        block_lengths, sequence_length, input_qdata.device, "K projection"
-    )
-    return batch, sequence_length, heads, resolved_head_dim
-
-
-def validate_value_projection(
-    input_qdata: torch.Tensor,
-    input_scale: torch.Tensor,
-    weight_qdata: torch.Tensor,
-    weight_scale: torch.Tensor,
-    block_lengths: torch.Tensor | None,
-    *,
-    head_dim: int = 128,
-    bias: torch.Tensor | None = None,
-) -> tuple[int, int, int]:
-    """Validate V projection operands for live and fake ops; return ``(B, S, H)``."""
-    if head_dim not in HEAD_DIM_VALUES:
-        raise ValueError("V projection requires head_dim=64 or 128")
-    batch, sequence_length, heads = validate_projection_inputs(
-        input_qdata, input_scale, weight_qdata, weight_scale, bias, head_dim=head_dim, name="V"
-    )
-    if sequence_length < 1 or input_qdata.shape[2] < 1 or heads < 1:
-        raise ValueError("V projection input dimensions must be positive")
-    validate_optional_block_lengths(
-        block_lengths, sequence_length, input_qdata.device, "V projection"
-    )
-    return batch, sequence_length, heads
 
 
 def validate_optional_gate_projection(
@@ -335,44 +116,21 @@ def validate_optional_gate_projection(
     assert input_data is not None
     assert weight_qdata is not None
     assert weight_scale is not None
-    if (
-        input_data.ndim != 3
-        or input_data.shape[:2] != (batch, sequence_length)
-        or input_data.device != device
-        or input_data.layout is not torch.strided
-        or not input_data.is_contiguous()
-    ):
-        raise ValueError("fused ConvRot INT8 gate input must be compatible batch/sequence storage")
-    if input_data.dtype is not torch.int8:
-        raise ValueError("fused ConvRot INT8 prepared gate input must have INT8 dtype")
-    if (
-        input_scale is None
-        or input_scale.shape != (batch, sequence_length)
-        or input_scale.dtype is not torch.float32
-        or input_scale.device != device
-        or not input_scale.is_contiguous()
-    ):
+    if input_scale is None:
         raise ValueError("fused ConvRot INT8 gate input scale must match its prepared rows")
-    if (
-        weight_qdata.shape != (output_features, input_data.shape[-1])
-        or weight_qdata.dtype is not torch.int8
-        or weight_qdata.device != device
-        or not weight_qdata.is_contiguous()
-    ):
+    in_batch, in_seq, gate_out = validate_int8_linear_operands(
+        input_data,
+        input_scale,
+        weight_qdata,
+        weight_scale,
+        bias,
+        name="fused ConvRot INT8 gate",
+        device=device,
+    )
+    if (in_batch, in_seq) != (batch, sequence_length):
+        raise ValueError("fused ConvRot INT8 gate input must be compatible batch/sequence storage")
+    if gate_out != output_features:
         raise ValueError("fused ConvRot INT8 gate weight must produce one D64/D128 vector per head")
-    if (
-        weight_scale.shape != (output_features, 1)
-        or weight_scale.dtype is not torch.float32
-        or weight_scale.device != device
-        or not weight_scale.is_contiguous()
-    ):
-        raise ValueError("fused ConvRot INT8 gate weight scale must contain one FP32 value per row")
-    if bias is not None and (
-        bias.shape != (output_features,) or bias.device != device or not bias.is_contiguous()
-    ):
-        raise ValueError("fused ConvRot INT8 gate bias must be contiguous per output feature")
-    if bias is not None:
-        validate_bias_dtype(bias, "fused ConvRot INT8 gate")
     if torch.is_grad_enabled() and (
         input_data.requires_grad
         or input_scale.requires_grad
@@ -574,7 +332,7 @@ def validate_sparse_output_operands(
                 "fused ConvRot INT8 Q input must match the global attention rows and width"
             )
 
-    batch, _, query_heads = validate_query_inputs(
+    batch, _, query_heads, _ = validate_query_inputs(
         operands.query_input,
         operands.query_input_scale,
         operands.query_weight_qdata,
@@ -675,14 +433,9 @@ __all__ = [
     "allocate_key_storage",
     "allocate_query_storage",
     "allocate_value_storage",
-    "validate_key_projection",
-    "validate_optional_block_lengths",
     "validate_optional_gate_projection",
     "validate_output_config_types",
     "validate_output_projection",
-    "validate_query_inputs",
-    "validate_query_range",
     "validate_sparse_output_operands",
     "validate_sparse_output_residual_add",
-    "validate_value_projection",
 ]

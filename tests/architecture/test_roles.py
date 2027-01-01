@@ -139,8 +139,6 @@ class RoleImportRule:
     allow_own_extra_subset: frozenset[str] = frozenset()
     allow_three_role_child_contracts: bool = False
     contracts_mode: Literal["any", "data_only", "all_caps"] | None = None
-    parent_shared: frozenset[str] = frozenset()
-    parent_vendor: tuple[str, ...] = ()
     vendor_scope: Literal["none", "same", "same_if_vendor"] = "none"
     external_exact: frozenset[str] = frozenset()
     external_prefixes: tuple[str, ...] = ()
@@ -151,7 +149,6 @@ class RoleImportRule:
     parent_feature_suffixes: tuple[str, ...] = ()
     composite_suffixes: tuple[str, ...] = ()
     allow_composite_root: bool = False
-    composite_prefixes: tuple[str, ...] = ()
 
 
 _CONTRACTS_EXT = frozenset(
@@ -190,12 +187,10 @@ _KERNEL_WEIGHT_EXT = frozenset(
 ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
     "tuning": RoleImportRule(
         contracts_mode="data_only",
-        parent_vendor=("_isa",),
         vendor_scope="same_if_vendor",
         external_exact=frozenset({"piper_kernels._tuning", "piper_kernels._triton.targets"}),
     ),
     "contracts": RoleImportRule(
-        parent_shared=frozenset({"_launch"}),
         external_exact=_CONTRACTS_EXT,
         parent_feature_suffixes=("._budget", ".contracts"),
         composite_suffixes=("._budget", ".contracts"),
@@ -210,8 +205,6 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         own_exact=frozenset({"_planning", "_launch"}),
         own_vendor_subtrees=("tuning", "launch", "kernels"),
         contracts_mode="any",
-        parent_shared=frozenset({"_launch", "_tiles"}),
-        parent_vendor=("_isa", "_gluon_host"),
         vendor_scope="same",
         external_exact=frozenset(
             {
@@ -235,8 +228,6 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         own_vendor_subtrees=("launch", "kernels"),
         allow_own_extra_subset=frozenset({"_prepared"}),
         contracts_mode="any",
-        parent_shared=frozenset({"_launch", "_tiles"}),
-        parent_vendor=("_isa", "_gluon_host"),
         vendor_scope="same_if_vendor",
         external_prefixes=(
             "piper_kernels._triton",
@@ -254,7 +245,6 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
     "shared_kernels": RoleImportRule(
         own_subtrees=("kernels",),
         contracts_mode="all_caps",
-        parent_shared=frozenset({"_tiles"}),
         external_exact=_KERNEL_WEIGHT_EXT,
         external_prefixes=("piper_kernels.attention._kernels",),
         external_excluded_suffixes=(".reference",),
@@ -265,8 +255,6 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         own_subtrees=("kernels",),
         own_vendor_subtrees=("kernels",),
         contracts_mode="all_caps",
-        parent_shared=frozenset({"_tiles"}),
-        parent_vendor=("_fragments",),
         vendor_scope="same",
         external_exact=_KERNEL_WEIGHT_EXT,
         external_prefixes=("piper_kernels.attention._kernels",),
@@ -287,7 +275,6 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         allow_own_extra_private=True,
         allow_three_role_child_contracts=True,
         contracts_mode="any",
-        parent_shared=frozenset({"_validation"}),
         external_exact=_OPS_VAL_EXT
         | {
             "piper_kernels.weights._convrot._prepare",
@@ -300,13 +287,11 @@ ROLE_IMPORT_RULES: dict[str, RoleImportRule] = {
         parent_feature_suffixes=(".validation", ".contracts", "._common"),
         composite_suffixes=(".validation", ".contracts", "._common"),
         allow_composite_root=True,
-        composite_prefixes=("piper_kernels.attention._projected.convrot",),
     ),
     "ops": RoleImportRule(
         own_exact=frozenset({"validation", "dispatch", "reference"}),
         allow_own_extra_private=True,
         contracts_mode="any",
-        parent_shared=frozenset({"_validation"}),
         external_exact=_OPS_VAL_EXT
         | {
             "piper_kernels._triton.grid",
@@ -437,7 +422,6 @@ def _is_external_import_allowed(
                 (rule.allow_composite_root and mod == dst_top_feature)
                 or (".kernels" in rule.composite_suffixes and ".kernels" in mod)
                 or mod.endswith(rule.composite_suffixes)
-                or _matches_prefix(mod, rule.composite_prefixes)
             )
         )
     )
@@ -459,11 +443,6 @@ def _role_import_violations(
     is_l0 = feature_rel in L0_SHARED_MODULES
     is_three_role = feature_rel in THREE_ROLE_FEATURES
     src_top = feature_owner(tuple(feature_rel.split("/")))
-    parent_toolbox = (
-        "piper_kernels.attention._projected.convrot"
-        if feature_rel.startswith("attention/_projected/convrot/int8_")
-        else None
-    )
     extra_files = FOUR_ROLE_EXTRA_PRIVATE_FILES.get(feature_rel, frozenset()) | (
         THREE_ROLE_FEATURES[feature_rel][1] if is_three_role else frozenset()
     )
@@ -482,11 +461,6 @@ def _role_import_violations(
                 extra_priv=extra_priv,
                 is_three_role=is_three_role,
                 is_l0=is_l0,
-            )
-        elif parent_toolbox and (mod == parent_toolbox or mod.startswith(parent_toolbox + ".")):
-            psub = "" if mod == parent_toolbox else mod[len(parent_toolbox) + 1 :]
-            allowed = psub in rule.parent_shared or (
-                vendor is not None and psub in {f"{vendor}.{m}" for m in rule.parent_vendor}
             )
         else:
             dst_top = private_feature_target(tuple(mod.split(".")[1:]))
@@ -756,6 +730,8 @@ def _classify_four_role_file(rel: Path) -> tuple[str | None, str | None, bool]:
     if len(parts) == 1:
         if rel.stem.endswith("_dispatch"):
             return "dispatch", None, True
+        if rel.stem.endswith("_validation"):
+            return "validation", None, True
         return _FOUR_ROLE_ROOT_MAP.get(rel.stem), None, True
     return (
         ("shared_kernels", None, rel.name == "__init__.py")
@@ -825,9 +801,13 @@ def _audit_three_role_feature(feat_rel: str, four_role_dirs: tuple[Path, ...]) -
                     "dispatch"
                     if len(rel.parts) == 1 and rel.stem.endswith("_dispatch")
                     else (
-                        rel.stem
-                        if len(rel.parts) == 1 and rel.stem in ("ops", "validation", "dispatch")
-                        else None
+                        "validation"
+                        if len(rel.parts) == 1 and rel.stem.endswith(("_validation", "_specs"))
+                        else (
+                            rel.stem
+                            if len(rel.parts) == 1 and rel.stem in ("ops", "validation", "dispatch")
+                            else None
+                        )
                     )
                 )
             )
@@ -1131,7 +1111,7 @@ def test_l0_jit_modules_are_pure_gpu_compute() -> None:
             "attention/_projected/convrot/int8_piper",
             None,
             '__all__ = ["v"]\n',
-            {"piper_kernels.attention._projected.convrot._launch"},
+            {"piper_kernels.attention._projected.convrot.int8_piper._launch"},
             "_launch",
         ),
         (

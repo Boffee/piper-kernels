@@ -5,25 +5,36 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from piper_kernels._triton.runtime import device_context
-from piper_kernels.attention._piper.contracts import MEAN_ROUTING as _MEAN_ROUTING
-from piper_kernels.attention._piper.contracts import TILE_ROWS
+import torch
+from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
-from ..._nvidia import _gluon_host as gluon_host
+from piper_kernels._triton._nvidia import tma as linear_tma
+from piper_kernels._triton.runtime import device_context
+
 from ..contracts import (
+    MEAN_ROUTING as _MEAN_ROUTING,
+)
+from ..contracts import (
+    TILE_ROWS,
     SparseKeyOperands,
     SparseProjectionPlan,
     SparseQueryOperands,
     SparseValueOperands,
+    resolve_row_block_launches,
 )
 from .kernels import (
     int8_piper_project_key_nvidia_kernel,
     int8_piper_project_query_nvidia_kernel,
     int8_piper_project_value_nvidia_kernel,
 )
+
+# The Gluon feature layout and register epilogues compile against this fixed tile.
+GLUON_HEAD_DIM = 128
+GLUON_BLOCK_M = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +52,53 @@ class NvidiaProjectionLaunch:
         return cls(kernel=plan.kernel, num_warps=plan.num_warps)
 
 
-check_operands_aligned = gluon_host.operands_aligned
+def check_operands_aligned(input_qdata: torch.Tensor, weight_qdata: torch.Tensor) -> bool:
+    """Return whether operands satisfy contiguous 16-byte async-copy / TMA alignment."""
+    return (
+        linear_tma.async_copy_operands_aligned(input_qdata, weight_qdata)
+        and input_qdata.is_contiguous()
+        and weight_qdata.is_contiguous()
+    )
+
+
+def _resolve_operands(
+    input_qdata: torch.Tensor,
+    weight_qdata: torch.Tensor,
+    kernel: str,
+) -> tuple[torch.Tensor | TensorDescriptor, torch.Tensor | TensorDescriptor]:
+    if kernel == "gluon_tma":
+        return (
+            linear_tma.build_matrix_descriptor(input_qdata, GLUON_BLOCK_M),
+            linear_tma.build_matrix_descriptor(weight_qdata, GLUON_HEAD_DIM),
+        )
+    if kernel == "gluon_async_copy":
+        return input_qdata, weight_qdata
+    raise ValueError(f"Unsupported Gluon projection kernel: {kernel}")
+
+
+def _launch_row_blocks(
+    sequence_rows: int,
+    launch: Callable[..., None],
+    *,
+    mask_full_tiles: bool,
+    start_row_block: int = 0,
+    num_row_blocks: int | None = None,
+) -> None:
+    """Launch full 128-row tiles (or a validated partial range), then one masked tail.
+
+    ``launch(row_blocks, row_block_offset, mask_rows=...)`` runs one grid. Callers mask
+    full tiles too when their validity can end inside a tile, as block lengths do.
+    Launch grids put heads on the fastest axis, so the programs that run together share
+    their input rows in L2; grouping several row blocks per head, as the Triton kernels
+    do, measured 1-3% slower for the sparse projections.
+    """
+    for row_blocks, row_block_offset, aligned_rows in resolve_row_block_launches(
+        sequence_rows,
+        GLUON_BLOCK_M,
+        start_row_block=start_row_block,
+        num_row_blocks=num_row_blocks,
+    ):
+        launch(row_blocks, row_block_offset, mask_rows=mask_full_tiles or not aligned_rows)
 
 
 def launch_query(
@@ -57,7 +114,7 @@ def launch_query(
     rotary_dim = 0 if operands.cos is None else operands.cos.shape[1]
 
     with device_context(operands.input_qdata.device):
-        input_operand, weight_operand = gluon_host.resolve_operands(
+        input_operand, weight_operand = _resolve_operands(
             operands.input_qdata, operands.weight_qdata, launch.kernel
         )
 
@@ -92,7 +149,7 @@ def launch_query(
                 num_warps=launch.num_warps,
             )
 
-        gluon_host.launch_row_blocks(
+        _launch_row_blocks(
             operands.chunk_rows,
             _launch_grid,
             mask_full_tiles=mask_block_lengths,
@@ -113,7 +170,7 @@ def launch_key(
     rotary_dim = 0 if operands.cos is None else operands.cos.shape[1]
 
     with device_context(operands.input_qdata.device):
-        input_operand, weight_operand = gluon_host.resolve_operands(
+        input_operand, weight_operand = _resolve_operands(
             operands.input_qdata, operands.weight_qdata, launch.kernel
         )
 
@@ -148,7 +205,7 @@ def launch_key(
                 num_warps=launch.num_warps,
             )
 
-        gluon_host.launch_row_blocks(
+        _launch_row_blocks(
             sequence_length,
             _launch_grid,
             mask_full_tiles=mask_block_lengths,
@@ -170,7 +227,7 @@ def launch_value(
     mask_block_lengths = operands.block_lengths is not None
 
     with device_context(operands.input_qdata.device):
-        input_operand, weight_operand = gluon_host.resolve_operands(
+        input_operand, weight_operand = _resolve_operands(
             operands.input_qdata, operands.weight_qdata, launch.kernel
         )
 
@@ -195,7 +252,7 @@ def launch_value(
                 num_warps=launch.num_warps,
             )
 
-        gluon_host.launch_row_blocks(
+        _launch_row_blocks(
             operands.input_qdata.shape[1],
             _launch_grid,
             mask_full_tiles=mask_block_lengths,
@@ -205,6 +262,8 @@ def launch_value(
 
 
 __all__ = [
+    "GLUON_BLOCK_M",
+    "GLUON_HEAD_DIM",
     "NvidiaProjectionLaunch",
     "check_operands_aligned",
     "launch_key",
