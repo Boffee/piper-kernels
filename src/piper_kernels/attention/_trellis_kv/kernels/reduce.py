@@ -12,7 +12,7 @@ from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
     gdc_wait,
 )
-from piper_kernels.weights._convrot.kernels import convrot_store_head_epilogue
+from piper_kernels.weights._convrot.int8.kernels import convrot_store_head_epilogue
 
 from ._primitives import (
     LN2,

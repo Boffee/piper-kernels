@@ -288,8 +288,8 @@ def test_fused_preparation_matches_materialized_path(
     rotated = torch.zeros_like(activated, dtype=_FP32)
     exp_q = torch.full((rows, in_f), -128, dtype=torch.int8, device="cuda")
     exp_s = torch.full((rows,), -1.0, dtype=_FP32, device="cuda")
-    convrot_backend.rotate_input(activated, rotated, 256, num_warps=4)
-    int8_nvidia._prep_kernels.quantize_input(rotated, exp_q, exp_s, num_warps=8)
+    convrot_backend.rotate_input(activated, rotated, 256)
+    int8_nvidia._prep_kernels.quantize_input(rotated, exp_q, exp_s)
 
     act_q, act_s = torch.full_like(exp_q, -128), torch.full_like(exp_s, -1.0)
     act = (
@@ -299,12 +299,7 @@ def test_fused_preparation_matches_materialized_path(
             Activation.swiglu(up_first=up_first) if act_name == "swiglu" else Activation.gelu_tanh()
         )
     )
-    warps = _select_plan(
-        AcceleratorTarget.from_device(raw.device), in_features=in_f
-    ).fused_num_warps
-    int8_nvidia._prep_kernels.fused_rotate_quantize_input(
-        raw, act_q, act_s, 256, activation=act, num_warps=warps
-    )
+    int8_nvidia._prep_kernels.fused_rotate_quantize_input(raw, act_q, act_s, 256, activation=act)
     if act_name is None:
         assert torch.equal(act_q, exp_q)
         assert torch.equal(act_s, exp_s)
@@ -454,7 +449,6 @@ def test_fused_preparation_keeps_rotation_beyond_fp16_range(activation_fn: str |
         scale,
         256,
         activation=Activation.swiglu() if activation_fn == "swiglu" else None,
-        num_warps=4,
     )
     expected = torch.zeros_like(output)
     expected[0, 0] = 127
@@ -923,53 +917,6 @@ def test_sm8x_async_copy_swiglu_dispatches_and_falls_back() -> None:
     assert_fallback(q, w_strided, w1, _BF16)
 
 
-@_mma_v2
-@pytest.mark.parametrize(
-    "spec",
-    [
-        (1, 16, 16, None, _BF16, False),
-        (7, 96, 16, "gelu_tanh", _FP16, True),
-        (129, 256, 256, "swiglu", _BF16, False),
-        (1000, 768, 64, None, _FP32, True),
-        (1000, 1024, 256, "gelu_tanh", _BF16, False),
-        (129, 256, 256, "swiglu", _FP16, True),
-        (1000, 768, 64, "swiglu", _FP32, False),
-        (7, 96, 16, None, _FP16, False),
-        (1000, 1024, 256, "gelu_tanh", _FP32, True),
-    ],
-)
-def test_sm8x_one_warp_preparation_stays_within_one_code(
-    spec: tuple[int, int, int, str | None, torch.dtype, bool],
-) -> None:
-    rows, in_f, gs, act_fn, dtype, static = spec
-    torch.manual_seed(rows + in_f)
-    value = (torch.randn(rows, in_f * (2 if act_fn == "swiglu" else 1), device="cuda") * 4).to(
-        dtype
-    )
-    in_scale = torch.tensor(0.05, device="cuda") if static else None
-    base = _select_plan(_SM120, in_features=in_f)
-    act = None if act_fn is None else getattr(Activation, act_fn)()
-    dev_t = AcceleratorTarget.from_device(value.device)
-    exp_q, exp_s = _prep(
-        value, in_f, gs, activation=act, input_scale=in_scale, execution_plan=base, target=dev_t
-    )
-    q, s = _prep(
-        value,
-        in_f,
-        gs,
-        activation=act,
-        input_scale=in_scale,
-        execution_plan=replace(base, fused_num_warps=1),
-        target=dev_t,
-    )
-    if act_fn is None:
-        assert torch.equal(q, exp_q)
-        assert torch.equal(s, exp_s)
-    else:
-        assert (q.to(torch.int16) - exp_q.to(torch.int16)).abs().max().item() <= 1
-        torch.testing.assert_close(s, exp_s, rtol=2e-6, atol=0)
-
-
 @pytest.mark.parametrize(
     ("x_cols", "q_cols", "gs", "act", "target", "pattern"),
     [
@@ -994,7 +941,6 @@ def test_fused_preparation_validation(
             torch.zeros(2, dtype=_FP32),
             gs,
             activation=act,
-            num_warps=4,
             target=target,
         )
 

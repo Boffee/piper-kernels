@@ -13,15 +13,11 @@ from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.int8._nvidia import backend as nvidia_backend
 from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nvidia_tuning
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan, ResidualOperands
+from piper_kernels.weights._convrot.int8.dispatch import fused_preparation_chunks
 
 _SM120 = AcceleratorTarget("cuda", "sm120")
 _NON_TMA_CUDA_ARCHITECTURES = ["sm80", "sm86", "sm89"]
-_PREPARATION_FIELDS = (
-    "fuse_rotation_quantization",
-    "fused_num_warps",
-    "rotation_num_warps",
-    "quantization_num_warps",
-)
+_PREPARATION_FIELDS = ("fuse_rotation_quantization",)
 
 
 def _is_power_of_two(value: int) -> bool:
@@ -71,22 +67,17 @@ def _assert_valid_nvidia_schedule(plan: LinearExecutionPlan) -> None:
     assert _is_power_of_two(plan.gemm_block_k)
     assert plan.gemm_num_warps in (2, 4, 8)
     assert 1 <= plan.gemm_num_stages <= 4
-    assert plan.fused_num_warps in (1, 2, 4, 8, 16)
-    assert plan.rotation_num_warps in (1, 2, 4, 8)
-    assert plan.quantization_num_warps in (1, 2, 4, 8)
 
 
 def test_shared_plan_does_not_impose_nvidia_warp_limits():
     shared = LinearExecutionPlan(
         fuse_rotation_quantization=True,
-        fused_num_warps=32,
-        rotation_num_warps=4,
-        quantization_num_warps=4,
         gemm_block_m=64,
         gemm_block_n=64,
         gemm_block_k=64,
+        gemm_num_warps=16,
     )
-    assert shared.fused_num_warps == 32
+    assert shared.gemm_num_warps == 16
 
 
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, 4.0])
@@ -94,10 +85,7 @@ def test_shared_plan_rejects_invalid_launch_dimensions(value):
     with pytest.raises(ValueError, match="positive integer"):
         LinearExecutionPlan(
             fuse_rotation_quantization=True,
-            fused_num_warps=value,
-            rotation_num_warps=4,
-            quantization_num_warps=4,
-            gemm_block_m=64,
+            gemm_block_m=value,
             gemm_block_n=64,
             gemm_block_k=64,
         )
@@ -151,8 +139,9 @@ def test_fused_preparation_chunking_and_fusion_extent_contracts(in_features: int
         return
 
     assert plan.fuse_rotation_quantization is True
-    chunk_size = plan.fused_num_warps * 256
-    chunk_count = (in_features + chunk_size - 1) // chunk_size
+    fused_chunks = fused_preparation_chunks(in_features)
+    assert fused_chunks is not None
+    chunk_count, chunk_size = fused_chunks
     assert 1 <= chunk_count <= 8
     assert _is_power_of_two(chunk_size)
     assert 256 <= chunk_size <= 4_096
@@ -258,7 +247,6 @@ def test_gemm_selection_is_independent_of_preparation_width(architecture, rows, 
         for plan in plans
     ]
     assert all(choices == gemm_choices[0] for choices in gemm_choices)
-    assert len({plan.fused_num_warps for plan in plans}) > 1
     assert {plan.fuse_rotation_quantization for plan in plans} == {True, False}
 
 
@@ -347,13 +335,7 @@ def test_non_tma_cuda_preparation_depends_only_on_in_features(architecture, in_f
     ]
     for plan in plans:
         _assert_valid_nvidia_schedule(plan)
-        assert plan.fused_num_warps == plans[0].fused_num_warps
         assert plan.fuse_rotation_quantization is sm120.fuse_rotation_quantization
-        assert plan.rotation_num_warps == sm120.rotation_num_warps
-        assert plan.quantization_num_warps == sm120.quantization_num_warps
-    assert plans[0].fused_num_warps == sm120.fused_num_warps
-    if in_features <= 256:
-        assert plans[0].fused_num_warps == 1
 
 
 @pytest.mark.parametrize(
@@ -420,9 +402,6 @@ def test_execution_plan_rejects_invalid_gemm_launch_choices(
 ) -> None:
     plan = LinearExecutionPlan(
         fuse_rotation_quantization=True,
-        fused_num_warps=4,
-        rotation_num_warps=4,
-        quantization_num_warps=8,
         gemm_block_m=64,
         gemm_block_n=128,
         gemm_block_k=64,
@@ -657,7 +636,7 @@ def test_allow_dp4a_gemv_decoupled_from_entry_gemm_tile() -> None:
         _SM120, in_features=4096, rows=2, out_features=4096
     )
     assert sm120_plan.allow_dp4a_gemv is True
-    assert LinearExecutionPlan(True, 16, 4, 8, 128, 256, 128).allow_dp4a_gemv is False
+    assert LinearExecutionPlan(True, 128, 256, 128).allow_dp4a_gemv is False
     with pytest.raises(ValueError, match="allow_dp4a_gemv must be boolean"):
         replace(entry_plan, allow_dp4a_gemv=1)  # type: ignore[arg-type]
 

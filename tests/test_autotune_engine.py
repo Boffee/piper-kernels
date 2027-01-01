@@ -47,6 +47,12 @@ from piper_kernels.attention._projected.convrot.int8_piper._amd import (
 from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
     tuning as nv_int8_piper_tuning,
 )
+from piper_kernels.attention._ring_kv._amd import tuning as amd_ring_kv_tuning
+from piper_kernels.attention._ring_kv._nvidia import tuning as nv_ring_kv_tuning
+from piper_kernels.attention._trellis_kv._amd import tuning as amd_trellis_kv_tuning
+from piper_kernels.attention._trellis_kv._nvidia import tuning as nv_trellis_kv_tuning
+from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_int8_linear_tuning
+from piper_kernels.ops._linear.convrot.int8._nvidia import tuning as nv_int8_linear_tuning
 from piper_kernels.ops._linear.convrot.trellis._amd import tuning as amd_trellis_linear_tuning
 from piper_kernels.ops._linear.convrot.trellis._nvidia import tuning as nv_trellis_linear_tuning
 from piper_kernels.ops._moe._amd import tuning as amd_moe_tuning
@@ -1743,6 +1749,26 @@ def test_source_hash_files_tracks_real_shared_kernel_deps() -> None:
         "_triton/_amd/grid.py",
         "weights/trellis/_amd/gemm_w8a8.py",
     } <= _tracked(amd_moe_tuning)
+
+    # Decoupled shared modules must stay isolated from unrelated autotuned stages.
+    isolated_helpers = {
+        "_input_activations/kernels.py",
+        "weights/_convrot/int8/kernels/quantize.py",
+        "weights/_convrot/kernels/rotate.py",
+    }
+    for kv_mod in (
+        amd_ring_kv_tuning,
+        nv_ring_kv_tuning,
+        amd_trellis_kv_tuning,
+        nv_trellis_kv_tuning,
+    ):
+        tracked = _tracked(kv_mod)
+        assert "weights/_convrot/int8/kernels/head_epilogue.py" in tracked
+        assert tracked.isdisjoint(isolated_helpers)
+    for linear_mod in (amd_int8_linear_tuning, nv_int8_linear_tuning):
+        tracked = _tracked(linear_mod)
+        assert tracked.isdisjoint(isolated_helpers)
+        assert "weights/_convrot/int8/kernels/head_epilogue.py" not in tracked
 
 
 def test_cold_weight_ring_views_rotation_and_llc_target_sizing(

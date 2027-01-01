@@ -119,7 +119,6 @@ class _PreparationKernels(Protocol):
         *,
         activation: Activation | None = None,
         input_scale: torch.Tensor | None = None,
-        num_warps: int,
         target: AcceleratorTarget | None = None,
     ) -> None: ...
 
@@ -143,7 +142,6 @@ class _PreparationKernels(Protocol):
         row_scales: torch.Tensor,
         *,
         input_scale: torch.Tensor | None = None,
-        num_warps: int,
         target: AcceleratorTarget | None = None,
     ) -> None: ...
 
@@ -318,7 +316,6 @@ class LinearBackend:
                 group_size,
                 activation=activation,
                 input_scale=input_scale,
-                num_warps=execution_plan.fused_num_warps,
                 target=target,
             )
         elif in_features > _SPLIT_K_PREPARATION_MIN_WIDTH:
@@ -345,14 +342,12 @@ class LinearBackend:
                 transformed_input,
                 rotated,
                 group_size,
-                num_warps=execution_plan.rotation_num_warps,
             )
             self._prep_kernels.quantize_input(
                 rotated,
                 input_qdata,
                 row_scales,
                 input_scale=input_scale,
-                num_warps=execution_plan.quantization_num_warps,
                 target=target,
             )
         return result

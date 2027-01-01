@@ -587,9 +587,9 @@ def test_trellis_unified_convrot_launch_paths_and_parity(spec: tuple[Any, ...]) 
         assert isinstance(prep, PreparedActivation)
         needs_s64 = (gs == 256) and (head_dim == 128)
         q_kern = (
-            "convrot_quantize_head_stride64_kernel"
+            "convrot_int8_quantize_head_stride64_kernel"
             if needs_s64
-            else "convrot_quantize_head_groups_kernel"
+            else "convrot_int8_quantize_head_groups_kernel"
         )
         epilogue = ["trellis_kv_split_reduce_unrotate_kernel"]
         if large or not (rdna4_available() or (use_static and not needs_s64)):

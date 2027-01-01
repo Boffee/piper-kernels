@@ -1,7 +1,7 @@
 """Portable activations that linear, FFN, and MoE operators can fuse during execution.
 
-Import ``piper_kernels._input_activations.kernels`` for the Triton and Gluon
-primitives that evaluate these activations inside kernels.
+Import ``piper_kernels._input_activations.kernels`` for Triton activation primitives
+and ``piper_kernels._input_activations.gated_rounding`` for Gluon SwiGLU / rounding primitives.
 """
 
 from __future__ import annotations

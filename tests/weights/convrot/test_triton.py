@@ -5,6 +5,7 @@ import torch
 from _oracles import rotate_groups
 
 from piper_kernels.ops import Activation
+from piper_kernels.weights import ConvRotInt8Tensor
 from piper_kernels.weights._convrot import dispatch as rotation_triton
 from piper_kernels.weights._convrot.int8 import dispatch as int8_weight_triton
 
@@ -21,7 +22,7 @@ def test_factorized_h4_rotation_matches_gpu_reference(
     activation = torch.randn(5, 2 * group_size, dtype=dtype, device="cuda")
     actual = torch.empty_like(activation)
 
-    rotation_triton.rotate_input(activation, actual, group_size, num_warps=4)
+    rotation_triton.rotate_input(activation, actual, group_size)
     expected = rotate_groups(activation, group_size)
 
     torch.testing.assert_close(actual, expected)
@@ -44,7 +45,7 @@ def test_factorized_h4_rotation_handles_rounding_boundary_values(
     activation = activation.reshape(1, width)
     actual = torch.empty_like(activation)
 
-    rotation_triton.rotate_input(activation, actual, group_size, num_warps=4)
+    rotation_triton.rotate_input(activation, actual, group_size)
     expected = rotate_groups(activation, group_size)
 
     torch.testing.assert_close(actual, expected)
@@ -121,3 +122,33 @@ def test_rotate_quantize_rows_preserves_fp32_range(dtype: torch.dtype) -> None:
     int8_weight_triton.fused_rotate_quantize_input(hi, fused_q, fused_s, group_size)
     assert fused_s.isfinite().all()
     assert (fused_s > 0).all()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
+@pytest.mark.parametrize("group_size", [16, 64, 256])
+def test_rotate_input_multi_tile_matches_reference(group_size: int) -> None:
+    torch.manual_seed(700 + group_size)
+    activation = torch.randn(4, 1280, dtype=torch.bfloat16, device="cuda")
+    actual = torch.empty_like(activation)
+
+    rotation_triton.rotate_input(activation, actual, group_size)
+    expected = rotate_groups(activation, group_size)
+
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
+def test_convrot_int8_dequantize_3d_chunks_beyond_grid_z_limit() -> None:
+    gen = torch.Generator().manual_seed(777)
+    qdata = torch.randint(-127, 128, (65_536, 1, 16), generator=gen, dtype=torch.int8).cuda()
+    scale = torch.linspace(0.01, 0.25, 65_536, dtype=torch.float32, device="cuda").reshape(
+        65_536, 1, 1
+    )
+    weight = ConvRotInt8Tensor.from_quantized(
+        qdata, scale, group_size=16, logical_dtype=torch.bfloat16
+    )
+    actual = weight.dequantize().cpu()
+    expected = weight.to("cpu").dequantize()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

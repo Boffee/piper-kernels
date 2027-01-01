@@ -6,7 +6,8 @@ import torch
 
 from piper_kernels._triton.runtime import supports_device
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels.weights._convrot.int8.dispatch import convrot_head_needs_rot_buf
+from piper_kernels.weights._convrot.int8._head_epilogue import convrot_head_needs_rot_buf
+from piper_kernels.weights._convrot.int8.dispatch import rotate_quantize_input
 
 from ._launch import (
     TailRuntimeLaunch,
@@ -330,7 +331,7 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
     # tail_out onto live decode_m0 inputs. Downstream stage1/reduce either serialize
     # on the stream or execute gdc_wait before writing any newly allocated buffer.
     del q_bufs
-    launch_reduce_and_epilogue_stage(
+    unfused = launch_reduce_and_epilogue_stage(
         ctx,
         frozen_bufs=frozen_bufs,
         tail_bufs=tail_bufs,
@@ -341,6 +342,16 @@ def run_trellis_kv_attention_dispatch(  # noqa: PLR0913
         convrot_group_size=convrot_group_size,
         convrot_input_scale=convrot_input_scale,
     )
+    if unfused is not None:
+        total_tokens = batch * seq_q
+        in_features = q_heads * head_dim
+        rotate_quantize_input(
+            unfused.reshape(total_tokens, in_features),
+            final_out.reshape(total_tokens, in_features),
+            final_qscale.reshape(total_tokens),
+            convrot_group_size,
+            input_scale=convrot_input_scale,
+        )
 
     return final_out, final_lse, final_qscale
 

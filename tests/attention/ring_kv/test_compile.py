@@ -38,7 +38,7 @@ from piper_kernels.attention._ring_kv.kernels import (
     ring_kv_attention_kernel,
     ring_kv_split_reduce_kernel,
 )
-from piper_kernels.weights._convrot import kernels as _convrot_kernels
+from piper_kernels.weights._convrot.int8 import kernels as _convrot_kernels
 from piper_kernels.weights._convrot.int8.dispatch import plan_convrot_head_epilogue
 
 pytestmark = pytest.mark.skipif(
@@ -536,7 +536,7 @@ def test_convrot_quantize_head_groups_d64_compile_zero_spills(target: GPUTarget)
     """Audit zero spills for D=64 parallel 1-CTA/head ConvRot quantize (used by ring_kv D=64)."""
     pdl = target.backend == "cuda" and target.arch == 120
     src = build_kernel_source(
-        _convrot_kernels.convrot_quantize_head_groups_kernel,
+        _convrot_kernels.convrot_int8_quantize_head_groups_kernel,
         constexprs={
             "num_heads_pad": 16,
             "head_dim": 64,

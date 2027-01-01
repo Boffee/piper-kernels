@@ -10,7 +10,8 @@ import torch
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
-from piper_kernels.weights._convrot.int8.dispatch import ConvRotHeadEpilogue
+from piper_kernels.weights._convrot.int8._head_epilogue import ConvRotHeadEpilogue
+from piper_kernels.weights._convrot.int8.dispatch import rotate_quantize_input
 
 from ._amd.backend import BACKEND as _AMD_VENDOR
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
@@ -256,8 +257,16 @@ def launch_ring_kv_attention(  # noqa: PLR0913 - flat validated dispatch argumen
                 **lds_only_fence_options(target),
                 **epilogue_kwargs,
             )
-    if epilogue is not None:
-        epilogue.finalize()
+    if epilogue is not None and (unfused := epilogue.finalize()) is not None:
+        total_tokens = batch * seq_q
+        in_features = q_heads * head_dim
+        rotate_quantize_input(
+            unfused.reshape(total_tokens, in_features),
+            out.reshape(total_tokens, in_features),
+            qscale.reshape(total_tokens),
+            convrot_group_size,
+            input_scale=convrot_input_scale,
+        )
 
     return out, lse, qscale
 

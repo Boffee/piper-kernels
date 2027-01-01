@@ -934,8 +934,26 @@ def test_fp8_gpu_parity_kernels_slab_gaps_and_cuda_graph() -> None:
         torch.tensor(2.0, dtype=_FP32, device="cuda"),
         _FP32,
     )
+    w_mt_np2, _ = _pack_blockwise(
+        (5, 1537), (4, 48), fp8_dtype=_E4M3, logical_dtype=_BF16, device="cuda", seed=85
+    )
+    w_mt_p2, _ = _pack_blockwise(
+        (5, 1537), (4, 128), fp8_dtype=_E5M2, logical_dtype=_BF16, device="cuda", seed=86
+    )
 
-    for w in (w_sc, w_pr, w_t2, w_t3, w_t3_slab, w_ps3, w_ps3_slab, w_pr3_slab, w_1x1):
+    for w in (
+        w_sc,
+        w_pr,
+        w_t2,
+        w_t3,
+        w_t3_slab,
+        w_ps3,
+        w_ps3_slab,
+        w_pr3_slab,
+        w_1x1,
+        w_mt_np2,
+        w_mt_p2,
+    ):
         ref = w.to("cpu").dequantize()
         with capture_triton_launches() as launches:
             deq = w.dequantize()
@@ -968,6 +986,17 @@ def test_fp8_gpu_parity_kernels_slab_gaps_and_cuda_graph() -> None:
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(out.cpu(), w.to("cpu").dequantize(), rtol=0, atol=0)
+
+    # 3-D slot chunking beyond MAX_GRID_DIM_Y (65,535) for per-slot and global-scalar scales.
+    q_big = (torch.randn((65_536, 1, 32), generator=gen) * 1.5).to(_E4M3).cuda()
+    for s_big in (
+        torch.linspace(0.25, 1.75, 65_536, dtype=_FP32, device="cuda"),
+        torch.tensor(0.5, dtype=_FP32, device="cuda"),
+    ):
+        w_big = Fp8Tensor(q_big, s_big, _BF16)
+        torch.testing.assert_close(
+            w_big.dequantize().cpu(), w_big.to("cpu").dequantize(), rtol=0, atol=0
+        )
 
 
 @pytest.mark.gpu

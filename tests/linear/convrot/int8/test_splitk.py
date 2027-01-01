@@ -113,9 +113,9 @@ def test_select_int8_splitk_contracts() -> None:
     )
     # Contradictory Split-K plans (grouped swizzle or non-Triton kernel) must be rejected.
     with pytest.raises(ValueError, match="Split-K"):
-        LinearExecutionPlan(True, 8, 4, 4, 32, 64, 128, gemm_group_m=8, gemm_split_k=2)
+        LinearExecutionPlan(True, 32, 64, 128, gemm_group_m=8, gemm_split_k=2)
     with pytest.raises(ValueError, match="Split-K"):
-        LinearExecutionPlan(True, 8, 4, 4, 128, 256, 128, gemm_kernel="gluon_tma", gemm_split_k=2)
+        LinearExecutionPlan(True, 128, 256, 128, gemm_kernel="gluon_tma", gemm_split_k=2)
 
 
 @pytest.mark.parametrize(

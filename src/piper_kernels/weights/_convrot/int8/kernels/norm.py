@@ -24,10 +24,12 @@ from piper_kernels._triton.collectives import (
     _all_reduce_single_chunk_exchange,
     _tile_offs,
 )
-from piper_kernels._triton.primitives import gdc_launch_dependents, int8_scale_from_max
+from piper_kernels._triton.primitives import (
+    gdc_launch_dependents,
+    int8_scale_from_max,
+    round_to_int8,
+)
 from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
-
-from .quantize import quantize_int8
 
 
 @triton.jit
@@ -55,7 +57,7 @@ def _rotate_and_quantize_1d(
     else:
         row_amax = tl.max(tl.abs(rotated), axis=0)
         scale = tl.maximum(int8_scale_from_max(row_amax, reciprocal_scale), 1e-30)
-    return quantize_int8(rotated, scale), scale
+    return round_to_int8(rotated.to(tl.float32) / scale), scale
 
 
 @triton.jit
@@ -470,7 +472,7 @@ def _rms_norm_rotate_quantize_two_pass(
             use_warp32=use_warp32,
             accelerator_backend=accelerator_backend,
         )
-        quantized = quantize_int8(rot, scale)
+        quantized = round_to_int8(rot.to(tl.float32) / scale)
         tl.store(q_ptr + out_row_off + offs_i64, quantized, mask=mask)
 
 

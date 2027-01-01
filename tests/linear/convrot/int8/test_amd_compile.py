@@ -21,7 +21,7 @@ from triton.compiler import ASTSource
 
 from piper_kernels._triton import amd_compiler_workarounds
 from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
-from piper_kernels._triton.grid import warp32_launch_config
+from piper_kernels._triton.grid import warp32_launch_config, warp32_num_warps
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._tuning import TileConfig
 from piper_kernels.ops._linear.convrot.int8 import _compile, kernels
@@ -30,6 +30,7 @@ from piper_kernels.ops._linear.convrot.int8._amd import kernels as amd_kernels
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.int8.contracts import LinearExecutionPlan
 from piper_kernels.weights._convrot.int8 import kernels as kernels_weights
+from piper_kernels.weights._convrot.int8.dispatch import fused_preparation_chunks
 
 amd_backend = amd_backend_mod.BACKEND
 pytestmark = REQUIRES_LINUX_HIP
@@ -75,10 +76,12 @@ def _gemm_opts(warps: int, stages: int, arch: str = "gfx1201") -> dict[str, obje
     return {"num_warps": warps, "num_stages": stages, "llvm_fn_attrs": _gemm_attrs(arch)}
 
 
-def _fused_chunks(plan: LinearExecutionPlan, width: int) -> tuple[int, int]:
+def _fused_chunks(plan: LinearExecutionPlan, width: int) -> tuple[int, int, int]:
     assert plan.fuse_rotation_quantization
-    chunk = plan.fused_num_warps * 256
-    return (width + chunk - 1) // chunk, chunk
+    fused = fused_preparation_chunks(width)
+    assert fused is not None
+    chunks, chunk = fused
+    return chunks, chunk, warp32_num_warps(chunk)
 
 
 def _gemm_source(
@@ -381,11 +384,15 @@ def test_gfx1201_production_gemm_rules_compile_without_spills(
 def test_amd_activated_preparation_policy_matches_across_rdna4() -> None:
     t0, t1 = AcceleratorTarget("hip", "gfx1200"), AcceleratorTarget("hip", "gfx1201")
     for w in (9216, 12288):
-        assert _fused_chunks(amd_backend.select_execution_plan(t1, in_features=w), w) == (3, 4096)
+        assert _fused_chunks(amd_backend.select_execution_plan(t1, in_features=w), w) == (
+            3,
+            4096,
+            16,
+        )
     for w in (5376, 8192, 9216, 11008, 12288, 14336, 16384, 32768):
         assert (
-            amd_backend.select_execution_plan(t0, in_features=w).fused_num_warps
-            == amd_backend.select_execution_plan(t1, in_features=w).fused_num_warps
+            amd_backend.select_execution_plan(t0, in_features=w).fuse_rotation_quantization
+            is amd_backend.select_execution_plan(t1, in_features=w).fuse_rotation_quantization
         )
 
 
@@ -417,7 +424,7 @@ def test_amd_activated_preparation_compiles(
     arch: str, width: int, dtype: str, act: str, static: bool
 ) -> None:
     plan = amd_backend.select_execution_plan(AcceleratorTarget("hip", arch), in_features=width)
-    chunks, chunk = _fused_chunks(plan, width)
+    chunks, chunk, num_warps = _fused_chunks(plan, width)
     param = act == "swiglu_param"
     src = _rotquant_src(
         dtype, chunk, chunks, 256, "swiglu" if param else act, static=static, param=param
@@ -426,7 +433,7 @@ def test_amd_activated_preparation_compiles(
         src,
         hip_target(arch),
         {
-            "num_warps": plan.fused_num_warps,
+            "num_warps": num_warps,
             **amd_compiler_workarounds.lds_only_fence_options(True),
         },
     )
@@ -496,11 +503,9 @@ def test_amd_preparation_relu2_and_softcap_compile_without_spills(
 ) -> None:
     """Cover fused, split-K, and streaming RDNA4 preparation for relu2 and input_softcap."""
     plan = amd_backend.select_execution_plan(AcceleratorTarget("hip", arch), in_features=5376)
-    chunks, chunk = _fused_chunks(plan, 5376)
+    chunks, chunk, num_warps = _fused_chunks(plan, 5376)
     src = _rotquant_src("*bf16", chunk, chunks, 256, act, has_softcap=softcap, rows_arg=False)
-    compiled = compile_and_assert_zero_spills(
-        src, hip_target(arch), {"num_warps": plan.fused_num_warps}
-    )
+    compiled = compile_and_assert_zero_spills(src, hip_target(arch), {"num_warps": num_warps})
     assert "arith.truncf" not in compiled.asm["ttir"]
     if softcap:
         assert "s_swappc" not in compiled.asm["amdgcn"]
