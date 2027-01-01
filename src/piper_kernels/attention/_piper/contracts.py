@@ -131,6 +131,76 @@ class AttentionPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class QKPrepInputs:
+    """Optional per-head FP32 RMSNorm and split-half RoPE fused into Q/K preparation.
+
+    - ``norm_eps is None`` disables RMSNorm (``norm_weight`` must also be ``None``).
+    - ``norm_eps > 0`` with ``norm_weight is None`` runs weightless RMSNorm.
+    - ``norm_eps > 0`` with ``norm_weight`` (1-D contiguous ``[head_dim]`` FP16/BF16/FP32)
+      runs weighted RMSNorm; callers fold any ``weight_offset`` into FP32
+      ``weight.float() + offset`` once on host.
+    - ``cos`` and ``sin`` (both provided or both ``None``) are matching 2-D contiguous
+      ``[seq_len, rotary_dim]`` FP16/BF16/FP32 tensors with even ``2 <= rotary_dim <= head_dim``
+      and ``seq_len >= logical_sequence_length``.
+    """
+
+    norm_weight: torch.Tensor | None = None
+    norm_eps: float | None = None
+    cos: torch.Tensor | None = None
+    sin: torch.Tensor | None = None
+
+    @property
+    def has_norm(self) -> bool:
+        return self.norm_eps is not None
+
+    @property
+    def has_rope(self) -> bool:
+        return self.cos is not None
+
+    @property
+    def rotary_dim(self) -> int:
+        return 0 if self.cos is None else int(self.cos.shape[1])
+
+    @property
+    def is_identity(self) -> bool:
+        return self.norm_eps is None and self.cos is None
+
+
+def unpack_qk_prep_inputs(
+    transform: QKPrepInputs | None,
+    head_dim: int,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    float,
+    int,
+    bool,
+    bool,
+    bool,
+    bool,
+]:
+    """Unpack validated ``QKPrepInputs`` into canonical kernel pointer and constexpr arguments."""
+    if transform is None:
+        return None, None, None, 0.0, 0, False, False, False, False
+    has_norm = transform.has_norm
+    has_norm_weight = has_norm and transform.norm_weight is not None
+    has_rope = transform.has_rope
+    rotary_dim = transform.rotary_dim if has_rope else 0
+    return (
+        transform.norm_weight if has_norm_weight else None,
+        transform.cos if has_rope else None,
+        transform.sin if has_rope else None,
+        float(transform.norm_eps) if has_norm and transform.norm_eps is not None else 0.0,
+        rotary_dim,
+        has_norm,
+        has_norm_weight,
+        has_rope,
+        has_rope and rotary_dim < head_dim,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedContextOperands:
     """Sequence-global K/V and policy metadata validated or produced by preparation.
 
@@ -408,6 +478,7 @@ class SparsePiperBackend(Protocol):
         key: torch.Tensor,
         *,
         block_lengths: torch.Tensor | None = None,
+        transform: QKPrepInputs | None = None,
     ) -> PreparedKeyOperands: ...
 
     def prepare_value(
@@ -424,6 +495,7 @@ class SparsePiperBackend(Protocol):
         *,
         global_block_offset: int = 0,
         block_lengths: torch.Tensor | None = None,
+        transform: QKPrepInputs | None = None,
     ) -> PreparedQueryOperands: ...
 
     def prepare(
@@ -437,6 +509,8 @@ class SparsePiperBackend(Protocol):
         block_lengths: torch.Tensor | None = None,
         sparse_query_blocks: int | None = None,
         emit_summaries: bool = False,
+        query_transform: QKPrepInputs | None = None,
+        key_transform: QKPrepInputs | None = None,
     ) -> PreparedAttentionOperands: ...
 
     def launch_attention(
@@ -476,6 +550,7 @@ __all__ = [
     "PreparedQueryOperands",
     "PreparedSparseOperands",
     "PreparedValueOperands",
+    "QKPrepInputs",
     "SparsePiperBackend",
     "SparseRouting",
     "ValidatedAttentionOperands",
@@ -483,6 +558,7 @@ __all__ = [
     "is_valid_routing_mode",
     "padded_sequence_length",
     "routing_mode_from_name",
+    "unpack_qk_prep_inputs",
     "validate_routing_mode",
     "value_storage_shape",
 ]

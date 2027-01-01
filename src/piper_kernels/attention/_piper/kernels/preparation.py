@@ -21,6 +21,7 @@ PREP_QUERY_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "heads",
     "heads_inner",
     "softmax_scale",
+    "norm_eps",
 )
 PREP_KEY_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "logical_sequence_length",
@@ -32,6 +33,7 @@ PREP_KEY_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "stride_kn",
     "heads",
     "heads_inner",
+    "norm_eps",
 )
 PREP_VALUE_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "logical_sequence_length",
@@ -99,6 +101,121 @@ def _load_subtile(
 
 
 @triton.jit
+def _load_and_transform_subtile(
+    tensor_ptr,
+    in_base,
+    stride_n,
+    block_start,
+    local_rows,
+    tile_row_offset,
+    block_length,
+    logical_sequence_length,
+    features,
+    norm_weight_ptr,
+    cos_ptr,
+    sin_ptr,
+    norm_eps,
+    rotary_dim,
+    head_dim: tl.constexpr,
+    mask_block_lengths: tl.constexpr,
+    has_norm: tl.constexpr,
+    has_norm_weight: tl.constexpr,
+    has_rope: tl.constexpr,
+    partial_rope: tl.constexpr,
+):
+    """Load one FP32 subtile and apply optional RMSNorm and split-half RoPE."""
+    vals, valid_rows, offsets_n = _load_subtile(
+        tensor_ptr,
+        in_base,
+        stride_n,
+        block_start,
+        local_rows,
+        tile_row_offset,
+        block_length,
+        logical_sequence_length,
+        features,
+        mask_block_lengths,
+    )
+    if has_norm:
+        inv_head_dim: tl.constexpr = 1.0 / head_dim
+        inv_rms = tl.rsqrt(tl.sum(vals * vals, axis=1) * inv_head_dim + norm_eps)
+        vals = vals * inv_rms[:, None]
+        if has_norm_weight:
+            norm_w = tl.load(norm_weight_ptr + features).to(tl.float32)
+            vals = vals * norm_w[None, :]
+    if has_rope:
+        if not partial_rope:
+            # Full RoPE (rotary_dim == head_dim): split [sub_rows, D] into [sub_rows, D/2]
+            # halves in registers and process lo then hi to cap peak live tiles at 2x.
+            sub_rows: tl.constexpr = vals.shape[0]
+            half_dim: tl.constexpr = head_dim // 2
+            half_features = tl.arange(0, half_dim)
+            x_lo, x_hi = tl.split(tl.permute(tl.reshape(vals, (sub_rows, 2, half_dim)), (0, 2, 1)))
+            row_base = offsets_n * head_dim
+            c_lo = tl.load(
+                cos_ptr + row_base[:, None] + half_features[None, :],
+                mask=valid_rows[:, None],
+                other=1.0,
+            ).to(tl.float32)
+            out_lo = x_lo * c_lo
+            s_lo = tl.load(
+                sin_ptr + row_base[:, None] + half_features[None, :],
+                mask=valid_rows[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            out_lo = out_lo - x_hi * s_lo
+            c_hi = tl.load(
+                cos_ptr + row_base[:, None] + (half_dim + half_features)[None, :],
+                mask=valid_rows[:, None],
+                other=1.0,
+            ).to(tl.float32)
+            out_hi = x_hi * c_hi
+            s_hi = tl.load(
+                sin_ptr + row_base[:, None] + (half_dim + half_features)[None, :],
+                mask=valid_rows[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            out_hi = out_hi + x_lo * s_hi
+            vals = tl.reshape(tl.permute(tl.join(out_lo, out_hi), (0, 2, 1)), (sub_rows, head_dim))
+        else:
+            # Partial RoPE (arbitrary even 2 <= rotary_dim < head_dim): gather paired features
+            # inside the subtile so rotary_dim stays a runtime scalar without compile explosion.
+            sub_rows: tl.constexpr = vals.shape[0]
+            half_rotary = rotary_dim // 2
+            in_lo = features < half_rotary
+            in_rotary = features < rotary_dim
+            paired_features = tl.where(
+                in_lo,
+                features + half_rotary,
+                tl.where(in_rotary, features - half_rotary, features),
+            )
+            paired_vals = tl.gather(
+                vals,
+                tl.broadcast_to(paired_features[None, :], (sub_rows, head_dim)),
+                axis=1,
+            )
+            rope_mask = valid_rows[:, None] & in_rotary[None, :]
+            row_base = offsets_n * rotary_dim
+            cos = tl.load(
+                cos_ptr + row_base[:, None] + features[None, :],
+                mask=rope_mask,
+                other=1.0,
+            ).to(tl.float32)
+            vals = tl.where(in_rotary[None, :], vals * cos, vals)
+            sin = tl.load(
+                sin_ptr + row_base[:, None] + features[None, :],
+                mask=rope_mask,
+                other=0.0,
+            ).to(tl.float32)
+            rotated = tl.where(in_lo[None, :], -paired_vals, paired_vals)
+            vals = tl.where(in_rotary[None, :], vals + rotated * sin, vals)
+    if has_norm or has_rope:
+        # Re-mask invalid/padded rows to exact +0.0 before summaries, raw_sum, and Hadamard.
+        vals = tl.where(valid_rows[:, None], vals, 0.0)
+    return vals, valid_rows, offsets_n
+
+
+@triton.jit
 def _quantize_value_rows(vals, valid_rows, mean_fp32, mean_floor):
     """Center and per-token INT8-quantize V rows around ``mean_fp32``."""
     centered = tl.where(valid_rows[:, None], vals - mean_fp32[None, :], 0.0)
@@ -117,6 +234,9 @@ def piper_prepare_query_kernel(
     query_scale_ptr,
     query_summary_ptr,
     block_lengths_ptr,
+    norm_weight_ptr,
+    cos_ptr,
+    sin_ptr,
     logical_sequence_length,
     storage_sequence_length,
     stride_qb,
@@ -125,13 +245,19 @@ def piper_prepare_query_kernel(
     heads,
     heads_inner,
     softmax_scale,
+    norm_eps,
+    rotary_dim,
     head_dim: tl.constexpr,
     block_m: tl.constexpr,
     tile_rows: tl.constexpr,
     emit_summaries: tl.constexpr = False,
     mask_block_lengths: tl.constexpr = False,
+    has_norm: tl.constexpr = False,
+    has_norm_weight: tl.constexpr = False,
+    has_rope: tl.constexpr = False,
+    partial_rope: tl.constexpr = False,
 ):
-    """Per-token quantize Q with signed-Hadamard smoothing and optional min+max summaries."""
+    """Per-token quantize Q with optional RMSNorm, RoPE, signed Hadamard, and summaries."""
     tl.static_assert((not emit_summaries) or (block_m == tile_rows))
     tl.static_assert(tile_rows % block_m == 0)
 
@@ -152,7 +278,19 @@ def piper_prepare_query_kernel(
         block_length = tl.load(block_lengths_ptr + query_block)
     scale_factor = softmax_scale * piper_storage.LOG2_E
 
-    sub_rows: tl.constexpr = tl.constexpr(16) if (head_dim == 256 and block_m > 16) else block_m
+    sub_rows: tl.constexpr = (
+        tl.constexpr(4)
+        if (partial_rope and head_dim == 256)
+        else (
+            tl.constexpr(16)
+            if partial_rope
+            else (
+                tl.constexpr(8)
+                if (has_rope and head_dim == 256)
+                else (tl.constexpr(16) if (head_dim == 256 and block_m > 16) else block_m)
+            )
+        )
+    )
     num_subs: tl.constexpr = block_m // sub_rows
     sub_idx = tl.arange(0, sub_rows)
     tile_start = (tile * block_m).to(tl.int64)
@@ -163,7 +301,7 @@ def piper_prepare_query_kernel(
     summary_min = tl.full((head_dim,), float("inf"), dtype=tl.float32)
     # Use a runtime loop (not static_range) so D=256 4x16 subtiling does not unroll and spill.
     for s in range(num_subs):
-        vals, valid_rows, offsets_n = _load_subtile(
+        vals, valid_rows, offsets_n = _load_and_transform_subtile(
             query_ptr,
             in_base,
             stride_qn,
@@ -173,7 +311,17 @@ def piper_prepare_query_kernel(
             block_length,
             logical_sequence_length,
             features,
+            norm_weight_ptr,
+            cos_ptr,
+            sin_ptr,
+            norm_eps,
+            rotary_dim,
+            head_dim,
             mask_block_lengths,
+            has_norm,
+            has_norm_weight,
+            has_rope,
+            partial_rope,
         )
         if emit_summaries:
             cur_max = tl.max(tl.where(valid_rows[:, None], vals, -float("inf")), axis=0)
@@ -207,6 +355,9 @@ def piper_prepare_key_kernel(
     key_summary_ptr,
     key_aux_ptr,
     block_lengths_ptr,
+    norm_weight_ptr,
+    cos_ptr,
+    sin_ptr,
     logical_sequence_length,
     storage_sequence_length,
     tile_count,
@@ -216,12 +367,18 @@ def piper_prepare_key_kernel(
     stride_kn,
     heads,
     heads_inner,
+    norm_eps,
+    rotary_dim,
     head_dim: tl.constexpr,
     block_n: tl.constexpr,
     emit_summaries: tl.constexpr = False,
     mask_block_lengths: tl.constexpr = False,
+    has_norm: tl.constexpr = False,
+    has_norm_weight: tl.constexpr = False,
+    has_rope: tl.constexpr = False,
+    partial_rope: tl.constexpr = False,
 ):
-    """K64-mean-center and per-token quantize K with optional min/max routing summaries."""
+    """K64-mean-center and per-token quantize K with optional RMSNorm, RoPE, and summaries."""
     pid0 = tl.program_id(0)
     pid1 = tl.program_id(1)
     key_block = tl.where(heads_inner != 0, pid1, pid0).to(tl.int64)
@@ -235,18 +392,21 @@ def piper_prepare_key_kernel(
     if mask_block_lengths:
         block_length = tl.load(block_lengths_ptr + key_block)
 
-    if head_dim == 256:
-        # Process K64 in 4x16-row subtiles so D=256 stays zero-spill in registers.
-        # Signed Hadamard is linear and invalid rows load as zero, so summing raw rows
-        # before one Hadamard-256 computes the exact rotated sum at half the butterfly cost.
-        sub_rows: tl.constexpr = tl.constexpr(16)
+    use_two_pass: tl.constexpr = (head_dim == 256) or partial_rope
+    if use_two_pass:
+        # Subtile K64 so D=256 and partial-RoPE gather stay zero-spill across SM80-SM121.
+        # Signed Hadamard is linear and invalid rows load as zero, so summing transformed rows
+        # before one Hadamard computes the exact rotated sum at half the butterfly cost.
+        sub_rows: tl.constexpr = (
+            tl.constexpr(4) if (head_dim == 256 and has_rope) else tl.constexpr(16)
+        )
         sub_idx = tl.arange(0, sub_rows)
         raw_sum = tl.zeros((head_dim,), dtype=tl.float32)
         valid_total = tl.zeros((), dtype=tl.float32)
         summary_max = tl.full((head_dim,), -float("inf"), dtype=tl.float32)
         summary_min = tl.full((head_dim,), float("inf"), dtype=tl.float32)
         for s in range(block_n // sub_rows):
-            vals, valid_rows, _offsets_n = _load_subtile(
+            vals, valid_rows, _offsets_n = _load_and_transform_subtile(
                 key_ptr,
                 in_base,
                 stride_kn,
@@ -256,7 +416,17 @@ def piper_prepare_key_kernel(
                 block_length,
                 logical_sequence_length,
                 offsets_d,
+                norm_weight_ptr,
+                cos_ptr,
+                sin_ptr,
+                norm_eps,
+                rotary_dim,
+                head_dim,
                 mask_block_lengths,
+                has_norm,
+                has_norm_weight,
+                has_rope,
+                partial_rope,
             )
             if emit_summaries:  # noqa: SIM102
                 if key_block < sparse_key_blocks:
@@ -302,7 +472,7 @@ def piper_prepare_key_kernel(
         )
 
         for s in range(block_n // sub_rows):
-            vals, valid_rows, offsets_n = _load_subtile(
+            vals, valid_rows, offsets_n = _load_and_transform_subtile(
                 key_ptr,
                 in_base,
                 stride_kn,
@@ -312,7 +482,17 @@ def piper_prepare_key_kernel(
                 block_length,
                 logical_sequence_length,
                 offsets_d,
+                norm_weight_ptr,
+                cos_ptr,
+                sin_ptr,
+                norm_eps,
+                rotary_dim,
+                head_dim,
                 mask_block_lengths,
+                has_norm,
+                has_norm_weight,
+                has_rope,
+                partial_rope,
             )
             rot = piper_storage.rotate_signed_hadamard_heads(vals, head_dim)
             centered = tl.where(valid_rows[:, None], rot - rotated_center[None, :], 0.0)
@@ -331,7 +511,7 @@ def piper_prepare_key_kernel(
             )
         return
 
-    values, valid_rows, offsets_n = _load_subtile(
+    values, valid_rows, offsets_n = _load_and_transform_subtile(
         key_ptr,
         in_base,
         stride_kn,
@@ -341,7 +521,17 @@ def piper_prepare_key_kernel(
         block_length,
         logical_sequence_length,
         offsets_d,
+        norm_weight_ptr,
+        cos_ptr,
+        sin_ptr,
+        norm_eps,
+        rotary_dim,
+        head_dim,
         mask_block_lengths,
+        has_norm,
+        has_norm_weight,
+        has_rope,
+        partial_rope,
     )
     if emit_summaries:  # noqa: SIM102 - keep constexpr guard outer so LLVM strips prefix branch
         # Only the sparse prefix needs routing summaries; the dense suffix still
@@ -352,26 +542,27 @@ def piper_prepare_key_kernel(
             summary_offsets = (head_block * sparse_key_blocks + key_block) * head_dim + offsets_d
             tl.store(key_summary_ptr + summary_offsets, summary_max)
             tl.store(key_aux_ptr + summary_offsets, summary_min)
-    quantized, key_scale, center_0, center_1, center_scale_0, center_scale_1 = (
-        piper_storage.quantize_tile_centered_key_tile(
-            tl.reshape(values, (block_n, 1, head_dim)),
-            tl.reshape(valid_rows, (1, block_n)),
-            tl.constexpr(1),
-            head_dim,
-            block_n,
-            block_n,
-        )
-    )
+    # Store quantized rows and scales before encoding the 1-D center so the full 2-D tile dies
+    # before center_0/1 live ranges start (keeps D=64 num_warps=2 zero-spill on SM80-SM121).
+    rot = piper_storage.rotate_signed_hadamard_heads(values, head_dim)
+    valid_count = tl.maximum(tl.sum(valid_rows.to(tl.float32), axis=0), 1.0)
+    rotated_center = tl.sum(tl.where(valid_rows[:, None], rot, 0.0), axis=0) / valid_count
+    centered = tl.where(valid_rows[:, None], rot - rotated_center[None, :], 0.0)
+    key_scale = piper_int8_scale(tl.max(tl.abs(centered), axis=1))
+    quantized = round_to_int8(centered / key_scale[:, None], symmetric=tl.constexpr(True))
     tl.store(
         key_int8_ptr
         + head_block * storage_sequence_length * head_dim
         + offsets_n[:, None] * head_dim
         + offsets_d[None, :],
-        tl.reshape(quantized, (block_n, head_dim)),
+        quantized,
     )
     tl.store(
         key_scale_ptr + head_block * storage_sequence_length + offsets_n,
-        tl.reshape(key_scale, (block_n,)),
+        key_scale,
+    )
+    center_0, center_1, center_scale_0, center_scale_1 = piper_storage.encode_residual_int8_tile(
+        tl.reshape(rotated_center, (1, 1, head_dim))
     )
     _store_key_center_tile(
         key_center_ptr,

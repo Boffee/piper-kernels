@@ -75,6 +75,11 @@ PREP_COMMON_DO_NOT_SPECIALIZE = (
     "heads",
     "heads_inner",
 )
+PREP_QK_DO_NOT_SPECIALIZE = (
+    *PREP_COMMON_DO_NOT_SPECIALIZE,
+    "norm_eps",
+    "rotary_dim",
+)
 
 _SWIZZLE_SWAP_ASM = gl.constexpr(
     tuple(
@@ -126,7 +131,7 @@ def load_tile_vec(
     mask_rows: gl.constexpr,
     mask_heads: gl.constexpr,
     aligned_16b: gl.constexpr,
-    half_idx: gl.constexpr = 0,
+    half_idx=0,
 ):
     """Load one ``[64, 128]`` (D<=128) or ``[32, 256]`` (D=256 half) tile."""
     tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
@@ -161,7 +166,9 @@ def load_tile_vec(
     if mask_rows:
         if mask_block_lengths:
             block_length = gl.load(block_lengths_ptr + tile_index)
-            row_valid = (half_idx * 32 + rows_local) < block_length
+            row_valid = ((half_idx * 32 + rows_local) < block_length) & (
+                sequence_rows < logical_sequence_length
+            )
         else:
             row_valid = sequence_rows < logical_sequence_length
         if mask_heads and head_dim == 64:
@@ -257,6 +264,194 @@ def _swizzle_swap(values, stage_index: gl.constexpr):
 
 
 @gluon.jit
+def load_and_transform_tile_vec(
+    input_ptr,
+    batch_index,
+    head_base,
+    tile_index,
+    stride_b,
+    stride_h,
+    stride_n,
+    block_lengths_ptr,
+    logical_sequence_length,
+    heads,
+    norm_weight_ptr,
+    cos_ptr,
+    sin_ptr,
+    norm_eps,
+    rotary_dim,
+    head_dim: gl.constexpr,
+    mask_block_lengths: gl.constexpr,
+    mask_rows: gl.constexpr,
+    mask_heads: gl.constexpr,
+    aligned_16b: gl.constexpr,
+    has_norm: gl.constexpr,
+    has_norm_weight: gl.constexpr,
+    has_rope: gl.constexpr,
+    partial_rope: gl.constexpr,
+    half_idx=0,
+):
+    """Load one RDNA4 tile and apply optional FP32 RMSNorm and split-half RoPE."""
+    values, row_valid = load_tile_vec(
+        input_ptr,
+        batch_index,
+        head_base,
+        tile_index,
+        stride_b,
+        stride_h,
+        stride_n,
+        block_lengths_ptr,
+        logical_sequence_length,
+        heads,
+        head_dim,
+        mask_block_lengths,
+        mask_rows,
+        mask_heads,
+        aligned_16b,
+        half_idx,
+    )
+    if not has_norm and not has_rope:
+        return values, row_valid
+
+    tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
+    tile_cols: gl.constexpr = 256 if head_dim == 256 else 128
+    tile_layout: gl.constexpr = VEC_TILE_256_LAYOUT if head_dim == 256 else VEC_TILE_LAYOUT
+    columns = gl.arange(0, tile_cols, gl.SliceLayout(0, tile_layout))
+    features = (columns % 64) if head_dim == 64 else columns
+
+    inv_rms = None
+    if has_norm:
+        if head_dim == 64:
+            values_heads = gl.reshape(values, [64, 2, 64])
+            inv_rms = gl.rsqrt(
+                gl.sum(values_heads * values_heads, axis=2) * (1.0 / 64.0) + norm_eps
+            )
+            values = gl.reshape(values_heads * inv_rms[:, :, None], [64, 128])
+        else:
+            inv_head_dim: gl.constexpr = 1.0 / head_dim
+            inv_rms = gl.rsqrt(gl.sum(values * values, axis=1) * inv_head_dim + norm_eps)
+            values = values * inv_rms[:, None]
+        if has_norm_weight:
+            norm_w = gl.load(norm_weight_ptr + features).to(gl.float32)
+            values = values * norm_w[None, :]
+
+    if has_rope:
+        rows_local = gl.arange(0, tile_rows, gl.SliceLayout(1, tile_layout))
+        sequence_rows = tile_index.to(gl.int64) * GL_TILE_ROWS + half_idx * 32 + rows_local
+        if not partial_rope:
+            # Full RoPE (rotary_dim == head_dim): half_dim maps directly onto one wave32 lane bit:
+            # D=64 -> lane bit 2 (stage 2), D=128 -> lane bit 3 (stage 3), D=256 -> bit 4 (stage 4).
+            full_stage: gl.constexpr = 2 if head_dim == 64 else (3 if head_dim == 128 else 4)
+            half_dim: gl.constexpr = head_dim // 2
+            peer = _swizzle_swap(values, full_stage)
+            rope_offsets = (sequence_rows * head_dim)[:, None] + features[None, :]
+            if mask_rows:
+                cos = gl.load(
+                    cos_ptr + rope_offsets,
+                    mask=row_valid[:, None],
+                    other=1.0,
+                ).to(gl.float32)
+            else:
+                cos = gl.load(cos_ptr + rope_offsets).to(gl.float32)
+            values = values * cos
+            if mask_rows:
+                sin = gl.load(
+                    sin_ptr + rope_offsets,
+                    mask=row_valid[:, None],
+                    other=0.0,
+                ).to(gl.float32)
+            else:
+                sin = gl.load(sin_ptr + rope_offsets).to(gl.float32)
+            rotated = gl.where((features < half_dim)[None, :], -peer, peer)
+            values = values + rotated * sin
+        else:
+            half_rotary = rotary_dim // 2
+            in_lo = features < half_rotary
+            in_rotary = features < rotary_dim
+            rope_mask = (
+                (row_valid[:, None] & in_rotary[None, :]) if mask_rows else in_rotary[None, :]
+            )
+            rope_row = sequence_rows * rotary_dim.to(gl.int64)
+            cos = gl.load(
+                cos_ptr + rope_row[:, None] + features[None, :],
+                mask=rope_mask,
+                other=1.0,
+            ).to(gl.float32)
+            values = gl.where(in_rotary[None, :], values * cos, values)
+
+            paired_features = gl.where(in_lo, features + half_rotary, features - half_rotary)
+            in_row = batch_index.to(gl.int64) * stride_b + sequence_rows * stride_n
+            if head_dim == 64:
+                local_head = columns // 64
+                paired_offsets = (
+                    in_row[:, None]
+                    + (head_base + local_head[None, :]).to(gl.int64) * stride_h
+                    + paired_features[None, :]
+                )
+                if mask_heads:
+                    paired_mask = rope_mask & ((head_base + local_head) < heads)[None, :]
+                else:
+                    paired_mask = rope_mask
+            else:
+                paired_offsets = (in_row + head_base.to(gl.int64) * stride_h)[
+                    :, None
+                ] + paired_features[None, :]
+                paired_mask = rope_mask
+            paired_vals = gl.load(input_ptr + paired_offsets, mask=paired_mask, other=0.0).to(
+                gl.float32
+            )
+            if has_norm:
+                if head_dim == 64:
+                    paired_vals = gl.reshape(
+                        gl.reshape(paired_vals, [64, 2, 64]) * inv_rms[:, :, None],  # pyright: ignore[reportOptionalSubscript]
+                        [64, 128],
+                    )
+                else:
+                    paired_vals = paired_vals * inv_rms[:, None]  # pyright: ignore[reportOptionalSubscript]
+                if has_norm_weight:
+                    norm_w_paired = gl.load(
+                        norm_weight_ptr + paired_features, mask=in_rotary, other=0.0
+                    ).to(gl.float32)
+                    paired_vals = paired_vals * norm_w_paired[None, :]
+            sin = gl.load(
+                sin_ptr + rope_row[:, None] + features[None, :],
+                mask=rope_mask,
+                other=0.0,
+            ).to(gl.float32)
+            rotated = gl.where(in_lo[None, :], -paired_vals, paired_vals)
+            values = gl.where(in_rotary[None, :], values + rotated * sin, values)
+
+    if mask_rows:
+        if mask_heads and head_dim == 64:
+            head_valid = (head_base + (columns // 64)) < heads
+            values = gl.where(row_valid[:, None] & head_valid[None, :], values, 0.0)
+        else:
+            values = gl.where(row_valid[:, None], values, 0.0)
+    elif mask_heads and head_dim == 64:
+        head_valid = (head_base + (columns // 64)) < heads
+        values = gl.where(head_valid[None, :], values, 0.0)
+    return values, row_valid
+
+
+@gluon.jit
+def apply_signed_hadamard_vec_1d_256(col_vec):
+    """Apply signed Hadamard-256 to a 1-D ``[256]`` vector in ``SliceLayout(0, VEC_TILE_256)``."""
+    columns = gl.arange(0, 256, col_vec.type.layout)
+    rotated = col_vec * compute_hadamard_signs(columns, 256)
+    low, high = gl.split(gl.reshape(rotated, [128, 2]))
+    rotated = gl.reshape(gl.join(low + high, low - high), [256])
+    low, high = gl.split(gl.permute(gl.reshape(rotated, [64, 2, 2]), [0, 2, 1]))
+    rotated = gl.reshape(gl.permute(gl.join(low + high, low - high), [0, 2, 1]), [256])
+    low, high = gl.split(gl.permute(gl.reshape(rotated, [32, 2, 4]), [0, 2, 1]))
+    rotated = gl.reshape(gl.permute(gl.join(low + high, low - high), [0, 2, 1]), [256])
+    columns_flat = gl.arange(0, 256, rotated.type.layout)
+    for stage in gl.static_range(5):
+        peer = _swizzle_swap(rotated, stage)
+        rotated = gl.where(((columns_flat & (8 << stage)) != 0), peer - rotated, rotated + peer)
+    return gl.convert_layout(rotated * GL_D256_NORM, col_vec.type.layout)
+
+
+@gluon.jit
 def apply_signed_hadamard_vec(values, head_dim: gl.constexpr):
     """Apply signed Hadamard-64, -128, or -256 in registers and lane swizzles."""
     tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
@@ -303,7 +498,7 @@ def store_head_major_vec(
     heads,
     head_dim: gl.constexpr,
     mask_heads: gl.constexpr,
-    half_idx: gl.constexpr = 0,
+    half_idx=0,
 ):
     """Store one ``[64, 128]`` or ``[32, 256]`` INT8 tile into head-major storage."""
     tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
@@ -475,7 +670,7 @@ def store_value_wmma_tile(
     head_dim: gl.constexpr,
     mask_heads: gl.constexpr,
     aligned_16b: gl.constexpr,
-    half_idx: gl.constexpr = 0,
+    half_idx=0,
 ):
     """Transpose one V tile (or D=256 half) with bit3<->bit4 swizzle into vectorized b64 stores."""
     if head_dim == 256:
@@ -533,9 +728,12 @@ __all__ = [
     "GL_TILE_ROWS",
     "GL_TILE_ROWS_F32",
     "PREP_COMMON_DO_NOT_SPECIALIZE",
+    "PREP_QK_DO_NOT_SPECIALIZE",
     "VEC_TILE_256_LAYOUT",
     "VEC_TILE_LAYOUT",
     "apply_signed_hadamard_vec",
+    "apply_signed_hadamard_vec_1d_256",
+    "load_and_transform_tile_vec",
     "load_tile_vec",
     "quantize_centered_value_vec",
     "quantize_per_token_int8_vec",

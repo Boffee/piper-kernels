@@ -373,6 +373,129 @@ def test_nvidia_minmax_score_production_tiles_compile_zero_spills(
     assert stack_frame_bytes(compiled) == 0
 
 
+def _compile_nvidia_prep(  # noqa: PLR0913
+    arch: int,
+    kind: str,
+    *,
+    head_dim: int,
+    emit_summaries: bool = False,
+    mask_block_lengths: bool = False,
+    has_norm: bool = False,
+    has_norm_weight: bool = False,
+    has_rope: bool = False,
+    partial_rope: bool = False,
+    input_dtype: str = "bf16",
+    rope_dtype: str | None = None,
+) -> None:
+    """Compile one NVIDIA unified Q/K/V preparation kernel at production warp counts."""
+    prep_warps = nv_tuning.ARCH_TUNINGS[f"sm{arch}"].prep.select(head_dim=head_dim).num_warps
+    resolved_rope_dtype = input_dtype if rope_dtype is None else rope_dtype
+    if kind == "query":
+        kernel = piper_prepare_query_kernel
+        q_block_m = 64 if emit_summaries else (16 if head_dim == 256 else 32)
+        warps = prep_warps if emit_summaries else 2
+        constants: dict[str, object] = {
+            "head_dim": head_dim,
+            "block_m": q_block_m,
+            "tile_rows": 64,
+            "emit_summaries": emit_summaries,
+            "mask_block_lengths": mask_block_lengths,
+            "has_norm": has_norm,
+            "has_norm_weight": has_norm_weight,
+            "has_rope": has_rope,
+            "partial_rope": partial_rope,
+        }
+        if not has_norm_weight:
+            constants["norm_weight_ptr"] = None
+        if not has_rope:
+            constants["cos_ptr"] = None
+            constants["sin_ptr"] = None
+        sig_overrides: dict[str, str] = {
+            "query_ptr": f"*{input_dtype}",
+            "query_int8_ptr": "*i8",
+            "query_scale_ptr": "*fp32",
+            "query_summary_ptr": "*fp32",
+            "block_lengths_ptr": "*i32",
+            "norm_weight_ptr": "*fp32",
+            "cos_ptr": f"*{resolved_rope_dtype}",
+            "sin_ptr": f"*{resolved_rope_dtype}",
+            "stride_qb": "i64",
+            "stride_qh": "i64",
+            "stride_qn": "i64",
+            "softmax_scale": "fp32",
+            "norm_eps": "fp32",
+        }
+    elif kind == "key":
+        kernel = piper_prepare_key_kernel
+        warps = prep_warps
+        constants = {
+            "head_dim": head_dim,
+            "block_n": 64,
+            "emit_summaries": emit_summaries,
+            "mask_block_lengths": mask_block_lengths,
+            "has_norm": has_norm,
+            "has_norm_weight": has_norm_weight,
+            "has_rope": has_rope,
+            "partial_rope": partial_rope,
+        }
+        if not has_norm_weight:
+            constants["norm_weight_ptr"] = None
+        if not has_rope:
+            constants["cos_ptr"] = None
+            constants["sin_ptr"] = None
+        sig_overrides = {
+            "key_ptr": f"*{input_dtype}",
+            "key_int8_ptr": "*i8",
+            "key_scale_ptr": "*fp32",
+            "key_center_ptr": "*i8",
+            "key_center_scale_ptr": "*fp32",
+            "key_summary_ptr": "*fp32",
+            "key_aux_ptr": "*fp32",
+            "block_lengths_ptr": "*i32",
+            "norm_weight_ptr": "*fp32",
+            "cos_ptr": f"*{resolved_rope_dtype}",
+            "sin_ptr": f"*{resolved_rope_dtype}",
+            "stride_kb": "i64",
+            "stride_kh": "i64",
+            "stride_kn": "i64",
+            "norm_eps": "fp32",
+        }
+    else:
+        kernel = piper_prepare_value_kernel
+        warps = 4
+        constants = {
+            "head_dim": head_dim,
+            "block_n": 64,
+            "mask_block_lengths": mask_block_lengths,
+        }
+        sig_overrides = {
+            "value_ptr": f"*{input_dtype}",
+            "value_mean_ptr": "*bf16",
+            "value_scale_ptr": "*fp32",
+            "output_ptr": "*i8",
+            "block_lengths_ptr": "*i32",
+            "stride_vb": "i64",
+            "stride_vh": "i64",
+            "stride_vn": "i64",
+        }
+    sig = {
+        name: sig_overrides.get(name, "i32") for name in kernel.arg_names if name not in constants
+    }
+    attrs = {
+        (kernel.arg_names.index(n),): [["tt.divisibility", 16]]
+        for n, dt in sig.items()
+        if dt.startswith("*")
+    }
+    compiled, spills = compile_with_spill_stores(
+        ASTSource(kernel, sig, constants, attrs),
+        target=GPUTarget("cuda", arch, 32),
+        options={"num_warps": warps},
+    )
+    assert compiled.asm["cubin"]
+    assert spills == 0
+    assert stack_frame_bytes(compiled) == 0
+
+
 @pytest.mark.parametrize(
     ("arch", "head_dim"),
     [
@@ -401,110 +524,93 @@ def test_nvidia_unified_preparation_kernels_compile_zero_spills(
     mask_block_lengths: bool,
 ) -> None:
     """Verify unified NVIDIA Q/K/V preparation kernels compile zero-spill at production warps."""
-    prep_warps = nv_tuning.ARCH_TUNINGS[f"sm{arch}"].prep.select(head_dim=head_dim).num_warps
-    # Query preparation: dense uses block_m=16/32 with num_warps=2; sparse uses tuned prep_warps.
-    q_block_m = 64 if emit_summaries else (16 if head_dim == 256 else 32)
-    q_warps = prep_warps if emit_summaries else 2
-    q_constants: dict[str, object] = {
-        "head_dim": head_dim,
-        "block_m": q_block_m,
-        "tile_rows": 64,
-        "emit_summaries": emit_summaries,
-        "mask_block_lengths": mask_block_lengths,
-    }
-    q_sig = {
-        name: "i32" for name in piper_prepare_query_kernel.arg_names if name not in q_constants
-    }
-    q_sig.update(
-        query_ptr="*bf16",
-        query_int8_ptr="*i8",
-        query_scale_ptr="*fp32",
-        query_summary_ptr="*fp32",
-        block_lengths_ptr="*i32",
-        stride_qb="i64",
-        stride_qh="i64",
-        stride_qn="i64",
-        softmax_scale="fp32",
+    _compile_nvidia_prep(
+        arch,
+        "query",
+        head_dim=head_dim,
+        emit_summaries=emit_summaries,
+        mask_block_lengths=mask_block_lengths,
     )
-    q_attrs = {
-        (piper_prepare_query_kernel.arg_names.index(n),): [["tt.divisibility", 16]]
-        for n, dt in q_sig.items()
-        if dt.startswith("*")
-    }
-    compiled_q, spill_q = compile_with_spill_stores(
-        ASTSource(piper_prepare_query_kernel, q_sig, q_constants, q_attrs),
-        target=GPUTarget("cuda", arch, 32),
-        options={"num_warps": q_warps},
+    _compile_nvidia_prep(
+        arch,
+        "key",
+        head_dim=head_dim,
+        emit_summaries=emit_summaries,
+        mask_block_lengths=mask_block_lengths,
     )
-    assert compiled_q.asm["cubin"]
-    assert spill_q == 0
-    assert stack_frame_bytes(compiled_q) == 0
-
-    # Key preparation: unified K64 tile centering + optional summary emission at production warps.
-    k_constants: dict[str, object] = {
-        "head_dim": head_dim,
-        "block_n": 64,
-        "emit_summaries": emit_summaries,
-        "mask_block_lengths": mask_block_lengths,
-    }
-    k_sig = {name: "i32" for name in piper_prepare_key_kernel.arg_names if name not in k_constants}
-    k_sig.update(
-        key_ptr="*bf16",
-        key_int8_ptr="*i8",
-        key_scale_ptr="*fp32",
-        key_center_ptr="*i8",
-        key_center_scale_ptr="*fp32",
-        key_summary_ptr="*fp32",
-        key_aux_ptr="*fp32",
-        block_lengths_ptr="*i32",
-        stride_kb="i64",
-        stride_kh="i64",
-        stride_kn="i64",
-    )
-    k_attrs = {
-        (piper_prepare_key_kernel.arg_names.index(n),): [["tt.divisibility", 16]]
-        for n, dt in k_sig.items()
-        if dt.startswith("*")
-    }
-    compiled_k, spill_k = compile_with_spill_stores(
-        ASTSource(piper_prepare_key_kernel, k_sig, k_constants, k_attrs),
-        target=GPUTarget("cuda", arch, 32),
-        options={"num_warps": prep_warps},
-    )
-    assert compiled_k.asm["cubin"]
-    assert spill_k == 0
-    assert stack_frame_bytes(compiled_k) == 0
-
-    # Value preparation: test once per (arch, head_dim, mask_block_lengths).
     if not emit_summaries:
-        v_constants: dict[str, object] = {
-            "head_dim": head_dim,
-            "block_n": 64,
-            "mask_block_lengths": mask_block_lengths,
-        }
-        v_sig = {
-            name: "i32" for name in piper_prepare_value_kernel.arg_names if name not in v_constants
-        }
-        v_sig.update(
-            value_ptr="*bf16",
-            value_mean_ptr="*bf16",
-            value_scale_ptr="*fp32",
-            output_ptr="*i8",
-            block_lengths_ptr="*i32",
-            stride_vb="i64",
-            stride_vh="i64",
-            stride_vn="i64",
+        _compile_nvidia_prep(
+            arch,
+            "value",
+            head_dim=head_dim,
+            mask_block_lengths=mask_block_lengths,
         )
-        v_attrs = {
-            (piper_prepare_value_kernel.arg_names.index(n),): [["tt.divisibility", 16]]
-            for n, dt in v_sig.items()
-            if dt.startswith("*")
-        }
-        compiled_v, spill_v = compile_with_spill_stores(
-            ASTSource(piper_prepare_value_kernel, v_sig, v_constants, v_attrs),
-            target=GPUTarget("cuda", arch, 32),
-            options={"num_warps": 4},
+
+
+@pytest.mark.parametrize(
+    ("arch", "head_dim"),
+    [
+        *(
+            pytest.param(arch, hd, id=f"sm{arch}-d{hd}")
+            for arch in (80, 86, 89, 120, 121)
+            for hd in (64, 128, 256)
+        ),
+    ],
+)
+@pytest.mark.parametrize("emit_summaries", [False, True], ids=["dense", "sparse"])
+@pytest.mark.parametrize("partial_rope", [False, True], ids=["full-rope", "partial-rope"])
+def test_nvidia_fused_qk_norm_rope_preparation_compiles_zero_spills(
+    arch: int,
+    head_dim: int,
+    emit_summaries: bool,
+    partial_rope: bool,
+) -> None:
+    """Verify fused RMSNorm + full/partial RoPE Q/K prep compiles zero-spill across SM80-SM121."""
+    for kind in ("query", "key"):
+        _compile_nvidia_prep(
+            arch,
+            kind,
+            head_dim=head_dim,
+            emit_summaries=emit_summaries,
+            mask_block_lengths=True,
+            has_norm=True,
+            has_norm_weight=True,
+            has_rope=True,
+            partial_rope=partial_rope,
         )
-        assert compiled_v.asm["cubin"]
-        assert spill_v == 0
-        assert stack_frame_bytes(compiled_v) == 0
+
+
+@pytest.mark.parametrize(
+    ("kind", "head_dim", "emit_summaries", "mask_block_lengths", "partial_rope", "rope_dtype"),
+    [
+        pytest.param("query", 64, True, False, True, "bf16", id="q-d64-sparse-compact-partial"),
+        pytest.param("query", 128, True, False, True, "fp32", id="q-d128-sparse-compact-fp32rope"),
+        pytest.param("query", 128, True, True, True, "fp32", id="q-d128-sparse-blklen-fp32rope"),
+        pytest.param("query", 256, True, False, False, "fp32", id="q-d256-sparse-compact-fp32rope"),
+        pytest.param("key", 256, False, False, False, "fp32", id="k-d256-dense-compact-fp32rope"),
+        pytest.param("key", 256, True, False, False, "fp32", id="k-d256-sparse-compact-fp32rope"),
+        pytest.param("key", 256, True, True, False, "fp32", id="k-d256-sparse-blklen-fp32rope"),
+    ],
+)
+def test_nvidia_fused_qk_norm_rope_compact_and_fp32_rope_zero_spills_sm120(
+    kind: str,
+    head_dim: int,
+    emit_summaries: bool,
+    mask_block_lengths: bool,
+    partial_rope: bool,
+    rope_dtype: str,
+) -> None:
+    """Regression: compact and FP32-RoPE fused Q/K prep must compile zero-spill on SM120."""
+    _compile_nvidia_prep(
+        120,
+        kind,
+        head_dim=head_dim,
+        emit_summaries=emit_summaries,
+        mask_block_lengths=mask_block_lengths,
+        has_norm=True,
+        has_norm_weight=True,
+        has_rope=True,
+        partial_rope=partial_rope,
+        input_dtype="bf16",
+        rope_dtype=rope_dtype,
+    )

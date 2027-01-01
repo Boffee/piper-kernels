@@ -13,6 +13,7 @@ from piper_kernels.attention._kernels.piper.reference import quantize_tile_cente
 from piper_kernels.attention._piper import contracts, dispatch
 from piper_kernels.attention._piper._nvidia import backend as nv_backend
 from piper_kernels.attention._piper.reference import mean_pool_block_values
+from piper_kernels.attention._piper.validation import validate_qk_prep_inputs
 
 
 def test_select_block_grid_respects_strides_and_cuda_grid_y_limit():
@@ -441,3 +442,463 @@ def test_unified_qk_compilation_is_reused_across_sequence_shapes(preparation, he
         functions = [info["function"] for info in records if info.get("name") == kernel_name]
         assert len(functions) >= 5, (kernel_name, functions)
         assert 1 <= len(set(functions)) <= max_binaries, (kernel_name, functions)
+
+
+def _apply_qk_transform_reference(
+    tensor: torch.Tensor,
+    transform: contracts.QKPrepInputs | None,
+) -> torch.Tensor:
+    """Apply FP32 RMSNorm + split-half RoPE reference to a ``[B, H, S, D]`` tensor."""
+    out = tensor.float()
+    if transform is None:
+        return out
+    if transform.norm_eps is not None:
+        inv_rms = torch.rsqrt((out * out).mean(dim=-1, keepdim=True) + transform.norm_eps)
+        out = out * inv_rms
+        if transform.norm_weight is not None:
+            out = out * transform.norm_weight.float()[None, None, None, :]
+    if transform.cos is not None:
+        assert transform.sin is not None
+        seq_len = out.shape[2]
+        rotary_dim = transform.rotary_dim
+        cos = transform.cos[:seq_len].float()[None, None, :, :]
+        sin = transform.sin[:seq_len].float()[None, None, :, :]
+        rotary = out[..., :rotary_dim]
+        lo, hi = rotary.chunk(2, dim=-1)
+        rotated = torch.cat((-hi, lo), dim=-1)
+        applied = rotary * cos + rotated * sin
+        out = (
+            applied
+            if rotary_dim == out.shape[-1]
+            else torch.cat((applied, out[..., rotary_dim:]), dim=-1)
+        )
+    return out
+
+
+def _make_rope_pair(
+    seq_len: int,
+    rotary_dim: int,
+    *,
+    device: torch.device | str,
+    dtype: torch.dtype,
+    seed: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    angles = torch.randn(seq_len, rotary_dim, generator=gen, dtype=torch.float32) * 0.7
+    return (
+        torch.cos(angles).to(device=device, dtype=dtype).contiguous(),
+        torch.sin(angles).to(device=device, dtype=dtype).contiguous(),
+    )
+
+
+def test_validate_qk_prep_inputs_rejects_invalid_specs():
+    dev = torch.device("meta")
+    w = torch.empty(128, device=dev, dtype=torch.bfloat16)
+    cos = torch.empty(64, 96, device=dev, dtype=torch.bfloat16)
+    sin = torch.empty(64, 96, device=dev, dtype=torch.bfloat16)
+
+    assert (
+        validate_qk_prep_inputs(None, head_dim=128, logical_sequence_length=64, device=dev) is None
+    )
+    assert (
+        validate_qk_prep_inputs(
+            contracts.QKPrepInputs(), head_dim=128, logical_sequence_length=64, device=dev
+        )
+        is None
+    )
+    ok = contracts.QKPrepInputs(norm_weight=w, norm_eps=1e-6, cos=cos, sin=sin)
+    assert validate_qk_prep_inputs(ok, head_dim=128, logical_sequence_length=64, device=dev) is ok
+
+    bad_cases: list[tuple[type[Exception], str, object]] = [
+        (TypeError, "QKPrepInputs instance", "bad"),
+        (ValueError, "norm_weight requires norm_eps", contracts.QKPrepInputs(norm_weight=w)),
+        (ValueError, "norm_eps must be finite and positive", contracts.QKPrepInputs(norm_eps=0.0)),
+        (
+            ValueError,
+            "norm_eps must be finite and positive",
+            contracts.QKPrepInputs(norm_eps=-1e-5),
+        ),
+        (
+            ValueError,
+            "norm_weight must be a contiguous 1-D",
+            contracts.QKPrepInputs(
+                norm_weight=torch.empty(64, device=dev, dtype=torch.bfloat16), norm_eps=1e-5
+            ),
+        ),
+        (
+            ValueError,
+            "norm_weight must be a contiguous 1-D",
+            contracts.QKPrepInputs(
+                norm_weight=torch.empty(256, device=dev, dtype=torch.bfloat16)[::2], norm_eps=1e-5
+            ),
+        ),
+        (
+            ValueError,
+            "negated or conjugated",
+            contracts.QKPrepInputs(norm_weight=torch.ops.aten._neg_view(w), norm_eps=1e-5),
+        ),
+        (ValueError, "cos and sin must both be provided", contracts.QKPrepInputs(cos=cos)),
+        (
+            ValueError,
+            "cos/sin must be matching contiguous 2-D",
+            contracts.QKPrepInputs(
+                cos=cos, sin=torch.empty(64, 96, device=dev, dtype=torch.float16)
+            ),
+        ),
+        (
+            ValueError,
+            "rotary_dim must be an even integer",
+            contracts.QKPrepInputs(
+                cos=torch.empty(64, 95, device=dev, dtype=torch.bfloat16),
+                sin=torch.empty(64, 95, device=dev, dtype=torch.bfloat16),
+            ),
+        ),
+        (
+            ValueError,
+            "rotary_dim must be an even integer",
+            contracts.QKPrepInputs(
+                cos=torch.empty(64, 130, device=dev, dtype=torch.bfloat16),
+                sin=torch.empty(64, 130, device=dev, dtype=torch.bfloat16),
+            ),
+        ),
+        (
+            ValueError,
+            "must cover logical_sequence_length",
+            contracts.QKPrepInputs(
+                cos=torch.empty(63, 96, device=dev, dtype=torch.bfloat16),
+                sin=torch.empty(63, 96, device=dev, dtype=torch.bfloat16),
+            ),
+        ),
+    ]
+    for exc, pat, spec in bad_cases:
+        with pytest.raises(exc, match=pat):
+            validate_qk_prep_inputs(
+                spec,  # type: ignore[arg-type]
+                head_dim=128,
+                logical_sequence_length=64,
+                device=dev,
+            )
+
+
+def _build_qk_prep_inputs(
+    *,
+    head_dim: int,
+    rows: int,
+    dtype: torch.dtype,
+    norm_kind: str,
+    rotary_dim: int,
+    seed_offset: int,
+) -> contracts.QKPrepInputs:
+    nw = None
+    eps = None
+    if norm_kind == "weightless":
+        eps = 1e-6
+    elif norm_kind == "weighted":
+        eps = 1e-5
+        nw = (torch.randn(head_dim, device="cuda", dtype=dtype) * 0.2 + 1.0).contiguous()
+    elif norm_kind == "weight_offset":
+        eps = 1e-6
+        raw_w = torch.randn(head_dim, device="cuda", dtype=dtype) * 0.2
+        nw = (raw_w.float() + 1.0).contiguous()
+    cos, sin = (
+        _make_rope_pair(rows, rotary_dim, device="cuda", dtype=dtype, seed=900 + seed_offset)
+        if rotary_dim > 0
+        else (None, None)
+    )
+    return contracts.QKPrepInputs(norm_weight=nw, norm_eps=eps, cos=cos, sin=sin)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("head_dim", "dtype", "norm_kind", "rotary_dim", "padded", "emit_summaries"),
+    [
+        pytest.param(
+            64, torch.bfloat16, "weight_offset", 64, False, False, id="d64-bf16-off-r64-dense"
+        ),
+        pytest.param(
+            64, torch.float16, "weightless", 48, True, True, id="d64-fp16-wl-r48-sparse-pad"
+        ),
+        pytest.param(64, torch.bfloat16, "weighted", 0, False, True, id="d64-bf16-w-nope-sparse"),
+        pytest.param(
+            128, torch.bfloat16, "weight_offset", 128, False, False, id="d128-bf16-off-r128-dense"
+        ),
+        pytest.param(
+            128, torch.bfloat16, "weighted", 96, True, True, id="d128-bf16-w-r96-sparse-pad"
+        ),
+        pytest.param(128, torch.float16, "none", 48, False, True, id="d128-fp16-nonorm-r48-sparse"),
+        pytest.param(
+            128, torch.bfloat16, "weightless", 64, False, False, id="d128-bf16-wl-r64-dense"
+        ),
+        pytest.param(
+            256, torch.bfloat16, "weight_offset", 256, False, False, id="d256-bf16-off-r256-dense"
+        ),
+        pytest.param(
+            256, torch.bfloat16, "weighted", 192, True, True, id="d256-bf16-w-r192-sparse-pad"
+        ),
+        pytest.param(
+            256, torch.float16, "weightless", 96, False, True, id="d256-fp16-wl-r96-sparse"
+        ),
+        pytest.param(
+            256, torch.bfloat16, "none", 48, True, False, id="d256-bf16-nonorm-r48-dense-pad"
+        ),
+    ],
+)
+def test_fused_qk_norm_rope_preparation_matches_fp32_reference(
+    head_dim: int,
+    dtype: torch.dtype,
+    norm_kind: str,
+    rotary_dim: int,
+    padded: bool,
+    emit_summaries: bool,
+):
+    """Verify fused RMSNorm + full/partial split-half RoPE Q/K prep matches FP32 reference."""
+    if not sparse_piper_native_available():
+        pytest.skip("requires native Piper attention")
+    torch.manual_seed(951 + head_dim + rotary_dim)
+    rows = 3 * 64 if padded else 3 * 64 + 5
+    storage = (rows + 63) // 64 * 64
+    sparse_key_blocks = 2
+
+    query = torch.randn(2, rows, 4, head_dim, device="cuda", dtype=dtype).transpose(1, 2)
+    key = torch.randn(2, rows, 2, head_dim, device="cuda", dtype=dtype).transpose(1, 2) + 2.0
+    value = torch.randn_like(key)
+    lengths = None
+    valid_rows = None
+    masked_query, masked_key, masked_value = query, key, value
+    if padded:
+        lengths = torch.tensor([64, 17, 1], device="cuda", dtype=torch.int32)
+        valid_rows = torch.arange(64, device="cuda")[None, :] < lengths[:, None]
+        valid = valid_rows.reshape(1, 1, rows, 1)
+        query, key, value = (
+            torch.where(valid, tensor, float("nan")) for tensor in (query, key, value)
+        )
+        masked_query, masked_key, masked_value = (
+            torch.where(valid, tensor, 0.0) for tensor in (query, key, value)
+        )
+
+    q_transform = _build_qk_prep_inputs(
+        head_dim=head_dim,
+        rows=rows,
+        dtype=dtype,
+        norm_kind=norm_kind,
+        rotary_dim=rotary_dim,
+        seed_offset=1,
+    )
+    k_transform = _build_qk_prep_inputs(
+        head_dim=head_dim,
+        rows=rows,
+        dtype=dtype,
+        norm_kind=norm_kind,
+        rotary_dim=rotary_dim,
+        seed_offset=2,
+    )
+
+    backend = dispatch.select_attention_backend(query)
+    assert backend is not None
+    fused = backend.prepare(
+        query,
+        head_dim**-0.5,
+        sparse_key_blocks=sparse_key_blocks,
+        combined_key=key,
+        combined_value=value,
+        block_lengths=lengths,
+        emit_summaries=emit_summaries,
+        query_transform=q_transform,
+        key_transform=k_transform,
+    )
+    q_only = backend.prepare_query(
+        query, head_dim**-0.5, block_lengths=lengths, transform=q_transform
+    )
+    k_only = backend.prepare_key(key, block_lengths=lengths, transform=k_transform)
+
+    # Full prepare() vs standalone prepare_query()/prepare_key() must be bit-exact.
+    torch.testing.assert_close(q_only.data, fused.query, atol=0, rtol=0)
+    torch.testing.assert_close(q_only.scale, fused.query_scale, atol=0, rtol=0)
+    torch.testing.assert_close(k_only.key, fused.key, atol=0, rtol=0)
+    torch.testing.assert_close(k_only.key_scale, fused.key_scale, atol=0, rtol=0)
+    torch.testing.assert_close(k_only.key_center, fused.key_center, atol=0, rtol=0)
+    torch.testing.assert_close(k_only.key_center_scale, fused.key_center_scale, atol=0, rtol=0)
+
+    # Compute exact FP32 transformed Q/K reference and re-mask padded rows to 0.0.
+    ref_q_trans = _apply_qk_transform_reference(masked_query, q_transform)
+    ref_k_trans = _apply_qk_transform_reference(masked_key, k_transform)
+    if valid_rows is not None:
+        valid = valid_rows.reshape(1, 1, rows, 1)
+        ref_q_trans = torch.where(valid, ref_q_trans, 0.0)
+        ref_k_trans = torch.where(valid, ref_k_trans, 0.0)
+
+    if emit_summaries:
+        key_prefix = ref_k_trans[:, :, : sparse_key_blocks * 64]
+        summarize = dispatch.select_sequence_summaries(ref_q_trans, key_prefix, lengths)
+        assert summarize is not None
+        exp_q_sum, exp_k_sum, exp_k_aux = summarize(
+            ref_q_trans, key_prefix, contracts.MINMAX_ROUTING, lengths
+        )
+        assert fused.query_summary is not None
+        assert fused.key_summary is not None
+        assert fused.key_aux is not None
+        torch.testing.assert_close(fused.query_summary, exp_q_sum, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(fused.key_summary, exp_k_sum, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(fused.key_aux, exp_k_aux, atol=1e-4, rtol=1e-4)
+
+    _assert_prepared_matches_reference(
+        fused,
+        ref_q_trans,
+        ref_k_trans,
+        masked_value,
+        head_dim=head_dim,
+        rows=rows,
+        storage=storage,
+        lengths=lengths,
+        valid_rows=valid_rows,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_fused_qk_prep_chunked_offset_unequal_seq_and_cache_reuse(head_dim: int):
+    """Verify global_block_offset chunking, unequal seq_q != seq_kv, and binary cache reuse."""
+    if not sparse_piper_native_available():
+        pytest.skip("requires native Piper attention")
+    torch.manual_seed(980 + head_dim)
+    seq_q, seq_kv = 197, 133
+    q = torch.randn(1, 4, seq_q, head_dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, seq_kv, head_dim, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    rotary_dim = 48 if head_dim == 64 else 96
+    qw = (torch.randn(head_dim, device="cuda", dtype=torch.float32) * 0.1 + 1.0).contiguous()
+    kw = (torch.randn(head_dim, device="cuda", dtype=torch.float32) * 0.1 + 1.0).contiguous()
+    q_cos, q_sin = _make_rope_pair(seq_q, rotary_dim, device="cuda", dtype=torch.bfloat16, seed=11)
+    k_cos, k_sin = _make_rope_pair(seq_kv, rotary_dim, device="cuda", dtype=torch.bfloat16, seed=12)
+    q_tr = contracts.QKPrepInputs(norm_weight=qw, norm_eps=1e-6, cos=q_cos, sin=q_sin)
+    k_tr = contracts.QKPrepInputs(norm_weight=kw, norm_eps=1e-6, cos=k_cos, sin=k_sin)
+
+    backend = dispatch.select_attention_backend(q)
+    assert backend is not None
+
+    # 1) Unequal seq_q != seq_kv through prepare() + dense attention matches chunked prepare_query.
+    full = backend.prepare(
+        q,
+        head_dim**-0.5,
+        sparse_key_blocks=0,
+        combined_key=k,
+        combined_value=v,
+        query_transform=q_tr,
+        key_transform=k_tr,
+    )
+    assert full.query_logical_sequence_length == seq_q
+    assert full.logical_sequence_length == seq_kv
+    for q_start in range(0, seq_q, 64):
+        q_end = min(q_start + 64, seq_q)
+        chunk_tr = contracts.QKPrepInputs(
+            norm_weight=qw,
+            norm_eps=1e-6,
+            cos=q_cos[q_start:q_end],
+            sin=q_sin[q_start:q_end],
+        )
+        chunk_q = backend.prepare_query(
+            q[:, :, q_start:q_end],
+            head_dim**-0.5,
+            global_block_offset=q_start // 64,
+            transform=chunk_tr,
+        )
+        pad_end = q_start + ((q_end - q_start + 63) // 64) * 64
+        torch.testing.assert_close(chunk_q.data, full.query[:, :, q_start:pad_end], atol=0, rtol=0)
+        torch.testing.assert_close(
+            chunk_q.scale, full.query_scale[:, :, q_start:pad_end], atol=0, rtol=0
+        )
+
+    # 2) Varying seq_len, norm_eps, and div16 partial rotary_dim reuse a single compiled binary.
+    if not rdna4_available():
+        partial_dims = (16, 32, 48) if head_dim == 64 else (32, 48, 64, 96)
+        with capture_triton_launch_metadata() as records:
+            for idx, rdim in enumerate(partial_dims):
+                s = 128 + idx * 33
+                qi = torch.randn(1, 4, s, head_dim, device="cuda", dtype=torch.bfloat16)
+                ki = torch.randn(1, 2, s, head_dim, device="cuda", dtype=torch.bfloat16)
+                c, sn = _make_rope_pair(s, rdim, device="cuda", dtype=torch.bfloat16, seed=20 + idx)
+                tr = contracts.QKPrepInputs(
+                    norm_weight=qw, norm_eps=1e-6 * (idx + 1), cos=c, sin=sn
+                )
+                backend.prepare_query(qi, head_dim**-0.5, transform=tr)
+                backend.prepare_key(ki, transform=tr)
+            torch.cuda.synchronize()
+        for kname in ("piper_prepare_query_kernel", "piper_prepare_key_kernel"):
+            fns = [info["function"] for info in records if info.get("name") == kname]
+            assert len(fns) == len(partial_dims), (kname, fns)
+            assert len(set(fns)) == 1, (kname, fns)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("head_dim", "rotary_dim", "q_heads", "kv_heads"),
+    [
+        pytest.param(64, 6, 3, 1, id="d64-r6-odd-heads"),
+        pytest.param(128, 50, 4, 2, id="d128-r50-non-div16"),
+        pytest.param(256, 130, 2, 1, id="d256-r130-non-div16"),
+    ],
+)
+def test_fused_qk_prep_edge_cases_non_pow2_rope_odd_heads_and_oversized_fp32_rope(
+    head_dim: int,
+    rotary_dim: int,
+    q_heads: int,
+    kv_heads: int,
+):
+    """Verify non-div16 even rotary_dim, odd D=64 heads, and oversized FP32 cos/sin tables."""
+    if not sparse_piper_native_available():
+        pytest.skip("requires native Piper attention")
+    torch.manual_seed(990 + head_dim + rotary_dim)
+    rows = 133
+    storage = ((rows + 63) // 64) * 64
+    sparse_key_blocks = 2
+    q = torch.randn(2, rows, q_heads, head_dim, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    k = torch.randn(2, rows, kv_heads, head_dim, device="cuda", dtype=torch.bfloat16).transpose(
+        1, 2
+    )
+    v = torch.randn_like(k)
+    qw = (torch.randn(head_dim, device="cuda", dtype=torch.float32) * 0.2 + 1.0).contiguous()
+    kw = (torch.randn(head_dim, device="cuda", dtype=torch.float32) * 0.2 + 1.0).contiguous()
+    # Oversized FP32 cos/sin (seq_len > logical_length) with BF16 Q/K.
+    cos, sin = _make_rope_pair(rows + 37, rotary_dim, device="cuda", dtype=torch.float32, seed=77)
+    q_tr = contracts.QKPrepInputs(norm_weight=qw, norm_eps=1e-6, cos=cos, sin=sin)
+    k_tr = contracts.QKPrepInputs(norm_weight=kw, norm_eps=1e-5, cos=cos, sin=sin)
+
+    backend = dispatch.select_attention_backend(q)
+    assert backend is not None
+    fused = backend.prepare(
+        q,
+        head_dim**-0.5,
+        sparse_key_blocks=sparse_key_blocks,
+        combined_key=k,
+        combined_value=v,
+        emit_summaries=True,
+        query_transform=q_tr,
+        key_transform=k_tr,
+    )
+    ref_q_tr = contracts.QKPrepInputs(norm_weight=qw, norm_eps=1e-6, cos=cos[:rows], sin=sin[:rows])
+    ref_k_tr = contracts.QKPrepInputs(norm_weight=kw, norm_eps=1e-5, cos=cos[:rows], sin=sin[:rows])
+    ref_q = _apply_qk_transform_reference(q, ref_q_tr)
+    ref_k = _apply_qk_transform_reference(k, ref_k_tr)
+
+    key_prefix = ref_k[:, :, : sparse_key_blocks * 64]
+    summarize = dispatch.select_sequence_summaries(ref_q, key_prefix, None)
+    assert summarize is not None
+    exp_q_sum, exp_k_sum, exp_k_aux = summarize(ref_q, key_prefix, contracts.MINMAX_ROUTING, None)
+    assert fused.query_summary is not None
+    assert fused.key_summary is not None
+    assert fused.key_aux is not None
+    torch.testing.assert_close(fused.query_summary, exp_q_sum, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(fused.key_summary, exp_k_sum, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(fused.key_aux, exp_k_aux, atol=1e-4, rtol=1e-4)
+
+    _assert_prepared_matches_reference(
+        fused,
+        ref_q,
+        ref_k,
+        v,
+        head_dim=head_dim,
+        rows=rows,
+        storage=storage,
+        lengths=None,
+        valid_rows=None,
+    )

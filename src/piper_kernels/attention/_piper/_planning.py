@@ -21,6 +21,7 @@ from .contracts import (
     PreparedValueOperands,
     PrepInputs,
     PrepPlan,
+    QKPrepInputs,
 )
 
 if TYPE_CHECKING:
@@ -83,6 +84,7 @@ class _PrepareKeyFn(Protocol):
         block_lengths: torch.Tensor | None = None,
         emit_summaries: bool = False,
         prep_num_warps: int = 4,
+        transform: QKPrepInputs | None = None,
     ) -> PreparedKeyOperands: ...
 
 
@@ -105,6 +107,7 @@ class _PrepareQueryFn(Protocol):
         block_lengths: torch.Tensor | None = None,
         emit_summaries: bool = False,
         prep_num_warps: int = 4,
+        transform: QKPrepInputs | None = None,
     ) -> tuple[PreparedQueryOperands, torch.Tensor | None]: ...
 
 
@@ -191,6 +194,7 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         key: torch.Tensor,
         *,
         block_lengths: torch.Tensor | None = None,
+        transform: QKPrepInputs | None = None,
     ) -> PreparedKeyOperands:
         """Quantize a single BHSD key tensor into Unified K64 INT8 storage."""
         prep_warps = self._prep_num_warps(key.device, key.shape[-1])
@@ -198,6 +202,7 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
             key,
             block_lengths=block_lengths,
             prep_num_warps=prep_warps,
+            transform=transform,
         )
 
     def prepare_value(
@@ -216,6 +221,7 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         *,
         global_block_offset: int = 0,
         block_lengths: torch.Tensor | None = None,
+        transform: QKPrepInputs | None = None,
     ) -> PreparedQueryOperands:
         """Quantize a single BHSD query tensor or chunk into Unified K64 INT8 storage."""
         query_ops, _ = self._prepare_query_fn(
@@ -223,6 +229,7 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
             scale,
             global_block_offset=global_block_offset,
             block_lengths=block_lengths,
+            transform=transform,
         )
         return query_ops
 
@@ -237,6 +244,8 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         block_lengths: torch.Tensor | None = None,
         sparse_query_blocks: int | None = None,
         emit_summaries: bool = False,
+        query_transform: QKPrepInputs | None = None,
+        key_transform: QKPrepInputs | None = None,
     ) -> PreparedAttentionOperands:
         """Allocate and quantize Q/K/V operands into Unified K64 5-D tile-packed storage."""
         prep_warps = self._prep_num_warps(query.device, query.shape[-1])
@@ -246,6 +255,7 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
             block_lengths=block_lengths,
             emit_summaries=emit_summaries,
             prep_num_warps=prep_warps,
+            transform=query_transform,
         )
         key_ops = self._prepare_key_fn(
             combined_key,
@@ -253,6 +263,7 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
             block_lengths=block_lengths,
             emit_summaries=emit_summaries,
             prep_num_warps=prep_warps,
+            transform=key_transform,
         )
         value_ops = self._prepare_value_fn(combined_value, block_lengths=block_lengths)
         query_logical_length = query.shape[2]
