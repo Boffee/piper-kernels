@@ -11,13 +11,14 @@ import triton.language as tl
 from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
 
 
-@triton.jit(do_not_specialize=["rows_per_slot", "s_slot_stride"])
+@triton.jit(do_not_specialize=["rows_per_slot", "tiles_per_row", "s_slot_stride"])
 def convrot_int8_dequantize_groups_kernel(
     qdata_ptr,
     scale_ptr,
     output_ptr,
     row_width,
     rows_per_slot: tl.int64,
+    tiles_per_row: tl.int64,
     q_slot_stride: tl.int64,
     s_slot_stride: tl.int64,
     tile_cols: tl.constexpr,
@@ -27,9 +28,11 @@ def convrot_int8_dequantize_groups_kernel(
     accelerator_backend: tl.constexpr = "",
 ):
     """Dequantize and inverse-rotate 2-D, 3-D (including strided slabs), or 5-D ConvRot INT8."""
-    pid_row = tl.program_id(0).to(tl.int64)
-    pid_tile = tl.program_id(1)
-    pid_z = tl.program_id(2).to(tl.int64)
+    pid = tl.program_id(0).to(tl.uint32)
+    tiles_u32 = tiles_per_row.to(tl.uint32)
+    flat_row_u32 = pid // tiles_u32
+    pid_tile = (pid - flat_row_u32 * tiles_u32).to(tl.int32)
+    flat_row = flat_row_u32.to(tl.int64)
 
     aligned_width = tl.cast((tl.cast(row_width, tl.uint32) // group_size) * group_size, tl.int32)
     width_i64 = aligned_width.to(tl.int64)
@@ -37,13 +40,19 @@ def convrot_int8_dequantize_groups_kernel(
     col_mask = offs < aligned_width
 
     if spatial_size == 1:
-        flat_row = pid_z * rows_per_slot + pid_row
-        q_row_off = pid_z * q_slot_stride + pid_row * width_i64
-        s_off = pid_z * s_slot_stride + pid_row
+        rows_u32 = rows_per_slot.to(tl.uint32)
+        slot_u32 = flat_row_u32 // rows_u32
+        row_in_slot = (flat_row_u32 - slot_u32 * rows_u32).to(tl.int64)
+        q_row_off = slot_u32.to(tl.int64) * q_slot_stride + row_in_slot * width_i64
+        s_off = slot_u32.to(tl.int64) * s_slot_stride + row_in_slot
+        out_ch = flat_row
+        sp = flat_row
     else:
-        flat_row = pid_row * spatial_size + pid_z
+        out_ch_u32 = flat_row_u32 // spatial_size
+        sp = (flat_row_u32 - out_ch_u32 * spatial_size).to(tl.int64)
+        out_ch = out_ch_u32.to(tl.int64)
         q_row_off = flat_row * width_i64
-        s_off = pid_row
+        s_off = out_ch
 
     q_vals = tl.load(qdata_ptr + q_row_off + offs, mask=col_mask, other=0).to(tl.float32)
     scale_val = tl.load(scale_ptr + s_off).to(tl.float32)
@@ -60,7 +69,7 @@ def convrot_int8_dequantize_groups_kernel(
     if spatial_size == 1:
         tl.store(output_ptr + flat_row * width_i64 + offs, out_vals, mask=col_mask)
     else:
-        out_base = output_ptr + (pid_row * width_i64) * spatial_size + pid_z
+        out_base = output_ptr + (out_ch * width_i64) * spatial_size + sp
         tl.store(out_base + offs.to(tl.int64) * spatial_size, out_vals, mask=col_mask)
 
 

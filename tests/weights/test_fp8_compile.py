@@ -26,6 +26,7 @@ _BASE_SIG = {
     "qdata_ptr": "*u8",
     "rows_per_slot": "i64",
     "cols": "i64",
+    "tiles_per_row": "i64",
     "q_slot_stride": "i64",
     "s_slot_stride": "i64",
     "s_row_stride": "i64",

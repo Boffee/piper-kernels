@@ -152,3 +152,34 @@ def test_convrot_int8_dequantize_3d_chunks_beyond_grid_z_limit() -> None:
     actual = weight.dequantize().cpu()
     expected = weight.to("cpu").dequantize()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
+def test_convrot_wide_row_beyond_65535_tiles_matches_reference() -> None:
+    wide_cols = 65_536 * 1024
+    tail_start = 65_535 * 1024
+    group_vals = torch.arange(-8, 8, dtype=torch.int8, device="cuda")
+
+    qdata = torch.zeros((1, wide_cols), dtype=torch.int8, device="cuda")
+    qdata[0, :16] = group_vals
+    qdata[0, tail_start : tail_start + 16] = -group_vals
+    scale = torch.tensor([[0.25]], dtype=torch.float32, device="cuda")
+    weight = ConvRotInt8Tensor.from_quantized(
+        qdata, scale, group_size=16, logical_dtype=torch.bfloat16
+    )
+    deq = weight.dequantize()
+    expected_head = rotate_groups((group_vals.float() * 0.25).unsqueeze(0), 16).to(torch.bfloat16)
+    torch.testing.assert_close(deq[:, :16], expected_head)
+    torch.testing.assert_close(deq[:, tail_start : tail_start + 16], -expected_head)
+    del qdata, weight, deq
+
+    act = torch.zeros((1, wide_cols), dtype=torch.bfloat16, device="cuda")
+    act[0, :16] = group_vals.to(torch.bfloat16)
+    act[0, tail_start : tail_start + 16] = (-group_vals).to(torch.bfloat16)
+    rotated = torch.empty_like(act)
+    rotation_triton.rotate_input(act, rotated, 16)
+    expected_rot = rotate_groups(group_vals.to(torch.bfloat16).unsqueeze(0), 16)
+    torch.testing.assert_close(rotated[:, :16], expected_rot)
+    torch.testing.assert_close(rotated[:, tail_start : tail_start + 16], -expected_rot)
+    del act, rotated

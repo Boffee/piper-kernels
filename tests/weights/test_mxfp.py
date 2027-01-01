@@ -786,7 +786,7 @@ def test_mxfp_gpu_exhaustive_bitexact_and_guard_regions() -> None:
         assert (out_guard[:pad] == guard_val).all()
         assert (out_guard[pad + base.numel() :] == guard_val).all()
 
-    # 3-D slot chunking beyond MAX_GRID_DIM_Y (65,535).
+    # 3-D slot counts beyond 65,535 (1-D flattened grid).
     for w_big in (
         _make_mxfp4((65_536, 1, 32), device="cuda", seed=103),
         _make_mxfp8((65_536, 1, 32), fp8_dtype=_E5M2, device="cuda", seed=104),
@@ -794,6 +794,23 @@ def test_mxfp_gpu_exhaustive_bitexact_and_guard_regions() -> None:
         deq_big = w_big.dequantize().cpu()
         ref_big = w_big.to("cpu").dequantize()
         torch.testing.assert_close(deq_big, ref_big, rtol=0, atol=0)
+
+    # Wide row exceeding 65,535 tiles (65,536 * 1024 = 67,108,864 cols) stays on 1-D gridDim.x.
+    wide_cols = 65_536 * 1024
+    q_wide4 = torch.full((1, wide_cols // 2), 0x21, dtype=torch.uint8, device="cuda")
+    q_wide4[0, 65_535 * 512] = 0x43  # lo=1.5, hi=2.0 -> scaled by 2.0 -> [3.0, 4.0]
+    s_wide4 = torch.full((1, wide_cols // 32), 128, dtype=torch.uint8, device="cuda")
+    out_wide4 = Mxfp4Tensor(q_wide4, s_wide4, dtype=_BF16).transcode(torch.Tensor)
+    sample_idx = torch.tensor(
+        [0, 1, 65_535 * 1024, 65_535 * 1024 + 1, wide_cols - 1], device="cuda"
+    )
+    torch.testing.assert_close(
+        out_wide4[0, sample_idx].cpu(),
+        torch.tensor([1.0, 2.0, 3.0, 4.0, 2.0], dtype=_BF16),
+        rtol=0,
+        atol=0,
+    )
+    del q_wide4, s_wide4, out_wide4
 
 
 @pytest.mark.gpu

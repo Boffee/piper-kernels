@@ -145,6 +145,7 @@ def test_generic_primitives_compile(target, dtype, operation):
             "input_ptr": f"*{dtype}",
             "output_ptr": f"*{dtype}",
             "row_width": "i32",
+            "tiles_per_row": "i64",
         }
         constants = {
             "tile_cols": 1024,
@@ -233,7 +234,7 @@ def test_convrot_int8_dequantize_compiles_zero_spills_zero_lds(
         (1,): [["tt.divisibility", 16]],
         (2,): [["tt.divisibility", 16]],
         (3,): [["tt.divisibility", 16]],
-        (5,): [["tt.divisibility", 16]],
+        (6,): [["tt.divisibility", 16]],
     }
     for group_size in (16, 64, 256):
         compiled = triton.compile(
@@ -245,6 +246,7 @@ def test_convrot_int8_dequantize_compiles_zero_spills_zero_lds(
                     "output_ptr": out_dtype,
                     "row_width": "i32",
                     "rows_per_slot": "i64",
+                    "tiles_per_row": "i64",
                     "q_slot_stride": "i64",
                     "s_slot_stride": "i64",
                 },

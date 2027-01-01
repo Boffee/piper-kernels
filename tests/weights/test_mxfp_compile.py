@@ -34,6 +34,7 @@ _BASE_SIG = {
     "scale_ptr": "*u8",
     "s_row_width": "i64",
     "rows_per_slot": "i64",
+    "tiles_per_row": "i64",
     "q_slot_stride": "i64",
     "s_slot_stride": "i64",
 }

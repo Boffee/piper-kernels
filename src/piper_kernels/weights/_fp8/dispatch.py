@@ -13,7 +13,7 @@ from piper_kernels._triton import runtime
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.grid import select_row_tile_config
 from piper_kernels._triton.runtime import device_context
-from piper_kernels._triton.targets import MAX_GRID_DIM_Y, AcceleratorTarget
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import autocast_disabled, is_fake_or_compiling
 
 from .kernels import fp8_dequantize_kernel
@@ -48,9 +48,11 @@ def _launch_fp8_gpu(
     out: torch.Tensor,
     layout: Fp8Layout,
 ) -> None:
+    if out.numel() == 0:
+        return
     cols = int(layout.cols)
     rows_per_slot = int(layout.rows)
-    num_slots = int(layout.num_slots)
+    total_flat_rows = int(layout.num_slots) * rows_per_slot
     tile_cols, num_warps = select_row_tile_config(cols)
     tiles_per_row = runtime.cdiv(cols, tile_cols)
     q_slot_stride = 0 if qdata.ndim == 2 else int(qdata.stride(0))
@@ -62,31 +64,28 @@ def _launch_fp8_gpu(
         if (layout.scale_k > 1 and block_k > 0 and (block_k & (block_k - 1)) == 0)
         else -1
     )
-    q_u8 = qdata.view(torch.uint8)
     target = AcceleratorTarget.from_device(qdata.device)
-    fence_opts = lds_only_fence_options(target)
     with device_context(qdata.device):
-        for s0 in range(0, num_slots, MAX_GRID_DIM_Y):
-            s1 = min(s0 + MAX_GRID_DIM_Y, num_slots)
-            fp8_dequantize_kernel[(rows_per_slot, tiles_per_row, s1 - s0)](
-                q_u8 if s0 == 0 else q_u8[s0:s1],
-                scale if (s0 == 0 or layout.is_global_scalar) else scale[s0:s1],
-                out if s0 == 0 else out[s0:s1],
-                rows_per_slot,
-                cols,
-                q_slot_stride,
-                s_slot_stride,
-                s_row_stride,
-                int(layout.block_m),
-                block_k,
-                tile_cols=tile_cols,
-                is_e5m2=(qdata.dtype is torch.float8_e5m2),
-                unit_scale_k=(layout.scale_k == 1),
-                block_k_shift=block_k_shift,
-                native_fp8=target.supports_native_fp8_cvt,
-                num_warps=num_warps,
-                **fence_opts,
-            )
+        fp8_dequantize_kernel[(total_flat_rows * tiles_per_row,)](
+            qdata.view(torch.uint8),
+            scale,
+            out,
+            rows_per_slot,
+            cols,
+            tiles_per_row,
+            q_slot_stride,
+            s_slot_stride,
+            s_row_stride,
+            int(layout.block_m),
+            block_k,
+            tile_cols=tile_cols,
+            is_e5m2=(qdata.dtype is torch.float8_e5m2),
+            unit_scale_k=(layout.scale_k == 1),
+            block_k_shift=block_k_shift,
+            native_fp8=target.supports_native_fp8_cvt,
+            num_warps=num_warps,
+            **lds_only_fence_options(target),
+        )
 
 
 def dequantize_fp8_into(

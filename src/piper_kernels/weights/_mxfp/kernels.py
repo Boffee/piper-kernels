@@ -40,13 +40,14 @@ def _decode_e2m1_f32(nibble_u32):
     return (sign | mag_bits).to(tl.float32, bitcast=True)
 
 
-@triton.jit(do_not_specialize=["s_row_width", "rows_per_slot", "s_slot_stride"])
+@triton.jit(do_not_specialize=["s_row_width", "rows_per_slot", "tiles_per_row", "s_slot_stride"])
 def mxfp_dequantize_kernel(
     qdata_ptr,
     scale_ptr,
     output_ptr,
     s_row_width: tl.int64,
     rows_per_slot: tl.int64,
+    tiles_per_row: tl.int64,
     q_slot_stride: tl.int64,
     s_slot_stride: tl.int64,
     tile_blocks: tl.constexpr,
@@ -55,10 +56,15 @@ def mxfp_dequantize_kernel(
     pair_aligned: tl.constexpr = True,
 ):
     """Dequantize 2-D or 3-D (including outer-strided slabs) OCP MXFP4/MXFP8 into ``output``."""
-    row_in_slot = tl.program_id(0).to(tl.int64)
-    tile_in_row = tl.program_id(1).to(tl.int64)
-    slot = tl.program_id(2).to(tl.int64)
-    flat_row = slot * rows_per_slot + row_in_slot
+    pid = tl.program_id(0).to(tl.uint32)
+    tiles_u32 = tiles_per_row.to(tl.uint32)
+    flat_row_u32 = pid // tiles_u32
+    tile_in_row = (pid - flat_row_u32 * tiles_u32).to(tl.int64)
+    rows_u32 = rows_per_slot.to(tl.uint32)
+    slot_u32 = flat_row_u32 // rows_u32
+    row_in_slot = (flat_row_u32 - slot_u32 * rows_u32).to(tl.int64)
+    slot = slot_u32.to(tl.int64)
+    flat_row = flat_row_u32.to(tl.int64)
 
     is_mxfp4: tl.constexpr = format_code == 0
     bytes_per_blk: tl.constexpr = 16 if is_mxfp4 else 32

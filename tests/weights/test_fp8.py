@@ -987,7 +987,7 @@ def test_fp8_gpu_parity_kernels_slab_gaps_and_cuda_graph() -> None:
         torch.cuda.synchronize()
         torch.testing.assert_close(out.cpu(), w.to("cpu").dequantize(), rtol=0, atol=0)
 
-    # 3-D slot chunking beyond MAX_GRID_DIM_Y (65,535) for per-slot and global-scalar scales.
+    # 3-D slot counts beyond 65,535 for per-slot and global-scalar scales (1-D flattened grid).
     q_big = (torch.randn((65_536, 1, 32), generator=gen) * 1.5).to(_E4M3).cuda()
     for s_big in (
         torch.linspace(0.25, 1.75, 65_536, dtype=_FP32, device="cuda"),
@@ -997,6 +997,23 @@ def test_fp8_gpu_parity_kernels_slab_gaps_and_cuda_graph() -> None:
         torch.testing.assert_close(
             w_big.dequantize().cpu(), w_big.to("cpu").dequantize(), rtol=0, atol=0
         )
+
+    # Wide row exceeding 65,535 tiles (65,536 * 1024 = 67,108,864 cols) stays on 1-D gridDim.x.
+    wide_cols = 65_536 * 1024
+    q_wide = torch.full((1, wide_cols), 1.5, dtype=_E4M3, device="cuda")
+    q_wide[0, 0] = -2.0
+    q_wide[0, 65_535 * 1024] = 3.0
+    q_wide[0, -1] = -4.0
+    w_wide = Fp8Tensor(q_wide, torch.tensor(0.5, dtype=_FP32, device="cuda"), _BF16)
+    out_wide = w_wide.transcode(torch.Tensor)
+    sample_idx = torch.tensor([0, 1, 65_535 * 1024, wide_cols - 1], device="cuda")
+    torch.testing.assert_close(
+        out_wide[0, sample_idx].cpu(),
+        torch.tensor([-1.0, 0.75, 1.5, -2.0], dtype=_BF16),
+        rtol=0,
+        atol=0,
+    )
+    del q_wide, w_wide, out_wide
 
 
 @pytest.mark.gpu
