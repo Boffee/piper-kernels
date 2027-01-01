@@ -909,7 +909,7 @@ def test_validation_errors_and_backend_contracts_cpu() -> None:
             {"head_dim": 8, "attention": "sdpa", "workspace_bytes": True},
         ),
         (TypeError, "attention must be a string", (x, *ws), {"head_dim": 8, "attention": None}),
-        (ValueError, "'piper' or 'sdpa'", (x, *ws), {"head_dim": 8, "attention": "auto"}),
+        (ValueError, "'auto', 'piper', or 'sdpa'", (x, *ws), {"head_dim": 8, "attention": "flash"}),
         (
             ValueError,
             "cannot be combined with attention='sdpa'",
@@ -951,7 +951,7 @@ def test_validation_errors_and_backend_contracts_cpu() -> None:
         atol=1e-4,
     )
 
-    # Default attention="piper" rejects FP32, unsupported head_dim, and CPU before mutating out.
+    # Explicit attention="piper" rejects FP32, unsupported head_dim, and CPU before mutating out.
     x_fp32, w_fp32 = torch.randn(1, 8, 128), torch.randn(128, 128)
     x_bf32, w_bf32 = (
         torch.randn(1, 8, 64, dtype=torch.bfloat16),
@@ -963,12 +963,34 @@ def test_validation_errors_and_backend_contracts_cpu() -> None:
     )
     out_sentinel = torch.full_like(x_bf64, 5.0)
     with pytest.raises(ValueError, match="float16 or bfloat16"):
-        projected_attention(x_fp32, w_fp32, w_fp32, w_fp32, w_fp32, head_dim=64)
+        projected_attention(x_fp32, w_fp32, w_fp32, w_fp32, w_fp32, head_dim=64, attention="piper")
     with pytest.raises(ValueError, match="head_dim 64, 128, or 256"):
-        projected_attention(x_bf32, w_bf32, w_bf32, w_bf32, w_bf32, head_dim=32)
+        projected_attention(x_bf32, w_bf32, w_bf32, w_bf32, w_bf32, head_dim=32, attention="piper")
     with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
-        projected_attention(x_bf64, w_bf64, w_bf64, w_bf64, w_bf64, head_dim=64, out=out_sentinel)
+        projected_attention(
+            x_bf64,
+            w_bf64,
+            w_bf64,
+            w_bf64,
+            w_bf64,
+            head_dim=64,
+            attention="piper",
+            out=out_sentinel,
+        )
     assert torch.equal(out_sentinel, torch.full_like(x_bf64, 5.0))
+    # Default attention="auto" resolves FP32, head_dim=32, and CPU cleanly to SDPA.
+    torch.testing.assert_close(
+        projected_attention(x_fp32, w_fp32, w_fp32, w_fp32, w_fp32, head_dim=64),
+        projected_attention(x_fp32, w_fp32, w_fp32, w_fp32, w_fp32, head_dim=64, attention="sdpa"),
+    )
+    torch.testing.assert_close(
+        projected_attention(x_bf32, w_bf32, w_bf32, w_bf32, w_bf32, head_dim=32),
+        projected_attention(x_bf32, w_bf32, w_bf32, w_bf32, w_bf32, head_dim=32, attention="sdpa"),
+    )
+    torch.testing.assert_close(
+        projected_attention(x_bf64, w_bf64, w_bf64, w_bf64, w_bf64, head_dim=64),
+        projected_attention(x_bf64, w_bf64, w_bf64, w_bf64, w_bf64, head_dim=64, attention="sdpa"),
+    )
 
 
 def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
@@ -998,8 +1020,10 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
     )
     with pytest.raises(ValueError, match="CUDA or ROCm GPU"):
         projected_attention(int8_x, int8_w, int8_w, int8_w, int8_w, head_dim=64, attention="sdpa")
-    with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
+    with pytest.raises(ValueError, match="Quantized projected_attention requires"):
         projected_attention(int8_x, int8_w, int8_w, int8_w, int8_w, head_dim=64)
+    with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
+        projected_attention(int8_x, int8_w, int8_w, int8_w, int8_w, head_dim=64, attention="piper")
 
     x_grad, out_buf = x.clone().requires_grad_(True), torch.zeros_like(x)
     with pytest.raises(RuntimeError, match="out="):
@@ -1008,7 +1032,8 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
     x_mg = torch.empty(1, 8, 128, dtype=torch.bfloat16, device="meta", requires_grad=True)
     w_m = torch.empty(128, 128, dtype=torch.bfloat16, device="meta")
     with pytest.raises(RuntimeError, match="autograd"):
-        projected_attention(x_mg, w_m, w_m, w_m, w_m, head_dim=64)
+        projected_attention(x_mg, w_m, w_m, w_m, w_m, head_dim=64, attention="piper")
+    assert projected_attention(x_mg, w_m, w_m, w_m, w_m, head_dim=64).shape == (1, 8, 128)
     with pytest.raises(RuntimeError, match="autograd"):
         projected_attention(
             x_sp.clone().requires_grad_(True),
@@ -1967,7 +1992,8 @@ def test_gpu_dense_weights_explicit_attention_backends(head_dim: int, dtype: tor
         with _CapturePiperOps() as cap_s:
             out_s = fix.call(x, cos=cos, sin=sin, attention="sdpa", residual=res_s, out=res_s)
         assert out_s is res_s
-        assert cap_s.ops == []
+        assert not any("piper_attention" in op or "_piper_" in op for op in cap_s.ops)
+        assert any("prepare_attention_qkv" in op for op in cap_s.ops)
         torch.testing.assert_close(out_s, ref_sdpa, rtol=2e-2, atol=2e-2)
 
     out_sentinel = torch.full_like(x, 3.0)
@@ -2014,11 +2040,18 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
         assert not any("piper_attention" in op or "_piper_" in op for op in cap_i8.ops)
         _assert_close_cos(out_i8, ref_sdpa, cos_min=0.998, rtol=5e-2, atol=5e-2)
 
-        # 2) ConvRotInt8 + attention="sdpa" supports non-Piper head_dim (e.g. 32).
+        # 2) ConvRotInt8 + attention="auto"/"sdpa" supports non-Piper head_dim (e.g. 32);
+        #    explicit attention="piper" still rejects it strictly.
         x_d32 = torch.randn(1, 64, 128, device="cuda", dtype=torch.bfloat16) * 0.5
         fix32 = _make_fixture(128, 4, 4, 32, seed=497, with_bias=False, with_norm=False)
         with pytest.raises(ValueError, match="head_dim 64, 128, or 256"):
-            fix32.call(x_d32)
+            fix32.call(x_d32, attention="piper")
+        torch.testing.assert_close(
+            fix32.call(x_d32),
+            fix32.call(x_d32, attention="sdpa"),
+            rtol=0,
+            atol=0,
+        )
         torch.testing.assert_close(
             fix32.call(x_d32, attention="sdpa"),
             fix32.sdpa_ref(x_d32),

@@ -5,6 +5,20 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+### Added
+
+- `piper_kernels.attention`: modernized `projected_attention` with `attention="auto"` default
+  (auto-selecting `"piper"` when eligible and falling back cleanly to `"sdpa"` for arbitrary
+  `head_dim` such as 72, FP32/FP64, CPU, unsupported GPUs, or autograd while keeping explicit
+  `attention="piper"` strict), optional pre-attention `norm: Norm | None` (RMSNorm/LayerNorm,
+  `weight_offset`, 2-D grouped `[G, D]`, `.gated()`, and `.modulated()` AdaLN/FiLM fused directly
+  into ConvRot INT8 input preparation), projected attention gate (`attn_gate_weight` and
+  `attn_gate_bias`, per-head or elementwise, fused into ConvRot `o_proj` prep), fused
+  `prepare_attention_qkv` QK-Norm+RoPE on the general GPU path, and K/V-once, Q-chunked
+  `workspace_bytes` execution across `head_dim=256`, `head_dim=72`, unquantized,
+  `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, and mixed weights; updated
+  `tests/public_api_snapshot.txt` and `ARCHITECTURE.md`.
+
 ## [0.14.1] - 2026-12-31
 
 ### Added

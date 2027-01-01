@@ -85,7 +85,7 @@ THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     ),
     "attention/_projected": (
         frozenset({"convrot"}),
-        frozenset({"_sparse_validation.py", "_specs.py"}),
+        frozenset({"_general_ops.py", "_sparse_validation.py", "_specs.py"}),
     ),
 }
 _THREE_ROLE_REQUIRED_FILES: frozenset[str] = frozenset(

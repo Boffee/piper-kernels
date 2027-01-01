@@ -90,7 +90,8 @@ def test_attn_gate_validation_meta_autograd_and_aliasing() -> None:
     g_grad = torch.randn(1, 8, 4, 1, dtype=torch.float32, requires_grad=True)
     gm_grad = torch.empty(2, 64, 2, 1, device="meta", dtype=torch.float32, requires_grad=True)
     with pytest.raises(RuntimeError, match="inference-only"):
-        projected_attention(xm, wm, wm, wm, wm, head_dim=64, attn_gate=gm_grad)
+        projected_attention(xm, wm, wm, wm, wm, head_dim=64, attention="piper", attn_gate=gm_grad)
+    assert projected_attention(xm, wm, wm, wm, wm, head_dim=64, attn_gate=gm_grad).shape == xm.shape
     out_buf = torch.empty_like(x)
     with pytest.raises(RuntimeError, match="out"):
         projected_attention(

@@ -18,13 +18,14 @@ from ._specs import (
     ACTIVATION_DTYPES,
     PrimaryInput,
     ProjectedAttentionBackend,
+    ResolvedAttentionBackend,
     SparseSpec,
     is_positive_int,
     is_strided_float,
     validate_weight,
 )
 
-_ATTENTION_BACKENDS = ("piper", "sdpa")
+_ATTENTION_BACKENDS = ("auto", "piper", "sdpa")
 
 
 def _is_nonnegative_int(value: object) -> TypeGuard[int]:
@@ -170,7 +171,7 @@ def _parse_attention_backend(attention: object) -> ProjectedAttentionBackend:
         )
     if attention not in _ATTENTION_BACKENDS:
         raise ValueError(
-            f"projected_attention attention must be 'piper' or 'sdpa', got {attention!r}"
+            f"projected_attention attention must be 'auto', 'piper', or 'sdpa', got {attention!r}"
         )
     return attention
 
@@ -197,6 +198,21 @@ def _validate_piper_dense_backend(
         )
 
 
+def _is_auto_piper_dense_eligible(
+    ref_tensor: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+    head_dim: int,
+    has_grad: bool,
+) -> bool:
+    return (
+        not has_grad
+        and dtype in ACTIVATION_DTYPES
+        and head_dim in (64, 128, 256)
+        and ref_tensor.device.type in ("cuda", "meta")
+    )
+
+
 def validate_attention_mode(  # noqa: PLR0913
     spec: SparseSpec,
     *,
@@ -210,9 +226,10 @@ def validate_attention_mode(  # noqa: PLR0913
     q_heads: int,
     head_dim: int,
     seq_kv: int | torch.SymInt,
-) -> tuple[ProjectedAttentionBackend, bool]:
-    """Validate dense/sparse attention mode and return ``(backend, coarse_gate_is_quantized)``."""
-    resolved_attention = _parse_attention_backend(attention)
+    has_grad: bool,
+) -> tuple[ProjectedAttentionBackend, ResolvedAttentionBackend, bool]:
+    """Validate dense/sparse attention mode and return ``(requested, resolved, cg_is_quant)``."""
+    requested = _parse_attention_backend(attention)
     if not isinstance(is_causal, bool):
         raise TypeError("projected_attention is_causal must be boolean")
     if window_left is not None and not _is_nonnegative_int(window_left):
@@ -241,14 +258,24 @@ def validate_attention_mode(  # noqa: PLR0913
                 f"Causal projected_attention requires equal query and key lengths, "
                 f"got {primary.seq_q}/{seq_kv}"
             )
-        if resolved_attention == "piper":
+        if requested == "piper":
             _validate_piper_dense_backend(
                 primary.ref_tensor, dtype=primary.dtype, head_dim=head_dim
             )
-        return resolved_attention, False
+            return requested, "piper", False
+        if requested == "sdpa":
+            return requested, "sdpa", False
+        resolved: ResolvedAttentionBackend = (
+            "piper"
+            if _is_auto_piper_dense_eligible(
+                primary.ref_tensor, dtype=primary.dtype, head_dim=head_dim, has_grad=has_grad
+            )
+            else "sdpa"
+        )
+        return requested, resolved, False
     if not _is_sparse_piper(spec.config):
         raise TypeError("projected_attention sparse must be a SparsePiperConfig instance")
-    if resolved_attention != "piper":
+    if requested == "sdpa":
         raise ValueError("Sparse projected_attention cannot be combined with attention='sdpa'")
     if kv_input is not None or kv_cos is not None:
         raise ValueError("Sparse projected_attention supports self-attention only (kv_input=None)")
@@ -262,15 +289,19 @@ def validate_attention_mode(  # noqa: PLR0913
         q_heads=q_heads,
         head_dim=head_dim,
     )
-    return resolved_attention, _validate_sparse_coarse(
-        spec,
-        batch=primary.batch,
-        seq_q=primary.seq_q,
-        device=primary.device,
-        dtype=primary.dtype,
-        q_heads=q_heads,
-        head_dim=head_dim,
-        in_features=primary.in_features,
+    return (
+        requested,
+        "piper",
+        _validate_sparse_coarse(
+            spec,
+            batch=primary.batch,
+            seq_q=primary.seq_q,
+            device=primary.device,
+            dtype=primary.dtype,
+            q_heads=q_heads,
+            head_dim=head_dim,
+            in_features=primary.in_features,
+        ),
     )
 
 
