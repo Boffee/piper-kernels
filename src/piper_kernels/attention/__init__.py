@@ -10,7 +10,7 @@ from ._piper import (
     sparse_piper_attention,
     sparse_piper_coarse_residual,
 )
-from ._projected import ProjectedAttentionBackend, projected_attention
+from ._projected import projected_attention
 from ._qkv_prepare import prepare_attention_qkv
 from ._ring_kv import ring_kv_attention
 from ._sparse_indexer import (
@@ -27,7 +27,6 @@ from ._trellis_kv import (
 )
 
 __all__ = [
-    "ProjectedAttentionBackend",
     "SparseIndexerKeyCache",
     "SparsePiperConfig",
     "SparseRouting",

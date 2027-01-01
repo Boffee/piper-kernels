@@ -8,7 +8,6 @@ import torch
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels.attention._validation import (
-    apply_attention_gate,
     fold_attention_sink,
     normalize_window_bounds,
 )
@@ -205,7 +204,7 @@ def ring_kv_attention_reference(  # noqa: PLR0913 - mirrors public operator sign
             out_all, lse_all, sinks.to(torch.float32).view(1, 1, q_heads)
         )
     if attn_gate is not None:
-        out_all = apply_attention_gate(out_all, attn_gate)
+        out_all = out_all * torch.sigmoid(attn_gate.to(dtype=torch.float32))
 
     out_cast = out_all.to(dtype=query.dtype)
     result: torch.Tensor | PreparedActivation = out_cast

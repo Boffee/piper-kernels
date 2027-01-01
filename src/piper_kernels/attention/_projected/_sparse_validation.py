@@ -1,12 +1,16 @@
-"""Attention backend, sparse routing, and coarse-residual validation for ``projected_attention``."""
+"""Dense/sparse attention mode and coarse-residual validation for ``projected_attention``."""
 
 from __future__ import annotations
 
-from typing import TypeGuard, cast
+from typing import cast
 
 import torch
 
-from piper_kernels._validation import validate_positive_finite_float
+from piper_kernels._validation import (
+    require_int_in_range,
+    validate_nonnegative_int,
+    validate_positive_finite_float,
+)
 from piper_kernels.attention._piper import SparsePiperConfig
 from piper_kernels.attention._piper.validation import (
     validate_block_lengths,
@@ -14,26 +18,7 @@ from piper_kernels.attention._piper.validation import (
     validate_sparse_query_blocks,
 )
 
-from ._specs import (
-    ACTIVATION_DTYPES,
-    PrimaryInput,
-    ProjectedAttentionBackend,
-    ResolvedAttentionBackend,
-    SparseSpec,
-    is_positive_int,
-    is_strided_float,
-    validate_weight,
-)
-
-_ATTENTION_BACKENDS = ("auto", "piper", "sdpa")
-
-
-def _is_nonnegative_int(value: object) -> TypeGuard[int]:
-    return type(value) is int and value >= 0
-
-
-def _is_sparse_piper(value: object) -> TypeGuard[SparsePiperConfig]:
-    return isinstance(value, SparsePiperConfig)
+from ._specs import PrimaryInput, SparseSpec, is_strided_float, validate_weight
 
 
 def _validate_sparse_coarse(
@@ -46,7 +31,7 @@ def _validate_sparse_coarse(
     q_heads: int,
     head_dim: int,
     in_features: int | torch.SymInt,
-) -> bool:
+) -> None:
     if spec.coarse_gate is not None and spec.coarse_gate_weight is not None:
         raise ValueError("Specify at most one of coarse_gate or coarse_gate_weight")
     if spec.coarse_gate_bias is not None and spec.coarse_gate_weight is None:
@@ -57,7 +42,7 @@ def _validate_sparse_coarse(
             raise ValueError(
                 "coarse_scale and coarse_key_blocks require coarse_gate or coarse_gate_weight"
             )
-        return False
+        return
     if spec.coarse_scale is None:
         raise ValueError("Sparse coarse residual requires a finite positive coarse_scale")
     validate_positive_finite_float(
@@ -70,9 +55,9 @@ def _validate_sparse_coarse(
                 f"coarse_gate must be a strided {dtype} tensor of shape "
                 f"{expected_shape} on {device}"
             )
-        return False
+        return
     assert spec.coarse_gate_weight is not None
-    gate_out, gate_is_quant = validate_weight(
+    gate_out = validate_weight(
         spec.coarse_gate_weight,
         spec.coarse_gate_bias,
         name="coarse_gate",
@@ -84,11 +69,10 @@ def _validate_sparse_coarse(
         raise ValueError(
             f"coarse_gate_weight must produce {q_heads * head_dim} features, got {gate_out}"
         )
-    return gate_is_quant
 
 
 def _check_block_bound(value: int, max_value: int, message: str) -> None:
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or isinstance(value, torch.SymInt):
         torch._check(value <= max_value, lambda: message)
     elif value > max_value:
         raise ValueError(message)
@@ -101,16 +85,25 @@ def _validate_sparse_routing(
     seq_q: int | torch.SymInt,
     device: torch.device,
     q_heads: int,
-    head_dim: int,
 ) -> None:
-    if spec.key_blocks is None or not is_positive_int(spec.key_blocks):
+    if spec.key_blocks is None:
         raise ValueError("Sparse projected_attention requires a positive int sparse_key_blocks")
-    if spec.query_blocks is not None and not _is_nonnegative_int(spec.query_blocks):
-        raise ValueError("Sparse projected_attention sparse_query_blocks must be >= 0 or None")
-    if head_dim not in (64, 128, 256):
-        raise ValueError("Sparse projected_attention requires head_dim=64, 128, or 256")
-    if isinstance(seq_q, int) and seq_q < 64:
-        raise ValueError("Sparse projected_attention requires at least 64 sequence rows")
+    key_blocks = require_int_in_range(
+        spec.key_blocks,
+        name="projected_attention sparse_key_blocks",
+        minimum=1,
+        allow_symint=True,
+    )
+    if spec.query_blocks is not None:
+        validate_nonnegative_int(
+            spec.query_blocks,
+            "Sparse projected_attention sparse_query_blocks must be >= 0 or None",
+        )
+    _check_block_bound(
+        64,
+        cast(int, seq_q),
+        "Sparse projected_attention requires at least 64 sequence rows",
+    )
     assert spec.config is not None
     profile = spec.config._ratio_profile
     if not profile.is_scalar and profile.num_heads != q_heads:
@@ -128,10 +121,14 @@ def _validate_sparse_routing(
             context="projected_attention",
             require_contiguous=True,
         )
-    if spec.key_blocks > 65536 and not profile.is_zero:
-        raise ValueError("projected_attention sparse_key_blocks must fit the sequence block count")
+    if not profile.is_zero:
+        _check_block_bound(
+            key_blocks,
+            65536,
+            "projected_attention sparse_key_blocks must fit the sequence block count",
+        )
     _check_block_bound(
-        spec.key_blocks,
+        key_blocks,
         cast(int, seq_q // 64),
         "projected_attention sparse_key_blocks must fit the sequence block count",
     )
@@ -142,13 +139,17 @@ def _validate_sparse_routing(
         context="projected_attention",
     )
     if spec.coarse_key_blocks is not None:
-        if not is_positive_int(spec.coarse_key_blocks):
-            raise ValueError("projected_attention coarse_key_blocks must be positive or None")
+        coarse_blocks = require_int_in_range(
+            spec.coarse_key_blocks,
+            name="projected_attention coarse_key_blocks",
+            minimum=1,
+            allow_symint=True,
+        )
         max_coarse_blocks = (
             spec.block_lengths.numel() if spec.block_lengths is not None else query_blocks
         )
         _check_block_bound(
-            spec.coarse_key_blocks,
+            coarse_blocks,
             max_coarse_blocks,
             "projected_attention coarse_key_blocks cannot exceed available K64 blocks",
         )
@@ -164,59 +165,9 @@ def _validate_sparse_routing(
     )
 
 
-def _parse_attention_backend(attention: object) -> ProjectedAttentionBackend:
-    if not isinstance(attention, str):
-        raise TypeError(
-            f"projected_attention attention must be a string, got {type(attention).__name__}"
-        )
-    if attention not in _ATTENTION_BACKENDS:
-        raise ValueError(
-            f"projected_attention attention must be 'auto', 'piper', or 'sdpa', got {attention!r}"
-        )
-    return attention
-
-
-def _validate_piper_dense_backend(
-    ref_tensor: torch.Tensor,
-    *,
-    dtype: torch.dtype,
-    head_dim: int,
-) -> None:
-    if dtype not in ACTIVATION_DTYPES:
-        raise ValueError(
-            f"projected_attention(..., attention='piper') requires float16 or bfloat16, got {dtype}"
-        )
-    if head_dim not in (64, 128, 256):
-        raise ValueError(
-            "projected_attention(..., attention='piper') requires head_dim 64, 128, or 256, "
-            f"got {head_dim}"
-        )
-    if ref_tensor.device.type not in ("cuda", "meta"):
-        raise ValueError(
-            "projected_attention(..., attention='piper') requires a supported "
-            f"NVIDIA SM8x/SM12x or AMD RDNA4 GPU, got {ref_tensor.device}"
-        )
-
-
-def _is_auto_piper_dense_eligible(
-    ref_tensor: torch.Tensor,
-    *,
-    dtype: torch.dtype,
-    head_dim: int,
-    has_grad: bool,
-) -> bool:
-    return (
-        not has_grad
-        and dtype in ACTIVATION_DTYPES
-        and head_dim in (64, 128, 256)
-        and ref_tensor.device.type in ("cuda", "meta")
-    )
-
-
-def validate_attention_mode(  # noqa: PLR0913
+def validate_attention_mode(
     spec: SparseSpec,
     *,
-    attention: ProjectedAttentionBackend,
     is_causal: bool,
     window_left: int | None,
     window_right: int | None,
@@ -226,16 +177,20 @@ def validate_attention_mode(  # noqa: PLR0913
     q_heads: int,
     head_dim: int,
     seq_kv: int | torch.SymInt,
-    has_grad: bool,
-) -> tuple[ProjectedAttentionBackend, ResolvedAttentionBackend, bool]:
-    """Validate dense/sparse attention mode and return ``(requested, resolved, cg_is_quant)``."""
-    requested = _parse_attention_backend(attention)
+) -> None:
+    """Validate dense/sparse attention mode, window bounds, routing, and coarse residuals."""
     if not isinstance(is_causal, bool):
         raise TypeError("projected_attention is_causal must be boolean")
-    if window_left is not None and not _is_nonnegative_int(window_left):
-        raise ValueError("projected_attention window_left must be None or a nonnegative integer")
-    if window_right is not None and not _is_nonnegative_int(window_right):
-        raise ValueError("projected_attention window_right must be None or a nonnegative integer")
+    if window_left is not None:
+        validate_nonnegative_int(
+            window_left,
+            "projected_attention window_left must be None or a nonnegative integer",
+        )
+    if window_right is not None:
+        validate_nonnegative_int(
+            window_right,
+            "projected_attention window_right must be None or a nonnegative integer",
+        )
     if spec.config is None:
         sparse_only = (
             spec.key_blocks,
@@ -258,25 +213,9 @@ def validate_attention_mode(  # noqa: PLR0913
                 f"Causal projected_attention requires equal query and key lengths, "
                 f"got {primary.seq_q}/{seq_kv}"
             )
-        if requested == "piper":
-            _validate_piper_dense_backend(
-                primary.ref_tensor, dtype=primary.dtype, head_dim=head_dim
-            )
-            return requested, "piper", False
-        if requested == "sdpa":
-            return requested, "sdpa", False
-        resolved: ResolvedAttentionBackend = (
-            "piper"
-            if _is_auto_piper_dense_eligible(
-                primary.ref_tensor, dtype=primary.dtype, head_dim=head_dim, has_grad=has_grad
-            )
-            else "sdpa"
-        )
-        return requested, resolved, False
-    if not _is_sparse_piper(spec.config):
+        return
+    if not isinstance(spec.config, SparsePiperConfig):
         raise TypeError("projected_attention sparse must be a SparsePiperConfig instance")
-    if requested == "sdpa":
-        raise ValueError("Sparse projected_attention cannot be combined with attention='sdpa'")
     if kv_input is not None or kv_cos is not None:
         raise ValueError("Sparse projected_attention supports self-attention only (kv_input=None)")
     if is_causal or window_left is not None or window_right is not None:
@@ -287,21 +226,16 @@ def validate_attention_mode(  # noqa: PLR0913
         seq_q=primary.seq_q,
         device=primary.device,
         q_heads=q_heads,
-        head_dim=head_dim,
     )
-    return (
-        requested,
-        "piper",
-        _validate_sparse_coarse(
-            spec,
-            batch=primary.batch,
-            seq_q=primary.seq_q,
-            device=primary.device,
-            dtype=primary.dtype,
-            q_heads=q_heads,
-            head_dim=head_dim,
-            in_features=primary.in_features,
-        ),
+    _validate_sparse_coarse(
+        spec,
+        batch=primary.batch,
+        seq_q=primary.seq_q,
+        device=primary.device,
+        dtype=primary.dtype,
+        q_heads=q_heads,
+        head_dim=head_dim,
+        in_features=primary.in_features,
     )
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, TypeGuard
+from typing import TypeGuard
 
 import torch
 from torch.fx.experimental.symbolic_shapes import has_static_value
@@ -15,15 +15,8 @@ from piper_kernels.ops._linear.validation import is_convrot_int8, is_convrot_tre
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._storage import require_untransposed
 
-type ProjectedAttentionBackend = Literal["auto", "piper", "sdpa"]
-type ResolvedAttentionBackend = Literal["piper", "sdpa"]
-
 ACTIVATION_DTYPES = (torch.float16, torch.bfloat16)
 QUANTIZED_PARAM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-
-
-def is_positive_int(value: object) -> TypeGuard[int]:
-    return type(value) is int and value > 0
 
 
 def is_static_int(value: object) -> TypeGuard[int]:
@@ -35,6 +28,11 @@ def resolve_neg_conj(tensor: torch.Tensor) -> torch.Tensor:
     if torch.compiler.is_compiling() or tensor.is_neg() or tensor.is_conj():
         return torch.resolve_neg(torch.resolve_conj(tensor))
     return tensor
+
+
+def optional_contiguous(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    """Resolve lazy neg/conj views and return a contiguous tensor (or ``None``)."""
+    return None if tensor is None else resolve_neg_conj(tensor).contiguous()
 
 
 def is_strided_float(
@@ -140,12 +138,10 @@ class ProjectedAttentionPlan:
     head_dim: int
     out_features: int
     eff_scale: float
-    attention: ResolvedAttentionBackend
     is_causal: bool
     window_left: int | None
     window_right: int | None
     workspace_bytes: int | None
-    has_quantized_weight: bool
     kv_source: torch.Tensor | PreparedActivation
     kv_is_primary: bool
     weights: WeightsSpec
@@ -154,10 +150,7 @@ class ProjectedAttentionPlan:
     residual: ResidualSpec
     sinks: torch.Tensor | None = None
     attn_gate: torch.Tensor | None = None
-    requested_attention: ProjectedAttentionBackend = "auto"
     norm: Norm | None = None
-    norm_grouped_in_row: bool = False
-    requires_grad: bool = False
     is_meta_or_fake: bool = False
 
 
@@ -193,8 +186,8 @@ def validate_weight(
     expected_in: int | torch.SymInt,
     expected_dtype: torch.dtype,
     device: torch.device,
-) -> tuple[int, bool]:
-    """Validate one projection weight and optional bias, returning ``(out_features, is_quant)``."""
+) -> int:
+    """Validate one projection weight and optional bias, returning ``out_features``."""
     if not isinstance(weight, torch.Tensor):
         raise TypeError(f"projected_attention {name}_weight must be a torch.Tensor")
     if weight.ndim != 2:
@@ -235,23 +228,21 @@ def validate_weight(
         device=device,
         is_quantized=is_quantized,
     )
-    return out_features, is_quantized
+    return out_features
 
 
 __all__ = [
     "ACTIVATION_DTYPES",
     "QUANTIZED_PARAM_DTYPES",
     "PrimaryInput",
-    "ProjectedAttentionBackend",
     "ProjectedAttentionPlan",
     "ResidualSpec",
-    "ResolvedAttentionBackend",
     "SparseSpec",
     "TransformSpec",
     "WeightsSpec",
-    "is_positive_int",
     "is_static_int",
     "is_strided_float",
+    "optional_contiguous",
     "resolve_neg_conj",
     "validate_weight",
 ]

@@ -12,7 +12,7 @@ from _accelerators import (
     piper_attention_native_available,
     sparse_piper_native_available,
 )
-from _oracles import make_rope
+from _oracles import make_rope, projected_attention_sdpa_oracle
 from _triton_inspection import capture_triton_launches
 
 from piper_kernels.attention import (
@@ -231,35 +231,33 @@ def test_sinks_validation_merge_and_projected_contracts() -> None:
     with pytest.raises(ValueError, match="supported floating dtype"):
         merge_attention_lse([o0], [l0], sinks=torch.zeros(1, 1, 4, dtype=torch.int32))
 
-    # 4) projected_attention validation (dtype, shape, autograd, out-aliasing).
-    x = torch.randn(1, 8, 64, dtype=torch.float32)
-    w = torch.randn(64, 64, dtype=torch.float32)
+    # 2) projected_attention sink validation on meta (shape, dtype, autograd).
+    xm = torch.empty(1, 8, 128, device="meta", dtype=torch.bfloat16)
+    wm = torch.empty(128, 128, device="meta", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="sinks must have shape"):
         projected_attention(
-            x, w, w, w, w, head_dim=16, attention="sdpa", sinks=torch.zeros(1, 4, 8)
+            xm, wm, wm, wm, wm, head_dim=64, sinks=torch.empty(1, 2, 8, device="meta")
         )
     with pytest.raises(ValueError, match="sinks must use float16, bfloat16, float32"):
         projected_attention(
-            torch.empty(1, 8, 128, device="meta", dtype=torch.bfloat16),
-            torch.empty(128, 128, device="meta", dtype=torch.bfloat16),
-            torch.empty(128, 128, device="meta", dtype=torch.bfloat16),
-            torch.empty(128, 128, device="meta", dtype=torch.bfloat16),
-            torch.empty(128, 128, device="meta", dtype=torch.bfloat16),
+            xm,
+            wm,
+            wm,
+            wm,
+            wm,
             head_dim=64,
-            attention="piper",
             sinks=torch.empty(2, device="meta", dtype=torch.float64),
         )
-    # Out-aliasing overlap with sinks must stay safe (no mid-op clobber) and match non-aliased out.
-    buf = torch.randn(1, 8, 64, dtype=torch.float32)
-    aliased_sinks = buf[0, 0, :4]
-    expected_aliased = projected_attention(
-        x, w, w, w, w, head_dim=16, attention="sdpa", sinks=aliased_sinks.clone()
-    )
-    actual_aliased = projected_attention(
-        x, w, w, w, w, head_dim=16, attention="sdpa", sinks=aliased_sinks, out=buf
-    )
-    assert actual_aliased is buf
-    torch.testing.assert_close(buf, expected_aliased, atol=1e-6, rtol=1e-6)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        projected_attention(
+            xm,
+            wm,
+            wm,
+            wm,
+            wm,
+            head_dim=64,
+            sinks=torch.empty(2, device="meta", dtype=torch.float32, requires_grad=True),
+        )
 
 
 def test_reference_sinks_match_appended_zero_value_oracle() -> None:
@@ -696,46 +694,6 @@ def test_gpu_sparse_piper_attention_sinks_parity_and_compile(
             )
 
 
-def test_projected_attention_sdpa_sinks_cpu_and_gradcheck() -> None:
-    """Verify projected_attention attention='sdpa' sinks parity, slicing, and autograd."""
-    torch.manual_seed(801)
-    batch, seq, d_model, head_dim = 1, 12, 64, 16
-    hq, hkv = 4, 2
-    x = torch.randn(batch, seq, d_model, dtype=torch.float64) * 0.3
-    wq = torch.randn(hq * head_dim, d_model, dtype=torch.float64) * 0.3
-    wk = torch.randn(hkv * head_dim, d_model, dtype=torch.float64) * 0.3
-    wv = torch.randn(hkv * head_dim, d_model, dtype=torch.float64) * 0.3
-    wo = torch.randn(d_model, hq * head_dim, dtype=torch.float64) * 0.3
-    sinks = torch.tensor([1.0, 6.0, -math.inf, 2.5], dtype=torch.float64)
-    out_full = projected_attention(
-        x, wq, wk, wv, wo, head_dim=head_dim, attention="sdpa", is_causal=True, sinks=sinks
-    )
-    q_bshd = (x @ wq.T).view(batch, seq, hq, head_dim)
-    k_bshd = (x @ wk.T).view(batch, seq, hkv, head_dim)
-    v_bshd = (x @ wv.T).view(batch, seq, hkv, head_dim)
-    attn_ref, _ = _appended_zero_value_oracle(
-        q_bshd, k_bshd, v_bshd, sinks, scale=head_dim**-0.5, is_causal=True
-    )
-    expected = attn_ref.reshape(batch, seq, hq * head_dim) @ wo.T
-    torch.testing.assert_close(out_full, expected, atol=1e-12, rtol=1e-12)
-
-    # Differentiable autograd w.r.t. input and sinks on attention="sdpa".
-    x_g = (torch.randn(1, 6, 32, dtype=torch.float64) * 0.3).requires_grad_(True)
-    wq_g = torch.randn(32, 32, dtype=torch.float64) * 0.3
-    wk_g = torch.randn(16, 32, dtype=torch.float64) * 0.3
-    wv_g = torch.randn(16, 32, dtype=torch.float64) * 0.3
-    wo_g = torch.randn(32, 32, dtype=torch.float64) * 0.3
-    s_g = torch.randn(4, dtype=torch.float64, requires_grad=True)
-    assert torch.autograd.gradcheck(
-        lambda xt, st: projected_attention(
-            xt, wq_g, wk_g, wv_g, wo_g, head_dim=8, attention="sdpa", sinks=st
-        ),
-        (x_g, s_g),
-        eps=1e-6,
-        atol=1e-4,
-    )
-
-
 @pytest.mark.gpu
 @_REQUIRES_CONVROT_DENSE
 @pytest.mark.parametrize("strided_sinks", [False, True])
@@ -786,7 +744,7 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
             torch.cuda.synchronize()
         assert any("piper" in name for name in launches)
         assert any("query" in name or "project" in name for name in launches)
-        sdpa_ref = projected_attention(
+        sdpa_ref = projected_attention_sdpa_oracle(
             x,
             wq_hp,
             wk_hp,
@@ -797,9 +755,43 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
             k_norm=Norm.rms(k_norm, eps=1e-5),
             cos=cos,
             sin=sin,
-            attention="sdpa",
             sinks=sinks,
         )
+        # Out-aliasing overlap with sinks stays safe without mid-op clobbering.
+        if not strided_sinks:
+            buf = torch.randn(batch, seq, d_in, device="cuda", dtype=torch.bfloat16)
+            aliased_sinks = buf[0, 0, :hq]
+            exp_alias = projected_attention(
+                x,
+                wq,
+                wk,
+                wv,
+                wo,
+                head_dim=head_dim,
+                q_norm=Norm.rms(q_norm, eps=1e-5),
+                k_norm=Norm.rms(k_norm, eps=1e-5),
+                cos=cos,
+                sin=sin,
+                workspace_bytes=1,
+                sinks=aliased_sinks.clone(),
+            )
+            act_alias = projected_attention(
+                x,
+                wq,
+                wk,
+                wv,
+                wo,
+                head_dim=head_dim,
+                q_norm=Norm.rms(q_norm, eps=1e-5),
+                k_norm=Norm.rms(k_norm, eps=1e-5),
+                cos=cos,
+                sin=sin,
+                workspace_bytes=1,
+                sinks=aliased_sinks,
+                out=buf,
+            )
+            assert act_alias is buf
+            torch.testing.assert_close(buf, exp_alias, atol=2e-2, rtol=2e-2)
         # Also test fused in-place gated residual + torch.compile(fullgraph=True, dynamic=True).
         if strided_sinks:
             res_buf = x.clone()

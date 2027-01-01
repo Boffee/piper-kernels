@@ -9,12 +9,17 @@ from typing import Any, Literal
 
 import pytest
 import torch
-from _accelerators import mock_cuda_target, sparse_piper_native_available
-from _oracles import make_rope
+from _accelerators import (
+    forbid_device_probes,
+    sparse_piper_native_available,
+    trellis_encoder_available,
+)
+from _oracles import make_rope, projected_attention_sdpa_oracle
 from _triton_inspection import capture_triton_launches
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.autograd import forward_ad
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn import functional
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -45,104 +50,6 @@ class _CapturePiperOps(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def _cpu_sdpa_oracle(  # noqa: PLR0913
-    x: torch.Tensor,
-    q_w: torch.Tensor,
-    k_w: torch.Tensor,
-    v_w: torch.Tensor,
-    o_w: torch.Tensor,
-    *,
-    head_dim: int,
-    kv_input: torch.Tensor | None = None,
-    q_bias: torch.Tensor | None = None,
-    k_bias: torch.Tensor | None = None,
-    v_bias: torch.Tensor | None = None,
-    o_bias: torch.Tensor | None = None,
-    q_norm: Norm | None = None,
-    k_norm: Norm | None = None,
-    cos: torch.Tensor | None = None,
-    sin: torch.Tensor | None = None,
-    kv_cos: torch.Tensor | None = None,
-    kv_sin: torch.Tensor | None = None,
-    scale: float | None = None,
-    is_causal: bool = False,
-    window_left: int | None = None,
-    window_right: int | None = None,
-    residual: torch.Tensor | None = None,
-    residual_gate: torch.Tensor | None = None,
-    residual_gate_indices: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Independent FP32 PyTorch oracle for cross-checking ``reference.py`` on CPU."""
-
-    def _xform(
-        t: torch.Tensor,
-        spec: Norm | None,
-        c: torch.Tensor | None,
-        s: torch.Tensor | None,
-    ) -> torch.Tensor:
-        out = t.float()
-        if spec is not None:
-            nw = None if spec._weight is None else spec._weight.float() + spec._weight_offset_value
-            if spec.name == "layer":
-                nb = None if spec._bias is None else spec._bias.float()
-                out = functional.layer_norm(out, (head_dim,), nw, nb, spec._eps_value)
-            else:
-                out = functional.rms_norm(out, (head_dim,), nw, spec._eps_value)
-        if c is not None:
-            assert s is not None
-            rd = c.shape[1]
-            rot = out[..., :rd]
-            a, b_half = rot.chunk(2, dim=-1)
-            applied = (
-                rot * c.float()[None, :, None, :]
-                + torch.cat((-b_half, a), dim=-1) * s.float()[None, :, None, :]
-            )
-            out = applied if rd == head_dim else torch.cat((applied, out[..., rd:]), dim=-1)
-        return out
-
-    kv_src = x if kv_input is None else kv_input
-    k_cos = (cos if kv_cos is None else kv_cos) if kv_input is None else kv_cos
-    k_sin = (sin if kv_sin is None else kv_sin) if kv_input is None else kv_sin
-    b, sq, _ = x.shape
-    sk, qh, kvh = kv_src.shape[1], q_w.shape[0] // head_dim, k_w.shape[0] // head_dim
-
-    def _fl(src: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
-        return functional.linear(src.float(), w.float(), None if bias is None else bias.float())
-
-    q = _xform(_fl(x, q_w, q_bias).view(b, sq, qh, head_dim), q_norm, cos, sin)
-    k = _xform(_fl(kv_src, k_w, k_bias).view(b, sk, kvh, head_dim), k_norm, k_cos, k_sin)
-    v = _fl(kv_src, v_w, v_bias).view(b, sk, kvh, head_dim)
-    if qh != kvh:
-        k, v = k.repeat_interleave(qh // kvh, dim=2), v.repeat_interleave(qh // kvh, dim=2)
-    scores = torch.einsum("bshd,bthd->bhst", q, k) * (head_dim**-0.5 if scale is None else scale)
-    if is_causal or window_left is not None or window_right is not None:
-        qp, kp = (
-            torch.arange(sq, device=x.device)[:, None],
-            torch.arange(sk, device=x.device)[None, :],
-        )
-        eff_r = 0 if is_causal else window_right
-        mask = torch.ones((sq, sk), dtype=torch.bool, device=x.device)
-        if window_left is not None:
-            mask &= kp >= qp - window_left
-        if eff_r is not None:
-            mask &= kp <= qp + eff_r
-        scores = scores.masked_fill(~mask[None, None], -math.inf)
-    attended = torch.einsum("bhst,bthd->bshd", scores.softmax(dim=-1), v).reshape(
-        b, sq, qh * head_dim
-    )
-    out = _fl(attended, o_w, o_bias)
-    if residual is not None:
-        if residual_gate is None:
-            out = residual.float() + out
-        elif residual_gate_indices is not None:
-            out = residual.float() + out * residual_gate.float()[
-                residual_gate_indices.long()
-            ].view_as(out)
-        else:
-            out = residual.float() + out * residual_gate.float()
-    return out.to(dtype=x.dtype)
-
-
 def _make_dense_weights(
     in_features: int,
     q_heads: int,
@@ -151,8 +58,8 @@ def _make_dense_weights(
     out_features: int,
     *,
     kv_in_features: int | None = None,
-    device: torch.device | str = "cpu",
-    dtype: torch.dtype = torch.float32,
+    device: torch.device | str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
     seed: int = 0,
     with_bias: bool = False,
 ) -> tuple[
@@ -202,7 +109,7 @@ def _quantize_trellis(
     seed: int = 0,
 ) -> tuple[ConvRotTrellisTensor, torch.Tensor]:
     """Return ``(trellis_weight, dense_reference)`` on both NVIDIA CUDA and AMD ROCm."""
-    if torch.version.hip is None:
+    if trellis_encoder_available():
         return (
             ConvRotTrellisTensor.from_hp(
                 weight, block_size=block_size, group_size=group_size, code_bits=code_bits
@@ -281,43 +188,24 @@ class _AttnFixture:
         return projected_attention(x, *ws, **kw)
 
     def sdpa_ref(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        def _f(t: torch.Tensor | None) -> torch.Tensor | None:
-            return None if t is None else t.float()
-
-        def _fnorm(spec: Norm | None, fallback: torch.Tensor | None) -> Norm | None:
-            if spec is not None:
-                w = _f(spec._weight)
-                b = _f(spec._bias)
-                return (
-                    Norm.layer(w, b, eps=spec._eps_opt, weight_offset=spec._weight_offset_opt)
-                    if spec.name == "layer"
-                    else Norm.rms(w, eps=spec._eps_opt, weight_offset=spec._weight_offset_opt)
-                )
-            return None if fallback is None else Norm.rms(_f(fallback), eps=1e-5)
-
-        kw = {
-            k: (v.float() if isinstance(v, torch.Tensor) and v.is_floating_point() else v)
-            for k, v in kwargs.items()
-        }
-        q_norm_arg = _fnorm(kw.pop("q_norm", None), None if "q_norm" in kwargs else self.qn)
-        k_norm_arg = _fnorm(kw.pop("k_norm", None), None if "k_norm" in kwargs else self.kn)
-        out = projected_attention(
-            x.float(),
-            self.qw_hp.float(),
-            self.kw_hp.float(),
-            self.vw_hp.float(),
-            self.ow_hp.float(),
+        kw = dict(kwargs)
+        q_norm_arg = kw.pop("q_norm", None if self.qn is None else Norm.rms(self.qn, eps=1e-5))
+        k_norm_arg = kw.pop("k_norm", None if self.kn is None else Norm.rms(self.kn, eps=1e-5))
+        return projected_attention_sdpa_oracle(
+            x,
+            self.qw_hp,
+            self.kw_hp,
+            self.vw_hp,
+            self.ow_hp,
             head_dim=self.head_dim,
-            q_bias=_f(self.qb),
-            k_bias=_f(self.kb),
-            v_bias=_f(self.vb),
-            o_bias=_f(self.ob),
+            q_bias=self.qb,
+            k_bias=self.kb,
+            v_bias=self.vb,
+            o_bias=self.ob,
             q_norm=q_norm_arg,
             k_norm=k_norm_arg,
-            attention="sdpa",
             **kw,
         )
-        return out.to(dtype=x.dtype)
 
     def general_ref(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         """Invoke canonical ``reference.run_general_projected_attention`` on this fixture."""
@@ -346,7 +234,6 @@ class _AttnFixture:
             kv_cos=None,
             kv_sin=None,
             scale=None,
-            attention="piper",
             is_causal=False,
             window_left=None,
             window_right=None,
@@ -486,245 +373,11 @@ def _assert_dynamic_compile(
 
 
 # ---------------------------------------------------------------------------
-# CPU Dense, Autograd, Residual, Meta & Validation Tests
+# Meta, FakeTensor & Validation Contract Tests (No GPU Required)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("q_heads", "kv_heads", "head_dim", "is_causal", "rotary_fraction", "norm_mode"),
-    [
-        (4, 4, 32, False, 0.0, "none"),
-        (4, 4, 32, True, 0.5, "weightless"),
-        (4, 4, 32, False, 1.0, "affine"),
-        (4, 2, 32, True, 0.0, "affine"),
-        (4, 2, 32, False, 0.5, "none"),
-        (4, 2, 32, True, 1.0, "weightless"),
-        (4, 4, 64, False, 0.0, "weightless"),
-        (4, 4, 64, True, 0.5, "affine"),
-        (4, 4, 64, True, 1.0, "none"),
-        (4, 2, 64, False, 0.0, "affine"),
-        (4, 2, 64, True, 0.5, "weightless"),
-        (4, 2, 64, False, 1.0, "none"),
-    ],
-)
-def test_dense_self_attention_cpu_parity(
-    q_heads: int,
-    kv_heads: int,
-    head_dim: int,
-    is_causal: bool,
-    rotary_fraction: float,
-    norm_mode: str,
-) -> None:
-    batch, seq, dim = 2, 11, 64
-    torch.manual_seed(17)
-    x = torch.randn(batch, seq, dim, dtype=torch.float32)
-    qw, kw, vw, ow, qb, kb, vb, ob = _make_dense_weights(
-        dim, q_heads, kv_heads, head_dim, dim, with_bias=True, seed=19
-    )
-    if norm_mode == "affine":
-        q_norm: Norm | None = Norm.rms(torch.randn(head_dim) * 0.2 + 1.0, eps=1e-5)
-        k_norm: Norm | None = Norm.rms(torch.randn(head_dim) * 0.2 + 1.0, eps=1e-5)
-    elif norm_mode == "weightless":
-        q_norm = k_norm = Norm.rms(eps=1e-5)
-    else:
-        q_norm = k_norm = None
-    cos, sin = (
-        (None, None) if rotary_fraction == 0.0 else make_rope(seq, int(head_dim * rotary_fraction))
-    )
-    common: dict[str, Any] = {
-        "head_dim": head_dim,
-        "q_bias": qb,
-        "k_bias": kb,
-        "v_bias": vb,
-        "o_bias": ob,
-        "q_norm": q_norm,
-        "k_norm": k_norm,
-        "cos": cos,
-        "sin": sin,
-        "is_causal": is_causal,
-    }
-    actual = projected_attention(x, qw, kw, vw, ow, attention="sdpa", **common)
-    expected = _cpu_sdpa_oracle(x, qw, kw, vw, ow, **common)
-    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
-
-
-def test_dense_cross_attention_and_sliding_window_cpu() -> None:
-    torch.manual_seed(3)
-    x, kv = torch.randn(2, 9, 48), torch.randn(2, 13, 32)
-    qw, kw, vw, ow, qb, kb, vb, ob = _make_dense_weights(
-        48, 4, 2, 16, 40, kv_in_features=32, with_bias=True, seed=5
-    )
-    cos, sin = make_rope(9, 16)
-    kv_cos, kv_sin = make_rope(13, 16)
-    common: dict[str, Any] = {
-        "head_dim": 16,
-        "kv_input": kv,
-        "q_bias": qb,
-        "k_bias": kb,
-        "v_bias": vb,
-        "o_bias": ob,
-        "q_norm": Norm.rms(eps=1e-5),
-        "k_norm": Norm.rms(eps=1e-5),
-        "cos": cos,
-        "sin": sin,
-        "kv_cos": kv_cos,
-        "kv_sin": kv_sin,
-        "window_left": 3,
-        "window_right": 2,
-        "scale": 0.35,
-    }
-    actual = projected_attention(x, qw, kw, vw, ow, attention="sdpa", **common)
-    expected = _cpu_sdpa_oracle(x, qw, kw, vw, ow, **common)
-    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
-
-
-@pytest.mark.parametrize(
-    ("gate_kind", "out_mode"),
-    [
-        ("none", "alloc"),
-        ("none", "inplace_residual"),
-        ("none", "distinct_out"),
-        ("none", "alias_input"),
-        ("1d", "inplace_residual"),
-        ("b1h", "distinct_out"),
-        ("bsh", "alloc"),
-        ("indexed_py", "inplace_residual"),
-        ("indexed_raw", "alias_input"),
-    ],
-)
-def test_dense_residual_and_out_contracts_cpu(gate_kind: str, out_mode: str) -> None:
-    torch.manual_seed(29)
-    b, s, h = 2, 7, 32
-    x = torch.randn(b, s, h)
-    qw, kw, vw, ow, qb, kb, vb, ob = _make_dense_weights(h, 4, 4, 8, h, with_bias=True, seed=31)
-    cos, sin = make_rope(s, 8)
-    residual = x.clone() if out_mode == "alias_input" else torch.randn(b, s, h)
-    gate: torch.Tensor | None = None
-    gate_indices: torch.Tensor | None = None
-    py_idx = True
-    if gate_kind == "1d":
-        gate = torch.randn(h)
-    elif gate_kind == "b1h":
-        gate = torch.randn(b, 1, h)
-    elif gate_kind == "bsh":
-        gate = torch.randn(b, s, h)
-    elif gate_kind == "indexed_py":
-        gate = torch.randn(3, h)
-        gate_indices = torch.tensor(
-            [-1 if i % 3 == 0 else i % 3 for i in range(b * s)], dtype=torch.int32
-        )
-    elif gate_kind == "indexed_raw":
-        gate = torch.randn(3, h)
-        gate_indices = torch.tensor([i % 3 for i in range(b * s)], dtype=torch.int32)
-        py_idx = False
-
-    common: dict[str, Any] = {
-        "head_dim": 8,
-        "q_bias": qb,
-        "k_bias": kb,
-        "v_bias": vb,
-        "o_bias": ob,
-        "q_norm": Norm.rms(eps=1e-5),
-        "k_norm": Norm.rms(eps=1e-5),
-        "cos": cos,
-        "sin": sin,
-        "residual_gate": gate,
-        "residual_gate_indices": gate_indices,
-    }
-    expected = _cpu_sdpa_oracle(x.clone(), qw, kw, vw, ow, residual=residual.clone(), **common)
-    if out_mode == "alloc":
-        res_arg, out_arg = residual.clone(), None
-    elif out_mode == "inplace_residual":
-        res_arg = out_arg = residual.clone()
-    elif out_mode == "distinct_out":
-        res_arg, out_arg = residual.clone(), torch.empty_like(residual)
-    else:
-        res_arg = out_arg = x
-    ptr_before = None if out_arg is None else out_arg.data_ptr()
-    actual = projected_attention(
-        x,
-        qw,
-        kw,
-        vw,
-        ow,
-        attention="sdpa",
-        residual=res_arg,
-        python_indexing=py_idx,
-        out=out_arg,
-        **common,
-    )
-    if out_arg is not None:
-        assert actual is out_arg
-        assert actual.data_ptr() == ptr_before
-    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
-
-
-def test_dense_autograd_cpu() -> None:
-    torch.manual_seed(41)
-    b, s, h = 2, 6, 32
-    x = torch.randn(b, s, h, requires_grad=True)
-    qw, kw, vw, ow, qb, kb, vb, ob = _make_dense_weights(h, 4, 2, 8, h, with_bias=True, seed=43)
-    qn = (torch.randn(8) * 0.1 + 1.0).requires_grad_(True)
-    kn = (torch.randn(8) * 0.1 + 1.0).requires_grad_(True)
-    kb_ln = (torch.randn(8) * 0.1).requires_grad_(True)
-    res = torch.randn(b, s, h, requires_grad=True)
-    gate = torch.randn(b, 1, h, requires_grad=True)
-    leaves = [
-        t for t in (x, qw, kw, vw, ow, qb, kb, vb, ob, qn, kn, kb_ln, res, gate) if t is not None
-    ]
-    for t in leaves:
-        t.requires_grad_(True)
-    cos, sin = make_rope(s, 8)
-    grad_out = torch.randn(b, s, h)
-    common: dict[str, Any] = {
-        "head_dim": 8,
-        "q_bias": qb,
-        "k_bias": kb,
-        "v_bias": vb,
-        "o_bias": ob,
-        "q_norm": Norm.rms(qn, eps=1e-5),
-        "k_norm": Norm.layer(kn, kb_ln, eps=1e-5),
-        "cos": cos,
-        "sin": sin,
-        "is_causal": True,
-        "residual": res,
-        "residual_gate": gate,
-    }
-    projected_attention(x, qw, kw, vw, ow, attention="sdpa", **common).backward(grad_out)
-    grads_actual = [t.grad.clone() for t in leaves if t.grad is not None]
-    for t in leaves:
-        t.grad = None
-    _cpu_sdpa_oracle(x, qw, kw, vw, ow, **common).backward(grad_out)
-    grads_ref = [t.grad.clone() for t in leaves if t.grad is not None]
-    assert len(grads_actual) == len(leaves)
-    for ga, gr in zip(grads_actual, grads_ref, strict=True):
-        torch.testing.assert_close(ga, gr, rtol=1e-4, atol=1e-4)
-
-
-def test_dense_prepared_input_and_fp32_bias_cpu() -> None:
-    torch.manual_seed(53)
-    x = torch.randn(2, 8, 32, dtype=torch.bfloat16)
-    qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(32, 4, 4, 8, 32, dtype=torch.bfloat16, seed=55)
-    o_bias_f32 = torch.randn(32, dtype=torch.float32) * 0.05
-    cos, sin = make_rope(8, 8)
-    opts: dict[str, Any] = {
-        "head_dim": 8,
-        "o_bias": o_bias_f32,
-        "q_norm": Norm.rms(eps=1e-5),
-        "k_norm": Norm.rms(eps=1e-5),
-        "cos": cos,
-        "sin": sin,
-        "attention": "sdpa",
-    }
-    torch.testing.assert_close(
-        projected_attention(prepare_input(x, qw), qw, kw, vw, ow, **opts),
-        projected_attention(x, qw, kw, vw, ow, **opts),
-        rtol=1e-2,
-        atol=1e-2,
-    )
-
-
-def test_meta_and_eager_compile_cpu() -> None:
+def test_meta_and_fake_tensor_tracing_cpu() -> None:
     x_m = torch.empty(2, 128, 256, dtype=torch.bfloat16, device="meta")
     qw_m = ConvRotInt8Tensor.from_quantized(
         torch.empty(256, 256, dtype=torch.int8, device="meta"),
@@ -760,256 +413,182 @@ def test_meta_and_eager_compile_cpu() -> None:
             k_norm=Norm.rms(eps=1e-5),
             cos=c_m,
             sin=s_m,
-            attention="piper",
         ),
-        projected_attention(x_m, dm, dm, dm, dm, head_dim=32, attention="sdpa"),
+        projected_attention(
+            torch.empty(2, 128, 512, dtype=torch.float16, device="meta"),
+            torch.empty(512, 512, dtype=torch.float16, device="meta"),
+            torch.empty(512, 512, dtype=torch.float16, device="meta"),
+            torch.empty(512, 512, dtype=torch.float16, device="meta"),
+            torch.empty(512, 512, dtype=torch.float16, device="meta"),
+            head_dim=256,
+        ),
     ):
-        assert out.shape == (2, 128, 256)
         assert out.device.type == "meta"
-        assert out.dtype is torch.bfloat16
+        assert out.shape[:2] == (2, 128)
 
     with FakeTensorMode():
         xf_c = torch.empty(2, 64, 256, dtype=torch.bfloat16, device="cuda")
         wf_c = torch.empty(256, 256, dtype=torch.bfloat16, device="cuda")
-        out_fc = projected_attention(xf_c, wf_c, wf_c, wf_c, wf_c, head_dim=64, attention="piper")
+        out_fc = projected_attention(xf_c, wf_c, wf_c, wf_c, wf_c, head_dim=64)
         assert out_fc.shape == (2, 64, 256)
         assert out_fc.device.type == "cuda"
         xf_cpu = torch.empty(2, 64, 256, dtype=torch.bfloat16, device="cpu")
         wf_cpu = torch.empty(256, 256, dtype=torch.bfloat16, device="cpu")
         with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
-            projected_attention(
-                xf_cpu, wf_cpu, wf_cpu, wf_cpu, wf_cpu, head_dim=64, attention="piper"
-            )
-
-    qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(32, 4, 2, 8, 32, seed=61)
-
-    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
-    def fn(inp: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-        return projected_attention(
-            inp,
-            qw,
-            kw,
-            vw,
-            ow,
-            head_dim=8,
-            q_norm=Norm.rms(eps=1e-5),
-            k_norm=Norm.rms(eps=1e-5),
-            cos=c,
-            sin=s,
-            attention="sdpa",
-        )
-
-    for seq in (6, 10):
-        inp = torch.randn(2, seq, 32)
-        c, s = make_rope(seq, 8)
-        torch.testing.assert_close(
-            fn(inp, c, s),
-            projected_attention(
-                inp,
-                qw,
-                kw,
-                vw,
-                ow,
-                head_dim=8,
-                q_norm=Norm.rms(eps=1e-5),
-                k_norm=Norm.rms(eps=1e-5),
-                cos=c,
-                sin=s,
-                attention="sdpa",
-            ),
-        )
+            projected_attention(xf_cpu, wf_cpu, wf_cpu, wf_cpu, wf_cpu, head_dim=64)
 
 
-def test_validation_errors_and_backend_contracts_cpu() -> None:
-    x = torch.randn(2, 8, 32)
-    qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(32, 4, 2, 8, 32, seed=71)
-    cos, sin = make_rope(8, 8)
+def test_validation_errors_and_strict_contracts_cpu() -> None:
+    xm = torch.empty(2, 64, 256, device="meta", dtype=torch.bfloat16)
+    qw = torch.empty(256, 256, device="meta", dtype=torch.bfloat16)
+    kw = torch.empty(128, 256, device="meta", dtype=torch.bfloat16)
+    vw = torch.empty(128, 256, device="meta", dtype=torch.bfloat16)
+    ow = torch.empty(256, 256, device="meta", dtype=torch.bfloat16)
+    cos = torch.empty(64, 64, device="meta", dtype=torch.float32)
+    sin = torch.empty(64, 64, device="meta", dtype=torch.float32)
     sparse = SparsePiperConfig([0.5] * 4)
-    x_sp = torch.randn(1, 64, 128)
-    qw_sp, kw_sp, vw_sp, ow_sp, _, _, _, _ = _make_dense_weights(128, 2, 1, 64, 128, seed=72)
-    sparse2 = SparsePiperConfig([0.5] * 2)
     ws = (qw, kw, vw, ow)
 
     cases: list[tuple[type[Exception], str, tuple[Any, ...], dict[str, Any]]] = [
-        (ValueError, "3-D", (x[0], *ws), {"head_dim": 8, "attention": "sdpa"}),
-        (ValueError, "head_dim", (x, *ws), {"head_dim": 0, "attention": "sdpa"}),
-        (ValueError, "multiples of head_dim", (x, *ws), {"head_dim": 12, "attention": "sdpa"}),
+        (ValueError, "3-D", (xm[0], *ws), {"head_dim": 64}),
+        (ValueError, "head_dim 64, 128, or 256", (xm, *ws), {"head_dim": 0}),
+        (ValueError, "head_dim 64, 128, or 256", (xm, *ws), {"head_dim": 72}),
+        (ValueError, "head_dim 64, 128, or 256", (xm, *ws), {"head_dim": 8}),
+        (
+            ValueError,
+            "multiples of head_dim",
+            (xm, torch.empty(192, 256, device="meta", dtype=torch.bfloat16), kw, vw, ow),
+            {"head_dim": 128},
+        ),
         (
             ValueError,
             "dtype",
-            (x, qw.to(torch.bfloat16), kw, vw, ow),
-            {"head_dim": 8, "attention": "sdpa"},
+            (xm, qw.to(torch.float16), kw, vw, ow),
+            {"head_dim": 64},
         ),
-        (ValueError, "cos and sin", (x, *ws), {"head_dim": 8, "cos": cos, "attention": "sdpa"}),
+        (ValueError, "cos and sin", (xm, *ws), {"head_dim": 64, "cos": cos}),
         (
             ValueError,
             "rotary_dim",
-            (x, *ws),
-            {"head_dim": 8, "cos": cos[:, :3], "sin": sin[:, :3], "attention": "sdpa"},
+            (xm, *ws),
+            {"head_dim": 64, "cos": cos[:, :3], "sin": sin[:, :3]},
         ),
-        (
-            ValueError,
-            "SparsePiperConfig",
-            (x, *ws),
-            {"head_dim": 8, "sparse_key_blocks": 1, "attention": "sdpa"},
-        ),
+        (ValueError, "SparsePiperConfig", (xm, *ws), {"head_dim": 64, "sparse_key_blocks": 1}),
         (
             ValueError,
             "non-causal full-range",
-            (x, *ws),
-            {"head_dim": 8, "sparse": sparse, "sparse_key_blocks": 1, "is_causal": True},
+            (xm, *ws),
+            {"head_dim": 64, "sparse": sparse, "sparse_key_blocks": 1, "is_causal": True},
         ),
         (
             ValueError,
             "self-attention only",
-            (x, *ws),
-            {"head_dim": 8, "sparse": sparse, "sparse_key_blocks": 1, "kv_input": x},
+            (xm, *ws),
+            {"head_dim": 64, "sparse": sparse, "sparse_key_blocks": 1, "kv_input": xm},
         ),
         (
             ValueError,
             "coarse_gate must be a strided",
-            (x_sp, qw_sp, kw_sp, vw_sp, ow_sp),
+            (xm, *ws),
             {
                 "head_dim": 64,
-                "sparse": sparse2,
+                "sparse": sparse,
                 "sparse_key_blocks": 1,
-                "coarse_gate": torch.zeros(1, 64, 1, 64),
+                "coarse_gate": torch.empty(2, 64, 1, 64, device="meta", dtype=torch.bfloat16),
                 "coarse_scale": 0.1,
             },
         ),
         (
             ValueError,
             "at most one",
-            (x_sp, qw_sp, qw_sp, qw_sp, ow_sp),
+            (xm, qw, qw, qw, ow),
             {
                 "head_dim": 64,
-                "sparse": sparse2,
+                "sparse": sparse,
                 "sparse_key_blocks": 1,
-                "coarse_gate": torch.zeros(1, 64, 2, 64),
-                "coarse_gate_weight": qw_sp,
+                "coarse_gate": torch.empty(2, 64, 4, 64, device="meta", dtype=torch.bfloat16),
+                "coarse_gate_weight": qw,
                 "coarse_scale": 0.1,
             },
         ),
         (
             ValueError,
             "residual_gate",
-            (x, *ws),
-            {"head_dim": 8, "attention": "sdpa", "residual_gate": torch.ones(32)},
+            (xm, *ws),
+            {
+                "head_dim": 64,
+                "residual_gate": torch.empty(256, device="meta", dtype=torch.bfloat16),
+            },
         ),
-        (
-            ValueError,
-            "workspace_bytes",
-            (x, *ws),
-            {"head_dim": 8, "attention": "sdpa", "workspace_bytes": 0},
-        ),
-        (
-            TypeError,
-            "workspace_bytes",
-            (x, *ws),
-            {"head_dim": 8, "attention": "sdpa", "workspace_bytes": True},
-        ),
-        (TypeError, "attention must be a string", (x, *ws), {"head_dim": 8, "attention": None}),
-        (ValueError, "'auto', 'piper', or 'sdpa'", (x, *ws), {"head_dim": 8, "attention": "flash"}),
-        (
-            ValueError,
-            "cannot be combined with attention='sdpa'",
-            (x, *ws),
-            {"head_dim": 8, "attention": "sdpa", "sparse": sparse, "sparse_key_blocks": 1},
-        ),
+        (ValueError, "workspace_bytes", (xm, *ws), {"head_dim": 64, "workspace_bytes": 0}),
+        (TypeError, "workspace_bytes", (xm, *ws), {"head_dim": 64, "workspace_bytes": True}),
         (
             TypeError,
             "q_norm must be a Norm or None",
-            (x, *ws),
-            {"head_dim": 8, "attention": "sdpa", "q_norm": torch.ones(8)},
+            (xm, *ws),
+            {"head_dim": 64, "q_norm": torch.empty(64, device="meta", dtype=torch.bfloat16)},
         ),
         (
             ValueError,
             "does not support gated Norm",
-            (x, *ws),
-            {"head_dim": 8, "attention": "sdpa", "q_norm": Norm.rms().gated(torch.ones(8))},
+            (xm, *ws),
+            {
+                "head_dim": 64,
+                "q_norm": Norm.rms().gated(torch.empty(64, device="meta", dtype=torch.bfloat16)),
+            },
         ),
         (
             ValueError,
             "does not support modulated Norm",
-            (x, *ws),
-            {"head_dim": 8, "attention": "sdpa", "k_norm": Norm.layer().modulated(torch.ones(8))},
+            (xm, *ws),
+            {
+                "head_dim": 64,
+                "k_norm": Norm.layer().modulated(
+                    torch.empty(64, device="meta", dtype=torch.bfloat16)
+                ),
+            },
         ),
     ]
     for exc_type, pattern, args, kwargs in cases:
         with pytest.raises(exc_type, match=pattern):
             projected_attention(*args, **kwargs)
 
-    # LayerNorm and weight_offset Q/K norms match CPU oracle on the general SDPA path.
-    qn_ln = Norm.layer(torch.randn(8) * 0.2 + 1.0, torch.randn(8) * 0.1, eps=1e-5)
-    kn_off = Norm.rms(torch.randn(8) * 0.2, eps=1e-5, weight_offset=1.0)
-    torch.testing.assert_close(
-        projected_attention(
-            x, *ws, head_dim=8, q_norm=qn_ln, k_norm=kn_off, cos=cos, sin=sin, attention="sdpa"
-        ),
-        _cpu_sdpa_oracle(x, *ws, head_dim=8, q_norm=qn_ln, k_norm=kn_off, cos=cos, sin=sin),
-        rtol=1e-4,
-        atol=1e-4,
-    )
+    # Removed `attention` kwarg raises TypeError.
+    with pytest.raises(TypeError, match="attention"):
+        projected_attention(xm, *ws, head_dim=64, attention="sdpa")  # type: ignore[call-arg]
 
-    # Explicit attention="piper" rejects FP32, unsupported head_dim, and CPU before mutating out.
-    x_fp32, w_fp32 = torch.randn(1, 8, 128), torch.randn(128, 128)
-    x_bf32, w_bf32 = (
-        torch.randn(1, 8, 64, dtype=torch.bfloat16),
-        torch.randn(64, 64, dtype=torch.bfloat16),
-    )
-    x_bf64, w_bf64 = (
-        torch.randn(1, 8, 128, dtype=torch.bfloat16),
-        torch.randn(128, 128, dtype=torch.bfloat16),
-    )
-    out_sentinel = torch.full_like(x_bf64, 5.0)
-    with pytest.raises(ValueError, match="float16 or bfloat16"):
-        projected_attention(x_fp32, w_fp32, w_fp32, w_fp32, w_fp32, head_dim=64, attention="piper")
+    # Strict GPU FP16/BF16 inference-only rejections before mutating out.
+    for dt in (torch.float32, torch.float64):
+        x_bad = torch.randn(1, 8, 128, dtype=dt)
+        w_bad = torch.randn(128, 128, dtype=dt)
+        out_s = torch.full_like(x_bad, 5.0)
+        with pytest.raises(ValueError, match="float16 or bfloat16"):
+            projected_attention(x_bad, w_bad, w_bad, w_bad, w_bad, head_dim=64, out=out_s)
+        assert torch.equal(out_s, torch.full_like(x_bad, 5.0))
+
+    x_bf = torch.randn(1, 8, 128, dtype=torch.bfloat16)
+    w_bf = torch.randn(128, 128, dtype=torch.bfloat16)
+    out_bf = torch.full_like(x_bf, 5.0)
     with pytest.raises(ValueError, match="head_dim 64, 128, or 256"):
-        projected_attention(x_bf32, w_bf32, w_bf32, w_bf32, w_bf32, head_dim=32, attention="piper")
+        projected_attention(x_bf, w_bf, w_bf, w_bf, w_bf, head_dim=32, out=out_bf)
     with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
-        projected_attention(
-            x_bf64,
-            w_bf64,
-            w_bf64,
-            w_bf64,
-            w_bf64,
-            head_dim=64,
-            attention="piper",
-            out=out_sentinel,
-        )
-    assert torch.equal(out_sentinel, torch.full_like(x_bf64, 5.0))
-    # Default attention="auto" resolves FP32, head_dim=32, and CPU cleanly to SDPA.
-    torch.testing.assert_close(
-        projected_attention(x_fp32, w_fp32, w_fp32, w_fp32, w_fp32, head_dim=64),
-        projected_attention(x_fp32, w_fp32, w_fp32, w_fp32, w_fp32, head_dim=64, attention="sdpa"),
-    )
-    torch.testing.assert_close(
-        projected_attention(x_bf32, w_bf32, w_bf32, w_bf32, w_bf32, head_dim=32),
-        projected_attention(x_bf32, w_bf32, w_bf32, w_bf32, w_bf32, head_dim=32, attention="sdpa"),
-    )
-    torch.testing.assert_close(
-        projected_attention(x_bf64, w_bf64, w_bf64, w_bf64, w_bf64, head_dim=64),
-        projected_attention(x_bf64, w_bf64, w_bf64, w_bf64, w_bf64, head_dim=64, attention="sdpa"),
-    )
+        projected_attention(x_bf, w_bf, w_bf, w_bf, w_bf, head_dim=64, out=out_bf)
+    assert torch.equal(out_bf, torch.full_like(x_bf, 5.0))
 
 
 def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
-    x = torch.randn(2, 8, 32)
-    qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(32, 4, 2, 8, 32, seed=71)
-    x_sp = torch.randn(1, 64, 128)
-    qw_sp, kw_sp, vw_sp, ow_sp, _, _, _, _ = _make_dense_weights(128, 2, 1, 64, 128, seed=72)
+    xm = torch.empty(1, 64, 128, device="meta", dtype=torch.bfloat16)
+    wm = torch.empty(128, 128, device="meta", dtype=torch.bfloat16)
     sparse2 = SparsePiperConfig([0.5] * 2)
 
     class _UnsupportedQuantizedWeight(QuantizedWeight):
         def __new__(cls):
             return torch.Tensor._make_wrapper_subclass(
-                cls, (32, 32), dtype=torch.float32, requires_grad=False
+                cls, (128, 128), dtype=torch.bfloat16, device="meta", requires_grad=False
             )
 
     with pytest.raises(TypeError, match="_UnsupportedQuantizedWeight"):
-        projected_attention(
-            x, _UnsupportedQuantizedWeight(), kw, vw, ow, head_dim=8, attention="sdpa"
-        )
+        projected_attention(xm, _UnsupportedQuantizedWeight(), wm, wm, wm, head_dim=64)
 
     int8_x = torch.randn(1, 8, 128, dtype=torch.bfloat16)
     int8_w = ConvRotInt8Tensor.from_quantized(
@@ -1018,108 +597,51 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
         group_size=64,
         logical_dtype=torch.bfloat16,
     )
-    with pytest.raises(ValueError, match="CUDA or ROCm GPU"):
-        projected_attention(int8_x, int8_w, int8_w, int8_w, int8_w, head_dim=64, attention="sdpa")
-    with pytest.raises(ValueError, match="Quantized projected_attention requires"):
-        projected_attention(int8_x, int8_w, int8_w, int8_w, int8_w, head_dim=64)
     with pytest.raises(ValueError, match="NVIDIA SM8x/SM12x or AMD RDNA4 GPU"):
-        projected_attention(int8_x, int8_w, int8_w, int8_w, int8_w, head_dim=64, attention="piper")
+        projected_attention(int8_x, int8_w, int8_w, int8_w, int8_w, head_dim=64)
 
-    x_grad, out_buf = x.clone().requires_grad_(True), torch.zeros_like(x)
-    with pytest.raises(RuntimeError, match="out="):
-        projected_attention(x_grad, qw, kw, vw, ow, head_dim=8, attention="sdpa", out=out_buf)
-    assert torch.equal(out_buf, torch.zeros_like(x))
-    x_mg = torch.empty(1, 8, 128, dtype=torch.bfloat16, device="meta", requires_grad=True)
-    w_m = torch.empty(128, 128, dtype=torch.bfloat16, device="meta")
-    with pytest.raises(RuntimeError, match="autograd"):
-        projected_attention(x_mg, w_m, w_m, w_m, w_m, head_dim=64, attention="piper")
-    assert projected_attention(x_mg, w_m, w_m, w_m, w_m, head_dim=64).shape == (1, 8, 128)
-    with pytest.raises(RuntimeError, match="autograd"):
-        projected_attention(
-            x_sp.clone().requires_grad_(True),
-            qw_sp,
-            kw_sp,
-            vw_sp,
-            ow_sp,
-            head_dim=64,
-            sparse=sparse2,
-            sparse_key_blocks=1,
-        )
+    # Reverse-mode & forward-mode autograd rejected across dense, sparse, and out=.
+    x_mg = torch.empty(1, 64, 128, dtype=torch.bfloat16, device="meta", requires_grad=True)
+    out_m = torch.empty(1, 64, 128, dtype=torch.bfloat16, device="meta")
+    with pytest.raises(RuntimeError, match="inference-only"):
+        projected_attention(x_mg, wm, wm, wm, wm, head_dim=64, out=out_m)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        projected_attention(x_mg, wm, wm, wm, wm, head_dim=64, sparse=sparse2, sparse_key_blocks=1)
+    with forward_ad.dual_level():
+        dual_x = forward_ad.make_dual(xm, torch.empty_like(xm))
+        with pytest.raises(RuntimeError, match="inference-only"):
+            projected_attention(dual_x, wm, wm, wm, wm, head_dim=64)
 
-    out_sentinel = torch.full_like(x_sp, 7.0)
     with pytest.raises(ValueError, match="force_block_indices"):
         projected_attention(
-            x_sp,
-            qw_sp,
-            kw_sp,
-            vw_sp,
-            ow_sp,
+            xm,
+            wm,
+            wm,
+            wm,
+            wm,
             head_dim=64,
             sparse=sparse2,
             sparse_key_blocks=1,
-            force_block_indices=torch.zeros(1, 1, dtype=torch.int32),
-            out=out_sentinel,
+            force_block_indices=torch.empty(1, 1, dtype=torch.int32, device="meta"),
         )
-    assert torch.equal(out_sentinel, torch.full_like(x_sp, 7.0))
 
     with pytest.raises(TypeError):
-        projected_attention(x, qw, kw, vw, ow, head_dim=8, attention="sdpa", prepared_input=x)  # type: ignore[call-arg]
-    bad_prep = prepare_input(torch.randn(1, 8, 32, dtype=torch.bfloat16), qw.to(torch.bfloat16))
+        projected_attention(xm, wm, wm, wm, wm, head_dim=64, prepared_input=xm)  # type: ignore[call-arg]
+    bad_prep = prepare_input(
+        torch.empty(1, 64, 128, dtype=torch.float16, device="meta"),
+        torch.empty(128, 128, dtype=torch.float16, device="meta"),
+    )
     with pytest.raises(ValueError, match="dtype"):
-        projected_attention(bad_prep, qw, kw, vw, ow, head_dim=8, attention="sdpa")
+        projected_attention(bad_prep, wm, wm, wm, wm, head_dim=64)
     with pytest.raises(ValueError, match="3-D"):
         projected_attention(
-            prepare_input(torch.randn(8, 32), qw), qw, kw, vw, ow, head_dim=8, attention="sdpa"
+            prepare_input(torch.empty(64, 128, dtype=torch.bfloat16, device="meta"), wm),
+            wm,
+            wm,
+            wm,
+            wm,
+            head_dim=64,
         )
-
-
-def test_windowed_dense_fp64_and_fully_masked_autograd_cpu() -> None:
-    x64 = torch.full((1, 1, 16), 1e40, dtype=torch.float64)
-    zeros, eye = torch.zeros((16, 16), dtype=torch.float64), torch.eye(16, dtype=torch.float64)
-    y64 = projected_attention(
-        x64,
-        zeros,
-        zeros,
-        eye,
-        eye,
-        head_dim=8,
-        attention="sdpa",
-        window_left=0,
-        window_right=0,
-    )
-    assert torch.isfinite(y64).all()
-    torch.testing.assert_close(y64, x64, rtol=1e-12, atol=0.0)
-    qn64 = Norm.layer(torch.ones(8, dtype=torch.float64), torch.zeros(8, dtype=torch.float64))
-    kn64 = Norm.rms(torch.ones(8, dtype=torch.float64), eps=1e-6)
-    y64_n = projected_attention(
-        x64, eye, eye, eye, eye, head_dim=8, q_norm=qn64, k_norm=kn64, attention="sdpa"
-    )
-    assert y64_n.dtype is torch.float64
-    assert torch.isfinite(y64_n).all()
-
-    torch.manual_seed(89)
-    q_in = torch.randn(1, 2, 16, requires_grad=True)
-    kv_in = torch.randn(1, 1, 16, requires_grad=True)
-    qw, kw, vw, ow, _, _, _, _ = _make_dense_weights(16, 2, 2, 8, 16, seed=91)
-    for w in (qw, kw, vw, ow):
-        w.requires_grad_(True)
-    out = projected_attention(
-        q_in,
-        qw,
-        kw,
-        vw,
-        ow,
-        head_dim=8,
-        kv_input=kv_in,
-        attention="sdpa",
-        window_left=0,
-        window_right=0,
-    )
-    assert torch.equal(out[:, 1, :], torch.zeros_like(out[:, 1, :]))
-    out.sum().backward()
-    for tensor in (q_in, kv_in, qw, kw, vw, ow):
-        assert tensor.grad is not None
-        assert torch.isfinite(tensor.grad).all()
 
 
 # ---------------------------------------------------------------------------
@@ -1970,8 +1492,8 @@ def test_gpu_convrot_int8_qk_norm_weight_offset_compile_and_cudagraph(
 @_gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize(("head_dim", "dtype"), [(64, torch.bfloat16), (128, torch.float16)])
-def test_gpu_dense_weights_explicit_attention_backends(head_dim: int, dtype: torch.dtype) -> None:
-    """Dense weights explicitly dispatch Piper Attention by default and SDPA on request."""
+def test_gpu_dense_weights_piper_attention_and_compile(head_dim: int, dtype: torch.dtype) -> None:
+    """Dense GPU weights run Piper Attention with fused QK-prepare, residual, and compile."""
     torch.manual_seed(461)
     dim = 4 * head_dim
     x = torch.randn(2, 128, dim, device="cuda", dtype=dtype) * 0.5
@@ -1986,23 +1508,16 @@ def test_gpu_dense_weights_explicit_attention_backends(head_dim: int, dtype: tor
             out_p = fix.call(x, cos=cos, sin=sin, residual=res_p, out=res_p)
         assert out_p is res_p
         assert any("piper_attention" in op for op in cap_p.ops)
+        assert any("prepare_attention_qkv" in op for op in cap_p.ops)
         _assert_close_cos(out_p, ref_sdpa, cos_min=0.995, rtol=8e-2, atol=8e-2)
 
-        res_s = residual.clone()
-        with _CapturePiperOps() as cap_s:
-            out_s = fix.call(x, cos=cos, sin=sin, attention="sdpa", residual=res_s, out=res_s)
-        assert out_s is res_s
-        assert not any("piper_attention" in op or "_piper_" in op for op in cap_s.ops)
-        assert any("prepare_attention_qkv" in op for op in cap_s.ops)
-        torch.testing.assert_close(out_s, ref_sdpa, rtol=2e-2, atol=2e-2)
-
     out_sentinel = torch.full_like(x, 3.0)
-    with pytest.raises(RuntimeError, match="autograd"):
+    with pytest.raises(RuntimeError, match="inference-only"):
         fix.call(x.clone().requires_grad_(True), out=out_sentinel)
     assert torch.equal(out_sentinel, torch.full_like(x, 3.0))
 
     def _run(inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor) -> torch.Tensor:
-        return fix.call(inp, cos=c, sin=sn, attention="piper")
+        return fix.call(inp, cos=c, sin=sn)
 
     calls = [
         (
@@ -2021,102 +1536,9 @@ def test_gpu_dense_weights_explicit_attention_backends(head_dim: int, dtype: tor
 
 @_gpu
 @pytest.mark.gpu
-def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
-    """Explicit attention='sdpa' bypasses fused Piper fast paths while keeping quantized linears."""
-    torch.manual_seed(491)
-    x = torch.randn(1, 128, 256, device="cuda", dtype=torch.bfloat16) * 0.5
-    residual = torch.randn(1, 128, 256, device="cuda", dtype=torch.bfloat16) * 0.3
-    fix = _make_fixture(256, 4, 4, 64, seed=493)
-    cos, sin = make_rope(128, 64, device="cuda")
-    ref_sdpa = fix.sdpa_ref(x, cos=cos, sin=sin, residual=residual.clone())
-
-    with torch.no_grad():
-        # 1) Homogeneous ConvRotInt8 + attention="sdpa" bypasses fused Piper attention kernels.
-        res_buf = residual.clone()
-        with _CapturePiperOps() as cap_i8:
-            out_i8 = fix.call(x, cos=cos, sin=sin, attention="sdpa", residual=res_buf, out=res_buf)
-        assert out_i8 is res_buf
-        assert cap_i8.ops
-        assert not any("piper_attention" in op or "_piper_" in op for op in cap_i8.ops)
-        _assert_close_cos(out_i8, ref_sdpa, cos_min=0.998, rtol=5e-2, atol=5e-2)
-
-        # 2) ConvRotInt8 + attention="auto"/"sdpa" supports non-Piper head_dim (e.g. 32);
-        #    explicit attention="piper" still rejects it strictly.
-        x_d32 = torch.randn(1, 64, 128, device="cuda", dtype=torch.bfloat16) * 0.5
-        fix32 = _make_fixture(128, 4, 4, 32, seed=497, with_bias=False, with_norm=False)
-        with pytest.raises(ValueError, match="head_dim 64, 128, or 256"):
-            fix32.call(x_d32, attention="piper")
-        torch.testing.assert_close(
-            fix32.call(x_d32),
-            fix32.call(x_d32, attention="sdpa"),
-            rtol=0,
-            atol=0,
-        )
-        torch.testing.assert_close(
-            fix32.call(x_d32, attention="sdpa"),
-            fix32.sdpa_ref(x_d32),
-            rtol=5e-2,
-            atol=5e-2,
-        )
-
-        # 3) ConvRotInt8 + attention="sdpa" compiles dynamically with fullgraph=True.
-        def _run_sdpa(inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor) -> torch.Tensor:
-            return fix.call(inp, cos=c, sin=sn, attention="sdpa")
-
-        calls = [
-            (
-                (
-                    torch.randn(1, seq, 256, device="cuda", dtype=torch.bfloat16) * 0.5,
-                    *make_rope(seq, 64, device="cuda"),
-                ),
-            )
-            * 2
-            for seq in (96, 160)
-        ]
-        _assert_dynamic_compile(_run_sdpa, _run_sdpa, "eager", calls, check_no_recompile=False)
-
-        # 4) ConvRotTrellisTensor + attention="sdpa" uses Trellis linears + SDPA.
-        fix_t = _make_fixture(256, 4, 4, 64, kind="trellis", seed=493, with_norm=False)
-        ref_t = (
-            ref_sdpa
-            if torch.version.hip is None
-            else fix_t.sdpa_ref(
-                x,
-                q_norm=Norm.rms(fix.qn, eps=1e-5),
-                k_norm=Norm.rms(fix.kn, eps=1e-5),
-                cos=cos,
-                sin=sin,
-                residual=residual,
-            )
-        )
-        with _CapturePiperOps() as cap_t:
-            out_t = fix_t.call(
-                x,
-                q_norm=Norm.rms(fix.qn, eps=1e-5),
-                k_norm=Norm.rms(fix.kn, eps=1e-5),
-                cos=cos,
-                sin=sin,
-                attention="sdpa",
-                residual=residual.clone(),
-            )
-        assert not any("piper_attention" in op for op in cap_t.ops)
-        _assert_close_cos(out_t, ref_t, cos_min=0.99, rtol=None, atol=None)
-
-
-@_gpu
-@pytest.mark.gpu
-@pytest.mark.parametrize(
-    ("weight_kind", "backend"),
-    [
-        ("int8", "piper"),
-        ("int8", "sdpa"),
-        ("trellis", "piper"),
-        ("trellis", "sdpa"),
-    ],
-)
+@pytest.mark.parametrize("weight_kind", ["int8", "trellis"])
 def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
     weight_kind: Literal["int8", "trellis"],
-    backend: Literal["piper", "sdpa"],
 ) -> None:
     """Quantized projected_attention(..., out=...) compiles once under dynamic Inductor."""
     torch.manual_seed(503)
@@ -2129,7 +1551,6 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
             inp,
             cos=c,
             sin=sn,
-            attention=backend,
             residual=res_out,
             out=res_out,
         )
@@ -2143,7 +1564,7 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
     _assert_dynamic_compile(
         _run,
         _run,
-        "inductor" if (weight_kind, backend) == ("int8", "piper") else "eager",
+        "inductor" if weight_kind == "int8" else "eager",
         calls,
         ptr_arg_idx=3,
     )
@@ -2349,12 +1770,12 @@ def test_gpu_prepared_trellis_general_batches_qkv_projections() -> None:
     prep = prepare_input(x, fix.qw)
 
     with torch.inference_mode():
-        expected = fix.call(x, attention="sdpa")
-        actual = fix.call(prep, attention="sdpa")
+        expected = fix.call(x)
+        actual = fix.call(prep)
         torch.cuda.synchronize()
         assert torch.equal(actual, expected)
         with capture_triton_launches() as launched:
-            actual2 = fix.call(prep, attention="sdpa")
+            actual2 = fix.call(prep)
             torch.cuda.synchronize()
 
     assert torch.equal(actual2, expected)
@@ -2419,11 +1840,13 @@ def test_gpu_sparse_d256_projected_attention_parity_and_dynamic_compile(
 def test_projected_attention_symint_workspace_bytes_in_fake_tensor_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """FakeTensorMode accepts symbolic workspace_bytes on projected_attention."""
-    mock_cuda_target(monkeypatch)
+    """FakeTensorMode accepts symbolic workspace_bytes and window bounds with zero GPU probes."""
+    forbid_device_probes(monkeypatch)
     env = ShapeEnv()
     with FakeTensorMode(shape_env=env):
         wb = env.create_unbacked_symint()
+        wl = env.create_unbacked_symint()
+        wr = env.create_unbacked_symint()
         x = torch.empty((1, 64, 256), device="cuda", dtype=torch.bfloat16)
         wq = torch.empty((256, 256), device="cuda", dtype=torch.bfloat16)
         wk = torch.empty((256, 256), device="cuda", dtype=torch.bfloat16)
@@ -2433,7 +1856,17 @@ def test_projected_attention_symint_workspace_bytes_in_fake_tensor_mode(
         sin = torch.empty((64, 32), device="cuda", dtype=torch.bfloat16)
         with torch.inference_mode():
             out = projected_attention(
-                x, wq, wk, wv, wo, head_dim=64, cos=cos, sin=sin, workspace_bytes=wb
+                x,
+                wq,
+                wk,
+                wv,
+                wo,
+                head_dim=64,
+                cos=cos,
+                sin=sin,
+                window_left=wl,
+                window_right=wr,
+                workspace_bytes=wb,
             )
         assert tuple(out.shape) == (1, 64, 256)
 
@@ -2457,6 +1890,7 @@ def test_projected_attention_symint_workspace_bytes_in_fake_tensor_mode(
                 k_norm=norm,
                 cos=cos,
                 sin=sin,
+                window_left=wl,
                 workspace_bytes=wb,
             )
         assert tuple(out_i8.shape) == (1, 64, 256)

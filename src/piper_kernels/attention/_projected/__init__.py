@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from .ops import ProjectedAttentionBackend, projected_attention
+from .ops import projected_attention
 
-__all__ = ["ProjectedAttentionBackend", "projected_attention"]
+__all__ = ["projected_attention"]
