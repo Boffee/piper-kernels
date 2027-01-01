@@ -28,28 +28,24 @@ def convrot_int8_dequantize_groups_kernel(
     accelerator_backend: tl.constexpr = "",
 ):
     """Dequantize and inverse-rotate 2-D, 3-D (including strided slabs), or 5-D ConvRot INT8."""
-    pid = tl.program_id(0).to(tl.uint32)
-    tiles_u32 = tiles_per_row.to(tl.uint32)
-    flat_row_u32 = pid // tiles_u32
-    tile_in_row = (pid - flat_row_u32 * tiles_u32).to(tl.int64)
-    flat_row = flat_row_u32.to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    flat_row = pid // tiles_per_row
+    tile_in_row = pid - flat_row * tiles_per_row
 
     col_base = tile_in_row * tile_cols
     offs = tl.arange(0, tile_cols)
     col_mask = col_base + offs < row_width
 
     if spatial_size == 1:
-        rows_u32 = rows_per_slot.to(tl.uint32)
-        slot_u32 = flat_row_u32 // rows_u32
-        row_in_slot = (flat_row_u32 - slot_u32 * rows_u32).to(tl.int64)
-        q_row_off = slot_u32.to(tl.int64) * q_slot_stride + row_in_slot * row_width
-        s_off = slot_u32.to(tl.int64) * s_slot_stride + row_in_slot
+        slot = flat_row // rows_per_slot
+        row_in_slot = flat_row - slot * rows_per_slot
+        q_row_off = slot * q_slot_stride + row_in_slot * row_width
+        s_off = slot * s_slot_stride + row_in_slot
         out_ch = flat_row
         sp = flat_row
     else:
-        out_ch_u32 = flat_row_u32 // spatial_size
-        sp = (flat_row_u32 - out_ch_u32 * spatial_size).to(tl.int64)
-        out_ch = out_ch_u32.to(tl.int64)
+        out_ch = flat_row // spatial_size
+        sp = flat_row - out_ch * spatial_size
         q_row_off = flat_row * row_width
         s_off = out_ch
 

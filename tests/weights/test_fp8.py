@@ -1015,6 +1015,17 @@ def test_fp8_gpu_parity_kernels_slab_gaps_and_cuda_graph() -> None:
     )
     del q_wide, w_wide, out_wide
 
+    # 64-bit block_m >= 2**32 must not narrow to 0 in row-scale indexing.
+    w_big_bm = Fp8Tensor(
+        torch.full((2, 32), 2.0, dtype=_E4M3, device="cuda"),
+        torch.tensor([[0.5, 1.5]], dtype=_FP32, device="cuda"),
+        _BF16,
+        block_shape=(2**32, 16),
+    )
+    torch.testing.assert_close(
+        w_big_bm.dequantize().cpu(), w_big_bm.to("cpu").dequantize(), rtol=0, atol=0
+    )
+
 
 @pytest.mark.gpu
 @_gpu

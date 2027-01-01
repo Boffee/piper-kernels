@@ -40,17 +40,11 @@ def fp8_dequantize_kernel(
     native_fp8: tl.constexpr = False,
 ):
     """Dequantize 2-D or 3-D (including outer-strided) FP8 weights directly into ``output``."""
-    pid = tl.program_id(0).to(tl.uint32)
-    tiles_u32 = tiles_per_row.to(tl.uint32)
-    flat_row_u32 = pid // tiles_u32
-    tile_in_row = (pid - flat_row_u32 * tiles_u32).to(tl.int64)
-    rows_u32 = rows_per_slot.to(tl.uint32)
-    slot_u32 = flat_row_u32 // rows_u32
-    row_in_slot_u32 = flat_row_u32 - slot_u32 * rows_u32
-
-    flat_row = flat_row_u32.to(tl.int64)
-    slot = slot_u32.to(tl.int64)
-    row_in_slot = row_in_slot_u32.to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    flat_row = pid // tiles_per_row
+    tile_in_row = pid - flat_row * tiles_per_row
+    slot = flat_row // rows_per_slot
+    row_in_slot = flat_row - slot * rows_per_slot
 
     col_base = tile_in_row * tile_cols
     offs = tl.arange(0, tile_cols)
@@ -59,16 +53,13 @@ def fp8_dequantize_kernel(
     raw_u8 = tl.load(q_base + offs, mask=col_mask, other=0)
     q_vals = decode_fp8_f32(raw_u8, is_e5m2=is_e5m2, native_fp8=native_fp8)
 
-    s_row = (row_in_slot_u32 // block_m.to(tl.uint32)).to(tl.int64)
+    s_row = row_in_slot // block_m
     s_base = slot * s_slot_stride + s_row * s_row_stride
     if unit_scale_k:
         scale_f32 = tl.load(scale_ptr + s_base).to(tl.float32)
     else:
-        col_ids_u32 = col_base.to(tl.uint32) + offs.to(tl.uint32)
-        if block_k_shift >= 0:
-            s_cols = (col_ids_u32 >> block_k_shift).to(tl.int32)
-        else:
-            s_cols = (col_ids_u32 // block_k.to(tl.uint32)).to(tl.int32)
+        col_ids = col_base + offs.to(tl.int64)
+        s_cols = col_ids >> block_k_shift if block_k_shift >= 0 else col_ids // block_k
         scale_f32 = tl.load(scale_ptr + s_base + s_cols, mask=col_mask, other=1.0).to(tl.float32)
 
     out_vals = (q_vals * scale_f32).to(output_ptr.dtype.element_ty)

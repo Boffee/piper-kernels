@@ -56,15 +56,11 @@ def mxfp_dequantize_kernel(
     pair_aligned: tl.constexpr = True,
 ):
     """Dequantize 2-D or 3-D (including outer-strided slabs) OCP MXFP4/MXFP8 into ``output``."""
-    pid = tl.program_id(0).to(tl.uint32)
-    tiles_u32 = tiles_per_row.to(tl.uint32)
-    flat_row_u32 = pid // tiles_u32
-    tile_in_row = (pid - flat_row_u32 * tiles_u32).to(tl.int64)
-    rows_u32 = rows_per_slot.to(tl.uint32)
-    slot_u32 = flat_row_u32 // rows_u32
-    row_in_slot = (flat_row_u32 - slot_u32 * rows_u32).to(tl.int64)
-    slot = slot_u32.to(tl.int64)
-    flat_row = flat_row_u32.to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    flat_row = pid // tiles_per_row
+    tile_in_row = pid - flat_row * tiles_per_row
+    slot = flat_row // rows_per_slot
+    row_in_slot = flat_row - slot * rows_per_slot
 
     is_mxfp4: tl.constexpr = format_code == 0
     bytes_per_blk: tl.constexpr = 16 if is_mxfp4 else 32

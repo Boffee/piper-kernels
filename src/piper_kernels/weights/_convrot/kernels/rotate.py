@@ -23,11 +23,10 @@ def convrot_rotate_groups_kernel(
     accelerator_backend: tl.constexpr = "",
 ):
     """Apply grouped ConvRot Hadamard rotation over 2-D row tiles."""
-    pid = tl.program_id(0).to(tl.uint32)
-    tiles_u32 = tiles_per_row.to(tl.uint32)
-    row_u32 = pid // tiles_u32
-    tile_in_row = (pid - row_u32 * tiles_u32).to(tl.int64)
-    row_off = row_u32.to(tl.int64) * row_width
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // tiles_per_row
+    tile_in_row = pid - row * tiles_per_row
+    row_off = row * row_width
     col_base = tile_in_row * tile_cols
     offs = tl.arange(0, tile_cols)
     col_mask = col_base + offs < row_width
