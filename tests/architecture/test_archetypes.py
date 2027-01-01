@@ -57,6 +57,7 @@ _FOUR_ROLE_COMMON_PRIVATE_FILES: frozenset[str] = frozenset(
 )
 FOUR_ROLE_EXTRA_PRIVATE_FILES: dict[str, frozenset[str]] = {
     "attention/_piper": frozenset({"_budget.py", "_coarse.py", "_prepared.py", "_routing.py"}),
+    "attention/_projected/convrot/int8_piper": frozenset({"_config.py"}),
     "attention/_sparse_indexer": frozenset({"_cache.py"}),
     "attention/_trellis_kv": frozenset({"_overlap.py", "_pool.py"}),
     "ops/_hyper_connections": frozenset({"_hc_int8_dispatch.py", "_stream_dispatch.py"}),

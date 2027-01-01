@@ -7,11 +7,9 @@ import torch
 from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
 
 from . import dispatch
+from ._config import AttentionOutputConfig, KeyProjectionConfig, SparseOutputOperands
 from .contracts import DENSE_RATIO_PROFILE
 from .validation import (
-    AttentionOutputConfig,
-    KeyProjectionConfig,
-    SparseOutputOperands,
     allocate_key_storage,
     allocate_value_storage,
     validate_key_projection,

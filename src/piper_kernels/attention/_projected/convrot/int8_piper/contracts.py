@@ -18,7 +18,6 @@ SHARED_STAGES: frozenset[str] = frozenset({"query", "key", "value"})
 HEAD_DIM_VALUES: tuple[int, ...] = (64, 128)
 TILE_ROWS = 64
 DENSE_RATIO_PROFILE = _SparsePiperRatioProfile(())
-type SparseRatioProfile = _SparsePiperRatioProfile
 
 type QueryOutput = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 type KeyOutput = tuple[
@@ -219,7 +218,6 @@ __all__ = [
     "SparseProjectionInputs",
     "SparseProjectionPlan",
     "SparseQueryOperands",
-    "SparseRatioProfile",
     "SparseValueOperands",
     "ValueOutput",
 ]

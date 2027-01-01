@@ -22,6 +22,7 @@ from piper_kernels.weights._convrot.int8._norm import norm_rotate_quantize_input
 from ... import _pipeline as output_pipeline
 from .._validation import resolve_head_dim
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
+from ._config import SparseOutputOperands
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
 from .contracts import (
     HEAD_DIM_VALUES,
@@ -34,7 +35,6 @@ from .contracts import (
     ValueOutput,
 )
 from .validation import (
-    SparseOutputOperands,
     ValidatedSparseOutput,
     allocate_key_storage,
     allocate_query_storage,
