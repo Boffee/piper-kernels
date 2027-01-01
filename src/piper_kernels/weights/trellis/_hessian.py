@@ -15,9 +15,10 @@ from ._layout import resolve_block_size, validate_block_size
 _DEFAULT_HESSIAN_DAMPING = 0.1
 _HESSIAN_DAMPING_MULTIPLIERS = (1.0, 2.0, 5.0, 10.0, 25.0)
 _SUPPORTED_HESSIAN_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-# Keep K >= 4096 at 1 slot/chunk (64 MiB L2-resident); batch K <= 2048 up to 256 MiB for cuSOLVER.
+# Keep K >= 4096 at 1 slot/chunk (64 MiB L2-resident); for K <= 2048, cap at 32,768 batched rows
+# (<= 256 MiB / 16 slots at K=2048, 32 at K=1024, 64 at K=512) so rocBLAS TRSM stays within budget.
 _MAX_FACTOR_FP32_BYTES = 64 << 20
-_MAX_FACTOR_SMALL_FP32_BYTES = 256 << 20
+_MAX_FACTOR_SMALL_ROWS = 32_768
 _SMALL_HESSIAN_MAX_COLS = 2048
 
 
@@ -294,10 +295,12 @@ def factorize_rotated_hessian(
     is_2d = hessian.ndim == 2
     detached = hessian.detach().unsqueeze(0) if is_2d else hessian.detach()
     num_slots, cols, _ = detached.shape
-    factor_budget = (
-        _MAX_FACTOR_SMALL_FP32_BYTES if cols <= _SMALL_HESSIAN_MAX_COLS else _MAX_FACTOR_FP32_BYTES
+    max_slots = (
+        _MAX_FACTOR_SMALL_ROWS // cols
+        if cols <= _SMALL_HESSIAN_MAX_COLS
+        else _MAX_FACTOR_FP32_BYTES // max(1, cols * cols * 4)
     )
-    chunk_slots = min(num_slots, max(1, factor_budget // max(1, cols * cols * 4)))
+    chunk_slots = min(num_slots, max(1, max_slots))
 
     if num_slots <= chunk_slots:
         fb, bf, used_damping = _factorize_batch_fp32(

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 import torch
 import triton.knobs as triton_knobs
-from _accelerators import mock_cuda_target, mock_rocm_target
+from _accelerators import mock_cuda_target, mock_rocm_target, rdna4_available
 from _triton_inspection import capture_triton_launches
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -1121,3 +1121,116 @@ def test_all_reduce_decode_fallbacks_and_strided_affine_single_gpu() -> None:
     exp_sw = all_reduce_reference(xs, norm=sw_norm)
     for out_r in fused_outs:
         torch.testing.assert_close(out_r, exp_sw, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not rdna4_available(), reason="requires AMD RDNA4 GPU")
+def test_all_reduce_prepare_input_rdna4_wave_cliff_keeps_warp32() -> None:
+    """Fused all_reduce + prepare_input keeps warp32 (16 warps) on RDNA4 wave-cliff row counts."""
+    # Simulate a 16-WGP RDNA4 GPU (gfx1200) in a fresh process where rows=64, block_k=4096
+    # hits 64 * 16 == 1024 == 16 * 64 waves (rdna4_wave32_grid_x(64, 16, num_wgps=16) == 65 != 64).
+    script = f"""
+import json
+from pathlib import Path
+import threading
+import torch
+import triton
+from piper_kernels.collectives import CollectiveMailbox as Mb, collective_mailbox_specs
+from piper_kernels.collectives._collectives.reference import all_reduce_reference
+from piper_kernels.ops import prepare_input
+from piper_kernels.weights import ConvRotInt8Tensor
+
+_orig_props = torch.cuda.get_device_properties
+class _Props16Wgp:
+    def __init__(self, real):
+        self._real = real
+        self.multi_processor_count = 16
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+torch.cuda.get_device_properties = lambda dev=None: _Props16Wgp(_orig_props(dev))
+
+dev, bf16, i64 = torch.device("cuda", {SUPPORTED_GPUS[0]}), torch.bfloat16, torch.int64
+rows, hidden = 64, 4096
+sp = collective_mailbox_specs(
+    2, transport="p2p_push", slot_bytes=rows * hidden * 2, num_slots=2, max_blocks=rows
+)
+dbs = [torch.empty(sp.data_bytes_per_rank, dtype=torch.uint8, device=dev) for _ in range(2)]
+fbs = [torch.zeros(sp.flag_shape_per_rank, dtype=i64, device=dev) for _ in range(2)]
+sts = [torch.zeros(sp.state_shape, dtype=i64, device=dev) for _ in range(2)]
+dt = torch.tensor([b.data_ptr() for b in dbs], dtype=i64, device=dev)
+ft = torch.tensor([b.data_ptr() for b in fbs], dtype=i64, device=dev)
+mbs = [
+    Mb(rank=r, device=dev, data_ptrs=dt, flag_ptrs=ft, state=sts[r], specs=sp,
+       allow_unvalidated=True)
+    for r in range(2)
+]
+torch.manual_seed(2801)
+xs = [torch.randn((rows, hidden), dtype=bf16, device=dev) for _ in range(2)]
+w_i8 = ConvRotInt8Tensor.from_hp(
+    torch.randn((32, hidden), dtype=bf16, device=dev) * 0.05, group_size=256
+)
+
+kernel_name = "convrot_int8_all_reduce_norm_rotate_quantize_rows_kernel"
+loaded = []
+def _on_load(_mod, _fn, name, metadata_group, _hash):
+    if name == kernel_name:
+        loaded.append(dict(metadata_group))
+
+triton.knobs.runtime.kernel_load_end_hook.add(_on_load)
+try:
+    with mbs[0].warmup_only(), torch.inference_mode():
+        prepare_input(xs[0], w_i8, mailbox=mbs[0])
+finally:
+    triton.knobs.runtime.kernel_load_end_hook.remove(_on_load)
+torch.cuda.synchronize(dev)
+
+assert len(loaded) == 1, loaded
+meta_path = next(Path(p) for k, p in loaded[0].items() if k.endswith(".json"))
+amdgcn_path = next(Path(p) for k, p in loaded[0].items() if k.endswith(".amdgcn"))
+meta = json.loads(meta_path.read_text(encoding="utf-8"))
+amdgcn = amdgcn_path.read_text(encoding="utf-8")
+assert meta["num_warps"] == 16, meta
+assert "ds_bpermute_b32" in amdgcn
+
+launches = []
+def _on_launch(metadata):
+    data = metadata.get() if callable(getattr(metadata, "get", None)) else metadata
+    if isinstance(data, dict) and "name" in data:
+        launches.append(str(data["name"]))
+
+streams = [torch.cuda.Stream(device=dev) for _ in range(2)]
+outs = [None, None]
+errors = []
+start = threading.Barrier(2)
+def _worker(r):
+    try:
+        start.wait()
+        with torch.cuda.device(dev), torch.cuda.stream(streams[r]), torch.inference_mode():
+            outs[r] = prepare_input(xs[r], w_i8, mailbox=mbs[r])
+        streams[r].synchronize()
+    except BaseException as exc:
+        errors.append(exc)
+
+triton.knobs.runtime.launch_enter_hook.add(_on_launch)
+try:
+    ts = [threading.Thread(target=_worker, args=(r,)) for r in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+finally:
+    triton.knobs.runtime.launch_enter_hook.remove(_on_launch)
+
+assert not errors, errors
+assert all(int(mb.status.item()) == 0 for mb in mbs)
+assert launches.count(kernel_name) == 2, launches
+
+ref_prep = prepare_input(all_reduce_reference(xs), w_i8)
+for out_r in outs:
+    torch.testing.assert_close(out_r.scale, ref_prep.scale, rtol=1e-2, atol=1e-2)
+    assert (out_r.data.int() - ref_prep.data.int()).abs().max().item() <= 1
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=90
+    )
+    assert proc.returncode == 0, f"wave-cliff subprocess failed:\n{proc.stdout}\n{proc.stderr}"

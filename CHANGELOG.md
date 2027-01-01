@@ -24,6 +24,22 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   and K/V-once, Q-chunked `workspace_bytes` execution across `head_dim=64/128/256`, unquantized,
   `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, and mixed weights.
 
+### Fixed
+
+- `piper_kernels.weights`: bounded `TrellisHessian.from_hessian` small-`K` (`K <= 2048`)
+  factorization chunks to at most 32,768 batched rows (preserving 16 slots / 256 MiB at
+  `K = 2048` while capping `K = 1024` at 32 slots and `K = 512` at 64 slots), preventing
+  ROCm `hipblasStrsmBatched` workspace crashes on large MoE expert batches.
+- `piper_kernels.ops`: preserved global memory barrier waits in `gdn_recurrent_kernel` on
+  AMD RDNA4 when single-CTA (`gqa_ratio == 1`, `grid_v == 1`) `pending_*` writeback runs
+  (`update_pending=True`).
+- `piper_kernels.ops`: kept `use_warp32` enabled on fused `all_reduce` + `prepare_input`
+  across RDNA4 wave-cliff row counts, enabled RDNA4 128-row paired/SwiGLU and fused
+  residual ConvRot INT8 fast paths uniformly across `gfx1200` and `gfx1201` (fixing a
+  latent 3-VGPR spill in `int8_paired_gemm_amd_kernel` when `accumulator_seed == 0`), and
+  removed the drifted hardcoded test list from `scripts/run_rocm_regressions.py` so ROCm
+  regressions automatically run the full GPU suite.
+
 ## [0.14.1] - 2026-12-31
 
 ### Added

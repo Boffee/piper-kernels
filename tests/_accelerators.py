@@ -72,14 +72,6 @@ def convrot_int8_w8a8_available(device: torch.device | str | int | None = None) 
     return AcceleratorTarget.from_device(_resolve_cuda_device(device)).is_supported
 
 
-def exact_gfx1201_available() -> bool:
-    """Return whether the default GPU is a supported Linux/Windows ROCm ``gfx1201`` device."""
-    return (
-        rdna4_available()
-        and AcceleratorTarget.from_device(torch.device("cuda")).architecture == "gfx1201"
-    )
-
-
 def trellis_encoder_available() -> bool:
     """Return whether the default GPU supports GPU Trellis encoding (NVIDIA, >= 64 KiB SMEM)."""
     if not torch.cuda.is_available():

@@ -515,21 +515,32 @@ def test_amd_preparation_relu2_and_softcap_compile_without_spills(
 
 
 @pytest.mark.parametrize(
-    "spec",
-    [
-        *(("*bf16", False, fr, hb, False) for fr in (False, True) for hb in (False, True)),
-        *(
-            ("*bf16" if fr == hb else "*fp16", True, fr, hb, p)
-            for p in (False, True)
-            for fr in (False, True)
-            for hb in (False, True)
-        ),
-    ],
+    ("arch", "out_ty", "fuse_swiglu", "full_rows", "has_bias", "param"),
+    arch_covering_params(
+        [
+            *(("*bf16", False, fr, hb, False) for fr in (False, True) for hb in (False, True)),
+            *(
+                ("*bf16" if fr == hb else "*fp16", True, fr, hb, p)
+                for p in (False, True)
+                for fr in (False, True)
+                for hb in (False, True)
+            ),
+        ],
+        primary="gfx1201",
+        canaries=[
+            ("gfx1200", ("*bf16", False, False, True, False)),
+            ("gfx1200", ("*fp16", True, False, True, True)),
+        ],
+    ),
 )
 def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
-    spec: tuple[str, bool, bool, bool, bool],
+    arch: str,
+    out_ty: str,
+    fuse_swiglu: bool,
+    full_rows: bool,
+    has_bias: bool,
+    param: bool,
 ) -> None:
-    out_ty, fuse_swiglu, full_rows, has_bias, param = spec
     sig = {
         **_fill("input_ptr weight_ptr second_weight_ptr", "*i8"),
         **_fill("output_ptr bias_ptr second_bias_ptr", out_ty),
@@ -542,7 +553,7 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
         "k": 4096 if param else 5376,
         **_fill("has_bias second_has_bias", has_bias),
         "full_rows": full_rows,
-        "accumulator_seed": 0x155555,
+        "accumulator_seed": 0x155555 if arch == "gfx1201" else 0,
         "fuse_swiglu": fuse_swiglu,
         **_fill("is_clamped has_affine", param),
     }
@@ -550,8 +561,8 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
         ASTSource(
             amd_kernels.int8_paired_gemm_amd_kernel, sig, constexprs=ce, attrs=_ptr32_attrs(9, 10)
         ),
-        hip_target(),
-        _gemm_opts(8, 2),
+        hip_target(arch),
+        _gemm_opts(8, 2, arch),
         check_lds_only_fences=True,
     )
     asm = compiled.asm["amdgcn"]
@@ -562,11 +573,30 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
         assert "v_div_fmas" not in asm
 
 
-@pytest.mark.parametrize(("bn", "bk", "n", "k"), [(128, 128, 6144, 16384), (256, 64, 5376, 14336)])
-@pytest.mark.parametrize("full_rows", [False, True])
-@pytest.mark.parametrize("reusable", [False, True])
+@pytest.mark.parametrize(
+    ("arch", "bn", "bk", "n", "k", "full_rows", "reusable"),
+    arch_covering_params(
+        [
+            (bn, bk, n, k, fr, reusable)
+            for bn, bk, n, k in ((128, 128, 6144, 16384), (256, 64, 5376, 14336))
+            for fr in (False, True)
+            for reusable in (False, True)
+        ],
+        primary="gfx1201",
+        canaries=[
+            ("gfx1200", (128, 128, 6144, 16384, False, True)),
+            ("gfx1200", (256, 64, 5376, 14336, False, True)),
+        ],
+    ),
+)
 def test_rdna4_residual_matmul_compiles_with_bounded_spills(
-    bn: int, bk: int, n: int, k: int, full_rows: bool, reusable: bool
+    arch: str,
+    bn: int,
+    bk: int,
+    n: int,
+    k: int,
+    full_rows: bool,
+    reusable: bool,
 ) -> None:
     sig = {
         **_fill("input_ptr weight_ptr", "*i8"),
@@ -586,14 +616,14 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
         "reusable_gate_row_stride": n * 2 if reusable else 0,
         "has_reusable_update": reusable,
         "python_indexing": True,
-        "accumulator_seed": 0x155555,
+        "accumulator_seed": 0x155555 if arch == "gfx1201" else 0,
     }
     compiled = triton.compile(
         ASTSource(
             amd_kernels.int8_residual_gemm_amd_kernel, sig, constexprs=ce, attrs=_ptr32_attrs(10)
         ),
-        target=hip_target(),
-        options=_gemm_opts(8, 2),
+        target=hip_target(arch),
+        options=_gemm_opts(8, 2, arch),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
     if rocm_fences_only_lds():

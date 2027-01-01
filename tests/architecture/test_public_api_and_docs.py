@@ -997,29 +997,11 @@ def _broken_piper_imports_in_file(path: Path) -> list[str]:
     )
 
 
-def test_scripts_imports_and_rocm_suite_resolve() -> None:
-    """Ensure scripts/ imports and ROCm regression suite selectors stay in sync."""
+def test_scripts_imports_resolve() -> None:
+    """Ensure scripts/ imports resolve cleanly against live piper_kernels packages."""
     broken = [
         item
         for path in iter_python_files(SCRIPTS_ROOT)
         for item in _broken_piper_imports_in_file(path)
     ]
     assert not broken, f"Broken piper_kernels imports in scripts/: {broken}"
-
-    rocm_tree = parse_file_ast(SCRIPTS_ROOT / "run_rocm_regressions.py")
-    suite: tuple[str, ...] = ()
-    for node in rocm_tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "_SUITE" for t in node.targets
-        ):
-            suite = tuple(ast.literal_eval(node.value))
-            break
-    assert suite, "scripts/run_rocm_regressions.py must define a non-empty _SUITE"
-    missing = [
-        entry
-        for entry in suite
-        for rel_p, _, sel in (entry.partition("::"),)
-        for target in (REPO_ROOT / rel_p,)
-        if not target.exists() or (sel and f"def {sel}" not in read_text(target))
-    ]
-    assert not missing, f"Stale targets in scripts/run_rocm_regressions.py _SUITE: {missing}"

@@ -12,7 +12,6 @@ import torch
 import torch.distributed as dist
 from _accelerators import (
     convrot_int8_w8a8_available,
-    exact_gfx1201_available,
     forbid_device_probes,
     forbid_triton_driver,
     mock_cuda_target,
@@ -196,7 +195,7 @@ def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
 
 
 def _fused_swiglu_kernel() -> str | None:
-    if exact_gfx1201_available():
+    if rdna4_available():
         return "int8_paired_gemm_amd_kernel"
     if sm12x_available():
         return "int8_tma_swiglu_gemm_nvidia_kernel"

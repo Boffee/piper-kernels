@@ -6,19 +6,22 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from _accelerators import rocm_fences_only_lds
+import torch
+from _accelerators import rdna4_available, rocm_fences_only_lds
 from _compile_resources import (
     REQUIRES_LINUX_HIP,
     compile_and_assert_zero_spills,
     cuda_target,
     hip_target,
 )
+from _triton_inspection import capture_triton_launch_metadata
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.experimental.gluon import GluonASTSource
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.targets import AcceleratorTarget
+from piper_kernels.ops import gated_delta_net
 from piper_kernels.ops._recurrent._amd import backend as amd_backend
 from piper_kernels.ops._recurrent._nvidia import backend as nv_backend
 from piper_kernels.ops._recurrent.contracts import (
@@ -46,6 +49,7 @@ from piper_kernels.ops._recurrent.kernels import (
     gdn_state_slot_transfer_kernel,
     softplus_decay_gates_kernel,
 )
+from piper_kernels.ops._recurrent.reference import gated_delta_net_reference
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,6 +473,7 @@ class _RecOpts:
     has_decay_lower_bound: bool = False
     allow_neg_eigval: bool = False
     norm_before_gate: bool = True
+    pk_multi_cta: bool | None = None
 
 
 def _build_rec_spec(
@@ -485,6 +490,8 @@ def _build_rec_spec(
     if opts.has_rms_norm and not fuse_norm:
         sig["o_ptr"] = "*fp32"
     pdl_wait = sched.use_pdl and opts.seq_len <= 16
+    pk_multi_cta = opts.update_pending if opts.pk_multi_cta is None else opts.pk_multi_cta
+    lds_only_fences = sched.lds_only_fences and (pk_multi_cta or not opts.update_pending)
     cx: dict[str, object] = {
         "has_g": True,
         "fuse_softplus": opts.has_rms_norm or opts.has_decay_lower_bound,
@@ -501,8 +508,8 @@ def _build_rec_spec(
         "has_state_indices": True,
         "has_pending": opts.has_pending,
         "update_pending": opts.update_pending,
-        "pk_multi_cta": opts.update_pending,
-        "ab_multi_cta": opts.update_pending and grid_v > 1,
+        "pk_multi_cta": pk_multi_cta,
+        "ab_multi_cta": opts.update_pending and pk_multi_cta and grid_v > 1,
         "commit_x": opts.commit_x,
         "accelerator_backend": target.backend,
         "block_k": block_k,
@@ -517,7 +524,7 @@ def _build_rec_spec(
         cx,
         sched.num_warps,
         None,
-        sched.lds_only_fences,
+        lds_only_fences,
         maxnreg=sched.maxnreg,
         launch_pdl=pdl_wait,
         seq_len=opts.seq_len,
@@ -849,3 +856,125 @@ def test_gdn_recurrent_vectorized_state_io_canary(target: GPUTarget) -> None:
         amdgcn = compiled.asm["amdgcn"]
         assert isinstance(amdgcn, str)
         assert "global_load_b128" in amdgcn
+
+
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_gdn_recurrent_single_cta_pending_writeback_keeps_global_barrier_on_amd(
+    head_dim: int,
+) -> None:
+    """Single-CTA pending_* writeback (pk_multi_cta=False) must preserve global barrier waits."""
+    target = hip_target("gfx1201")
+    accel = AcceleratorTarget.from_compiler_target(target)
+    spec = _build_rec_spec(
+        target,
+        accel,
+        amd_backend.BACKEND,
+        _RecOpts(
+            head_dim,
+            d_v=head_dim,
+            seq_len=4,
+            commit_x=False,
+            has_pending=True,
+            update_pending=True,
+            pk_multi_cta=False,
+        ),
+    )
+    assert not spec.lds_only_fences
+    compiled = compile_and_assert_zero_spills(
+        spec.source,
+        target,
+        _compile_options(spec),
+        check_global_scratch=True,
+        check_lds_only_fences=False,
+        context=f"gfx1201-single-cta-pending-d{head_dim}",
+    )
+    llir = compiled.asm["llir"]
+    amdgcn = compiled.asm["amdgcn"]
+    assert isinstance(llir, str)
+    assert isinstance(amdgcn, str)
+    assert "amdgpu-synchronize-as" not in llir
+    assert "s_wait_loadcnt 0x0" in amdgcn
+    assert "s_wait_storecnt 0x0" in amdgcn
+    assert "global_inv" in amdgcn
+    assert "global_atomic_add_u32" not in amdgcn
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not rdna4_available(), reason="requires AMD RDNA4 GPU")
+def test_gpu_gdn_recurrent_single_cta_pending_writeback_disables_lds_only_fences() -> None:
+    """Single-CTA pending_* writeback (gqa_ratio=1, grid_v=1) omits LDS-only fence stripping."""
+    dev = torch.device("cuda")
+    torch.manual_seed(957)
+    # B*H=64 >= 2*32 WGPs keeps block_v=d_v=64 (grid_v=1) with gqa_ratio=1 -> pk_multi_cta=False.
+    batch, seq_len, heads, dim = 8, 2, 8, 64
+    q = torch.randn(batch, seq_len, heads, dim, device=dev, dtype=torch.bfloat16) * 0.25
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    g = -torch.rand(batch, seq_len, heads, device=dev, dtype=torch.float32) * 0.5
+    beta = torch.sigmoid(torch.randn(batch, seq_len, heads, device=dev, dtype=torch.bfloat16))
+    state = torch.randn(batch, heads, dim, dim, device=dev, dtype=torch.float32) * 0.1
+    pk = torch.randn(batch, 4, heads, dim, device=dev, dtype=torch.bfloat16) * 0.25
+    pv = torch.randn_like(pk)
+    pg = -torch.rand(batch, 4, heads, device=dev, dtype=torch.float32) * 0.5
+    pb = torch.sigmoid(torch.randn(batch, 4, heads, device=dev, dtype=torch.bfloat16))
+    plen = torch.full((batch,), 2, device=dev, dtype=torch.int32)
+
+    state_ref, pk_ref, pv_ref, pg_ref, pb_ref = (
+        state.clone(),
+        pk.clone(),
+        pv.clone(),
+        pg.clone(),
+        pb.clone(),
+    )
+    dev_idx = torch.cuda.current_device() if dev.index is None else dev.index
+    gdn_recurrent_kernel.device_caches[dev_idx][0].clear()
+    with capture_triton_launch_metadata() as records:
+        out = gated_delta_net(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=state,
+            pending_key=pk,
+            pending_value=pv,
+            pending_g=pg,
+            pending_beta=pb,
+            pending_len=plen,
+            update_pending=True,
+            commit=False,
+        )
+    assert any(r.get("name") == "gdn_recurrent_kernel" for r in records)
+    compiled_entries = list(gdn_recurrent_kernel.device_caches[dev_idx][0].values())
+    assert len(compiled_entries) == 1
+    llir = compiled_entries[0].asm["llir"]
+    amdgcn = compiled_entries[0].asm["amdgcn"]
+    assert "piper-lds-only-fences" not in llir
+    assert "amdgpu-synchronize-as" not in llir
+    assert "s_wait_loadcnt 0x0" in amdgcn
+    assert "s_wait_storecnt 0x0" in amdgcn
+    assert "global_inv" in amdgcn
+    assert "global_atomic_add_u32" not in amdgcn
+
+    ref = gated_delta_net_reference(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state=state_ref,
+        pending_key=pk_ref,
+        pending_value=pv_ref,
+        pending_g=pg_ref,
+        pending_beta=pb_ref,
+        pending_len=plen,
+        update_pending=True,
+        commit=False,
+    )
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(state, state_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(pk, pk_ref, rtol=0, atol=0)
+    torch.testing.assert_close(pv, pv_ref, rtol=0, atol=0)
+    torch.testing.assert_close(pg, pg_ref, rtol=0, atol=0)
+    torch.testing.assert_close(pb, pb_ref, rtol=0, atol=0)

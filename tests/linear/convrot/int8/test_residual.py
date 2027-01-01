@@ -5,11 +5,10 @@ from dataclasses import replace
 import pytest
 import torch
 from _accelerators import (
-    exact_gfx1201_available,
     exact_sm120_available,
     forbid_triton_driver,
     mock_cuda_target,
-    mock_rocm_target,
+    rdna4_available,
     sm8x_available,
 )
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
@@ -26,9 +25,9 @@ _gpu_nvidia = pytest.mark.skipif(
     not (exact_sm120_available() or sm8x_available()),
     reason="requires NVIDIA SM8x or SM120",
 )
-_gpu_gfx1201 = pytest.mark.skipif(
-    not exact_gfx1201_available(),
-    reason="requires ROCm gfx1201",
+_gpu_rdna4 = pytest.mark.skipif(
+    not rdna4_available(),
+    reason="requires AMD RDNA4 GPU",
 )
 
 
@@ -371,7 +370,8 @@ def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay():
         ("gfx1201", torch.float16, 128, 256, 64, 65, 256, 512, True),
         ("gfx1201", torch.bfloat16, 128, 256, 64, 129, 256, 512, True),
         ("gfx1201", torch.bfloat16, 128, 128, 128, 1025, 8192, 2048, True),
-        ("gfx1200", torch.bfloat16, 128, 256, 64, 129, 256, 512, False),
+        ("gfx1200", torch.bfloat16, 128, 256, 64, 129, 256, 512, True),
+        ("gfx1100", torch.bfloat16, 128, 256, 64, 129, 256, 512, False),
         ("gfx1201", torch.float32, 128, 256, 64, 129, 256, 512, False),
         ("gfx1201", torch.bfloat16, 64, 256, 64, 64, 256, 512, False),
         ("gfx1201", torch.bfloat16, 128, 256, 64, 129, 256, 335, False),
@@ -380,13 +380,14 @@ def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay():
         ("gfx1201", torch.bfloat16, 128, 128, 128, 300000, 8192, 2048, False),
     ],
 )
-def test_gfx1201_residual_epilogue_selection_boundaries(
+def test_rdna4_residual_epilogue_selection_boundaries(
     arch, dtype, block_m, block_n, block_k, rows, width, features, expected
 ):
     target = AcceleratorTarget("hip", arch)
+    plan_target = target if target.is_supported else AcceleratorTarget("hip", "gfx1201")
     plan = replace(
         amd_backend.select_execution_plan(
-            target, in_features=width, rows=rows, out_features=features
+            plan_target, in_features=width, rows=rows, out_features=features
         ),
         gemm_block_m=block_m,
         gemm_block_n=block_n,
@@ -426,7 +427,7 @@ def test_gfx1201_residual_epilogue_selection_boundaries(
 
 
 @pytest.mark.gpu
-@_gpu_gfx1201
+@_gpu_rdna4
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
     ("rows", "width", "features", "kind", "bias_dtype", "aligned"),
@@ -452,7 +453,7 @@ def test_amd_residual_projection_preserves_math_and_storage(
 
 
 @pytest.mark.gpu
-@_gpu_gfx1201
+@_gpu_rdna4
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_amd_fused_residual_preserves_projection_rounding(dtype):
     launched = _verify_projection_rounding(dtype, rows=256, features=4096)
@@ -461,13 +462,12 @@ def test_amd_fused_residual_preserves_projection_rounding(dtype):
 
 
 @pytest.mark.gpu
-@_gpu_gfx1201
+@_gpu_rdna4
 @pytest.mark.parametrize("kind", ["gated", "two"])
-def test_amd_backend_fallback_keeps_residual_semantics(kind, monkeypatch):
-    args, residual, start = _case(torch.bfloat16, 129, 256, 4096, kind, torch.float32, seed=307)
+def test_amd_backend_fallback_keeps_residual_semantics(kind):
+    args, residual, start = _case(torch.bfloat16, 129, 224, 4096, kind, torch.float32, seed=307)
     amd = int8_dispatch.require_linear_backend(args[0])
     reference = _clone_residual(residual)
     projection = amd.linear_prepared(*args)
     _residual.apply_residual_add_triton(projection, reference, start)
-    mock_rocm_target(monkeypatch, "gfx1200")
     _verify_fallback_residual_semantics(amd, args, residual, start, projection, reference)

@@ -112,10 +112,14 @@ def int8_paired_gemm_amd_kernel(
     )
     if has_bias:
         first_result += tl.load(bias_ptr + cols).to(tl.float32)[None, :]
+    dest = output_ptr + rows[:, None] * output_row_stride + cols[None, :]
+    valid_rows = True if full_rows else rows[:, None] < m
     if fuse_swiglu:
         # Round to 16-bit and fence before dequantizing the gate tile so FP16
         # bias kernels stay at 232 VGPRs with zero spills.
         first_rounded = _fence_register_value(first_result.to(output_ptr.dtype.element_ty))
+    else:
+        tl.store(dest, first_result, mask=valid_rows)
     second_result = (
         (second_accumulator - accumulator_seed).to(tl.float32)
         * row_scale[:, None]
@@ -123,8 +127,6 @@ def int8_paired_gemm_amd_kernel(
     )
     if second_has_bias:
         second_result += tl.load(second_bias_ptr + cols).to(tl.float32)[None, :]
-    dest = output_ptr + rows[:, None] * output_row_stride + cols[None, :]
-    valid_rows = True if full_rows else rows[:, None] < m
     if fuse_swiglu:
         second_rounded = _fence_register_value(second_result.to(output_ptr.dtype.element_ty))
         activated = _amd_fast_swiglu(
@@ -140,7 +142,6 @@ def int8_paired_gemm_amd_kernel(
         tl.store(dest, activated, mask=valid_rows)
     else:
         tl.store(dest + n, second_result, mask=valid_rows)
-        tl.store(dest, first_result, mask=valid_rows)
 
 
 __all__ = [

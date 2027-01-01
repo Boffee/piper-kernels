@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-from _accelerators import exact_gfx1201_available, exact_sm120_available, sm8x_available
+from _accelerators import exact_sm120_available, rdna4_available, sm8x_available
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.ops._linear.convrot.int8.dispatch import require_linear_backend
@@ -114,7 +114,7 @@ def test_prepared_swiglu_matches_paired_reference(shape, dtype, bias_dtypes) -> 
     implementation = require_linear_backend(qdata)
     expected_fused = dtype in (torch.float16, torch.bfloat16) and (
         ((exact_sm120_available() or sm8x_available()) and rows >= 1_024 and features % 16 == 0)
-        or (exact_gfx1201_available() and rows > 64 and features % 64 == 0 and width % 128 == 0)
+        or (rdna4_available() and rows > 64 and features % 64 == 0 and width % 128 == 0)
     )
     assert (
         implementation.supports_prepared_swiglu(weights[0], weights[1], dtype, rows=rows)
@@ -203,7 +203,7 @@ def test_prepared_swiglu_validates_outputs_handles_3d_and_empty() -> None:
     expected = (up_part.float() * F.silu(gate_part.float())).to(dtype)
     actual = implementation.linear_prepared_swiglu(*args)
     assert actual.shape == (batch, seq, width)
-    if exact_sm120_available() or sm8x_available() or exact_gfx1201_available():
+    if exact_sm120_available() or sm8x_available() or rdna4_available():
         torch.testing.assert_close(
             actual,
             expected,

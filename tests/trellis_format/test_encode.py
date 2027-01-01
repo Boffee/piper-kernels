@@ -1740,11 +1740,30 @@ def test_from_hp_3d_ldlq_batches_wide_raw_hessians_and_strided_shared() -> None:
         _assert_enc_eq(got_df, ref_df, row_off=True, slot_off=True)
 
 
+class _FactorChunkRecorder(TorchDispatchMode):
+    """Record ``(batch, cols)`` of Cholesky and ``batch`` of TRSM during Hessian factorization."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cholesky_batches: list[tuple[int, int]] = []
+        self.trsm_batches: list[int] = []
+
+    def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+        packet = getattr(func, "overloadpacket", None)
+        if packet is torch.ops.aten.linalg_cholesky_ex:
+            mat = args[0]
+            self.cholesky_batches.append((int(mat.shape[0]), int(mat.shape[-1])))
+        elif packet is torch.ops.aten.linalg_solve_triangular:
+            rhs = args[1]
+            self.trsm_batches.append(int(rhs.shape[0]))
+        return func(*args, **(kwargs or {}))
+
+
 @pytest.mark.gpu
 @_gpu
 @pytest.mark.usefixtures("large_device_memory")
 def test_trellis_hessian_4k_multichunk_and_asymmetric_parity() -> None:
-    """Multi-chunk factorization (64 MiB wide, 256 MiB small-K) and asymmetric input parity."""
+    """Multi-chunk factorization (64 MiB wide, 32,768-row small-K) and asymmetric input parity."""
     cols = 4096
     eye = torch.eye(cols, dtype=torch.float32)
     gen = torch.Generator().manual_seed(811)
@@ -1771,22 +1790,35 @@ def test_trellis_hessian_4k_multichunk_and_asymmetric_parity() -> None:
     assert_close(f2.block_factors[1], f_ref1.block_factors, atol=1e-5, rtol=1e-5)
     del h2, f2, f_sym0, f_ref1
 
-    # Small-K multi-chunk: 65 x 1024x1024 FP32 = 260 MiB > 256 MiB -> chunks [0:64] + [64:65].
-    cols_s = 1024
-    eye_s = torch.eye(cols_s, dtype=torch.float32)
-    u_s = torch.randn(32, cols_s, generator=gen)
-    psd_s = (u_s.T @ u_s) / 32.0
-    h_ok_s = psd_s + 0.1 * eye_s
-    h_retry_s = psd_s - 2e-5 * float(psd_s.diagonal().mean().item()) * eye_s
-    h65 = torch.cat((h_ok_s.unsqueeze(0).expand(64, -1, -1), h_retry_s.unsqueeze(0)), dim=0)
-    f65 = TrellisHessian.from_hessian(h65, group_size=256, damping=1e-5, device="cuda")
-    assert f65.block_factors is not None
-    assert f65.damping > 1e-5
-    for idx, h_ref in ((0, h_ok_s), (64, h_retry_s)):
-        f_ref = TrellisHessian.from_hessian(h_ref, group_size=256, damping=1e-5, device="cuda")
-        assert f_ref.block_factors is not None
-        assert_close(f65.feedback[idx], f_ref.feedback, atol=2e-5, rtol=2e-5)
-        assert_close(f65.block_factors[idx], f_ref.block_factors, atol=1e-5, rtol=1e-5)
+    # Small-K multi-chunk: 65 x 1024x1024 (> 32 slots/chunk) and 128 x 512x512 (> 64 slots/chunk),
+    # keeping batched TRSM rows <= 32,768 across CUDA and ROCm.
+    for cols_s, total_slots, group_s in ((1024, 65, 256), (512, 128, 256)):
+        eye_s = torch.eye(cols_s, dtype=torch.float32)
+        u_s = torch.randn(32, cols_s, generator=gen)
+        psd_s = (u_s.T @ u_s) / 32.0
+        h_ok_s = psd_s + 0.1 * eye_s
+        h_retry_s = psd_s - 2e-5 * float(psd_s.diagonal().mean().item()) * eye_s
+        h_many = torch.cat(
+            (h_ok_s.unsqueeze(0).expand(total_slots - 1, -1, -1), h_retry_s.unsqueeze(0)), dim=0
+        )
+        with _FactorChunkRecorder() as rec:
+            f_many = TrellisHessian.from_hessian(
+                h_many, group_size=group_s, damping=1e-5, device="cuda"
+            )
+        assert rec.cholesky_batches
+        assert rec.trsm_batches
+        assert max(b for b, _ in rec.cholesky_batches) == 32_768 // cols_s
+        assert all(b * c <= 32_768 for b, c in rec.cholesky_batches)
+        assert all(b * cols_s <= 32_768 for b in rec.trsm_batches)
+        assert f_many.block_factors is not None
+        assert f_many.damping > 1e-5
+        for idx, h_ref in ((0, h_ok_s), (total_slots - 1, h_retry_s)):
+            f_ref = TrellisHessian.from_hessian(
+                h_ref, group_size=group_s, damping=1e-5, device="cuda"
+            )
+            assert f_ref.block_factors is not None
+            assert_close(f_many.feedback[idx], f_ref.feedback, atol=2e-5, rtol=2e-5)
+            assert_close(f_many.block_factors[idx], f_ref.block_factors, atol=1e-5, rtol=1e-5)
 
 
 def _ref_schur_mb_fp64(

@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-from _accelerators import rdna4_available, sparse_piper_native_available
+from _accelerators import rdna4_available, sm80_plus_available, sparse_piper_native_available
 from _triton_inspection import capture_triton_launch_metadata, capture_triton_launches
 
 from piper_kernels._triton.grid import select_block_grid
@@ -30,8 +30,8 @@ def test_select_block_grid_respects_strides_and_cuda_grid_y_limit():
 @pytest.fixture
 def preparation():
     pytest.importorskip("triton")
-    if not sparse_piper_native_available():
-        pytest.skip("requires native sparse attention")
+    if not sm80_plus_available():
+        pytest.skip("requires native NVIDIA sparse attention")
     return nv_backend.BACKEND
 
 
