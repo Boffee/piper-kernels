@@ -41,12 +41,6 @@ from piper_kernels._tuning import (
 )
 from piper_kernels.attention._piper._amd import tuning as amd_piper_tuning
 from piper_kernels.attention._piper._nvidia import tuning as nv_piper_tuning
-from piper_kernels.attention._projected.convrot.int8_piper._amd import (
-    tuning as amd_int8_piper_tuning,
-)
-from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
-    tuning as nv_int8_piper_tuning,
-)
 from piper_kernels.attention._ring_kv._amd import tuning as amd_ring_kv_tuning
 from piper_kernels.attention._ring_kv._nvidia import tuning as nv_ring_kv_tuning
 from piper_kernels.attention._trellis_kv._amd import tuning as amd_trellis_kv_tuning
@@ -1726,23 +1720,6 @@ def test_source_hash_files_tracks_real_shared_kernel_deps() -> None:
         "_triton/_amd/grid.py",
         "attention/_piper/kernels/__init__.py",
     } <= _tracked(amd_piper_tuning)
-    nv_int8_piper = _tracked(nv_int8_piper_tuning)
-    assert {
-        "attention/_projected/convrot/int8_piper/_nvidia/kernels/_fragments.py",
-        "attention/_projected/convrot/int8_piper/_nvidia/launch.py",
-        "attention/_projected/convrot/int8_piper/contracts.py",
-        "_triton/_nvidia/tma.py",
-    } <= nv_int8_piper
-    assert not any("_amd" in rel for rel in nv_int8_piper)
-    amd_int8_piper = _tracked(amd_int8_piper_tuning)
-    assert {
-        "attention/_projected/convrot/int8_piper/_amd/kernels/_fragments.py",
-        "attention/_projected/convrot/int8_piper/_amd/launch.py",
-        "attention/_projected/convrot/int8_piper/_amd/backend.py",
-        "attention/_projected/convrot/int8_piper/contracts.py",
-        "attention/_projected/convrot/int8_piper/kernels.py",
-    } <= amd_int8_piper
-    assert not any("_nvidia" in rel for rel in amd_int8_piper)
     assert {"_triton/grid.py", "weights/trellis/_nvidia/gemm_w8a8.py"} <= _tracked(nv_moe_tuning)
     assert {
         "_triton/grid.py",

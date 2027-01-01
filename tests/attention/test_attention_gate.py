@@ -7,9 +7,9 @@ import math
 import pytest
 import torch
 from _accelerators import (
-    convrot_int8_dense_projection_available,
-    convrot_int8_sparse_output_available,
+    convrot_int8_w8a8_available,
     piper_attention_native_available,
+    sparse_piper_native_available,
 )
 from _oracles import make_rope, projected_attention_sdpa_oracle
 from _triton_inspection import capture_triton_launches
@@ -22,12 +22,12 @@ _REQUIRES_NATIVE_DENSE = pytest.mark.skipif(
     not piper_attention_native_available(), reason="native Piper Attention GPU required"
 )
 _REQUIRES_CONVROT_DENSE = pytest.mark.skipif(
-    not convrot_int8_dense_projection_available(128),
-    reason="fused ConvRot INT8 dense Piper GPU required",
+    not (piper_attention_native_available() and convrot_int8_w8a8_available()),
+    reason="native Piper Attention + ConvRot INT8 GPU required",
 )
 _REQUIRES_CONVROT_SPARSE = pytest.mark.skipif(
-    not convrot_int8_sparse_output_available(128),
-    reason="fused ConvRot INT8 sparse Piper GPU required",
+    not (sparse_piper_native_available(128) and convrot_int8_w8a8_available()),
+    reason="native Sparse Piper + ConvRot INT8 GPU required",
 )
 
 

@@ -7,6 +7,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`: retired and removed the superseded `convrot/int8_piper` fused
+  projection stack and its four internal `piper_kernels::convrot_int8_piper_*` `custom_op`s,
+  routing all `projected_attention` weight formats and head dimensions (`64`, `128`, `256`)
+  through the single unified streaming + fused-prep GPU path and updating
+  `tests/public_api_snapshot.txt` and `ARCHITECTURE.md`.
 - `piper_kernels.attention`: extended streaming K/V-once, Q-chunked INT8 execution on the general
   `projected_attention` GPU path to block-sparse attention (both `routing="minmax"` and
   `routing="mean"` with fused QK-RMSNorm+RoPE and fused block summaries directly in NVIDIA

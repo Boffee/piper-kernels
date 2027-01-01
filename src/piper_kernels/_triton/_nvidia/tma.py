@@ -1,4 +1,4 @@
-"""Host 2D TMA descriptor construction and 16-byte alignment checks for NVIDIA INT8 Gluon."""
+"""Host 2D TMA descriptor construction for NVIDIA INT8 Gluon."""
 
 from __future__ import annotations
 
@@ -10,11 +10,6 @@ from piper_kernels._triton.runtime import device_context
 
 _TMA_BLOCK_M = 128
 _TMA_BLOCK_K = 64
-
-
-def async_copy_operands_aligned(*operands: torch.Tensor) -> bool:
-    """Return whether INT8 GEMM operands start and step in whole 16-byte copies."""
-    return all(operand.data_ptr() % 16 == 0 and operand.stride(0) % 16 == 0 for operand in operands)
 
 
 def build_matrix_descriptor(
@@ -40,6 +35,5 @@ def build_matrix_descriptor(
 
 
 __all__ = [
-    "async_copy_operands_aligned",
     "build_matrix_descriptor",
 ]

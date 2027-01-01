@@ -20,7 +20,6 @@ type NativeBackend = Literal[
     "sparse_piper",
     "convrot_int8_linear",
     "convrot_int8_conv3d",
-    "convrot_int8_piper",
 ]
 
 
@@ -55,11 +54,4 @@ def supports_native_backend(backend: NativeBackend, target: AcceleratorTarget) -
         case "convrot_int8_conv3d":
             from piper_kernels.ops._conv3d.convrot.int8._amd import tuning as amd
             from piper_kernels.ops._conv3d.convrot.int8._nvidia import tuning as nv
-        case "convrot_int8_piper":
-            from piper_kernels.attention._projected.convrot.int8_piper._amd import (
-                tuning as amd,
-            )
-            from piper_kernels.attention._projected.convrot.int8_piper._nvidia import (
-                tuning as nv,
-            )
     return (nv.resolve_arch_tuning(target) or amd.resolve_arch_tuning(target)) is not None

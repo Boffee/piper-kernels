@@ -94,12 +94,6 @@ def validate_piper_attention_inputs(
     return converted_scale, resolved_left, resolved_right
 
 
-def validate_output_dtype(dtype: torch.dtype) -> None:
-    """Validate the floating output types supported by the kernels."""
-    if dtype not in SUPPORTED_DTYPES:
-        raise ValueError("sparse Piper output dtype must be float16, bfloat16, or float32")
-
-
 def validate_block_lengths(
     block_lengths: torch.Tensor,
     *,
@@ -803,15 +797,6 @@ def validate_qk_prep_inputs(
     return None if transform.is_identity else transform
 
 
-def quantized_attention_output_sequence_length(
-    query: torch.Tensor,
-    logical_sequence_length: int,
-    block_lengths: torch.Tensor | None,
-) -> int:
-    """Resolve compact logical rows or valid-front padded physical rows."""
-    return query.shape[2] if block_lengths is not None else logical_sequence_length
-
-
 __all__ = [
     "SUPPORTED_DTYPES",
     "build_portable_force_block_bitmask",
@@ -819,7 +804,6 @@ __all__ = [
     "normalize_per_query_routes",
     "normalize_shared_force_blocks",
     "normalize_window_bounds",
-    "quantized_attention_output_sequence_length",
     "valid_block_rows",
     "validate_block_lengths",
     "validate_coarse_key_blocks",
@@ -828,7 +812,6 @@ __all__ = [
     "validate_force_blocks",
     "validate_key_summaries",
     "validate_op_window_bound",
-    "validate_output_dtype",
     "validate_piper_attention_inputs",
     "validate_qk_prep_inputs",
     "validate_quantized_kv_storage",

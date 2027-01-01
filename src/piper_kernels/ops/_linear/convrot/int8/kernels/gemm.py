@@ -131,49 +131,6 @@ def _row_scaled_int8_matmul(
 
 
 @triton.jit
-def scaled_int8_matmul(
-    input_ptr,
-    weight_ptr,
-    input_scale_ptr,
-    weight_scale_ptr,
-    offsets_m,
-    offsets_n,
-    m,
-    n,
-    k,
-    block_m: tl.constexpr,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
-    aligned_tiles: tl.constexpr,
-):
-    """Return one FP32 ConvRot projection tile before its output epilogue.
-
-    Inputs are the prepared rowwise-INT8 activation and the rotated rowwise-INT8
-    weight. Their FP32 scales are applied after the exact INT32 dot product. The
-    caller owns bias handling, logical-dtype rounding, and the final store so the
-    same projection can feed either the ordinary linear epilogue or a fused
-    attention epilogue.
-    """
-    row_scaled, weight_scale = _row_scaled_int8_matmul(
-        input_ptr,
-        weight_ptr,
-        input_scale_ptr,
-        weight_scale_ptr,
-        offsets_m,
-        offsets_n,
-        m,
-        n,
-        k,
-        block_m,
-        block_n,
-        block_k,
-        aligned_tiles,
-        aligned_tiles,
-    )
-    return row_scaled * weight_scale[None, :]
-
-
-@triton.jit
 def _add_bias(result, row_scaled, scaled_weight, scaled_bias, explicit_bias_fma: tl.constexpr):
     if explicit_bias_fma:
         # Per-tile branches can let the compiler sink an identical bias add below the

@@ -7,7 +7,7 @@ import math
 import pytest
 import torch
 from _accelerators import (
-    convrot_int8_sparse_output_available,
+    convrot_int8_w8a8_available,
     sparse_piper_native_available,
 )
 from _oracles import make_rope
@@ -31,8 +31,8 @@ _REQUIRES_NATIVE_SPARSE_128 = pytest.mark.skipif(
     reason="requires a native D128 sparse-attention backend",
 )
 _REQUIRES_CONVROT_SPARSE_128 = pytest.mark.skipif(
-    not convrot_int8_sparse_output_available(128),
-    reason="requires fused ConvRot INT8 sparse Piper GPU",
+    not (sparse_piper_native_available(128) and convrot_int8_w8a8_available()),
+    reason="requires native Sparse Piper + ConvRot INT8 GPU",
 )
 
 
@@ -759,7 +759,9 @@ def test_gpu_fused_convrot_int8_zero_keep_routes_compile_dynamic() -> None:
                     force_block_counts=counts,
                     workspace_bytes=1,
                 )
-                torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+                # Eager streaming fuses QK-norm/RoPE in FP32 inside Piper prep while compile
+                # traces prepare_attention_qkv (BF16 intermediate) -> sparse_piper_attention.
+                torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
     finally:
         torch._dynamo.reset()
 

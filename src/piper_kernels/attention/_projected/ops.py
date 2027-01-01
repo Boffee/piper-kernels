@@ -81,26 +81,17 @@ def projected_attention(  # noqa: PLR0913
     ``kv_input is None``, plus optional ``attn_gate_weight`` and ``coarse_gate_weight``),
     fusing directly into ConvRot INT8 input preparation on quantized weights.
 
-    When all weights are eligible ``ConvRotInt8Tensor`` (``head_dim`` 64 or 128) with
-    optional per-head Q/K :meth:`Norm.rms` (positive ``eps``, including ``weight_offset``)
-    and split-half RoPE, dispatches to the fused direct-to-INT8 Q/K/V + bounded
-    ``workspace_bytes`` attention-to-output fast path (with fused gated residual updates,
-    zero-copy in place when ``out is residual``; eager/static dense calls with
-    ``attn_gate_weight`` whose full-sequence gate exceeds ``workspace_bytes`` route to the
-    Q-chunked general path). Multi-chunk fused paths and ``SparsePiperConfig`` disable
-    automatic Inductor CUDA graph capture (``cudagraph_unsafe``); use explicit CUDA graphs
-    for fixed shapes.
-
-    On the general path (``head_dim=256``, unquantized, ``ConvRotTrellisTensor``, mixed
-    weights, or ``Norm.layer`` / ``eps=0`` Q/K norms), fuses per-head QK-RMSNorm and
-    split-half RoPE directly into Piper Q/K preparation (falling back to
-    :func:`prepare_attention_qkv` / FP32 ops when required), fuses ``attn_gate`` /
-    ``attn_gate_weight`` into ConvRot ``o_proj`` preparation, and on eager dense and
-    sparse GPU calls streams K and V once into Piper INT8 with an 8,192-row query-chunk
-    cap, per-chunk projected ``coarse_gate_weight`` with fused coarse residual, and
-    direct output-buffer reuse under ``workspace_bytes`` (default 512 MiB soft cap on
-    ephemeral per-chunk query scratch; compiled, ``meta``, and tiny-batch dense calls
-    route through :func:`piper_attention` / :func:`sparse_piper_attention`).
+    Executes through a single unified GPU path across all weight formats and head
+    dimensions (64, 128, 256): fuses per-head QK-RMSNorm (positive ``eps``, including
+    ``weight_offset``) and split-half RoPE directly into Piper Q/K preparation (falling
+    back to :func:`prepare_attention_qkv` / FP32 ops for ``Norm.layer`` or ``eps=0``),
+    fuses ``attn_gate`` / ``attn_gate_weight`` into ConvRot ``o_proj`` preparation, and
+    on eager dense and sparse GPU calls streams K and V once into Piper INT8 with an
+    8,192-row query-chunk cap, per-chunk projected ``coarse_gate_weight`` with fused
+    coarse residual, and direct output-buffer reuse under ``workspace_bytes`` (default
+    512 MiB soft cap on ephemeral per-chunk query scratch; compiled, ``meta``, and
+    tiny-batch dense calls route through :func:`piper_attention` /
+    :func:`sparse_piper_attention`).
 
     Pass ``sparse=SparsePiperConfig(...)`` (with ``sparse_key_blocks``) for block-sparse
     self-attention with optional coarse residual (``coarse_gate`` or
