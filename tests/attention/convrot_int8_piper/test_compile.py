@@ -370,6 +370,7 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
     emit_summaries: bool = True,
     has_norm: bool = True,
     input_features: int = 5376,
+    norm_weight_ptr_type: str = "*bf16",
 ):
     function = getattr(amd_kernels, f"int8_piper_project_{operation}_amd_kernel")
     heads = 56 if head_dim == 128 else 32
@@ -415,7 +416,11 @@ def _compile_amd_gluon_kernel(  # noqa: PLR0913
         ):
             constants[name], signature[name] = None, "constexpr"
         elif name.endswith("_ptr"):
-            signature[name] = _GLUON_POINTER_TYPES.get(name, "*fp32")
+            signature[name] = (
+                norm_weight_ptr_type
+                if name == "norm_weight_ptr"
+                else _GLUON_POINTER_TYPES.get(name, "*fp32")
+            )
             attributes[(index,)] = [["tt.divisibility", 16]]
         else:
             signature[name] = "i32"
@@ -572,7 +577,15 @@ def test_amd_gluon_gfx1200_compiles_unseeded_with_zero_spills(operation):
     )
 
 
-def _compile_sparse_kernel(architecture, operation, variant, *, input_features, use_tma):
+def _compile_sparse_kernel(
+    architecture,
+    operation,
+    variant,
+    *,
+    input_features,
+    use_tma,
+    norm_weight_ptr_type: str = "*bf16",
+):
     function = getattr(nv_kernels, f"int8_piper_project_{operation}_nvidia_kernel")
     has_norm = "no_norm" not in variant
     rotary_dim = 0 if "no_rope" in variant else 96
@@ -614,7 +627,11 @@ def _compile_sparse_kernel(architecture, operation, variant, *, input_features, 
         elif use_tma and name in ("input_ptr", "weight_ptr"):
             signature[name] = _TMA_DESCRIPTOR_SIGNATURE
         elif name.endswith("_ptr"):
-            signature[name] = _GLUON_POINTER_TYPES.get(name, "*fp32")
+            signature[name] = (
+                norm_weight_ptr_type
+                if name == "norm_weight_ptr"
+                else _GLUON_POINTER_TYPES.get(name, "*fp32")
+            )
             # Launches specialize PyTorch's 16-byte-aligned allocations; cp.async relies on it.
             attributes[(index,)] = [["tt.divisibility", 16]]
         else:
@@ -656,3 +673,46 @@ def test_gluon_kernels_compile_for_two_programs_per_sm(architecture, operation, 
 @pytest.mark.parametrize(("input_features", "operation", "variant"), _SM120_TMA_COMPILE_CASES)
 def test_sm120_tma_kernels_compile_for_two_programs_per_sm(input_features, operation, variant):
     _compile_sparse_kernel(120, operation, variant, input_features=input_features, use_tma=True)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="offline compiler coverage on Linux")
+@pytest.mark.parametrize(
+    ("architecture", "use_tma", "operation", "variant"),
+    [
+        (120, True, "query", "dense_full_tiles"),
+        (120, True, "key", "full_tiles"),
+        (89, False, "query", "dense_full_tiles"),
+        (89, False, "key", "full_tiles"),
+    ],
+)
+def test_nvidia_gluon_fp32_norm_weight_canaries_stay_within_spill_budget(
+    architecture, use_tma, operation, variant
+):
+    """Verify FP32 norm_weight_ptr (used by direct FP32 norms and folded weight_offset) compiles."""
+    _compile_sparse_kernel(
+        architecture,
+        operation,
+        variant,
+        input_features=_INPUT_FEATURES,
+        use_tma=use_tma,
+        norm_weight_ptr_type="*fp32",
+    )
+
+
+@REQUIRES_LINUX_HIP
+@pytest.mark.parametrize("operation", ["query", "key"])
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_amd_gluon_fp32_norm_weight_canaries_keep_zero_spills(operation, head_dim):
+    """Verify AMD RDNA4 Gluon Q/K kernels stay spill-free with FP32 norm_weight_ptr."""
+    _compile_amd_gluon_kernel(
+        "gfx1201",
+        operation,
+        head_dim=head_dim,
+        rotary_dim=48 if head_dim == 64 else 96,
+        affine=True,
+        with_bias=False,
+        mean_pool_summary=False,
+        mask_rows=False,
+        mask_block_lengths=False,
+        norm_weight_ptr_type="*fp32",
+    )

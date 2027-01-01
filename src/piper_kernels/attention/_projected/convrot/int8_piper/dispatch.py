@@ -9,7 +9,6 @@ import torch
 from piper_kernels._residual import ResidualAdd
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._piper import dispatch as attention_backend
-from piper_kernels.attention._piper._budget import _SparsePiperRatioProfile
 from piper_kernels.attention._piper.contracts import (
     SUPPORTED_HEAD_DIMS,
     TILE_ROWS,
@@ -492,11 +491,6 @@ def _run_validated_output_pipeline(
     else:
         assert operands.key_summary is not None
         assert operands.key_aux is not None
-        resolved_profile = (
-            _SparsePiperRatioProfile(operands.ratio_profile.expand_units(validated.total_heads))
-            if operands.ratio_profile.is_scalar
-            else operands.ratio_profile
-        )
         quantized_context = attention_backend.prepare_quantized_sparse_piper_context(
             operands.key,
             operands.key_scale,
@@ -507,7 +501,7 @@ def _run_validated_output_pipeline(
             operands.value,
             operands.value_scale_multiplier,
             operands.value_mean,
-            resolved_profile,
+            operands.ratio_profile,
             operands.sparse_key_blocks,
             operands.logical_sequence_length,
             cfg.routing_mode,
@@ -515,10 +509,9 @@ def _run_validated_output_pipeline(
             cfg.coarse_scale,
             operands.coarse_key_blocks,
             operands.sparse_query_blocks,
+            num_query_heads=validated.heads,
             force_block_indices=operands.force_block_indices,
             force_block_counts=operands.force_block_counts,
-            start_head=validated.start_head,
-            end_head=validated.end_head,
             validate=False,
         )
     validated_shape = (

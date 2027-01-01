@@ -45,15 +45,12 @@ from .contracts import HEAD_DIM_VALUES
 
 @dataclass(frozen=True, slots=True)
 class ValidatedSparseOutput:
-    """Validated query-head dimensions and head-slice bounds shared by fake and live runs."""
+    """Validated query-head dimensions shared by fake and live runs."""
 
     batch: int
     heads: int
     sequence_length: int
     head_dim: int
-    start_head: int
-    end_head: int
-    total_heads: int
     has_projected_gate: bool
     dense_launch: DenseLaunchInputs | None = None
 
@@ -199,11 +196,8 @@ def _validate_sparse_output_mode(
     )
     if sequence_length != expected_seq:
         raise ValueError("fused ConvRot INT8 Q input must match the global attention rows")
-    if (
-        not operands.ratio_profile.is_scalar
-        and operands.ratio_profile.num_heads != query_heads * cfg.num_head_slices
-    ):
-        raise ValueError("sparse Piper ratio profile must cover every head slice's query heads")
+    if not operands.ratio_profile.is_scalar and operands.ratio_profile.num_heads != query_heads:
+        raise ValueError("sparse Piper ratio profile must cover every query head")
     validate_quantized_kv_storage(
         operands.key,
         operands.key_scale,
@@ -292,13 +286,6 @@ def validate_output_config_types(cfg: AttentionOutputConfig) -> None:
     if not isinstance(cfg.python_indexing, bool):
         raise TypeError("fused Piper python_indexing must be boolean")
     if (
-        isinstance(cfg.head_slice_index, bool)
-        or not isinstance(cfg.head_slice_index, int)
-        or isinstance(cfg.num_head_slices, bool)
-        or not isinstance(cfg.num_head_slices, int)
-    ):
-        raise TypeError("sparse Piper head_slice_index and num_head_slices must be integers")
-    if (
         isinstance(cfg.window_left, bool)
         or not isinstance(cfg.window_left, int)
         or isinstance(cfg.window_right, bool)
@@ -349,10 +336,6 @@ def validate_sparse_output_operands(
         raise ValueError(
             "fused ConvRot INT8 Q heads must be divisible by sparse attention key heads"
         )
-    if not 0 <= cfg.head_slice_index < cfg.num_head_slices:
-        raise ValueError("sparse Piper head slice index must lie in [0, num_head_slices)")
-    start_head = cfg.head_slice_index * query_heads
-    end_head = start_head + query_heads
     input_features = query_heads * head_dim
 
     dense_launch: DenseLaunchInputs | None = None
@@ -399,9 +382,6 @@ def validate_sparse_output_operands(
         heads=query_heads,
         sequence_length=sequence_length,
         head_dim=head_dim,
-        start_head=start_head,
-        end_head=end_head,
-        total_heads=query_heads * cfg.num_head_slices,
         has_projected_gate=has_projected_gate,
         dense_launch=dense_launch,
     )

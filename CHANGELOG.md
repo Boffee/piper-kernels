@@ -17,6 +17,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- **Breaking (`projected_attention`):** removed `head_slices` from
+  `piper_kernels.attention.projected_attention` (split head-group weights and call
+  `projected_attention` per group with shared `prepare_input` and `residual=out, out=out`
+  instead), removed unused internal `head_slice_index`/`num_head_slices` and partial
+  row-block plumbing from `convrot_int8_piper`, and updated `tests/public_api_snapshot.txt`.
+- `piper_kernels.attention`: enabled non-zero `weight_offset` on per-head `q_norm` /
+  `k_norm` `Norm.rms` specs (e.g., `Norm.rms(w, weight_offset=1.0)`) on the fused ConvRot
+  INT8 `projected_attention` fast path by folding `weight.to(float32) + weight_offset`
+  (preserving exact FP32 parity, single-frame dynamic `torch.compile` for captured `Norm`
+  specs, and CUDA Graph replay).
 - `piper_kernels.weights`: accelerated Hessian-calibrated Trellis v4 encoding with zero
   quality loss by fusing intra-block Schur `m_b` refitting (and Block-LDLQ delta emission)
   into a lower-triangular `tf32x3` Triton kernel (`trellis_encode_refit_scale_schur_kernel`,

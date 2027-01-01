@@ -254,8 +254,6 @@ def _meta_call(
     profile_heads: int | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
     query_norm_epsilon: float | None = 1e-5,
-    head_slice_index: int = 0,
-    num_head_slices: int = 1,
 ) -> tuple[tuple[object, ...], dict[str, object]]:
     seq = int(block_lengths.numel()) * 64 if block_lengths is not None else logical_seq
     qw = q_heads * 128
@@ -270,8 +268,6 @@ def _meta_call(
         query_norm_epsilon=query_norm_epsilon,
         routing_mode=0,
         output_dtype=output_dtype,
-        head_slice_index=head_slice_index,
-        num_head_slices=num_head_slices,
     )
     args: tuple[object, ...] = (
         _me((2, seq, in_feats), torch.int8),
@@ -307,8 +303,6 @@ def _meta_residual_call(
     base: torch.Tensor,
     *,
     profile_heads: int = 3,
-    head_slice_index: int = 0,
-    num_head_slices: int = 1,
 ) -> tuple[tuple[object, ...], dict[str, object]]:
     gate = torch.empty((5, _OUTPUT_FEATURES), dtype=base.dtype, device="meta")
     idx = torch.empty(base.shape[0] * base.shape[1], dtype=torch.int64, device="meta")
@@ -317,8 +311,6 @@ def _meta_residual_call(
         block_lengths=torch.empty(3, dtype=torch.int32, device="meta"),
         in_feats=384,
         profile_heads=profile_heads,
-        head_slice_index=head_slice_index,
-        num_head_slices=num_head_slices,
     )
     return (base, gate, idx, *tail_args), tail_kw
 
@@ -744,7 +736,7 @@ def test_residual_add_matches_materialized_projected_query_output(seq: int, coar
 
 
 def test_projected_query_output_and_residual_fake_kernels() -> None:
-    """Validate meta shapes, DispatchMode isolation, and residual head-slice contracts."""
+    """Validate meta shapes, DispatchMode isolation, and residual-add contracts."""
     out_fake = output_fusion._projected_query_attention_output_op_fake
     res_fake = output_fusion._projected_query_attention_residual_add_op_fake
     ids = torch.empty((3, 1), device="meta", dtype=torch.int32)
@@ -818,7 +810,7 @@ def test_projected_query_output_and_residual_fake_kernels() -> None:
             with pytest.raises(ValueError, match=msg):
                 out_fake(*f_args, **f_kw)
 
-    # Residual-add fake contracts: padded rows, mismatched base shapes, and head-slice checks.
+    # Residual-add fake contracts: padded rows, mismatched base shapes, and profile-head checks.
     good_base = torch.empty((2, 192, _OUTPUT_FEATURES), device="meta", dtype=torch.bfloat16)
     res_args, res_kw = _meta_residual_call(good_base)
     assert res_fake(*res_args, **res_kw) is None
@@ -829,17 +821,9 @@ def test_projected_query_output_and_residual_fake_kernels() -> None:
         with pytest.raises(ValueError, match="one row per output row"):
             res_fake(*bad_args, **bad_kw)
 
-    for idx in range(2):
-        s_args, s_kw = _meta_residual_call(
-            good_base, profile_heads=6, head_slice_index=idx, num_head_slices=2
-        )
-        assert res_fake(*s_args, **s_kw) is None
-    for p_heads, s_idx, msg in ((3, 0, "cover every head slice"), (6, 2, "head slice index")):
-        bad_s_args, bad_s_kw = _meta_residual_call(
-            good_base, profile_heads=p_heads, head_slice_index=s_idx, num_head_slices=2
-        )
-        with pytest.raises(ValueError, match=msg):
-            res_fake(*bad_s_args, **bad_s_kw)
+    bad_profile_args, bad_profile_kw = _meta_residual_call(good_base, profile_heads=6)
+    with pytest.raises(ValueError, match="ratio profile must cover"):
+        res_fake(*bad_profile_args, **bad_profile_kw)
 
 
 def test_output_fake_kernels_handle_dense_kv_route_cap_and_unbacked_symints() -> None:

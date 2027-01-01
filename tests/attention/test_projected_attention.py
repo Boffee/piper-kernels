@@ -356,7 +356,6 @@ class _AttnFixture:
             python_indexing=True,
             out=None,
             workspace_bytes=None,
-            head_slices=1,
             sinks=None,
             attn_gate=None,
         )
@@ -574,7 +573,7 @@ def test_dense_cross_attention_and_sliding_window_cpu() -> None:
         "window_right": 2,
         "scale": 0.35,
     }
-    actual = projected_attention(x, qw, kw, vw, ow, attention="sdpa", head_slices=2, **common)
+    actual = projected_attention(x, qw, kw, vw, ow, attention="sdpa", **common)
     expected = _cpu_sdpa_oracle(x, qw, kw, vw, ow, **common)
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
@@ -899,12 +898,6 @@ def test_validation_errors_and_backend_contracts_cpu() -> None:
         ),
         (
             ValueError,
-            "head_slices",
-            (x, *ws),
-            {"head_dim": 8, "attention": "sdpa", "head_slices": 3},
-        ),
-        (
-            ValueError,
             "workspace_bytes",
             (x, *ws),
             {"head_dim": 8, "attention": "sdpa", "workspace_bytes": 0},
@@ -1058,21 +1051,19 @@ def test_validation_quantized_autograd_and_mutation_safety_cpu() -> None:
 def test_windowed_dense_fp64_and_fully_masked_autograd_cpu() -> None:
     x64 = torch.full((1, 1, 16), 1e40, dtype=torch.float64)
     zeros, eye = torch.zeros((16, 16), dtype=torch.float64), torch.eye(16, dtype=torch.float64)
-    for slices in (1, 2):
-        y64 = projected_attention(
-            x64,
-            zeros,
-            zeros,
-            eye,
-            eye,
-            head_dim=8,
-            attention="sdpa",
-            window_left=0,
-            window_right=0,
-            head_slices=slices,
-        )
-        assert torch.isfinite(y64).all()
-        torch.testing.assert_close(y64, x64, rtol=1e-12, atol=0.0)
+    y64 = projected_attention(
+        x64,
+        zeros,
+        zeros,
+        eye,
+        eye,
+        head_dim=8,
+        attention="sdpa",
+        window_left=0,
+        window_right=0,
+    )
+    assert torch.isfinite(y64).all()
+    torch.testing.assert_close(y64, x64, rtol=1e-12, atol=0.0)
     qn64 = Norm.layer(torch.ones(8, dtype=torch.float64), torch.zeros(8, dtype=torch.float64))
     kn64 = Norm.rms(torch.ones(8, dtype=torch.float64), eps=1e-6)
     y64_n = projected_attention(
@@ -1140,7 +1131,7 @@ def test_gpu_convrot_int8_dense_fast_path_parity(
 
 @_gpu
 @pytest.mark.gpu
-def test_gpu_convrot_int8_dense_cross_attn_head_slices_and_residuals() -> None:
+def test_gpu_convrot_int8_dense_cross_attn_and_residuals() -> None:
     torch.manual_seed(121)
     b, sq, sk, dim, kv_dim = 2, 256, 192, 512, 256
     x = torch.randn(b, sq, dim, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -1158,7 +1149,7 @@ def test_gpu_convrot_int8_dense_cross_attn_head_slices_and_residuals() -> None:
         "kv_sin": kv_sin,
     }
 
-    # 1) Cross-attn + partial RoPE + weightless QK-Norm + head_slices=2 + fused indexed residual
+    # 1) Cross-attn + partial RoPE + weightless QK-Norm + fused indexed residual
     residual = torch.randn(b, sq, dim, device="cuda", dtype=torch.bfloat16) * 0.3
     gate = torch.randn(4, dim, device="cuda", dtype=torch.bfloat16) * 0.5
     gate_idx = torch.arange(b * sq, device="cuda", dtype=torch.int32) % 4
@@ -1178,7 +1169,6 @@ def test_gpu_convrot_int8_dense_cross_attn_head_slices_and_residuals() -> None:
         residual_gate_indices=gate_idx,
         out=res_buf,
         workspace_bytes=1,
-        head_slices=2,
         **common,
     )
     assert actual is res_buf
@@ -1250,7 +1240,6 @@ def test_gpu_convrot_int8_dispatches_fused_residual_add(is_sparse: bool) -> None
                 residual=residual.clone(),
                 residual_gate=gate,
                 residual_gate_indices=gate_idx,
-                head_slices=2,
                 **sp_kw,
             )
     assert any("convrot_int8_piper_projected_query_attention_residual_add" in op for op in cap.ops)
@@ -1390,14 +1379,13 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
             residual=res_buf,
             out=res_buf,
             workspace_bytes=1,
-            head_slices=2,
             **common,
         )
     assert actual is res_buf
     assert actual.data_ptr() == ptr_before
     assert (
         sum("convrot_int8_piper_projected_query_attention_residual_add" in op for op in cap.ops)
-        == 2
+        == 1
     )
     assert not any(op.endswith("sparse_piper_attention.default") for op in cap.ops)
 
@@ -1421,7 +1409,7 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
     x = torch.randn(1, 128, 256, device="cuda", dtype=torch.bfloat16) * 0.5
     cos, sin = make_rope(128, 64, device="cuda")
 
-    # 1) ConvRotTrellisTensor weights (general GPU path + head_slices ignore + eager compile)
+    # 1) ConvRotTrellisTensor weights (general GPU path + eager compile)
     fix_t = _make_fixture(256, 4, 4, 64, kind="trellis", seed=303, with_norm=False)
     kw: dict[str, Any] = {
         "q_norm": Norm.rms(eps=1e-5),
@@ -1431,22 +1419,13 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
     }
     out_t = fix_t.call(x, **kw)
     _assert_close_cos(out_t, fix_t.sdpa_ref(x, **kw), cos_min=0.99, rtol=None, atol=None)
-    torch.testing.assert_close(fix_t.call(x, head_slices=2, **kw), out_t, rtol=0, atol=0)
-    c1 = torch.compile(
-        lambda inp: fix_t.call(inp, head_slices=1, **kw),
+    compiled_t = torch.compile(
+        lambda inp: fix_t.call(inp, **kw),
         backend="eager",
         fullgraph=True,
         dynamic=True,
     )
-    c2 = torch.compile(
-        lambda inp: fix_t.call(inp, head_slices=2, **kw),
-        backend="eager",
-        fullgraph=True,
-        dynamic=True,
-    )
-    torch.testing.assert_close(c2(x), c1(x), rtol=0, atol=0)
-    with pytest.raises(ValueError, match="head_slices"):
-        fix_t.call(x, head_slices=3)
+    torch.testing.assert_close(compiled_t(x), out_t, rtol=0, atol=0)
 
     # 2) Mixed ConvRotInt8 + dense weights + sliding window + no RoPE
     fix_d = _make_fixture(256, 4, 4, 64, kind="dense", seed=303, with_bias=False, with_norm=False)
@@ -1467,13 +1446,14 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
         atol=8e-2,
     )
 
-    # 3) ConvRot INT8 fast-path (differing eps, mixed weighted/weightless, single-side/no norm,
-    #    no RoPE) vs general fallbacks (LayerNorm, non-zero weight_offset, zero eps).
+    # 3) ConvRot INT8 fast-path (differing eps, non-zero weight_offset, mixed weighted/weightless,
+    #    single-side/no norm, no RoPE) vs general fallbacks (LayerNorm, zero eps).
     fix_i8 = _make_fixture(256, 4, 4, 64, seed=307, with_bias=False, with_norm=False)
     nw = torch.randn(64, device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0
     nb = torch.randn(64, device="cuda", dtype=torch.bfloat16) * 0.1
     for qn_fast, kn_fast, use_rope in (
         (Norm.rms(nw, eps=1e-5), Norm.rms(eps=1e-6), True),
+        (Norm.rms(nw, eps=1e-5, weight_offset=0.5), Norm.rms(nw, eps=1e-5), True),
         (Norm.rms(nw, eps=1e-5), None, True),
         (None, Norm.rms(eps=1e-5), False),
         (None, None, False),
@@ -1493,7 +1473,6 @@ def test_gpu_general_paths_trellis_mixed_sliding_and_no_rope() -> None:
         )
     for qn_fb, kn_fb in (
         (Norm.layer(nw, nb, eps=1e-5), Norm.layer(nw, nb, eps=1e-5)),
-        (Norm.rms(nw, eps=1e-5, weight_offset=0.5), Norm.rms(nw, eps=1e-5)),
         (Norm.rms(nw, eps=0.0), Norm.rms(nw, eps=1e-5)),
     ):
         with torch.no_grad(), _CapturePiperOps() as cap_fb:
@@ -1524,7 +1503,7 @@ def test_gpu_convrot_int8_optional_norm_and_rope_fast_path_and_compile(head_dim:
     res = torch.randn_like(x) * 0.2
 
     # 1) Dense self-attention + fused in-place residual add, causal, sinks, attn_gate,
-    #    head_slices=2, and asymmetric self-attention RoPE (cos=None, kv_cos!=None).
+    #    and asymmetric self-attention RoPE (cos=None, kv_cos!=None).
     out_res = res.clone()
     with torch.no_grad(), _CapturePiperOps() as cap_res:
         got_res = fix.call(x, residual=res, out=out_res)
@@ -1536,7 +1515,7 @@ def test_gpu_convrot_int8_optional_norm_and_rope_fast_path_and_compile(head_dim:
     sinks = torch.randn(4, device="cuda", dtype=torch.float32) * 0.2
     attn_gate = torch.randn(1, 128, 4, 1, device="cuda", dtype=torch.bfloat16)
     for self_kw in (
-        {"is_causal": True, "sinks": sinks, "attn_gate": attn_gate, "head_slices": 2},
+        {"is_causal": True, "sinks": sinks, "attn_gate": attn_gate},
         {"kv_cos": cos_q, "kv_sin": sin_q},
     ):
         with torch.no_grad(), _CapturePiperOps() as cap_self:
@@ -1667,9 +1646,9 @@ def test_gpu_convrot_int8_noncontiguous_residual_and_sparse_out_mutation_safety(
 
 @_gpu
 @pytest.mark.gpu
-def test_gpu_fp32_broadcast_gate_no_narrowing_and_general_sparse_head_slice_budgets() -> None:
+def test_gpu_fp32_broadcast_gate_no_narrowing() -> None:
     torch.manual_seed(431)
-    # 1) FP32 broadcast gate > FP16 max (65504) on FP16 ConvRot INT8 fast path stays finite.
+    # FP32 broadcast gate > FP16 max (65504) on FP16 ConvRot INT8 fast path stays finite.
     x16 = torch.zeros(1, 128, 256, device="cuda", dtype=torch.float16)
     fix16 = _make_fixture(
         256, 4, 4, 64, dtype=torch.float16, seed=433, with_bias=False, with_norm=False
@@ -1691,25 +1670,276 @@ def test_gpu_fp32_broadcast_gate_no_narrowing_and_general_sparse_head_slice_budg
     assert torch.isfinite(got16).all()
     torch.testing.assert_close(got16, res16, rtol=0.0, atol=0.0)
 
-    # 2) General-path sparse head_slices=2 preserves globally resolved budgets [2, 2, 1, 1].
-    x_sp = torch.randn(1, 192, 256, device="cuda", dtype=torch.bfloat16) * 0.5
-    fix_d = _make_fixture(256, 4, 4, 64, kind="dense", seed=437, with_bias=False, with_norm=False)
-    cos_sp, sin_sp = make_rope(192, 64, device="cuda")
-    sp_kw = {
-        "q_norm": Norm.rms(eps=1e-5),
-        "k_norm": Norm.rms(eps=1e-5),
-        "cos": cos_sp,
-        "sin": sin_sp,
-        "sparse": SparsePiperConfig([0.5, 0.5, 0.5, 0.5], routing="minmax"),
-        "sparse_key_blocks": 3,
-    }
-    with torch.no_grad():
-        torch.testing.assert_close(
-            fix_d.call(x_sp, head_slices=2, **sp_kw),
-            fix_d.call(x_sp, head_slices=1, **sp_kw),
-            rtol=1e-2,
-            atol=1e-2,
+
+@_gpu
+@pytest.mark.gpu
+def test_gpu_convrot_int8_head_group_split_with_shared_prepare_and_residual() -> None:
+    """Manual head-group splitting with shared prepare_input + residual=out matches single call."""
+    torch.manual_seed(439)
+    b, s, dim, head_dim = 1, 192, 512, 128
+    x = torch.randn(b, s, dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    fix = _make_fixture(dim, 4, 2, head_dim, seed=441)
+    cos, sin = make_rope(s, head_dim, device="cuda")
+    q_norm = Norm.rms(fix.qn, eps=1e-5)
+    k_norm = Norm.rms(fix.kn, eps=1e-5)
+
+    assert isinstance(fix.qw, ConvRotInt8Tensor)
+    assert isinstance(fix.kw, ConvRotInt8Tensor)
+    assert isinstance(fix.vw, ConvRotInt8Tensor)
+    assert isinstance(fix.ow, ConvRotInt8Tensor)
+    assert fix.qb is not None
+    assert fix.kb is not None
+    assert fix.vb is not None
+    assert fix.ob is not None
+
+    def _slice_rows(w: ConvRotInt8Tensor, lo: int, hi: int) -> ConvRotInt8Tensor:
+        return ConvRotInt8Tensor.from_quantized(
+            w.qdata[lo:hi], w.scale[lo:hi], group_size=w.group_size, logical_dtype=w.dtype
         )
+
+    def _slice_cols(w: ConvRotInt8Tensor, lo: int, hi: int) -> ConvRotInt8Tensor:
+        return ConvRotInt8Tensor.from_quantized(
+            w.qdata[:, lo:hi].contiguous(),
+            w.scale,
+            group_size=w.group_size,
+            logical_dtype=w.dtype,
+        )
+
+    q_half, kv_half = 2 * head_dim, head_dim
+    with torch.no_grad():
+        single = fix.call(x, q_norm=q_norm, k_norm=k_norm, cos=cos, sin=sin, is_causal=True)
+        prepared = prepare_input(x, fix.qw)
+        out = projected_attention(
+            prepared,
+            _slice_rows(fix.qw, 0, q_half),
+            _slice_rows(fix.kw, 0, kv_half),
+            _slice_rows(fix.vw, 0, kv_half),
+            _slice_cols(fix.ow, 0, q_half),
+            head_dim=head_dim,
+            q_bias=fix.qb[:q_half],
+            k_bias=fix.kb[:kv_half],
+            v_bias=fix.vb[:kv_half],
+            o_bias=fix.ob,
+            q_norm=q_norm,
+            k_norm=k_norm,
+            cos=cos,
+            sin=sin,
+            is_causal=True,
+        )
+        out2 = projected_attention(
+            prepared,
+            _slice_rows(fix.qw, q_half, dim),
+            _slice_rows(fix.kw, kv_half, 2 * kv_half),
+            _slice_rows(fix.vw, kv_half, 2 * kv_half),
+            _slice_cols(fix.ow, q_half, dim),
+            head_dim=head_dim,
+            q_bias=fix.qb[q_half:],
+            k_bias=fix.kb[kv_half:],
+            v_bias=fix.vb[kv_half:],
+            q_norm=q_norm,
+            k_norm=k_norm,
+            cos=cos,
+            sin=sin,
+            is_causal=True,
+            residual=out,
+            out=out,
+        )
+    assert out2 is out
+    torch.testing.assert_close(out2, single, rtol=2e-2, atol=2e-2)
+
+
+@_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_gpu_convrot_int8_qk_norm_weight_offset_fast_path_parity(
+    head_dim: int,
+) -> None:
+    """Non-zero Q/K RMSNorm weight_offset stays on fused int8_piper across dense and sparse."""
+    torch.manual_seed(451 + head_dim)
+    dim = 4 * head_dim
+    x = torch.randn(1, 192, dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    fix = _make_fixture(dim, 4, 2, head_dim, seed=453 + head_dim, with_norm=False)
+    cos, sin = make_rope(192, head_dim, device="cuda")
+    # Non-contiguous BF16, FP16, and FP32 weights with weight_offset=1.0 (Qwen3.5 / Gemma pattern).
+    qw = (torch.randn(2 * head_dim, device="cuda", dtype=torch.bfloat16) * 0.2)[::2]
+    kw = (torch.randn(2 * head_dim, device="cuda", dtype=torch.float16) * 0.2)[::2]
+    qw_f32 = (torch.randn(2 * head_dim, device="cuda", dtype=torch.float32) * 0.2)[::2]
+    qn_off = Norm.rms(qw, eps=1e-6, weight_offset=1.0)
+    kn_off = Norm.rms(kw, eps=1e-5, weight_offset=1.0)
+
+    # 1) Dense fast path launches fused int8_piper kernels (not general fallback) and matches SDPA.
+    with torch.no_grad():
+        for q_spec, k_spec in (
+            (qn_off, kn_off),
+            (Norm.rms(qw_f32, eps=1e-6, weight_offset=-0.5), Norm.rms(kw, eps=1e-5)),
+            (qn_off, None),
+        ):
+            with _CapturePiperOps() as cap_ops, capture_triton_launches() as launched:
+                got = fix.call(
+                    x,
+                    q_norm=q_spec,
+                    k_norm=k_spec,
+                    cos=cos,
+                    sin=sin,
+                    is_causal=True,
+                    workspace_bytes=1,
+                )
+                torch.cuda.synchronize()
+            assert any(
+                "convrot_int8_piper_projected_query_attention_output" in op for op in cap_ops.ops
+            )
+            assert any("int8_piper_project_query" in name for name in launched), launched
+            assert any("int8_piper_project_key" in name for name in launched), launched
+            _assert_close_cos(
+                got,
+                fix.sdpa_ref(x, q_norm=q_spec, k_norm=k_spec, cos=cos, sin=sin, is_causal=True),
+                cos_min=0.995,
+                rtol=8e-2,
+                atol=8e-2,
+            )
+
+        # 2) Sparse fast path with weight_offset=1.0 hits fused int8_piper and matches general ref.
+        sp = SparsePiperConfig([0.5, 0.5, 1.0, 1.0], routing="minmax")
+        with _CapturePiperOps() as cap_sp, capture_triton_launches() as launched_sp:
+            got_sp = fix.call(
+                x,
+                q_norm=qn_off,
+                k_norm=kn_off,
+                cos=cos,
+                sin=sin,
+                sparse=sp,
+                sparse_key_blocks=3,
+                workspace_bytes=1,
+            )
+            torch.cuda.synchronize()
+        assert any("convrot_int8_piper_projected_query_attention_output" in op for op in cap_sp.ops)
+        assert any("int8_piper_project_query" in name for name in launched_sp), launched_sp
+        assert any("int8_piper_project_key" in name for name in launched_sp), launched_sp
+        ref_sp = projected_attention(
+            x,
+            fix.qw_hp,
+            fix.kw_hp,
+            fix.vw_hp,
+            fix.ow_hp,
+            head_dim=head_dim,
+            q_bias=fix.qb,
+            k_bias=fix.kb,
+            v_bias=fix.vb,
+            o_bias=fix.ob,
+            q_norm=qn_off,
+            k_norm=kn_off,
+            cos=cos,
+            sin=sin,
+            sparse=sp,
+            sparse_key_blocks=3,
+        )
+        _assert_close_cos(got_sp, ref_sp, cos_min=0.995, rtol=8e-2, atol=8e-2)
+
+        # 3) Fused in-place residual-add op also preserves weight_offset=1.0 on the fast path.
+        res_buf = torch.randn_like(x) * 0.2
+        ref_res = fix.sdpa_ref(
+            x, q_norm=qn_off, k_norm=kn_off, cos=cos, sin=sin, residual=res_buf.clone()
+        )
+        with _CapturePiperOps() as cap_res:
+            got_res = fix.call(
+                x, q_norm=qn_off, k_norm=kn_off, cos=cos, sin=sin, residual=res_buf, out=res_buf
+            )
+        assert got_res is res_buf
+        assert any(
+            "convrot_int8_piper_projected_query_attention_residual_add_" in op for op in cap_res.ops
+        )
+        _assert_close_cos(got_res, ref_res, cos_min=0.995, rtol=8e-2, atol=8e-2)
+
+
+@_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_gpu_convrot_int8_qk_norm_weight_offset_compile_and_cudagraph(
+    head_dim: int,
+) -> None:
+    """Fused Q/K weight_offset compiles cleanly (captured 1-frame + SymFloat) and replays graphs."""
+    torch.manual_seed(461 + head_dim)
+    dim = 4 * head_dim
+    fix = _make_fixture(dim, 4, 2, head_dim, seed=463 + head_dim, with_norm=False)
+    qw = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16) * 0.2
+    kw = torch.randn(head_dim, device="cuda", dtype=torch.float16) * 0.2
+    qn_off = Norm.rms(qw, eps=1e-6, weight_offset=1.0)
+    kn_off = Norm.rms(kw, eps=1e-5, weight_offset=1.0)
+
+    # 1) Captured weight_offset=1.0 compiles in 1 dynamic Inductor frame across varying seqs.
+    def _run_captured(inp: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        return fix.call(inp, q_norm=qn_off, k_norm=kn_off, cos=c, sin=s, workspace_bytes=1)
+
+    calls_captured = [
+        (
+            (
+                torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.4,
+                *make_rope(seq, head_dim, device="cuda"),
+            ),
+        )
+        * 2
+        for seq in (136, 192)
+    ]
+    _assert_dynamic_compile(_run_captured, _run_captured, "inductor", calls_captured, reset=True)
+
+    # 2) Dynamic float weight_offset traces guard-free in 1 eager frame (locking _unpack_fast_norm)
+    #    and runs fullgraph=True, dynamic=True under Inductor across 0.0, 1.0, and -0.5.
+    def _run_sym_offset(
+        inp: torch.Tensor, c: torch.Tensor, s: torch.Tensor, offset: float
+    ) -> torch.Tensor:
+        return fix.call(
+            inp,
+            q_norm=Norm.rms(qw, eps=1e-6, weight_offset=offset),
+            k_norm=Norm.rms(kw, eps=1e-5, weight_offset=offset),
+            cos=c,
+            sin=s,
+            workspace_bytes=1,
+        )
+
+    calls_sym = [
+        (
+            (
+                torch.randn(1, seq, dim, device="cuda", dtype=torch.bfloat16) * 0.4,
+                *make_rope(seq, head_dim, device="cuda"),
+                off,
+            ),
+        )
+        * 2
+        for seq, off in ((136, 0.0), (192, 1.0), (160, -0.5))
+    ]
+    _assert_dynamic_compile(_run_sym_offset, _run_sym_offset, "eager", calls_sym, reset=True)
+    _assert_dynamic_compile(
+        _run_sym_offset,
+        _run_sym_offset,
+        "inductor",
+        calls_sym,
+        check_no_recompile=False,
+        reset=True,
+    )
+
+    # 3) Explicit CUDA Graph capture & replay (including in-place input & norm weight mutation).
+    x_buf = torch.randn(1, 192, dim, device="cuda", dtype=torch.bfloat16) * 0.4
+    cos, sin = make_rope(192, head_dim, device="cuda")
+    qw_buf = qw.clone()
+    kw_buf = kw.clone()
+    qn_g = Norm.rms(qw_buf, eps=1e-6, weight_offset=1.0)
+    kn_g = Norm.rms(kw_buf, eps=1e-5, weight_offset=1.0)
+    out_buf = torch.empty_like(x_buf)
+
+    with torch.inference_mode():
+        fix.call(x_buf, q_norm=qn_g, k_norm=kn_g, cos=cos, sin=sin, out=out_buf)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fix.call(x_buf, q_norm=qn_g, k_norm=kn_g, cos=cos, sin=sin, out=out_buf)
+
+        x_buf.copy_(torch.randn_like(x_buf) * 0.4)
+        qw_buf.copy_(torch.randn_like(qw_buf) * 0.3)
+        kw_buf.copy_(torch.randn_like(kw_buf) * 0.3)
+        out_buf.zero_()
+        graph.replay()
+        expected_replay = fix.call(x_buf, q_norm=qn_g, k_norm=kn_g, cos=cos, sin=sin)
+        torch.testing.assert_close(out_buf, expected_replay, rtol=0, atol=0)
 
 
 @_gpu
@@ -1728,16 +1958,14 @@ def test_gpu_dense_weights_explicit_attention_backends(head_dim: int, dtype: tor
     with torch.no_grad():
         res_p = residual.clone()
         with _CapturePiperOps() as cap_p:
-            out_p = fix.call(x, cos=cos, sin=sin, residual=res_p, out=res_p, head_slices=2)
+            out_p = fix.call(x, cos=cos, sin=sin, residual=res_p, out=res_p)
         assert out_p is res_p
         assert any("piper_attention" in op for op in cap_p.ops)
         _assert_close_cos(out_p, ref_sdpa, cos_min=0.995, rtol=8e-2, atol=8e-2)
 
         res_s = residual.clone()
         with _CapturePiperOps() as cap_s:
-            out_s = fix.call(
-                x, cos=cos, sin=sin, attention="sdpa", residual=res_s, out=res_s, head_slices=2
-            )
+            out_s = fix.call(x, cos=cos, sin=sin, attention="sdpa", residual=res_s, out=res_s)
         assert out_s is res_s
         assert cap_s.ops == []
         torch.testing.assert_close(out_s, ref_sdpa, rtol=2e-2, atol=2e-2)
@@ -1780,9 +2008,7 @@ def test_gpu_quantized_weights_explicit_sdpa_backend() -> None:
         # 1) Homogeneous ConvRotInt8 + attention="sdpa" bypasses fused Piper attention kernels.
         res_buf = residual.clone()
         with _CapturePiperOps() as cap_i8:
-            out_i8 = fix.call(
-                x, cos=cos, sin=sin, attention="sdpa", residual=res_buf, out=res_buf, head_slices=2
-            )
+            out_i8 = fix.call(x, cos=cos, sin=sin, attention="sdpa", residual=res_buf, out=res_buf)
         assert out_i8 is res_buf
         assert cap_i8.ops
         assert not any("piper_attention" in op or "_piper_" in op for op in cap_i8.ops)
@@ -1862,7 +2088,6 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
     """Quantized projected_attention(..., out=...) compiles once under dynamic Inductor."""
     torch.manual_seed(503)
     fix = _make_fixture(256, 4, 4, 64, kind=weight_kind, seed=505)
-    head_slices = 2 if weight_kind == "int8" else 1
 
     def _run(
         inp: torch.Tensor, c: torch.Tensor, sn: torch.Tensor, res_out: torch.Tensor
@@ -1874,7 +2099,6 @@ def test_gpu_quantized_projected_attention_out_compiles_without_recompiles(
             attention=backend,
             residual=res_out,
             out=res_out,
-            head_slices=head_slices,
         )
 
     calls = []
@@ -2188,7 +2412,9 @@ def test_projected_attention_symint_workspace_bytes_in_fake_tensor_mode(
             )
             for _ in range(4)
         ]
-        norm = Norm.rms(torch.empty((64,), device="cuda", dtype=torch.bfloat16), eps=1e-5)
+        norm = Norm.rms(
+            torch.empty((64,), device="cuda", dtype=torch.bfloat16), eps=1e-5, weight_offset=1.0
+        )
         with torch.inference_mode():
             out_i8 = projected_attention(
                 x,

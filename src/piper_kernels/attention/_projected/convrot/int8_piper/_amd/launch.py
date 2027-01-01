@@ -91,16 +91,11 @@ def _iter_row_block_launches(
     head_dim: int,
     *,
     mask_full_tiles: bool = False,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
 ) -> Iterator[tuple[int, int, int, bool]]:
     """Yield ``(grid_x, row_blocks, row_block_offset, mask_rows)`` for RDNA4 128-col grids."""
     col_blocks = (heads * head_dim) // GLUON_BLOCK_N
     for row_blocks, row_block_offset, aligned_rows in resolve_row_block_launches(
-        sequence_rows,
-        GLUON_BLOCK_M,
-        start_row_block=start_row_block,
-        num_row_blocks=num_row_blocks,
+        sequence_rows, GLUON_BLOCK_M
     ):
         yield (
             row_blocks * col_blocks,
@@ -185,8 +180,6 @@ def launch_key(
             heads,
             head_dim,
             mask_full_tiles=mask_block_lengths,
-            start_row_block=operands.start_row_block,
-            num_row_blocks=operands.num_row_blocks,
         ):
             options = tail_options if mask_rows else launch.options
             int8_piper_project_key_amd_kernel[(grid_x, batch)](
@@ -245,8 +238,6 @@ def launch_value(
             heads,
             head_dim,
             mask_full_tiles=mask_block_lengths,
-            start_row_block=operands.start_row_block,
-            num_row_blocks=operands.num_row_blocks,
         ):
             int8_piper_project_value_amd_kernel[(grid_x, batch)](
                 operands.input_qdata,

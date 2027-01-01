@@ -23,27 +23,9 @@ DENSE_RATIO_PROFILE = _SparsePiperRatioProfile(())
 def resolve_row_block_launches(
     sequence_rows: int,
     block_m: int,
-    *,
-    start_row_block: int = 0,
-    num_row_blocks: int | None = None,
 ) -> tuple[tuple[int, int, bool], ...]:
-    """Return ``(row_blocks, row_block_offset, aligned_rows)`` launches for full or partial runs."""
+    """Return ``(row_blocks, row_block_offset, aligned_rows)`` launches for full and tail runs."""
     full_row_blocks = sequence_rows // block_m
-    if start_row_block != 0 or num_row_blocks is not None:
-        if start_row_block < 0:
-            raise ValueError("start_row_block must be non-negative")
-        if num_row_blocks is None:
-            if sequence_rows % block_m != 0:
-                raise ValueError("partial row-block launches require full block_m alignment")
-            block_count = full_row_blocks - start_row_block
-        else:
-            block_count = num_row_blocks
-        if block_count < 0 or start_row_block + block_count > full_row_blocks:
-            raise ValueError(
-                "partial row-block range must stay within full block_m blocks of sequence_length"
-            )
-        return ((block_count, start_row_block, True),) if block_count > 0 else ()
-
     launches: list[tuple[int, int, bool]] = []
     if full_row_blocks:
         launches.append((full_row_blocks, 0, True))
@@ -114,8 +96,6 @@ class SparseKeyOperands:
     block_lengths: torch.Tensor | None
     out: KeyOutput
     bias: torch.Tensor | None = None
-    start_row_block: int = 0
-    num_row_blocks: int | None = None
     emit_summaries: bool = True
 
 
@@ -130,8 +110,6 @@ class SparseValueOperands:
     block_lengths: torch.Tensor | None
     out: ValueOutput
     bias: torch.Tensor | None = None
-    start_row_block: int = 0
-    num_row_blocks: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,9 +139,6 @@ class SparseProjectionPlan:
         sequence_rows: int,
         input_features: int,
         heads: int,
-        *,
-        start_row_block: int = 0,
-        num_row_blocks: int | None = None,
     ) -> tuple[tuple[tuple[int, int, int], int, bool, bool], ...]:
         """Return ``(grid, row_block_offset, aligned_rows, aligned_projection)`` launches."""
         head_blocks = (heads + self.heads_per_program - 1) // self.heads_per_program
@@ -176,10 +151,7 @@ class SparseProjectionPlan:
                 aligned_rows and aligned_shape,
             )
             for row_blocks, row_block_offset, aligned_rows in resolve_row_block_launches(
-                sequence_rows,
-                self.block_m,
-                start_row_block=start_row_block,
-                num_row_blocks=num_row_blocks,
+                sequence_rows, self.block_m
             )
         )
 

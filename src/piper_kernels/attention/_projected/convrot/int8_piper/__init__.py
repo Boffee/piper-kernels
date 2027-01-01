@@ -10,11 +10,8 @@ Internal storage & buffering invariants:
 - **Bounded query windows & residual safety:** K/V stay global while Q and O-proj prep
   chunk under ``workspace_bytes`` (default 512 MiB, capped at 8192 rows, 128-aligned dense /
   64-aligned sparse). Unwritten output rows may serve as chunk scratch only when no fused
-  residual add is active and ``head_slices == 1`` (with output width >= merged attention
-  width); whenever a fused residual path is active (whether ``out`` is ``None``, distinct,
-  or ``residual``) or ``head_slices > 1``, the target holds live data so attention always
-  uses separate window buffers (up to 2 for overlap).
-- **Head slicing:** ``head_slices > 1`` runs K/V/O sequentially per slice, letting each slice
-  use the full ``workspace_bytes`` budget against its narrower head count and rounding sparse
-  keep budgets across all heads first.
+  residual add is active (with output width >= merged attention width); whenever a fused
+  residual path is active (whether ``out`` is ``None``, distinct, or ``residual``), the
+  target holds live data so attention always uses separate window buffers (up to 2 for
+  overlap).
 """

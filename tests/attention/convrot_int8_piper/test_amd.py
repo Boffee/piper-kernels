@@ -755,7 +755,7 @@ def test_amd_gluon_projections_match_triton_across_rotary_and_edge_modes(
 @pytest.mark.gpu
 @pytest.mark.skipif(not rdna4_available(), reason="requires Linux RDNA4 ROCm")
 @pytest.mark.parametrize(("head_dim", "heads", "rotary_dim"), [(64, 4, 48), (128, 3, 96)])
-def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, rotary_dim):
+def test_amd_gluon_public_window_and_bias_contracts(head_dim, heads, rotary_dim):
     torch.manual_seed(911)
     batch, sequence, width = 2, 256, 256
     qdata = torch.randint(-128, 128, (batch, sequence, width), device="cuda", dtype=torch.int8)
@@ -806,77 +806,11 @@ def test_amd_gluon_public_window_bias_and_partial_kv_contracts(head_dim, heads, 
     for left, right in zip(q_tail, q_masked, strict=True):
         assert torch.equal(left, right)
 
-    # Partial K/V launches preserve block_m=128 overlap and match full launches bitwise.
-    seq_kv = 384
-    qk_data = torch.randint(-128, 128, (1, seq_kv, width), device="cuda", dtype=torch.int8)
-    kv_scale = torch.rand((1, seq_kv), device="cuda") * 0.01 + 0.001
-    kv_angles = torch.rand((seq_kv, rotary_dim), device="cuda") * (2 * torch.pi)
-    k_cos, k_sin = kv_angles.cos(), kv_angles.sin()
-    assert (
-        _amd_plan(
-            qk_data, weights[1], operation="key", head_dim=head_dim, rotary_dim=rotary_dim
-        ).block_m
-        == 128
-    )
-    assert _amd_plan(qk_data, weights[2], operation="value", head_dim=head_dim).block_m == 128
-
-    k_full = _filled_outputs("key", "cuda", batch=1, heads=heads, storage=seq_kv, head_dim=head_dim)
-    k_split = _filled_outputs(
-        "key", "cuda", batch=1, heads=heads, storage=seq_kv, head_dim=head_dim
-    )
-    k_base = contracts.SparseKeyOperands(
-        input_qdata=qk_data,
-        input_scale=kv_scale,
-        weight_qdata=weights[1],
-        weight_scale=scales[1],
-        norm_weight=norm,
-        cos=k_cos,
-        sin=k_sin,
-        norm_epsilon=1e-5,
-        routing_mode=0,
-        block_lengths=None,
-        out=k_full,
-    )
-    amd_backend.BACKEND.project_key(k_base)
-    amd_backend.BACKEND.project_key(
-        replace(k_base, out=k_split, start_row_block=0, num_row_blocks=1)
-    )
-    amd_backend.BACKEND.project_key(
-        replace(k_base, out=k_split, start_row_block=1, num_row_blocks=None)
-    )
-    for left, right in zip(k_full, k_split, strict=True):
-        assert torch.equal(left, right)
-
-    v_full = _filled_outputs(
-        "value", "cuda", batch=1, heads=heads, storage=seq_kv, head_dim=head_dim
-    )
-    v_split = _filled_outputs(
-        "value", "cuda", batch=1, heads=heads, storage=seq_kv, head_dim=head_dim
-    )
-    v_base = contracts.SparseValueOperands(
-        input_qdata=qk_data,
-        input_scale=kv_scale,
-        weight_qdata=weights[2],
-        weight_scale=scales[2],
-        block_lengths=None,
-        out=v_full,
-        bias=bias_f32,
-    )
-    amd_backend.BACKEND.project_value(v_base)
-    amd_backend.BACKEND.project_value(
-        replace(v_base, out=v_split, start_row_block=1, num_row_blocks=2)
-    )
-    amd_backend.BACKEND.project_value(
-        replace(v_base, out=v_split, start_row_block=0, num_row_blocks=1)
-    )
-    for left, right in zip(v_full, v_split, strict=True):
-        assert torch.equal(left, right)
-
     seq_oversized = 192
     oversized_storage = seq_oversized + 128
     active_tiles = seq_oversized // _TILE_ROWS
-    v_in = qk_data[:, :seq_oversized].contiguous()
-    v_in_scale = kv_scale[:, :seq_oversized].contiguous()
+    v_in = torch.randint(-128, 128, (1, seq_oversized, width), device="cuda", dtype=torch.int8)
+    v_in_scale = torch.rand((1, seq_oversized), device="cuda") * 0.01 + 0.001
     v_exact = _filled_outputs(
         "value", "cuda", batch=1, heads=heads, storage=seq_oversized, head_dim=head_dim
     )

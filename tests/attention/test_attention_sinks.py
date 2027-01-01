@@ -710,19 +710,6 @@ def test_projected_attention_sdpa_sinks_cpu_and_gradcheck() -> None:
     out_full = projected_attention(
         x, wq, wk, wv, wo, head_dim=head_dim, attention="sdpa", is_causal=True, sinks=sinks
     )
-    out_sliced = projected_attention(
-        x,
-        wq,
-        wk,
-        wv,
-        wo,
-        head_dim=head_dim,
-        attention="sdpa",
-        is_causal=True,
-        head_slices=2,
-        sinks=sinks,
-    )
-    torch.testing.assert_close(out_full, out_sliced, atol=1e-12, rtol=1e-12)
     q_bshd = (x @ wq.T).view(batch, seq, hq, head_dim)
     k_bshd = (x @ wk.T).view(batch, seq, hkv, head_dim)
     v_bshd = (x @ wv.T).view(batch, seq, hkv, head_dim)
@@ -751,14 +738,12 @@ def test_projected_attention_sdpa_sinks_cpu_and_gradcheck() -> None:
 
 @pytest.mark.gpu
 @_REQUIRES_CONVROT_DENSE
-@pytest.mark.parametrize("head_slices", [1, 2])
 @pytest.mark.parametrize("strided_sinks", [False, True])
 def test_gpu_projected_attention_convrot_int8_dense_sinks(
-    head_slices: int,
     strided_sinks: bool,
 ) -> None:
-    """Verify fused ConvRot INT8 dense projected_attention forwards sinks across chunks & slices."""
-    torch.manual_seed(900 + head_slices * 10 + int(strided_sinks))
+    """Verify fused ConvRot INT8 dense projected_attention forwards sinks across chunks."""
+    torch.manual_seed(900 + int(strided_sinks))
     batch, seq, head_dim, hq, hkv = 1, 260, 128, 4, 2
     d_in = hq * head_dim
     x = torch.randn(batch, seq, d_in, device="cuda", dtype=torch.bfloat16) * 0.3
@@ -781,7 +766,7 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
         else torch.tensor([1.5, 20.0, -math.inf, 3.0], device="cuda", dtype=torch.float32)
     )
 
-    # Compare fused ConvRot INT8 dense fast path (workspace_bytes=1, head_slices) vs SDPA oracle.
+    # Compare fused ConvRot INT8 dense fast path (workspace_bytes=1) vs SDPA oracle.
     with torch.inference_mode():
         with capture_triton_launches() as launches:
             fast_out = projected_attention(
@@ -796,7 +781,6 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
                 cos=cos,
                 sin=sin,
                 workspace_bytes=1,
-                head_slices=head_slices,
                 sinks=sinks,
             )
             torch.cuda.synchronize()
@@ -817,7 +801,7 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
             sinks=sinks,
         )
         # Also test fused in-place gated residual + torch.compile(fullgraph=True, dynamic=True).
-        if head_slices == 2 and strided_sinks:
+        if strided_sinks:
             res_buf = x.clone()
             gate = torch.full((2, d_in), 0.5, device="cuda", dtype=torch.bfloat16)
             gate_idx = torch.zeros((batch * seq,), device="cuda", dtype=torch.int64)
@@ -839,7 +823,6 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
                     residual_gate_indices=gate_idx,
                     out=res,
                     workspace_bytes=1,
-                    head_slices=head_slices,
                     sinks=st,
                 )
 
@@ -851,14 +834,12 @@ def test_gpu_projected_attention_convrot_int8_dense_sinks(
 
 @pytest.mark.gpu
 @_REQUIRES_CONVROT_SPARSE
-@pytest.mark.parametrize("head_slices", [1, 2])
 @pytest.mark.parametrize("with_coarse", [False, True])
 def test_gpu_projected_attention_convrot_int8_sparse_sinks(
-    head_slices: int,
     with_coarse: bool,
 ) -> None:
     """Verify fused ConvRot INT8 sparse projected_attention forwards sinks before coarse."""
-    torch.manual_seed(950 + head_slices * 10 + int(with_coarse))
+    torch.manual_seed(950 + int(with_coarse))
     batch, seq, head_dim, heads = 1, 192, 128, 4
     d_in = heads * head_dim
     x = torch.randn(batch, seq, d_in, device="cuda", dtype=torch.bfloat16) * 0.3
@@ -901,7 +882,6 @@ def test_gpu_projected_attention_convrot_int8_sparse_sinks(
                 coarse_gate_weight=cg_w,
                 coarse_scale=(head_dim**-0.5) if with_coarse else None,
                 workspace_bytes=1,
-                head_slices=head_slices,
                 sinks=sinks,
             )
             torch.cuda.synchronize()
@@ -921,7 +901,6 @@ def test_gpu_projected_attention_convrot_int8_sparse_sinks(
             sparse_key_blocks=2,
             coarse_gate_weight=cg_hp,
             coarse_scale=(head_dim**-0.5) if with_coarse else None,
-            head_slices=1,
             sinks=sinks,
         )
     torch.testing.assert_close(fast_out, general_ref, atol=6e-2, rtol=6e-2)

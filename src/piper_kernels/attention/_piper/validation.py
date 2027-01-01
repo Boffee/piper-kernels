@@ -254,28 +254,6 @@ def normalize_shared_force_blocks(
     return indices, counts
 
 
-def slice_force_blocks_for_heads(
-    indices: torch.Tensor | None,
-    counts: torch.Tensor | None,
-    *,
-    start_head: int,
-    end_head: int,
-    total_heads: int,
-) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Slice 4-D/3-D per-head block routes to ``[start_head, end_head)``."""
-    if indices is None or counts is None or indices.ndim == 2 or indices.shape[1] == 1:
-        return indices, counts
-    h_route = indices.shape[1]
-    group = total_heads // h_route
-    if start_head % group != 0 or end_head % group != 0:
-        raise ValueError(
-            "head_slices must align with forced block head groups "
-            f"(route heads={h_route}, query heads={total_heads})"
-        )
-    rh0, rh1 = start_head // group, end_head // group
-    return indices[:, rh0:rh1], counts[:, rh0:rh1]
-
-
 def build_portable_force_block_bitmask(
     indices: torch.Tensor, counts: torch.Tensor, sparse_key_blocks: int
 ) -> torch.Tensor:
@@ -749,7 +727,6 @@ __all__ = [
     "normalize_shared_force_blocks",
     "normalize_window_bounds",
     "quantized_attention_output_sequence_length",
-    "slice_force_blocks_for_heads",
     "valid_block_rows",
     "validate_block_lengths",
     "validate_coarse_key_blocks",

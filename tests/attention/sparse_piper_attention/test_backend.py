@@ -503,6 +503,27 @@ def test_quantized_unsupported_backend_rejects_before_allocating_routes(monkeypa
         dispatch.prepare_quantized_sparse_piper_context(**arguments)
 
 
+def test_quantized_context_explicit_num_query_heads_expands_scalar_and_validates_vector():
+    arguments = _quantized_context_arguments()
+    scalar_args = {**arguments, "ratio_profile": SparsePiperConfig(0.5)._ratio_profile}
+    ctx = dispatch.prepare_quantized_sparse_piper_context(
+        **scalar_args,
+        num_query_heads=4,
+        backend=nv_backend.BACKEND,
+    )
+    assert ctx.kernel_context.num_query_heads == 4
+    assert ctx.route_layout is not None
+    assert ctx.route_layout.head_keep_blocks.numel() == 4
+
+    vec_args = {**arguments, "ratio_profile": SparsePiperConfig([0.5, 0.5])._ratio_profile}
+    with pytest.raises(ValueError, match="one value per head"):
+        dispatch.prepare_quantized_sparse_piper_context(
+            **vec_args,
+            num_query_heads=4,
+            backend=nv_backend.BACKEND,
+        )
+
+
 @pytest.mark.parametrize("is_amd", [False, True])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 @pytest.mark.parametrize("defect", [None, "shape", "dtype", "strides"])
@@ -860,20 +881,6 @@ def test_quantized_context_and_query_prep_validation_contracts(monkeypatch) -> N
                 **huge_args,
                 coarse_scale=0.125,
                 coarse_key_blocks=huge_blocks,
-                backend=nv_backend.BACKEND,
-            )
-
-    # 2c. Zero-ratio non-scalar profiles also reject out-of-range head slices.
-    for start_head, end_head in ((0, 4), (-1, 1)):
-        zero_args = _quantized_context_arguments()
-        zero_args["ratio_profile"] = SparsePiperConfig((0.0, 0.0))._ratio_profile
-        with pytest.raises(ValueError, match="head slice range"):
-            dispatch.prepare_quantized_sparse_piper_context(
-                **zero_args,
-                force_block_indices=torch.zeros((2, 1), dtype=torch.int32),
-                force_block_counts=torch.ones((2,), dtype=torch.int32),
-                start_head=start_head,
-                end_head=end_head,
                 backend=nv_backend.BACKEND,
             )
 

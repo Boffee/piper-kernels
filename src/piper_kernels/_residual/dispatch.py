@@ -161,12 +161,11 @@ def build_fused_residual(
     residual_gate: torch.Tensor | None = None,
     residual_gate_indices: torch.Tensor | None = None,
     python_indexing: bool = False,
-    force_unit: bool = False,
 ) -> ResidualAdd | None:
     """Construct a ``ResidualAdd`` when ``target`` and gate match the fused epilogue contract."""
     if not target.is_contiguous():
         return None
-    if force_unit or residual_gate is None:
+    if residual_gate is None:
         gate = target.new_ones((1, out_features))
         indices = torch.zeros((rows,), dtype=torch.int32, device=target.device)
         return ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
