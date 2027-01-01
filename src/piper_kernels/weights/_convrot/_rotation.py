@@ -31,7 +31,7 @@ def _rotate_groups_butterfly(
             stride,
         )
         # Scale by 0.5 per H4 stage and pair additions identically to
-        # weights/_convrot/kernels.py:rotate_hadamard_stage(..., normalize=True)
+        # weights/_convrot/kernels/_hadamard.py:rotate_hadamard_stage(..., normalize=True)
         # so FP32 values near FLT_MAX do not overflow before final normalization.
         first, second, third, fourth = (stage * 0.5).unbind(-2)
         p = first + second
@@ -68,7 +68,7 @@ def rotate_groups(
     ):
         flat = value.reshape(-1, features).resolve_neg().contiguous()
         rotated = torch.empty(flat.shape, dtype=out_dtype, device=flat.device)
-        rotate_input(flat, rotated, group_size, num_warps=4)
+        rotate_input(flat, rotated, group_size)
         return rotated.reshape(value.shape)
     return _rotate_groups_butterfly(value, group_size, out_dtype=out_dtype)
 

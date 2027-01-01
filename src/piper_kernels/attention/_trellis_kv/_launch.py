@@ -14,7 +14,7 @@ import triton
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
-from piper_kernels.weights._convrot.int8.dispatch import ConvRotHeadEpilogue
+from piper_kernels.weights._convrot.int8._head_epilogue import ConvRotHeadEpilogue
 
 from .contracts import (
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
@@ -743,8 +743,8 @@ def launch_reduce_and_epilogue_stage(
     attn_gate: torch.Tensor | None,
     convrot_group_size: int,
     convrot_input_scale: torch.Tensor | None,
-) -> None:
-    """Run optional pre-reduce, Split-KV unrotate/reduce, and ConvRot INT8 quantization."""
+) -> torch.Tensor | None:
+    """Run optional pre-reduce, Split-KV unrotate/reduce, and fused ConvRot INT8 epilogue."""
     dev = ctx.query.device
     inp = ctx.inp
     plan = ctx.plan
@@ -829,7 +829,8 @@ def launch_reduce_and_epilogue_stage(
             **epilogue_and_reduce_kwargs,
         )
     if epilogue is not None:
-        epilogue.finalize()
+        return epilogue.finalize()
+    return None
 
 
 __all__ = [

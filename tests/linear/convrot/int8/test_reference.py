@@ -59,7 +59,7 @@ def test_int8_normalization_avoids_bfloat16_double_rounding(device) -> None:
 
         output = torch.empty_like(expected)
         output_scale = torch.empty_like(scale)
-        int8_weight_dispatch.quantize_input(values, output, output_scale, num_warps=4)
+        int8_weight_dispatch.quantize_input(values, output, output_scale)
         assert torch.equal(output, expected)
         torch.testing.assert_close(output_scale, scale)
 

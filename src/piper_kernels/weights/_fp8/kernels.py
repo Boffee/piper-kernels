@@ -14,9 +14,7 @@ from piper_kernels._triton.fp8 import decode_fp8_f32
 @triton.jit(
     do_not_specialize=[
         "rows_per_slot",
-        "cols",
         "tiles_per_row",
-        "q_slot_stride",
         "s_slot_stride",
         "s_row_stride",
         "block_m",
@@ -38,30 +36,34 @@ def fp8_dequantize_kernel(
     tile_cols: tl.constexpr,
     is_e5m2: tl.constexpr,
     unit_scale_k: tl.constexpr,
+    block_k_shift: tl.constexpr = -1,
+    native_fp8: tl.constexpr = False,
 ):
     """Dequantize 2-D or 3-D (including outer-strided) FP8 weights directly into ``output``."""
-    tile_id = tl.program_id(0).to(tl.int64)
-    tile_in_row = tile_id % tiles_per_row
-    flat_row = tile_id // tiles_per_row
+    pid = tl.program_id(0).to(tl.int64)
+    flat_row = pid // tiles_per_row
+    tile_in_row = pid - flat_row * tiles_per_row
     slot = flat_row // rows_per_slot
     row_in_slot = flat_row - slot * rows_per_slot
 
-    col_ids = tile_in_row * tile_cols + tl.arange(0, tile_cols).to(tl.int64)
-    col_mask = col_ids < cols
-    q_off = slot * q_slot_stride + row_in_slot * cols + col_ids
-    raw_u8 = tl.load(qdata_ptr + q_off, mask=col_mask, other=0)
-    q_vals = decode_fp8_f32(raw_u8, is_e5m2=is_e5m2)
+    col_base = tile_in_row * tile_cols
+    offs = tl.arange(0, tile_cols)
+    col_mask = col_base + offs < cols
+    q_base = qdata_ptr + slot * q_slot_stride + row_in_slot * cols + col_base
+    raw_u8 = tl.load(q_base + offs, mask=col_mask, other=0)
+    q_vals = decode_fp8_f32(raw_u8, is_e5m2=is_e5m2, native_fp8=native_fp8)
 
     s_row = row_in_slot // block_m
     s_base = slot * s_slot_stride + s_row * s_row_stride
     if unit_scale_k:
         scale_f32 = tl.load(scale_ptr + s_base).to(tl.float32)
     else:
-        s_cols = col_ids // block_k
+        col_ids = col_base + offs.to(tl.int64)
+        s_cols = col_ids >> block_k_shift if block_k_shift >= 0 else col_ids // block_k
         scale_f32 = tl.load(scale_ptr + s_base + s_cols, mask=col_mask, other=1.0).to(tl.float32)
 
     out_vals = (q_vals * scale_f32).to(output_ptr.dtype.element_ty)
-    tl.store(output_ptr + flat_row * cols + col_ids, out_vals, mask=col_mask)
+    tl.store(output_ptr + flat_row * cols + col_base + offs, out_vals, mask=col_mask)
 
 
 __all__ = ["fp8_dequantize_kernel"]

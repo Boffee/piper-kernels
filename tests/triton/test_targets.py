@@ -19,6 +19,7 @@ from piper_kernels._triton._amd.accumulator_seed import (
 )
 from piper_kernels._triton.grid import (
     dodge_rdna4_wave_cliff,
+    select_row_tile_config,
     warp32_launch_config,
 )
 from piper_kernels._triton.targets import (
@@ -62,6 +63,7 @@ def test_cpu_supports_no_accelerator_features() -> None:
     assert not target.is_supported
     assert not target.supports_tma
     assert not target.supports_pdl
+    assert not target.supports_native_fp8_cvt
     assert target.max_shared_mem_bytes is None
     assert target.resolve_tuning({"cpu": 1}) is None
 
@@ -103,6 +105,7 @@ def test_nvidia_explicit_accelerator_capabilities(
     assert target.is_supported is supported
     assert target.supports_tma is tma_pdl
     assert target.supports_pdl is tma_pdl
+    assert target.supports_native_fp8_cvt is (arch in ("sm89", "sm120", "sm121"))
     assert target.max_shared_mem_bytes == smem_bytes
     table = {name: name for name in SUPPORTED_NVIDIA_ARCHITECTURES}
     assert target.resolve_tuning(table) == (arch if supported else None)
@@ -131,6 +134,7 @@ def test_amd_platform_and_tuning_resolution(
         assert target.is_supported is expected_supported
         assert not target.supports_tma
         assert not target.supports_pdl
+        assert not target.supports_native_fp8_cvt
         assert target.max_shared_mem_bytes == 65_536
         assert target.resolve_tuning(amd_table) == (supported_hip if expected_supported else None)
         assert target.resolve_tuning(nv_table) is None
@@ -523,6 +527,13 @@ def test_rdna4_wave_grid_scales_period_by_target_and_live_wgps() -> None:
     padded = dodge_rdna4_wave_cliff(256, 4, target=gfx1200)
     assert dodge_rdna4_wave_cliff(padded, 4, target=gfx1200) == padded
     assert dodge_rdna4_wave_cliff(8, 1024, target=gfx1200) == 8
+
+    assert select_row_tile_config(16) == (256, 1)
+    assert select_row_tile_config(256) == (256, 1)
+    assert select_row_tile_config(257) == (512, 2)
+    assert select_row_tile_config(512) == (512, 2)
+    assert select_row_tile_config(513) == (1024, 4)
+    assert select_row_tile_config(4096) == (1024, 4)
 
     # warp32_launch_config dodges RDNA4 wave cliffs both with and without warp32 rotation.
     assert warp32_launch_config(gfx1200, 256, 1024, 256, default_num_warps=4) == (True, 4, 260)

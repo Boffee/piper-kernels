@@ -104,6 +104,7 @@ max-complexity = 20
 "benchmarks/*.py" = ["T201"]
 "benchmarks/**/*.py" = ["TID251"]
 "scripts/**/*.py" = ["TID251"]
+"src/piper_kernels/_input_activations/gated_rounding.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]
 "src/piper_kernels/_triton/collectives.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]
 "src/piper_kernels/_triton/fp8.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]
 "src/piper_kernels/_triton/primitives.py" = ["ANN", "PLR0912", "PLR0913", "PLR0915", "PLR0917"]

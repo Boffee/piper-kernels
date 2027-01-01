@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from piper_kernels._triton.primitives import gdc_launch_dependents, splitk_tile_bounds
-from piper_kernels.weights._convrot.kernels import convrot_store_head_epilogue
+from piper_kernels.weights._convrot.int8.kernels import convrot_store_head_epilogue
 
 _LOG2E: tl.constexpr = tl.constexpr(1.4426950408889634)
 _LN2: tl.constexpr = tl.constexpr(0.6931471805599453)

@@ -39,9 +39,6 @@ class LinearExecutionPlan:
     """Host-side preparation and GEMM choices for one ConvRot INT8 invocation."""
 
     fuse_rotation_quantization: bool
-    fused_num_warps: int
-    rotation_num_warps: int
-    quantization_num_warps: int
     gemm_block_m: int
     gemm_block_n: int
     gemm_block_k: int

@@ -1,8 +1,4 @@
-"""Pure Triton ConvRot Hadamard rotation kernels and activated row loaders.
-
-The portable contract is in ``_rotation``. ConvRot weight updates and
-activation preparation share these primitives.
-"""
+"""Pure Triton ConvRot INT8 head-epilogue device helper and parallel quantize kernels."""
 
 # Triton's JIT launcher and constexpr options are not fully represented in its typing surface.
 # pyright: reportArgumentType=false, reportAssignmentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false, reportIndexIssue=false, reportOperatorIssue=false, reportOptionalMemberAccess=false
@@ -12,7 +8,6 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from piper_kernels._input_activations.kernels import apply_unary_activation, swiglu
 from piper_kernels._triton.primitives import (
     arrive_last_cta,
     gdc_launch_dependents,
@@ -20,162 +15,7 @@ from piper_kernels._triton.primitives import (
     int8_scale_from_max,
     round_to_int8,
 )
-from piper_kernels._triton.warp32 import rotate_hadamard_warp32
-
-
-@triton.jit
-def rotate_hadamard_stage(
-    values,
-    block_size: tl.constexpr,
-    stride: tl.constexpr,
-    normalize: tl.constexpr = False,
-):
-    """Apply one H4 factor with eight additions per independent quartet."""
-    if normalize:
-        values = values * 0.5
-    outer: tl.constexpr = block_size // (4 * stride)
-    grouped = tl.reshape(values, (outer, 4, stride))
-    quartets = tl.permute(grouped, (0, 2, 1))
-    paired = tl.reshape(quartets, (outer, stride, 2, 2))
-    ac, bd = tl.split(paired)
-    a, c = tl.split(ac)
-    b, d = tl.split(bd)
-    p = a + b
-    q = a - b
-    r = c + d
-    s = c - d
-    y0 = p + s
-    y1 = p - s
-    y2 = q + r
-    y3 = r - q
-    y02 = tl.join(y0, y2)
-    y13 = tl.join(y1, y3)
-    transformed = tl.reshape(tl.join(y02, y13), (outer, stride, 4))
-    transformed = tl.permute(transformed, (0, 2, 1))
-    return tl.reshape(transformed, (block_size,))
-
-
-@triton.jit
-def rotate_hadamard_groups(
-    values,
-    block_size: tl.constexpr,
-    group_size: tl.constexpr,
-    normalize: tl.constexpr = False,
-    use_warp32: tl.constexpr = False,
-    accelerator_backend: tl.constexpr = "",
-):
-    """Apply every H4 factor within independent ConvRot groups."""
-    if use_warp32:
-        return rotate_hadamard_warp32(
-            values, block_size, group_size, normalize, accelerator_backend
-        )
-    values = rotate_hadamard_stage(values, block_size, tl.constexpr(1), normalize)
-    values = rotate_hadamard_stage(values, block_size, tl.constexpr(4), normalize)
-    if group_size >= 64:
-        values = rotate_hadamard_stage(values, block_size, tl.constexpr(16), normalize)
-    if group_size >= 256:
-        values = rotate_hadamard_stage(values, block_size, tl.constexpr(64), normalize)
-    return values
-
-
-@triton.jit
-def load_activated_rotated_chunk(
-    input_ptr,
-    input_row_offset,
-    row_width,
-    chunk_start,
-    chunk_offsets,
-    chunk_size: tl.constexpr,
-    group_size: tl.constexpr,
-    inverse_sqrt_group: tl.constexpr,
-    activation_fn: tl.constexpr,
-    accelerator_backend: tl.constexpr,
-    up_first: tl.constexpr = False,
-    normalize_per_stage: tl.constexpr = False,
-    gate_bound=0.0,
-    up_bound=0.0,
-    gate_alpha=1.0,
-    up_bias=0.0,
-    input_softcap=1.0,
-    is_clamped: tl.constexpr = False,
-    has_affine: tl.constexpr = False,
-    has_softcap: tl.constexpr = False,
-    use_warp32: tl.constexpr = False,
-):
-    """Load, optionally activate, and rotate one group-aligned row slice."""
-    offsets = chunk_start + chunk_offsets
-    mask = offsets < row_width
-    if activation_fn == "swiglu":
-        first = tl.load(
-            input_ptr + input_row_offset + offsets,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        second = tl.load(
-            input_ptr + input_row_offset + row_width + offsets,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        values = first if up_first else second
-        gate = second if up_first else first
-    else:
-        values = tl.load(
-            input_ptr + input_row_offset + offsets,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        gate = values
-
-    if activation_fn == "swiglu":
-        values = swiglu(
-            values,
-            gate,
-            gate_bound=gate_bound,
-            up_bound=up_bound,
-            gate_alpha=gate_alpha,
-            up_bias=up_bias,
-            is_clamped=is_clamped,
-            has_affine=has_affine,
-        )
-    else:
-        values = apply_unary_activation(
-            values,
-            activation_fn,
-            accelerator_backend,
-            input_softcap=input_softcap,
-            has_softcap=has_softcap,
-        )
-
-    values = rotate_hadamard_groups(
-        values,
-        chunk_size,
-        group_size,
-        normalize=normalize_per_stage,
-        use_warp32=use_warp32,
-        accelerator_backend=accelerator_backend,
-    )
-    if not normalize_per_stage:
-        values *= inverse_sqrt_group
-    return values
-
-
-@triton.jit
-def convrot_rotate_groups_kernel(
-    input_ptr,
-    output_ptr,
-    row_width,
-    groups_per_row,
-    group_size: tl.constexpr,
-):
-    group_id = tl.program_id(0)
-    row = group_id // groups_per_row
-    group = group_id % groups_per_row
-    offsets = tl.arange(0, group_size)
-    row_offset = row.to(tl.int64) * row_width
-    pointers = input_ptr + row_offset + group * group_size + offsets
-    values = tl.load(pointers).to(tl.float32)
-    values = rotate_hadamard_groups(values, group_size, group_size, normalize=True)
-    tl.store(output_ptr + row_offset + group * group_size + offsets, values)
+from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
 
 
 @triton.jit
@@ -376,7 +216,7 @@ def convrot_store_head_epilogue(
 
 
 @triton.jit
-def convrot_quantize_head_groups_kernel(
+def convrot_int8_quantize_head_groups_kernel(
     rot_buf_ptr,  # [total_tokens, Hq, D] fp32 (already ConvRot H4-rotated)
     grp_amax_ptr,  # [total_tokens, Hq] fp32 (per-head absmax)
     qdata_ptr,  # [total_tokens, Hq * D] int8
@@ -410,7 +250,7 @@ def convrot_quantize_head_groups_kernel(
 
 
 @triton.jit
-def convrot_quantize_head_stride64_kernel(
+def convrot_int8_quantize_head_stride64_kernel(
     rot_buf_ptr,  # [total_tokens, num_groups * 256] fp32 (H4(64) per 128-elem head)
     static_scale_ptr,
     qdata_ptr,  # [total_tokens, num_groups * 256] int8
@@ -441,11 +281,7 @@ def convrot_quantize_head_stride64_kernel(
 
 
 __all__ = [
-    "convrot_quantize_head_groups_kernel",
-    "convrot_quantize_head_stride64_kernel",
-    "convrot_rotate_groups_kernel",
+    "convrot_int8_quantize_head_groups_kernel",
+    "convrot_int8_quantize_head_stride64_kernel",
     "convrot_store_head_epilogue",
-    "load_activated_rotated_chunk",
-    "rotate_hadamard_groups",
-    "rotate_hadamard_stage",
 ]

@@ -85,6 +85,15 @@ def warp32_num_warps(block_size: int) -> int:
     return 16
 
 
+def select_row_tile_config(row_width: int) -> tuple[int, int]:
+    """Return ``(tile_cols, num_warps)`` maintaining 8 elements/lane on 32-lane warps/waves."""
+    if row_width <= 256:
+        return 256, 1
+    if row_width <= 512:
+        return 512, 2
+    return 1024, 4
+
+
 @overload
 def warp32_launch_config(
     target: AcceleratorTarget,
@@ -157,6 +166,7 @@ __all__ = [
     "can_fuse_all_reduce_rows",
     "dodge_rdna4_wave_cliff",
     "select_block_grid",
+    "select_row_tile_config",
     "supports_warp32_rotation",
     "warp32_launch_config",
     "warp32_num_warps",

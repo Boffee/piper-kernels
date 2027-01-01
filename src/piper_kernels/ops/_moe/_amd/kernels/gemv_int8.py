@@ -11,7 +11,7 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from piper_kernels._input_activations.kernels import (
+from piper_kernels._input_activations.gated_rounding import (
     gluon_swiglu,
     round_logical_dtype,
 )

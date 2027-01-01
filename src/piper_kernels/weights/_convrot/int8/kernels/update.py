@@ -10,13 +10,11 @@ import triton
 import triton.language as tl
 
 from piper_kernels._stochastic_quantization.kernels import stochastic_round_to_int
-from piper_kernels._triton.primitives import int8_scale_from_max
-from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
+from piper_kernels._triton.primitives import int8_scale_from_max, round_to_int8
 
-from .quantize import quantize_int8
-
-# Shared conservative schedule for fused addmm_; only block_n varies with group_size.
+# Shared schedule for fused addmm_ (right factor is pre-rotated once on the host).
 ADDMM_BLOCK_M = 16
+ADDMM_BLOCK_N = 128
 ADDMM_BLOCK_K = 32
 ADDMM_NUM_WARPS = 4
 ADDMM_NUM_STAGES = 1
@@ -69,7 +67,7 @@ def convrot_int8_requantize_update_rows_kernel(
         int8_scale_from_max(tl.max(tl.abs(values).to(tl.float32), axis=0), reciprocal_scale),
         1e-30,
     )
-    quantized = quantize_int8(values, scale)
+    quantized = round_to_int8(values.to(tl.float32) / scale)
     if stochastic:
         stochastic_scaled = values.to(tl.float32) / scale
         logical_offsets = (row_i64 + start_row) * row_width + offsets_i64
@@ -89,25 +87,22 @@ def convrot_int8_requantize_update_rows_kernel(
     tl.store(scale_ptr + row_i64 * stride_scale_row, scale)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows_count", "rank", "stride_a_row", "rounding_seed"])
 def convrot_int8_merge_lora_tiles_kernel(
     q_ptr,
     scale_ptr,
     new_scale_ptr,
     mat1_ptr,
-    mat2_ptr,
+    rotated_mat2_ptr,
     maxima_ptr,
     rows_count,
-    row_width: tl.constexpr,
-    rank: tl.constexpr,
-    stride_a_row: tl.constexpr,
-    stride_a_col: tl.constexpr,
-    stride_b_row: tl.constexpr,
-    stride_b_col: tl.constexpr,
+    row_width: tl.int64,
+    rank: tl.int64,
+    stride_a_row: tl.int64,
+    stride_a_col: tl.int64,
     beta,
     alpha,
     rounding_seed,
-    group_size: tl.constexpr,
     matmul_dtype: tl.constexpr,
     has_base: tl.constexpr,
     stochastic: tl.constexpr,
@@ -118,14 +113,13 @@ def convrot_int8_merge_lora_tiles_kernel(
     block_n: tl.constexpr,
     block_k: tl.constexpr,
 ):
-    """Rotate, multiply, and merge a tile; retain only maxima between passes."""
+    """Multiply ``mat1`` with pre-rotated ``mat2`` and merge a tile; retain only maxima."""
     rows = (tl.program_id(0) * block_m + tl.arange(0, block_m)).to(tl.int64)
     tile = tl.program_id(1)
     columns = (tile * block_n + tl.arange(0, block_n)).to(tl.int64)
     valid = (rows[:, None] < rows_count) & (columns[None, :] < row_width)
     reduction = tl.arange(0, block_k)
     product = tl.full((block_m, block_n), 0.0, tl.float32)
-    logical_dtype: tl.constexpr = mat2_ptr.dtype.element_ty
     for start in range(tl.cdiv(rank, block_k)):
         k = (start * block_k + reduction).to(tl.int64)
         left = tl.load(
@@ -134,16 +128,10 @@ def convrot_int8_merge_lora_tiles_kernel(
             0.0,
         ).to(matmul_dtype)
         right = tl.load(
-            mat2_ptr + k[:, None] * stride_b_row + columns[None, :] * stride_b_col,
+            rotated_mat2_ptr + k[:, None] * row_width + columns[None, :],
             (k[:, None] < rank) & (columns[None, :] < row_width),
             0.0,
-        ).to(tl.float32)
-        rotated = rotate_hadamard_groups(
-            tl.reshape(right, (block_k * block_n,)), block_k * block_n, group_size
-        )
-        right = tl.reshape(rotated * (group_size**-0.5), (block_k, block_n))
-        # Match materialized rotation, autocast, and GEMM-result rounding.
-        right = right.to(logical_dtype).to(matmul_dtype)
+        ).to(matmul_dtype)
         product = tl.dot(
             left,
             right,
@@ -173,7 +161,7 @@ def convrot_int8_merge_lora_tiles_kernel(
             )
         else:
             scale = tl.load(new_scale_ptr + rows, rows < rows_count, 1.0)
-        quantized = quantize_int8(values, scale[:, None])
+        quantized = round_to_int8(values.to(tl.float32) / scale[:, None])
         if stochastic:
             quantized = stochastic_round_to_int(
                 values / scale[:, None],
@@ -191,6 +179,7 @@ def convrot_int8_merge_lora_tiles_kernel(
 __all__ = [
     "ADDMM_BLOCK_K",
     "ADDMM_BLOCK_M",
+    "ADDMM_BLOCK_N",
     "ADDMM_NUM_STAGES",
     "ADDMM_NUM_WARPS",
     "convrot_int8_merge_lora_tiles_kernel",

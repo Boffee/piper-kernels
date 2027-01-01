@@ -27,7 +27,7 @@ from piper_kernels.attention._trellis_kv.contracts import (
     TRELLIS_KV_STATE_BITS,
     AttentionInputs,
 )
-from piper_kernels.weights._convrot import kernels as _convrot_kernels
+from piper_kernels.weights._convrot.int8 import kernels as _convrot_kernels
 
 from . import _compile_specs as _cs
 
@@ -472,7 +472,7 @@ def test_trellis_kv_amd_aux_kernels_zero_spills(kind: str, spec: tuple[Any, ...]
     if kind == "quant_groups":
         head_dim, heads_pad = spec
         src = ASTSource(
-            _convrot_kernels.convrot_quantize_head_groups_kernel,
+            _convrot_kernels.convrot_int8_quantize_head_groups_kernel,
             _cs.QUANT_GROUPS_SIG,
             constexprs={
                 "num_heads_pad": heads_pad,
@@ -488,7 +488,7 @@ def test_trellis_kv_amd_aux_kernels_zero_spills(kind: str, spec: tuple[Any, ...]
         return
     groups_pad, nw, static_scale = spec
     src = ASTSource(
-        _convrot_kernels.convrot_quantize_head_stride64_kernel,
+        _convrot_kernels.convrot_int8_quantize_head_stride64_kernel,
         _cs.QUANT_STRIDE64_SIG,
         constexprs={
             "num_groups_pad": groups_pad,

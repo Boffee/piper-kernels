@@ -11,10 +11,7 @@ from piper_kernels._triton.targets import (
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import select_tile
-from piper_kernels.weights._convrot.int8._packing import (
-    fused_preparation_chunks,
-    fused_preparation_warps,
-)
+from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
 from .._launch import try_launch_int8_multi
 from .._planning import select_int8_split_k
@@ -149,7 +146,6 @@ class AmdBackend:
         if in_features <= 0:
             raise ValueError("ConvRot preparation row width must be positive")
         fused_chunks = fused_preparation_chunks(in_features)
-        fused_num_warps = 4 if fused_chunks is None else fused_preparation_warps(fused_chunks[1])
         if not rows or not out_features:
             cfg = max(
                 arch.gemm.tiles,
@@ -172,9 +168,6 @@ class AmdBackend:
             )
         return LinearExecutionPlan(
             fuse_rotation_quantization=fused_chunks is not None,
-            fused_num_warps=fused_num_warps,
-            rotation_num_warps=4,
-            quantization_num_warps=4,
             gemm_block_m=cfg.block_m,
             gemm_block_n=cfg.block_n,
             gemm_block_k=cfg.block_k,

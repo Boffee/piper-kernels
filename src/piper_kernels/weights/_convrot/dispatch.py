@@ -9,11 +9,14 @@ import math
 
 import torch
 
+from piper_kernels._triton import runtime
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.grid import select_row_tile_config, supports_warp32_rotation
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import AcceleratorTarget
 
 from .int8.kernels.dequantize import convrot_int8_dequantize_groups_kernel
-from .kernels import convrot_rotate_groups_kernel
+from .kernels.rotate import convrot_rotate_groups_kernel
 
 
 def dequantize_convrot_int8_out(
@@ -26,8 +29,8 @@ def dequantize_convrot_int8_out(
     if out.numel() == 0:
         return
     row_width = int(qdata.shape[-1])
-    tile_cols = math.gcd(row_width, 256)
-    tiles_per_row = row_width // tile_cols
+    tile_cols, num_warps = select_row_tile_config(row_width)
+    tiles_per_row = runtime.cdiv(row_width, tile_cols)
     if qdata.ndim == 2:
         total_flat_rows = int(qdata.shape[0])
         rows_per_slot = total_flat_rows
@@ -47,7 +50,8 @@ def dequantize_convrot_int8_out(
         q_slot_stride = 0
         s_slot_stride = 0
 
-    fence_opts = lds_only_fence_options(qdata.device)
+    target = AcceleratorTarget.from_device(qdata.device)
+    use_warp32 = supports_warp32_rotation(target, tile_cols, group_size)
     with device_context(qdata.device):
         convrot_int8_dequantize_groups_kernel[(total_flat_rows * tiles_per_row,)](
             qdata,
@@ -61,8 +65,10 @@ def dequantize_convrot_int8_out(
             tile_cols=tile_cols,
             group_size=group_size,
             spatial_size=spatial_size,
-            num_warps=4,
-            **fence_opts,
+            use_warp32=use_warp32,
+            accelerator_backend=target.backend,
+            num_warps=num_warps,
+            **lds_only_fence_options(target),
         )
 
 
@@ -70,22 +76,27 @@ def rotate_input(
     input: torch.Tensor,  # noqa: A002 - match linear terminology
     rotated: torch.Tensor,
     group_size: int,
-    *,
-    num_warps: int,
 ) -> None:
     """Materialize a grouped ConvRot transform into caller-owned storage."""
-    rows, features = input.shape
-    groups_per_row = features // group_size
-    fence_opts = lds_only_fence_options(input.device)
+    if input.numel() == 0:
+        return
+    rows, features = int(input.shape[0]), int(input.shape[1])
+    tile_cols, num_warps = select_row_tile_config(features)
+    tiles_per_row = runtime.cdiv(features, tile_cols)
+    target = AcceleratorTarget.from_device(input.device)
+    use_warp32 = supports_warp32_rotation(target, tile_cols, group_size)
     with device_context(input.device):
-        convrot_rotate_groups_kernel[(rows * groups_per_row,)](
+        convrot_rotate_groups_kernel[(rows * tiles_per_row,)](
             input,
             rotated,
             features,
-            groups_per_row,
+            tiles_per_row,
+            tile_cols=tile_cols,
             group_size=group_size,
+            use_warp32=use_warp32,
+            accelerator_backend=target.backend,
             num_warps=num_warps,
-            **fence_opts,
+            **lds_only_fence_options(target),
         )
 
 

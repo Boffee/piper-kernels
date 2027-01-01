@@ -24,6 +24,7 @@ from torch.nn import functional as F  # noqa: N812
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator_seed
+from piper_kernels._triton.grid import warp32_num_warps
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import Activation, linear_projections
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_dispatch
@@ -32,6 +33,7 @@ from piper_kernels.ops._linear.convrot.int8._amd import backend as amd_backend_m
 from piper_kernels.ops._linear.convrot.int8._amd import tuning as amd_tuning
 from piper_kernels.ops._linear.convrot.int8.contracts import GemmOperands
 from piper_kernels.weights import ConvRotInt8Tensor
+from piper_kernels.weights._convrot.int8.dispatch import fused_preparation_chunks
 
 amd_backend = amd_backend_mod.BACKEND
 _BF16, _FP16, _FP32 = torch.bfloat16, torch.float16, torch.float32
@@ -180,15 +182,20 @@ def test_rdna4_preparation_matmul_and_seed_policies() -> None:
         amd_backend.select_execution_plan,
     )
     widths = (256, 2048, 4096, 5376, 8192, 9216, 12288, 16384, 32768, 49152)
-    for w, exp_warps in zip(widths, (1, 8, 16, 8, 16, 16, 16, 16, 16, 4), strict=True):
+    for w, exp_warps in zip(widths, (1, 8, 16, 8, 16, 16, 16, 16, 16, None), strict=True):
         p = sel(t1, in_features=w)
-        assert (p.fuse_rotation_quantization, p.fused_num_warps) == (w <= 32768, exp_warps)
-        if w <= 32768:
-            chunk = p.fused_num_warps * 256
-            assert 1 <= (w + chunk - 1) // chunk <= 8
+        fused = fused_preparation_chunks(w)
+        assert p.fuse_rotation_quantization is (w <= 32768)
+        if exp_warps is None:
+            assert fused is None
+        else:
+            assert fused is not None
+            chunks, chunk = fused
+            warps = warp32_num_warps(chunk)
+            assert warps == exp_warps
+            assert 1 <= chunks <= 8
             assert 256 <= chunk <= 4096
-        assert 1 <= p.fused_num_warps <= 16
-        assert (p.fused_num_warps & (p.fused_num_warps - 1)) == 0
+            assert (warps & (warps - 1)) == 0
         assert min(p.gemm_block_m, p.gemm_block_n, p.gemm_block_k) > 0
         assert p.gemm_num_stages >= 1
 

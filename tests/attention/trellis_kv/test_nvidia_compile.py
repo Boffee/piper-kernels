@@ -22,7 +22,7 @@ from piper_kernels.attention._trellis_kv.contracts import (
     TRELLIS_KV_STATE_BITS,
     AttentionInputs,
 )
-from piper_kernels.weights._convrot import kernels as _convrot_kernels
+from piper_kernels.weights._convrot.int8 import kernels as _convrot_kernels
 
 from . import _compile_specs as _cs
 
@@ -905,12 +905,12 @@ def test_trellis_kv_nvidia_aux_kernels_zero_spills(arch: int, spec: tuple[Any, .
         pdl_base = {"recip_scale": False, "pdl_wait": pdl, "pdl_launch_dependents": pdl}
         if kind == "q_groups":
             _, hd, hp, nw = spec
-            k, sig = _convrot_kernels.convrot_quantize_head_groups_kernel, _cs.QUANT_GROUPS_SIG
+            k, sig = _convrot_kernels.convrot_int8_quantize_head_groups_kernel, _cs.QUANT_GROUPS_SIG
             consts = {**pdl_base, "num_heads_pad": hp, "head_dim": hd, "pdl_max_grid_x": 128}
         else:
             _, gp, static_s, nw = spec
             k, sig = (
-                _convrot_kernels.convrot_quantize_head_stride64_kernel,
+                _convrot_kernels.convrot_int8_quantize_head_stride64_kernel,
                 _cs.QUANT_STRIDE64_SIG,
             )
             consts = {

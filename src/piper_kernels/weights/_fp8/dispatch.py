@@ -10,13 +10,15 @@ import math
 import torch
 
 from piper_kernels._triton import runtime
+from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
+from piper_kernels._triton.grid import select_row_tile_config
 from piper_kernels._triton.runtime import device_context
+from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import autocast_disabled, is_fake_or_compiling
 
 from .kernels import fp8_dequantize_kernel
 from .validation import Fp8Layout, resolve_fp8_layout
 
-_GPU_TILE_COLS = 256
 _CPU_DEQUANT_CHUNK_ELEMENTS = 4 * 1024 * 1024
 
 
@@ -46,13 +48,23 @@ def _launch_fp8_gpu(
     out: torch.Tensor,
     layout: Fp8Layout,
 ) -> None:
+    if out.numel() == 0:
+        return
     cols = int(layout.cols)
     rows_per_slot = int(layout.rows)
     total_flat_rows = int(layout.num_slots) * rows_per_slot
-    tiles_per_row = runtime.cdiv(cols, _GPU_TILE_COLS)
+    tile_cols, num_warps = select_row_tile_config(cols)
+    tiles_per_row = runtime.cdiv(cols, tile_cols)
     q_slot_stride = 0 if qdata.ndim == 2 else int(qdata.stride(0))
     s_slot_stride = 0 if (qdata.ndim == 2 or layout.is_global_scalar) else int(scale.stride(0))
     s_row_stride = 0 if layout.scale_m == 1 else int(layout.scale_k)
+    block_k = int(layout.block_k)
+    block_k_shift = (
+        block_k.bit_length() - 1
+        if (layout.scale_k > 1 and block_k > 0 and (block_k & (block_k - 1)) == 0)
+        else -1
+    )
+    target = AcceleratorTarget.from_device(qdata.device)
     with device_context(qdata.device):
         fp8_dequantize_kernel[(total_flat_rows * tiles_per_row,)](
             qdata.view(torch.uint8),
@@ -65,11 +77,14 @@ def _launch_fp8_gpu(
             s_slot_stride,
             s_row_stride,
             int(layout.block_m),
-            int(layout.block_k),
-            tile_cols=_GPU_TILE_COLS,
+            block_k,
+            tile_cols=tile_cols,
             is_e5m2=(qdata.dtype is torch.float8_e5m2),
             unit_scale_k=(layout.scale_k == 1),
-            num_warps=4,
+            block_k_shift=block_k_shift,
+            native_fp8=target.supports_native_fp8_cvt,
+            num_warps=num_warps,
+            **lds_only_fence_options(target),
         )
 
 

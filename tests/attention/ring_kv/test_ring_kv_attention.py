@@ -1310,7 +1310,7 @@ def test_gpu_opcheck_compile_and_cuda_graph() -> None:
         ("int8_dyn", 64, 8, 2, 4, 64),
         # Non-power-of-2 q_heads stride-64 path (exercises g_valid masking in stride64 quant)
         ("int8_dyn", 128, 6, 2, 4, 256),
-        # Large token count (>16) exercising parallel convrot_quantize_head_*_kernel path
+        # Large token count (>16) exercising parallel convrot_int8_quantize_head_*_kernel path
         ("int8_dyn", 128, 8, 2, 24, 64),
         ("int8_dyn", 128, 8, 2, 24, 256),
         # Wide-group fallback (D=64 with gs=256) and unquantized prepare_for
@@ -1402,9 +1402,9 @@ def test_gpu_prepare_for_fused_epilogue_and_linear_parity(
             assert "ring_kv_split_reduce_kernel" in names
             if plan.needs_rot_buf and not plan.use_last_cta:
                 expected_q = (
-                    "convrot_quantize_head_stride64_kernel"
+                    "convrot_int8_quantize_head_stride64_kernel"
                     if plan.needs_stride64
-                    else "convrot_quantize_head_groups_kernel"
+                    else "convrot_int8_quantize_head_groups_kernel"
                 )
                 assert names[-1] == expected_q
             else:
@@ -1413,8 +1413,8 @@ def test_gpu_prepare_for_fused_epilogue_and_linear_parity(
             assert "convrot_int8_rotate_quantize_rows_kernel" in names
         else:
             assert "convrot_int8_rotate_quantize_rows_kernel" not in names
-            assert "convrot_quantize_head_groups_kernel" not in names
-            assert "convrot_quantize_head_stride64_kernel" not in names
+            assert "convrot_int8_quantize_head_groups_kernel" not in names
+            assert "convrot_int8_quantize_head_stride64_kernel" not in names
 
         ref_prep, ref_lse = ring_kv_attention_reference(
             q,

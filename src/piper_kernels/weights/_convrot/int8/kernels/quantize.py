@@ -9,19 +9,90 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from piper_kernels._input_activations.kernels import apply_unary_activation, swiglu
 from piper_kernels._triton.primitives import (
     gdc_launch_dependents,
     int8_scale_from_max,
     round_to_int8,
 )
 from piper_kernels._triton.warp32 import convrot_quantize_row_warp32
-from piper_kernels.weights._convrot.kernels import load_activated_rotated_chunk
+from piper_kernels.weights._convrot.kernels import rotate_hadamard_groups
 
 
 @triton.jit
-def quantize_int8(values, scale):
-    """Apply terminal INT8 rounding after FP32 normalization."""
-    return round_to_int8(values.to(tl.float32) / scale)
+def _load_activated_rotated_chunk(
+    input_ptr,
+    input_row_offset,
+    row_width,
+    chunk_start,
+    chunk_offsets,
+    chunk_size: tl.constexpr,
+    group_size: tl.constexpr,
+    activation_fn: tl.constexpr,
+    accelerator_backend: tl.constexpr,
+    up_first: tl.constexpr = False,
+    gate_bound=0.0,
+    up_bound=0.0,
+    gate_alpha=1.0,
+    up_bias=0.0,
+    input_softcap=1.0,
+    is_clamped: tl.constexpr = False,
+    has_affine: tl.constexpr = False,
+    has_softcap: tl.constexpr = False,
+    use_warp32: tl.constexpr = False,
+):
+    """Load, optionally activate, and rotate one group-aligned row slice."""
+    offsets = chunk_start + chunk_offsets
+    mask = offsets < row_width
+    if activation_fn == "swiglu":
+        first = tl.load(
+            input_ptr + input_row_offset + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        second = tl.load(
+            input_ptr + input_row_offset + row_width + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        values = first if up_first else second
+        gate = second if up_first else first
+    else:
+        values = tl.load(
+            input_ptr + input_row_offset + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        gate = values
+
+    if activation_fn == "swiglu":
+        values = swiglu(
+            values,
+            gate,
+            gate_bound=gate_bound,
+            up_bound=up_bound,
+            gate_alpha=gate_alpha,
+            up_bias=up_bias,
+            is_clamped=is_clamped,
+            has_affine=has_affine,
+        )
+    else:
+        values = apply_unary_activation(
+            values,
+            activation_fn,
+            accelerator_backend,
+            input_softcap=input_softcap,
+            has_softcap=has_softcap,
+        )
+
+    return rotate_hadamard_groups(
+        values,
+        chunk_size,
+        group_size,
+        normalize=True,
+        use_warp32=use_warp32,
+        accelerator_backend=accelerator_backend,
+    )
 
 
 @triton.jit
@@ -45,7 +116,7 @@ def _load_activated_rot_chunk(
     has_softcap: tl.constexpr,
 ):
     chunk_offsets = tl.arange(0, chunk_size)
-    return load_activated_rotated_chunk(
+    return _load_activated_rotated_chunk(
         x_ptr,
         input_row_offset,
         aligned_width,
@@ -53,11 +124,9 @@ def _load_activated_rot_chunk(
         chunk_offsets,
         chunk_size,
         group_size,
-        1.0,
         activation_fn,
         accelerator_backend,
         up_first,
-        True,
         gate_bound,
         up_bound,
         gate_alpha,
@@ -83,7 +152,7 @@ def _store_quantized_chunk(
     offsets = chunk_idx * chunk_size + tl.arange(0, chunk_size)
     tl.store(
         q_ptr + output_row_offset + offsets,
-        quantize_int8(values, scale),
+        round_to_int8(values.to(tl.float32) / scale),
         mask=offsets < aligned_width,
     )
 
@@ -336,7 +405,7 @@ def convrot_int8_quantize_rows_kernel(
         )
     else:
         scale = tl.load(static_scale_ptr)
-    quantized = quantize_int8(values, scale)
+    quantized = round_to_int8(values.to(tl.float32) / scale)
     tl.store(q_ptr + row_offset + offsets, quantized, mask=mask)
     tl.store(scale_ptr + row_i64, scale)
 
@@ -388,7 +457,7 @@ def convrot_int8_rotate_quantize_split_k_kernel(
     input_row_offset = row * (width_i64 * (2 if activation_fn == "swiglu" else 1))
     chunk_start = tile * block_k
     chunk_offsets = tl.arange(0, block_k)
-    values = load_activated_rotated_chunk(
+    values = _load_activated_rotated_chunk(
         x_ptr,
         input_row_offset,
         aligned_width,
@@ -396,11 +465,9 @@ def convrot_int8_rotate_quantize_split_k_kernel(
         chunk_offsets,
         block_k,
         group_size,
-        1.0,
         activation_fn,
         accelerator_backend,
         up_first,
-        normalize_per_stage=True,
         gate_bound=gate_bound,
         up_bound=up_bound,
         gate_alpha=gate_alpha,
@@ -416,7 +483,7 @@ def convrot_int8_rotate_quantize_split_k_kernel(
     out_offset = row * width_i64 + offsets.to(tl.int64)
     if has_static_scale:
         scale = tl.load(static_scale_ptr)
-        quantized = quantize_int8(values, scale)
+        quantized = round_to_int8(values.to(tl.float32) / scale)
         tl.store(q_out_ptr + out_offset, quantized, mask=valid)
         if tile == 0:
             tl.store(scale_out_ptr + row, scale)
@@ -467,7 +534,7 @@ def convrot_int8_quantize_split_k_rows_kernel(
     valid = offsets < row_width
     elem_offset = row * width_i64 + offsets.to(tl.int64)
     values = tl.load(rot_ptr + elem_offset, mask=valid, other=0.0)
-    quantized = quantize_int8(values, row_scale)
+    quantized = round_to_int8(values.to(tl.float32) / row_scale)
     tl.store(q_out_ptr + elem_offset, quantized, mask=valid)
 
 
@@ -507,7 +574,7 @@ def convrot_int8_rotate_quantize_streaming_rows_kernel(
 
     row_amax = tl.full((), 0.0, dtype=tl.float32)
     for chunk_start in range(0, aligned_width, block_k):
-        values = load_activated_rotated_chunk(
+        values = _load_activated_rotated_chunk(
             x_ptr,
             input_row_offset,
             aligned_width,
@@ -515,11 +582,9 @@ def convrot_int8_rotate_quantize_streaming_rows_kernel(
             chunk_offsets,
             block_k,
             group_size,
-            1.0,
             activation_fn,
             accelerator_backend,
             up_first,
-            normalize_per_stage=True,
             gate_bound=gate_bound,
             up_bound=up_bound,
             gate_alpha=gate_alpha,
@@ -540,7 +605,7 @@ def convrot_int8_rotate_quantize_streaming_rows_kernel(
     tl.store(scale_out_ptr + row, row_scale)
 
     for chunk_start in range(0, aligned_width, block_k):
-        values = load_activated_rotated_chunk(
+        values = _load_activated_rotated_chunk(
             x_ptr,
             input_row_offset,
             aligned_width,
@@ -548,11 +613,9 @@ def convrot_int8_rotate_quantize_streaming_rows_kernel(
             chunk_offsets,
             block_k,
             group_size,
-            1.0,
             activation_fn,
             accelerator_backend,
             up_first,
-            normalize_per_stage=True,
             gate_bound=gate_bound,
             up_bound=up_bound,
             gate_alpha=gate_alpha,
@@ -565,7 +628,7 @@ def convrot_int8_rotate_quantize_streaming_rows_kernel(
         )
         offsets = chunk_start + chunk_offsets
         valid = offsets < aligned_width
-        quantized = quantize_int8(values, row_scale)
+        quantized = round_to_int8(values.to(tl.float32) / row_scale)
         tl.store(q_out_ptr + out_row_offset + offsets.to(tl.int64), quantized, mask=valid)
 
 
@@ -576,5 +639,4 @@ __all__ = [
     "convrot_int8_rotate_quantize_rows_kernel",
     "convrot_int8_rotate_quantize_split_k_kernel",
     "convrot_int8_rotate_quantize_streaming_rows_kernel",
-    "quantize_int8",
 ]

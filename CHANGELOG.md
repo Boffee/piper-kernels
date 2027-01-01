@@ -23,6 +23,19 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   to `lds_only_fence_options`, enabled LDS-only fences across all remaining safe multi-warp
   barrier kernels, and added permanent AST guardrails in `tests/architecture/` enforcing
   coverage and blocking unconditional opt-ins on `tl.debug_barrier()` / `scope="sys"` kernels.
+- **Unified weight dequantization, FP8 decode & autotune hash decoupling:** unified ConvRot
+  INT8, FP8, and MXFP4/MXFP8 dequantization and ConvRot input rotation onto shared
+  `select_row_tile_config`, single-launch 1-D `(total_tiles,)` grids (no 65,535 `gridDim.y`/`z`
+  ceiling on wide rows or high-slot 3-D weights), masked `warp32` Hadamard rotation, and 0-LDS
+  vector/packed stores (2.2×–3.8× faster dequantization and up to 6.4× faster small-width
+  rotation on RX 9070 XT `gfx1201`, with naturally aligned scalar fallback for unaligned MXFP4
+  outputs); simplified `_triton/fp8.py`
+  to use native `tl.float8e5` everywhere, native `tl.float8e4nv` on Ada/Blackwell
+  (`AcceleratorTarget.supports_native_fp8_cvt`), and a compact bit-exact E4M3FN decode
+  otherwise; deleted dead ConvRot plumbing (`_addmm_batched_`, `fused_preparation_warps`,
+  unused `LinearExecutionPlan.*_num_warps` fields) and pre-rotated LoRA `mat2` once on host
+  (2.75× faster `addmm_` on RX 9070 XT); split overloaded `_input_activations` and
+  `weights/_convrot` kernel modules to break the 37-stage autotune source-hash cascade.
 
 ## [0.14.2] - 2027-01-01
 

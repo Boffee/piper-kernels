@@ -6,7 +6,6 @@ import math
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -745,8 +744,8 @@ def test_mxfp_gpu_exhaustive_bitexact_and_guard_regions() -> None:
         non_nan = ~torch.isnan(ref8)
         assert torch.equal(out8[non_nan].view(torch.int32), ref8[non_nan].view(torch.int32))
 
-    # Single-block and non-tile-aligned shapes (s_row_width in {1, 9}, not a multiple of 8).
-    for shape in ((1, 32), (1, 1, 32), (17, 288)):
+    # Single-block, non-tile-aligned, and multi-tile (tiles_per_row > 1) shapes.
+    for shape in ((1, 32), (1, 1, 32), (17, 288), (5, 1280)):
         for w in (
             _make_mxfp4(shape, scale_dtype=_E8M0, device="cuda", seed=93),
             _make_mxfp8(shape, fp8_dtype=_E5M2, scale_dtype=_E8M0, device="cuda", seed=94),
@@ -755,10 +754,12 @@ def test_mxfp_gpu_exhaustive_bitexact_and_guard_regions() -> None:
                 w.dequantize().cpu(), w.to("cpu").dequantize(), rtol=0, atol=0
             )
 
-    # Non-zero storage_offset inputs + untouched guard-region output slices (2-D & 3-D).
+    # Non-zero storage_offset inputs + untouched guard-region output slices (2-D & 3-D,
+    # including odd-element bf16 and fp32 offsets exercising MXFP4 pair_aligned=False).
     pad = 37
     for base in (
         _make_mxfp4((11, 96), device="cuda", seed=91),
+        _make_mxfp4((11, 96), dtype=_FP32, device="cuda", seed=99),
         _make_mxfp8((2, 9, 160), fp8_dtype=_E5M2, scale_dtype=_E8M0, device="cuda", seed=92),
     ):
         q_buf = torch.empty(
@@ -784,6 +785,32 @@ def test_mxfp_gpu_exhaustive_bitexact_and_guard_regions() -> None:
         torch.testing.assert_close(out_slice.cpu(), base.to("cpu").dequantize(), rtol=0, atol=0)
         assert (out_guard[:pad] == guard_val).all()
         assert (out_guard[pad + base.numel() :] == guard_val).all()
+
+    # 3-D slot counts beyond 65,535 (1-D flattened grid).
+    for w_big in (
+        _make_mxfp4((65_536, 1, 32), device="cuda", seed=103),
+        _make_mxfp8((65_536, 1, 32), fp8_dtype=_E5M2, device="cuda", seed=104),
+    ):
+        deq_big = w_big.dequantize().cpu()
+        ref_big = w_big.to("cpu").dequantize()
+        torch.testing.assert_close(deq_big, ref_big, rtol=0, atol=0)
+
+    # Wide row exceeding 65,535 tiles (65,536 * 1024 = 67,108,864 cols) stays on 1-D gridDim.x.
+    wide_cols = 65_536 * 1024
+    q_wide4 = torch.full((1, wide_cols // 2), 0x21, dtype=torch.uint8, device="cuda")
+    q_wide4[0, 65_535 * 512] = 0x43  # lo=1.5, hi=2.0 -> scaled by 2.0 -> [3.0, 4.0]
+    s_wide4 = torch.full((1, wide_cols // 32), 128, dtype=torch.uint8, device="cuda")
+    out_wide4 = Mxfp4Tensor(q_wide4, s_wide4, dtype=_BF16).transcode(torch.Tensor)
+    sample_idx = torch.tensor(
+        [0, 1, 65_535 * 1024, 65_535 * 1024 + 1, wide_cols - 1], device="cuda"
+    )
+    torch.testing.assert_close(
+        out_wide4[0, sample_idx].cpu(),
+        torch.tensor([1.0, 2.0, 3.0, 4.0, 2.0], dtype=_BF16),
+        rtol=0,
+        atol=0,
+    )
+    del q_wide4, s_wide4, out_wide4
 
 
 @pytest.mark.gpu
@@ -950,9 +977,16 @@ def test_dense_transcode_rejects_unsupported_gpu_without_mutating_out(
 
     # Excluded GPU architecture (sm90 / gfx1100): fails closed eagerly and under compile.
     if getattr(torch.version, "hip", None) is not None:
-        monkeypatch.setattr(
-            torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(gcnArchName="gfx1100")
-        )
+        real_props = torch.cuda.get_device_properties(0)
+
+        class _ExcludedHipProps:
+            def __getattr__(self, name: str) -> object:
+                if name == "gcnArchName":
+                    return "gfx1100"
+                return getattr(real_props, name)
+
+        fake_props = _ExcludedHipProps()
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: fake_props)
     else:
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
     for w in weights:

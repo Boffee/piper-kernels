@@ -30,6 +30,7 @@ from .kernels.quantize import convrot_int8_reduce_row_scales_kernel
 from .kernels.update import (
     ADDMM_BLOCK_K,
     ADDMM_BLOCK_M,
+    ADDMM_BLOCK_N,
     ADDMM_NUM_STAGES,
     ADDMM_NUM_WARPS,
     convrot_int8_merge_lora_tiles_kernel,
@@ -42,27 +43,25 @@ _UPDATE_WORKSPACE_BYTES = 32 * 1024 * 1024
 _shares_storage: Callable[[torch.Tensor, torch.Tensor], bool] = torch._C._is_alias_of  # pyright: ignore[reportAttributeAccessIssue]
 
 
-def _addmm_fused_(
+def _triton_addmm_(
     qdata: torch.Tensor,
     scale: torch.Tensor,
     mat1: torch.Tensor,
     mat2: torch.Tensor,
-    *,
     group_size: int,
     beta: float,
     alpha: float,
     rounding_seed: int | None = None,
-    target: AcceleratorTarget | None = None,
 ) -> None:
-    """Merge contiguous INT8 rows with group-aligned tiles.
+    """Merge contiguous INT8 rows in fixed ``ADDMM_BLOCK_N`` column tiles.
 
     The first pass computes maxima; the second recomputes and packs the
     product using complete-row scales. Keeping the old scales until all
     packing CTAs finish prevents a race with base-weight dequantization.
     One-column-tile rows can reduce and pack in one pass. Rotation and GEMM
-    retain the batched path's dtype rounding boundaries, including autocast.
+    retain autocast and dtype rounding boundaries.
     """
-    resolved = AcceleratorTarget.from_device(qdata.device) if target is None else target
+    resolved = AcceleratorTarget.from_device(qdata.device)
     if alpha == 0 or mat1.shape[1] == 0:
         _requantize_update_(
             qdata,
@@ -75,9 +74,17 @@ def _addmm_fused_(
             target=resolved,
         )
         return
+    # Tiles overwrite storage while other tiles may still read mat1.
+    # Pre-rotating mat2 into a fresh buffer avoids redundant per-CTA rotations
+    # and snapshots mat2 if it aliases qdata or scale.
+    if _shares_storage(mat1, qdata) or _shares_storage(mat1, scale):
+        mat1 = mat1.clone()
     rows, width = qdata.shape
-    block_n = max(128, group_size)
-    tiles = triton.cdiv(width, block_n)
+    mat2_contiguous = mat2.contiguous()
+    rotated_mat2 = torch.empty_like(mat2_contiguous)
+    rotate_input(mat2_contiguous, rotated_mat2, group_size)
+    del mat2_contiguous
+    tiles = triton.cdiv(width, ADDMM_BLOCK_N)
     maxima = (
         torch.empty((rows, tiles), device=qdata.device, dtype=torch.float32) if tiles > 1 else None
     )
@@ -100,17 +107,15 @@ def _addmm_fused_(
                 scale,
                 new_scale,
                 mat1,
-                mat2,
+                rotated_mat2,
                 maxima,
                 rows,
                 width,
                 mat1.shape[1],
                 *mat1.stride(),
-                *mat2.stride(),
                 beta,
                 alpha,
                 0 if rounding_seed is None else rounding_seed,
-                group_size=group_size,
                 matmul_dtype=matmul_dtype,
                 has_base=beta != 0,
                 stochastic=rounding_seed is not None,
@@ -118,7 +123,7 @@ def _addmm_fused_(
                 single_tile=tiles == 1,
                 accelerator_backend=resolved.backend,
                 block_m=ADDMM_BLOCK_M,
-                block_n=block_n,
+                block_n=ADDMM_BLOCK_N,
                 block_k=ADDMM_BLOCK_K,
                 num_warps=ADDMM_NUM_WARPS,
                 num_stages=ADDMM_NUM_STAGES,
@@ -137,114 +142,6 @@ def _addmm_fused_(
         # Every packing CTA must finish reading the old scales before replacement.
         if tiles > 1:
             scale.copy_(new_scale)
-
-
-def _triton_addmm_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    mat1: torch.Tensor,
-    mat2: torch.Tensor,
-    group_size: int,
-    beta: float,
-    alpha: float,
-    rounding_seed: int | None = None,
-) -> None:
-    """Fuse supported matrix updates, with bounded GEMM batches on other targets."""
-    if alpha != 0 and mat1.shape[1] != 0:
-        # Tiles and row batches overwrite storage while other tiles/batches
-        # may still read the factors. Snapshot only factors sharing that storage.
-        if _shares_storage(mat1, qdata) or _shares_storage(mat1, scale):
-            mat1 = mat1.clone()
-        if _shares_storage(mat2, qdata) or _shares_storage(mat2, scale):
-            mat2 = mat2.clone()
-    target = AcceleratorTarget.from_device(qdata.device)
-    if target.is_supported:
-        _addmm_fused_(
-            qdata,
-            scale,
-            mat1,
-            mat2,
-            group_size=group_size,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            target=target,
-        )
-    else:
-        _addmm_batched_(
-            qdata,
-            scale,
-            mat1,
-            mat2,
-            group_size=group_size,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            target=target,
-        )
-
-
-def _addmm_batched_(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    mat1: torch.Tensor,
-    mat2: torch.Tensor,
-    *,
-    group_size: int,
-    beta: float,
-    alpha: float,
-    rounding_seed: int | None = None,
-    target: AcceleratorTarget | None = None,
-) -> None:
-    """Rotate the right factor and merge row batches with a bounded product buffer."""
-    has_update = alpha != 0 and mat1.shape[1] != 0
-    if not has_update:
-        _requantize_update_(
-            qdata,
-            scale,
-            qdata,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            has_update=False,
-            target=target,
-        )
-        return
-
-    mat2_contiguous = mat2.contiguous()
-    rotated_mat2 = torch.empty_like(mat2_contiguous)
-    rotate_input(mat2_contiguous, rotated_mat2, group_size, num_warps=4)
-    rows, width = qdata.shape
-    batch_rows = min(rows, max(1, _UPDATE_WORKSPACE_BYTES // (width * mat1.element_size())))
-    if batch_rows == rows:
-        update = torch.mm(mat1, rotated_mat2)
-        _requantize_update_(
-            qdata,
-            scale,
-            update,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            has_update=True,
-            target=target,
-        )
-        return
-    for start in range(0, rows, batch_rows):
-        stop = min(start + batch_rows, rows)
-        batch_update = torch.mm(mat1[start:stop], rotated_mat2)
-        _requantize_update_(
-            qdata[start:stop],
-            scale[start:stop],
-            batch_update,
-            beta=beta,
-            alpha=alpha,
-            rounding_seed=rounding_seed,
-            has_update=True,
-            start_row=start,
-            target=target,
-        )
-        # Release before the next matmul allocates, keeping only one product live.
-        del batch_update
 
 
 def _requantize_update_(
@@ -316,7 +213,7 @@ def _triton_add_(
     for start in range(0, rows, batch_rows):
         stop = min(start + batch_rows, rows)
         rot_slice = rotated_buf[: stop - start]
-        rotate_input(update[start:stop].contiguous(), rot_slice, group_size, num_warps=4)
+        rotate_input(update[start:stop].contiguous(), rot_slice, group_size)
         _requantize_update_(
             qdata[start:stop],
             scale[start:stop],

@@ -18,16 +18,3 @@ def fused_preparation_chunks(in_features: int) -> tuple[int, int] | None:
     if in_features <= 6144:
         return 3, 2048
     return (in_features + 4095) // 4096, 4096
-
-
-def fused_preparation_warps(chunk_size: int) -> int:
-    """Return concrete 32-lane launch warp count ``chunk_size // 256``."""
-    if chunk_size <= 256:
-        return 1
-    if chunk_size <= 512:
-        return 2
-    if chunk_size <= 1024:
-        return 4
-    if chunk_size <= 2048:
-        return 8
-    return 16

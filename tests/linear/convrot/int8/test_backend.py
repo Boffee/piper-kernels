@@ -525,11 +525,9 @@ def test_backend_owns_plans_and_forwards_preparation_and_projection_buffers(
         prepared[1].shape,
     ]
     assert prep_call.args[3] == 16
-    expected_prep_plan = backend.default_execution_plan(weight, target=target)
     assert prep_call.kwargs == {
         "activation": swiglu,
         "input_scale": input_scale,
-        "num_warps": expected_prep_plan.fused_num_warps,
         "target": target,
     }
 
@@ -805,9 +803,7 @@ def test_shared_fused_launcher_rejects_unsupported_target_before_mutating(target
     value = torch.empty(2, 512)
     qdata, scale = torch.full((2, 512), 99, dtype=torch.int8), torch.full((2,), -99.0)
     with pytest.raises(ValueError, match="preparation has no optimized policy"):
-        int8_weight_dispatch.fused_rotate_quantize_input(
-            value, qdata, scale, 16, num_warps=4, target=target
-        )
+        int8_weight_dispatch.fused_rotate_quantize_input(value, qdata, scale, 16, target=target)
     assert (qdata == 99).all()
     assert (scale == -99.0).all()
 

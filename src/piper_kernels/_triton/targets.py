@@ -18,6 +18,10 @@ SUPPORTED_AMD_PLATFORMS: tuple[str, ...] = ("linux", "win32")
 INT8_MAX_REDUCTION_WIDTH = (2**31 - 1) // (128 * 128)
 
 _BLACKWELL_ARCHITECTURES = frozenset({"sm120", "sm121"})
+# Architectures with native hardware scalar/vector FP8 E4M3FN conversion instructions
+# (cvt.rn.f16x2.e4m3x2 on Ada/Blackwell; Ampere lacks FP8 and RDNA4 has WMMA-only FP8
+# whose Triton scalar emulation is slower than direct bit-decode).
+_NATIVE_FP8_CVT_ARCHITECTURES = frozenset({"sm89", "sm120", "sm121"})
 _MAX_SHARED_MEM_BYTES: Mapping[str, int] = MappingProxyType(
     {
         "sm80": 163_840,
@@ -224,6 +228,11 @@ class AcceleratorTarget:
     def supports_pdl(self) -> bool:
         """Return whether this target supports Programmatic Dependent Launch (PDL)."""
         return self.backend == "cuda" and self.architecture in _BLACKWELL_ARCHITECTURES
+
+    @property
+    def supports_native_fp8_cvt(self) -> bool:
+        """Return whether this target has native hardware scalar/vector FP8 E4M3FN conversion."""
+        return self.backend == "cuda" and self.architecture in _NATIVE_FP8_CVT_ARCHITECTURES
 
     @property
     def max_shared_mem_bytes(self) -> int | None:

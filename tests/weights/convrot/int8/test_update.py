@@ -14,28 +14,6 @@ _GPU_MARKS = [
 _DEVICES = [pytest.param("cuda", marks=_GPU_MARKS)]
 
 
-class _UnsupportedRocmProperties:
-    def __init__(self, real: object) -> None:
-        self._real = real
-        self.gcnArchName = "gfx1100"
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._real, name)
-
-
-def _force_batched_addmm_target(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Route ``addmm_`` to its batched GPU fallback via public PyTorch capability probes."""
-    if torch.version.hip is not None:
-        real_props = torch.cuda.get_device_properties
-        monkeypatch.setattr(
-            torch.cuda,
-            "get_device_properties",
-            lambda device=None: _UnsupportedRocmProperties(real_props(device)),
-        )
-    else:
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (7, 5))
-
-
 @pytest.mark.parametrize("device", ["cpu", "meta"])
 @pytest.mark.parametrize("operation", ["add", "addmm"])
 def test_update_storage_entrypoints_reject_convolution_weights(device, operation):
@@ -375,18 +353,14 @@ def test_updates_preserve_storage_and_replay(device, operation, fallback, dtype,
 )
 @pytest.mark.parametrize("seed", [None, (1 << 64) - 1])
 @pytest.mark.parametrize(
-    ("width", "group_size", "batched", "rows"),
+    ("width", "group_size", "rows"),
     [
-        (256, 64, True, 17),
-        (12288, 64, True, 1408),
-        (128, 16, False, 17),
-        (320, 64, False, 17),
-        (12288, 256, False, 17),
+        (128, 16, 17),
+        (320, 64, 17),
+        (12288, 256, 17),
     ],
 )
-def test_addmm_matches_full_product(
-    monkeypatch, dtype, autocast_dtype, seed, width, group_size, batched, rows
-):
+def test_addmm_matches_full_product(dtype, autocast_dtype, seed, width, group_size, rows):
     from piper_kernels.weights._convrot import dispatch as rotation_triton  # noqa: PLC0415
 
     torch.manual_seed(674)
@@ -407,30 +381,19 @@ def test_addmm_matches_full_product(
         logical_dtype=torch.float32,
     )
     rotated_right = torch.empty_like(right.contiguous())
-    rotation_triton.rotate_input(right.contiguous(), rotated_right, group_size, num_warps=4)
+    rotation_triton.rotate_input(right.contiguous(), rotated_right, group_size)
     qdata, scale = weight.qdata, weight.scale
 
     with torch.autocast("cuda", dtype=autocast_dtype, enabled=autocast_dtype is not None):
         # The original full-product path is the oracle, including matmul autocast.
         product = torch.mm(left, rotated_right)
-        with monkeypatch.context() as mp:
-            if batched:
-                _force_batched_addmm_target(mp)
-            with capture_triton_launches() as launched:
-                weight.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
+        with capture_triton_launches() as launched:
+            weight.addmm_(left, right, beta=0.5, alpha=0.25, rounding_seed=seed)
 
-    if batched:
-        assert "convrot_int8_merge_lora_tiles_kernel" not in launched
-        requant_launches = launched.count("convrot_int8_requantize_update_rows_kernel")
-        if rows * width * left.element_size() > 32 * 1024 * 1024:
-            assert requant_launches > 1
-        else:
-            assert requant_launches == 1
-    else:
-        assert "convrot_int8_merge_lora_tiles_kernel" in launched
+    assert "convrot_int8_merge_lora_tiles_kernel" in launched
 
     unrotated = torch.empty_like(product, dtype=torch.float32)
-    rotation_triton.rotate_input(product.float(), unrotated, group_size, num_warps=4)
+    rotation_triton.rotate_input(product.float(), unrotated, group_size)
     expected.add_(unrotated, beta=0.5, alpha=0.25, rounding_seed=seed)
 
     assert weight.qdata is qdata
@@ -441,14 +404,12 @@ def test_addmm_matches_full_product(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
-@pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("operand", ["left", "right"])
 @pytest.mark.parametrize("storage", ["scale", "qdata"])
-def test_addmm_snapshots_factors_aliasing_weight_storage(monkeypatch, batched, operand, storage):
+def test_addmm_snapshots_factors_aliasing_weight_storage(operand, storage):
     # Enough row tiles to overwrite early rows while later tiles still read
-    # their factors. In batched mode, 33024 * 256 * 4 B > 32 MiB naturally splits
-    # across two row batches without patching the workspace constant.
-    rows, width = (33024 if batched else 8192), 256
+    # their factors.
+    rows, width = 8192, 256
     weight = ConvRotInt8Tensor.from_quantized(
         torch.zeros(rows, width, device="cuda", dtype=torch.int8),
         torch.linspace(0.01, 1, rows, device="cuda")[:, None],
@@ -463,18 +424,11 @@ def test_addmm_snapshots_factors_aliasing_weight_storage(monkeypatch, batched, o
     expected = weight.clone()
     qdata, scale = weight.qdata, weight.scale
 
-    with monkeypatch.context() as mp:
-        if batched:
-            _force_batched_addmm_target(mp)
-        expected.addmm_(left.clone(), right.clone(), beta=0, alpha=2)
-        with capture_triton_launches() as launched:
-            weight.addmm_(left, right, beta=0, alpha=2)
+    expected.addmm_(left.clone(), right.clone(), beta=0, alpha=2)
+    with capture_triton_launches() as launched:
+        weight.addmm_(left, right, beta=0, alpha=2)
 
-    if batched:
-        assert "convrot_int8_merge_lora_tiles_kernel" not in launched
-        assert launched.count("convrot_int8_requantize_update_rows_kernel") == 2
-    else:
-        assert "convrot_int8_merge_lora_tiles_kernel" in launched
+    assert "convrot_int8_merge_lora_tiles_kernel" in launched
 
     assert weight.qdata is qdata
     assert weight.scale is scale
@@ -503,10 +457,8 @@ def test_addmm_workspace_does_not_grow_with_full_product():
     torch.cuda.synchronize()
 
     peak_scratch = torch.cuda.max_memory_allocated() - baseline
-    # The dense BF16 product is over 64 MiB. Fusion needs only tile maxima
-    # and row scales; the fallback retains a single 32 MiB product batch.
-    fused = torch.cuda.get_device_capability(weight.device)[0] >= 8 or torch.version.hip is not None
-    assert peak_scratch < (3 if fused else 40) * 1024 * 1024
+    # The dense BF16 product is over 64 MiB. Fusion needs only tile maxima and row scales.
+    assert peak_scratch < 3 * 1024 * 1024
 
 
 @pytest.mark.gpu

@@ -78,10 +78,12 @@ def test_matrix_operations_reject_convolution_weights(operation):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("group_size", [64, 256])
-def test_gpu_dequantization_restores_logical_convolution_weight(group_size):
+@pytest.mark.parametrize(
+    ("out_ch", "in_ch", "group_size"), [(8, 64, 64), (8, 256, 256), (2, 2048, 256)]
+)
+def test_gpu_dequantization_restores_logical_convolution_weight(out_ch, in_ch, group_size):
     torch.manual_seed(2468)
-    source = torch.randn(8, group_size, 3, 3, 3, device="cuda", dtype=torch.float16) * 0.02
+    source = torch.randn(out_ch, in_ch, 3, 3, 3, device="cuda", dtype=torch.float16) * 0.02
     weight = ConvRotInt8Tensor.from_hp(source, group_size=group_size)
     reconstructed = weight.dequantize(torch.float32)
     assert reconstructed.shape == source.shape

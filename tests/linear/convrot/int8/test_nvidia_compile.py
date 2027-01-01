@@ -322,9 +322,6 @@ def test_nvidia_preparation_relu2_and_softcap_compile_without_spills(
     architecture: int, activation: str, has_softcap: bool
 ) -> None:
     """Cover fused, split-K, and streaming preparation for relu2 and input_softcap."""
-    plan = nvidia_backend.BACKEND.select_execution_plan(
-        AcceleratorTarget("cuda", f"sm{architecture}"), in_features=5376
-    )
     src = _rotate_quantize_rows_source(
         architecture,
         dtype="*bf16",
@@ -335,7 +332,7 @@ def test_nvidia_preparation_relu2_and_softcap_compile_without_spills(
         has_softcap=has_softcap,
     )
     compiled = compile_and_assert_zero_spills(
-        src, cuda_target(architecture), {"num_warps": plan.fused_num_warps}
+        src, cuda_target(architecture), {"num_warps": 2048 // 256}
     )
     assert compiled.asm["cubin"]
     if has_softcap:
@@ -1215,7 +1212,7 @@ def test_nvidia_warp32_rotate_quantize_compiles_without_spills_or_rotation_smem(
         plan = nvidia_backend.BACKEND.select_execution_plan(
             AcceleratorTarget("cuda", f"sm{architecture}"), in_features=5376
         )
-        assert plan.fused_num_warps == chunk_size // 256
+        assert plan.fuse_rotation_quantization
     src = _rotate_quantize_rows_source(
         architecture,
         dtype=dtype,
