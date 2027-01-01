@@ -3,6 +3,7 @@
 import pytest
 import torch
 from _accelerators import exact_sm120_available, rdna4_available, sm8x_available
+from _triton_inspection import capture_triton_launches
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels.ops._linear.convrot.int8.dispatch import require_linear_backend
@@ -86,7 +87,9 @@ def test_paired_projection_rejects_mismatched_weights() -> None:
     ("shape", "dtype", "bias_dtypes"),
     [
         ((1, 256, 384), torch.bfloat16, (None, None)),
+        ((32, 256, 2048), torch.bfloat16, (None, None)),
         ((129, 512, 300), torch.float16, (torch.bfloat16, torch.bfloat16)),
+        ((1024, 256, 320), torch.bfloat16, (None, None)),
         ((1024, 256, 2560), torch.bfloat16, (None, None)),
         ((1024, 256, 2560), torch.float16, (torch.float16, torch.float32)),
         ((1024, 256, 2560), torch.float32, (None, torch.float32)),
@@ -112,10 +115,27 @@ def test_prepared_swiglu_matches_paired_reference(shape, dtype, bias_dtypes) -> 
         for bias_dtype in bias_dtypes
     ]
     implementation = require_linear_backend(qdata)
-    expected_fused = dtype in (torch.float16, torch.bfloat16) and (
-        ((exact_sm120_available() or sm8x_available()) and rows >= 1_024 and features % 16 == 0)
-        or (rdna4_available() and rows > 64 and features % 64 == 0 and width % 128 == 0)
-    )
+    expected_paired = False
+    if rdna4_available():
+        plan = implementation.default_execution_plan(
+            weights[0], rows=rows, paired=True, swiglu=True
+        )
+        expected_paired = (
+            plan.gemm_split_k == 1
+            and plan.gemm_block_m >= 16
+            and plan.gemm_block_n >= 32
+            and (plan.gemm_block_m // 16) * (plan.gemm_block_n // 32) >= plan.gemm_num_warps
+            and width % (plan.gemm_block_n // 2) == 0
+            and features % plan.gemm_block_k == 0
+        )
+        expected_fused = dtype in (torch.float16, torch.bfloat16) and expected_paired
+    else:
+        expected_fused = (
+            dtype in (torch.float16, torch.bfloat16)
+            and (exact_sm120_available() or sm8x_available())
+            and rows >= 1_024
+            and features % 16 == 0
+        )
     assert (
         implementation.supports_prepared_swiglu(weights[0], weights[1], dtype, rows=rows)
         is expected_fused
@@ -126,7 +146,10 @@ def test_prepared_swiglu_matches_paired_reference(shape, dtype, bias_dtypes) -> 
     up_part, gate_part = paired.chunk(2, dim=-1)
     expected = (up_part.float() * F.silu(gate_part.float())).to(dtype)
 
-    actual = implementation.linear_prepared_swiglu(*arguments, second, dtype)
+    with capture_triton_launches() as launched:
+        actual = implementation.linear_prepared_swiglu(*arguments, second, dtype)
+    if rdna4_available():
+        assert ("int8_paired_gemm_amd_kernel" in launched) is expected_paired
     if expected_fused:
         torch.testing.assert_close(
             actual,

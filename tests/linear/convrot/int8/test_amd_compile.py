@@ -337,20 +337,22 @@ def test_rdna4_projection_barriers_fence_only_lds() -> None:
 _GFX1201_GEMM_CASES = [
     pytest.param(
         c,
-        nk,
+        aligned_m,
+        aligned_nk,
         id=(
-            f"{c.block_m}x{c.block_n}x{c.block_k}-w{c.num_warps}"
-            f"-s{c.num_stages}-g{c.group_size_m}-{'aligned' if nk else 'tail'}"
+            f"{c.block_m}x{c.block_n}x{c.block_k}-w{c.num_warps}-s{c.num_stages}"
+            f"-g{c.group_size_m}-{'am' if aligned_m else 'pm'}-{'ank' if aligned_nk else 'tnk'}"
         ),
     )
     for c in dict.fromkeys(e.config for e in amd_tuning.ARCH_TUNINGS["gfx1201"].gemm.tiles)
-    for nk in (True, False)
+    for aligned_m, aligned_nk in ((True, True), (False, True), (False, False))
+    if not (aligned_m and amd_tuning.is_full_vgpr_gemm_tile(c.block_m, c.block_n, c.num_warps))
 ]
 
 
-@pytest.mark.parametrize(("cfg", "aligned_nk"), _GFX1201_GEMM_CASES)
+@pytest.mark.parametrize(("cfg", "aligned_m", "aligned_nk"), _GFX1201_GEMM_CASES)
 def test_gfx1201_production_gemm_rules_compile_without_spills(
-    cfg: TileConfig, aligned_nk: bool
+    cfg: TileConfig, aligned_m: bool, aligned_nk: bool
 ) -> None:
     """Verify every gfx1201 production GEMM tile compiles with zero VGPR/SGPR/scratch spills."""
     ptr_attrs: dict[tuple[int, ...], list[list[object]]] = {
@@ -362,7 +364,7 @@ def test_gfx1201_production_gemm_rules_compile_without_spills(
         cfg.block_n,
         cfg.block_k,
         has_bias=True,
-        aligned_m=False if full_vgpr else aligned_nk,
+        aligned_m=aligned_m,
         aligned_nk=aligned_nk,
         group_m=cfg.group_size_m,
         per_tile_tail=False if full_vgpr else bool(cfg.group_size_m),
@@ -376,7 +378,7 @@ def test_gfx1201_production_gemm_rules_compile_without_spills(
         hip_target(),
         _gemm_opts(cfg.num_warps, cfg.num_stages),
         max_sgpr_spills=0,
-        context=(cfg, aligned_nk),
+        context=(cfg, aligned_m, aligned_nk),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
 
@@ -556,6 +558,10 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
     ce: dict[str, object] = {
         "n": 11008 if param else 14336,
         "k": 4096 if param else 5376,
+        "block_m": 128,
+        "half_n": 64,
+        "block_k": 128,
+        "group_m": 8,
         **_fill("has_bias second_has_bias", has_bias),
         "full_rows": full_rows,
         "accumulator_seed": 0x155555 if arch == "gfx1201" else 0,
@@ -576,6 +582,122 @@ def test_rdna4_unpacked_paired_matmul_compiles_spill_free(
         assert "v_exp_f32" in asm
         assert "v_rcp_f32" in asm
         assert "v_div_fmas" not in asm
+
+
+_GFX1201_PAIRED_TILE_CASES = [
+    pytest.param(
+        c,
+        out_ty,
+        fuse,
+        id=(
+            f"{c.block_m}x({c.block_n // 2}*2)x{c.block_k}-w{c.num_warps}"
+            f"-s{c.num_stages}-g{c.group_size_m}-{out_ty[1:]}-{'swiglu' if fuse else 'paired'}"
+        ),
+    )
+    for c in dict.fromkeys(
+        (
+            *(e.config for e in amd_tuning.ARCH_TUNINGS["gfx1201"].gemm.tiles),
+            TileConfig(64, 64, 256, 8, 3, 8),
+            TileConfig(64, 128, 128, 4, 3, 8),
+            TileConfig(128, 256, 64, 8, 2, 8),
+        )
+    )
+    if (c.block_m // 16) * (c.block_n // 32) >= c.num_warps
+    for out_ty, fuse in (
+        ("*bf16", False),
+        ("*bf16", True),
+        ("*fp16", True),
+        *((("*fp32", False),) if c.block_m == 128 else ()),
+    )
+]
+
+
+@pytest.mark.parametrize(("cfg", "out_ty", "fuse_swiglu"), _GFX1201_PAIRED_TILE_CASES)
+def test_gfx1201_generalized_paired_tiles_compile_without_spills(
+    cfg: TileConfig, out_ty: str, fuse_swiglu: bool
+) -> None:
+    """Verify paired-eligible RDNA4 tiles compile spill-free across bf16/fp16/fp32 and SwiGLU."""
+    sig = {
+        **_fill("input_ptr weight_ptr second_weight_ptr", "*i8"),
+        **_fill("output_ptr bias_ptr second_bias_ptr", out_ty),
+        **_fill("input_scale_ptr weight_scale_ptr second_scale_ptr", "*fp32"),
+        **_fill("m output_row_stride", "i32"),
+        **_fill("gate_bound up_bound gate_alpha_log2e up_bias", "fp32"),
+    }
+    ce: dict[str, object] = {
+        "n": 14336,
+        "k": 4096,
+        "block_m": cfg.block_m,
+        "half_n": cfg.block_n // 2,
+        "block_k": cfg.block_k,
+        "group_m": cfg.group_size_m,
+        "has_bias": True,
+        "second_has_bias": True,
+        "full_rows": False,
+        "accumulator_seed": 0x155555,
+        "fuse_swiglu": fuse_swiglu,
+        "is_clamped": fuse_swiglu,
+        "has_affine": fuse_swiglu,
+    }
+    compiled = compile_and_assert_zero_spills(
+        ASTSource(
+            amd_kernels.int8_paired_gemm_amd_kernel, sig, constexprs=ce, attrs=_ptr32_attrs(9, 10)
+        ),
+        hip_target("gfx1201"),
+        _gemm_opts(cfg.num_warps, cfg.num_stages),
+        max_sgpr_spills=0,
+        check_lds_only_fences=True,
+        context=(cfg, out_ty, fuse_swiglu),
+    )
+    assert "v_wmma_i32" in compiled.asm["amdgcn"]
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        TileConfig(128, 128, 128, 8, 2, 8),
+        TileConfig(128, 256, 64, 8, 2, 8),
+    ],
+)
+def test_gfx1201_partial_m_aligned_nk_avoids_weight_tail_masking(cfg: TileConfig) -> None:
+    """Unbundling aligned_m from aligned_nk keeps weight loads unmasked on partial-M tiles."""
+    ptr_attrs: dict[tuple[int, ...], list[list[object]]] = {
+        (i,): [["tt.divisibility", 16]] for i in (*range(9), 10, 11)
+    }
+
+    def _compile_case(aligned_nk: bool) -> triton.compiler.CompiledKernel:
+        src = _gemm_source(
+            cfg.block_m,
+            cfg.block_n,
+            cfg.block_k,
+            has_bias=True,
+            aligned_m=False,
+            aligned_nk=aligned_nk,
+            group_m=cfg.group_size_m,
+            per_tile_tail=False,
+            accumulator_seed=0x155555,
+            attrs=ptr_attrs,
+        )
+        return compile_and_assert_zero_spills(
+            src,
+            hip_target("gfx1201"),
+            _gemm_opts(cfg.num_warps, cfg.num_stages),
+            max_sgpr_spills=0,
+            check_lds_only_fences=True,
+        )
+
+    aligned_compiled = _compile_case(True)
+    tail_compiled = _compile_case(False)
+    assert "v_wmma_i32" in aligned_compiled.asm["amdgcn"]
+
+    def _i8_load_lines(ttir: str) -> list[str]:
+        return [line for line in ttir.splitlines() if "tt.load " in line and "!tt.ptr<i8>" in line]
+
+    aligned_loads = _i8_load_lines(aligned_compiled.asm["ttir"])
+    tail_loads = _i8_load_lines(tail_compiled.asm["ttir"])
+    # Weight tile load (second i8 load) drops its mask operand when aligned_nk=True.
+    assert any("," not in line.split("tt.load ", 1)[1].split(" :", 1)[0] for line in aligned_loads)
+    assert all("," in line.split("tt.load ", 1)[1].split(" :", 1)[0] for line in tail_loads)
 
 
 @pytest.mark.parametrize(

@@ -174,20 +174,43 @@ def build_wave_gemm_harness[ShapeT: (tuple[int, int], tuple[str, int, int])](
     ring = ColdWeightRing(dev, dtype=torch.int8)
     sat_fix = make_prepared_fixture(dev, rows=m_sat, out_features=n_sat, in_features=_GEMM_CALIB_K)
     sat_views = ring.views(sat_fix.operands.weight_qdata)
+    # Keep per-slot weights <= 1/4 of the eviction slab so ColdWeightRing retains >=4 cold slots
+    # on both AMD (64 MiB MALL) and high-SM NVIDIA GPUs (e.g. 96 MiB L2 on sm120).
+    max_cold_weight_bytes = max(1, ring.ring_bytes // 4)
 
-    def runners(_shape: ShapeT) -> list[Callable[[TileConfig], torch.Tensor]]:
+    @cache
+    def _shape_fixture(bm: int, bn: int) -> tuple[PreparedLinearFixture, tuple[torch.Tensor, ...]]:
+        if bm >= max_block_m:
+            return sat_fix, sat_views
+        # Small/mid-M tiles (block_m < max_block_m) operate in the 1x cold-DRAM regime
+        # (rows <= block_m) before promoting to larger block_m; screen them in that exact
+        # regime so tournament winners stay aligned with cold-DRAM wave calibration.
+        wave_bytes = resolved_sms * bn * _GEMM_CALIB_K
+        waves = max(1, min(_GEMM_CALIB_M_WAVES, max_cold_weight_bytes // max(1, wave_bytes)))
+        fix = make_prepared_fixture(
+            dev,
+            rows=bm,
+            out_features=waves * resolved_sms * bn,
+            in_features=_GEMM_CALIB_K,
+            seed=spill_seed_base + 200 + bm + bn,
+        )
+        return fix, ring.views(fix.operands.weight_qdata)
+
+    def runners(shape: ShapeT) -> list[Callable[[TileConfig], torch.Tensor]]:
+        fix, views = _shape_fixture(int(shape[-2]), int(shape[-1]))
+
         def _run(cfg: TileConfig) -> torch.Tensor:
             be = make_backend_for_cfg(cfg)
             plan = be.select_execution_plan(target, in_features=_GEMM_CALIB_K)
 
             def _step(w: torch.Tensor) -> torch.Tensor:
-                ops = replace(sat_fix.operands, weight_qdata=w, second_weight=w)
+                ops = replace(fix.operands, weight_qdata=w, second_weight=w)
                 be.launch_prepared_linear(
-                    ops, logical_dtype=sat_fix.dtype, execution_plan=plan, target=target
+                    ops, logical_dtype=fix.dtype, execution_plan=plan, target=target
                 )
                 return ops.output
 
-            return run_cold_weight_ring(sat_views, _step)
+            return run_cold_weight_ring(views, _step)
 
         return [_run]
 

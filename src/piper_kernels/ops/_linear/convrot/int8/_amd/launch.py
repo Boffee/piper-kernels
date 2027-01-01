@@ -34,6 +34,12 @@ from .kernels import (
 class AmdPairedLaunch:
     """Resolved AMD RDNA4 paired/SwiGLU GEMM launch parameters."""
 
+    block_m: int
+    half_n: int
+    block_k: int
+    group_m: int
+    num_warps: int
+    num_stages: int
     accumulator_seed: int
     fuse_swiglu: bool = False
 
@@ -90,7 +96,7 @@ def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedL
         if isinstance(operands, SwigluOperands) and operands.activation is not None
         else DEFAULT_SWIGLU_ACTIVATION
     )
-    output_tiles = triton.cdiv(m, 128) * (n // 128)
+    output_tiles = triton.cdiv(m, spec.block_m) * (n // spec.half_n)
     with device_context(operands.input_qdata.device):
         int8_paired_gemm_amd_kernel[(output_tiles,)](
             operands.input_qdata,
@@ -110,16 +116,20 @@ def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedL
             act._up_bias_value,
             n=n,
             k=k,
+            block_m=spec.block_m,
+            half_n=spec.half_n,
+            block_k=spec.block_k,
+            group_m=spec.group_m,
             has_bias=operands.bias is not None,
             second_has_bias=operands.second_bias is not None,
-            full_rows=m % 128 == 0,
+            full_rows=m % spec.block_m == 0,
             accumulator_seed=spec.accumulator_seed,
             fuse_swiglu=spec.fuse_swiglu,
             is_clamped=act._is_clamped,
             has_affine=act._has_affine,
             **gemm_compiler_options(),
-            num_stages=2,
-            num_warps=8,
+            num_stages=spec.num_stages,
+            num_warps=spec.num_warps,
         )
 
 

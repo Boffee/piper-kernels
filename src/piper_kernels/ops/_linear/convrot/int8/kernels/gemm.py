@@ -88,7 +88,8 @@ def _row_scaled_int8_matmul(
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
-    aligned_tiles: tl.constexpr,
+    aligned_m: tl.constexpr,
+    aligned_nk: tl.constexpr,
     accumulator_seed: tl.constexpr = 0,
 ):
     """Return the exact INT32 tile product scaled by input rows, and the weight scales."""
@@ -105,20 +106,22 @@ def _row_scaled_int8_matmul(
         block_m,
         block_n,
         block_k,
-        aligned_tiles,
-        aligned_tiles,
+        aligned_m,
+        aligned_nk,
         accumulator_seed,
     )
 
-    if aligned_tiles:
+    if aligned_m:
         input_scale = tl.load(input_scale_ptr + offsets_m)
-        weight_scale = tl.load(weight_scale_ptr + offsets_n)
     else:
         input_scale = tl.load(
             input_scale_ptr + offsets_m,
             mask=offsets_m < m,
             other=0.0,
         )
+    if aligned_nk:
+        weight_scale = tl.load(weight_scale_ptr + offsets_n)
+    else:
         weight_scale = tl.load(
             weight_scale_ptr + offsets_n,
             mask=offsets_n < n,
@@ -164,6 +167,7 @@ def scaled_int8_matmul(
         block_m,
         block_n,
         block_k,
+        aligned_tiles,
         aligned_tiles,
     )
     return row_scaled * weight_scale[None, :]
@@ -242,7 +246,8 @@ def _int8_matmul_with_bias(
     has_bias: tl.constexpr,
     paired: tl.constexpr,
     second_has_bias: tl.constexpr,
-    aligned_tiles: tl.constexpr,
+    aligned_m: tl.constexpr,
+    aligned_nk: tl.constexpr,
     explicit_bias_fma: tl.constexpr,
     accumulator_seed: tl.constexpr,
 ):
@@ -260,7 +265,8 @@ def _int8_matmul_with_bias(
         block_m,
         block_n,
         block_k,
-        aligned_tiles,
+        aligned_m,
+        aligned_nk,
         accumulator_seed,
     )
     return _scale_and_add_bias(
@@ -275,7 +281,7 @@ def _int8_matmul_with_bias(
         has_bias,
         paired,
         second_has_bias,
-        aligned_tiles,
+        aligned_nk,
         explicit_bias_fma,
         True,
     )
@@ -359,6 +365,7 @@ def _project_tile(
             paired,
             second_has_bias,
             True,
+            True,
             explicit_bias_fma,
             accumulator_seed,
         )
@@ -371,7 +378,8 @@ def _project_tile(
             has_bias,
             paired,
             second_has_bias,
-            False,
+            aligned_m,
+            aligned_nk,
             explicit_bias_fma,
             accumulator_seed,
         )
@@ -390,6 +398,7 @@ def _store_tile(
     second,
     paired: tl.constexpr,
     tile_aligned,
+    aligned_n: tl.constexpr = False,
 ):
     output_pointers = (
         output_ptr
@@ -400,6 +409,8 @@ def _store_tile(
         output_pointers += second * n
     if tile_aligned:
         tl.store(output_pointers, result)
+    elif aligned_n:
+        tl.store(output_pointers, result, mask=offsets_m[:, None] < m)
     else:
         tl.store(
             output_pointers,
@@ -473,6 +484,7 @@ def int8_gemm_kernel(
         second,
         paired,
         tile_aligned,
+        aligned_nk,
     )
 
 
@@ -580,6 +592,7 @@ def int8_residual_gemm_kernel(
         0,
         False,
         tile_aligned,
+        aligned_nk,
     )
 
 
@@ -699,4 +712,5 @@ def int8_gemm_splitk_kernel(
             second,
             paired,
             False,
+            aligned_nk,
         )

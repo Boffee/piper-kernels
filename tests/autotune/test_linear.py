@@ -365,9 +365,11 @@ def test_amd_convrot_int8_gemm_wave_schedule_roundtrip(
     assert isinstance(patch, WaveSchedule)
     assert len(patch.tiles) == len(base.gemm.tiles)
 
-    # Exact-wave runner scales N by physical WGP count (32 WGPs), and Split-K probes all
-    # unswizzled tiles (including 32x32) using WGP count matching runtime backend Split-K sizing.
-    launched: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    # Exact-wave runner scales small/mid-M tiles in their native cold-DRAM regime (rows=block_m)
+    # and max-M tiles on saturated prefill; spill probes cover Split-K, partial-M aligned-NK,
+    # and paired/SwiGLU kernels for paired-eligible tiles.
+    launched: list[tuple[tuple[int, int], tuple[int, int], bool]] = []
+    swiglu_launched: list[tuple[tuple[int, int], tuple[int, int], torch.dtype]] = []
     monkeypatch.setattr(
         engine, "triton_spills", make_fake_triton_spills(expected_include_amd_sgpr=True)
     )
@@ -376,7 +378,17 @@ def test_amd_convrot_int8_gemm_wave_schedule_roundtrip(
         amd_int8_stages.amd_backend.AmdBackend,
         "launch_prepared_linear",
         lambda _self, ops, **_kw: launched.append(
-            (tuple(ops.input_qdata.shape), tuple(ops.weight_qdata.shape))
+            (tuple(ops.input_qdata.shape), tuple(ops.weight_qdata.shape), ops.paired)
+        ),
+    )
+    monkeypatch.setattr(
+        amd_int8_stages.amd_backend.AmdBackend,
+        "try_launch_prepared_swiglu",
+        lambda _self, ops, **_kw: (
+            swiglu_launched.append(
+                (tuple(ops.input_qdata.shape), tuple(ops.weight_qdata.shape), ops.output.dtype)
+            )
+            or True
         ),
     )
     harness = amd_int8_stages.GEMM.prepare(torch.device("cpu"), gfx1201)
@@ -384,12 +396,30 @@ def test_amd_convrot_int8_gemm_wave_schedule_roundtrip(
     tile_32x32 = next(
         e.config for e in base.gemm.tiles if (e.config.block_m, e.config.block_n) == (32, 32)
     )
+    tile_128x128 = next(
+        e.config for e in base.gemm.tiles if (e.config.block_m, e.config.block_n) == (128, 128)
+    )
     harness.runners((32, 32))[0](tile_32x32)
     assert launched
-    assert all(x == (512, 2048) and w == (256 * 32, 2048) for x, w in launched)
+    assert all(x == (32, 2048) and w == (4 * 32 * 32, 2048) and not p for x, w, p in launched)
     launched.clear()
+    harness.runners((128, 128))[0](tile_128x128)
+    assert launched
+    assert all(x == (512, 2048) and w == (256 * 32, 2048) and not p for x, w, p in launched)
+
+    launched.clear()
+    swiglu_launched.clear()
     assert harness.spills((32, 32), tile_32x32) == 0
-    assert any(x == (1, 16384) and w == (512, 16384) for x, w in launched)
+    assert any(x == (1, 16384) and w == (512, 16384) for x, w, _ in launched)
+    assert any(x == (65, 256) and w == (512, 256) for x, w, _ in launched)
+    assert not swiglu_launched
+
+    launched.clear()
+    swiglu_launched.clear()
+    assert harness.spills((128, 128), tile_128x128) == 0
+    assert any(x == (129, 256) and w == (512, 256) and not p for x, w, p in launched)
+    assert any(p for _, _, p in launched)
+    assert {dt for _, _, dt in swiglu_launched} == {torch.bfloat16, torch.float16}
 
 
 def test_default_int8_parity() -> None:
@@ -471,13 +501,17 @@ def test_nvidia_convrot_int8_gemm_exact_wave_runner_and_spill_probes(
 
     h120 = nv_int8_stages.GEMM.prepare(cpu, sm120)
     assert h120.spills is not None
-    # Runner executes the exact-wave (512 x 256*num_sms x 2048) matrix.
+    # Small-M tiles screen in their native rows=block_m regime; max-M tiles screen on sat_fix.
     tr_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm120"].gemm.tiles[0].config
     tma_cfg = nv_int8_stages.nv_tuning.ARCH_TUNINGS["sm120"].gemm.tiles[-1].config
     launched.clear()
     h120.runners(("triton", 16, 32))[0](tr_cfg)
     assert launched
-    assert all(k == "triton" and x == (512, 2048) and w == (8192, 2048) for k, x, w in launched)
+    assert all(k == "triton" and x == (16, 2048) and w == (4096, 2048) for k, x, w in launched)
+    launched.clear()
+    h120.runners(("gluon_tma", 128, 256))[0](tma_cfg)
+    assert launched
+    assert all(k == "gluon_tma" and x == (512, 2048) and w == (8192, 2048) for k, x, w in launched)
 
     # Spill probes cover Triton aligned/tail + Split-K (for block_m<=16, group_size_m=0) and TMA.
     launched.clear()

@@ -72,15 +72,13 @@ def _check_amd_tile_resources(cfg: TileConfig, arch: str | None, *, lds_divisor:
 
 def _check_amd_gemm_tile(cfg: TileConfig, arch: str | None) -> None:
     label = arch or "amd"
-    if (cfg.group_size_m > 0) != (cfg.block_m >= 128):
+    if cfg.block_m < 64 and cfg.group_size_m > 0:
         raise ValueError(
-            f"{label}: AMD GEMM requires group_size_m > 0 iff block_m >= 128 "
-            f"(swizzled 128-row prefill vs. unswizzled Split-K-eligible small tiles): {cfg}"
+            f"{label}: AMD small-M Split-K tiles (block_m < 64) require group_size_m=0: {cfg}"
         )
-    if cfg.block_m < 128 and (cfg.block_k != 256 or cfg.num_stages != 3):
+    if cfg.block_m >= 64 and cfg.group_size_m == 0:
         raise ValueError(
-            f"{label}: AMD RDNA4 small-M GEMM tiles (block_m < 128) require "
-            f"block_k=256 and num_stages=3 for cold-GDDR6 streaming bandwidth: {cfg}"
+            f"{label}: AMD multi-row tiles (block_m >= 64) require group_size_m > 0: {cfg}"
         )
     # 128-row prefill tiles cap LDS at half the per-WGP budget (2 CTAs/WGP = 1 CTA/CU) to occupy
     # both CUs of each RDNA4 WGP and match the 2-stage residual epilogue contract (which also pins
