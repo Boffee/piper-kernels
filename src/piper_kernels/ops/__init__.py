@@ -32,6 +32,7 @@ from ._linear import (
 )
 from ._moe import moe_ffn
 from ._moe_router import MoERouterScoring, moe_router
+from ._projected_recurrent import projected_gated_delta_net
 from ._recurrent import causal_conv1d, gated_delta_net, softplus_decay_gates
 from ._sampling import speculative_verify, top_k_top_p_sample, vocab_topk
 
@@ -62,6 +63,7 @@ __all__ = [
     "moe_router",
     "norm",
     "prepare_input",
+    "projected_gated_delta_net",
     "softplus_decay_gates",
     "speculative_verify",
     "stream_combine",

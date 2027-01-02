@@ -75,6 +75,7 @@ THREE_ROLE_FEATURES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "ops/_candidate_selector": (frozenset(), frozenset()),
     "ops/_conv3d": (frozenset({"convrot"}), frozenset()),
     "ops/_dynamic_conv": (frozenset(), frozenset()),
+    "ops/_projected_recurrent": (frozenset(), frozenset()),
     "ops/_linear": (
         frozenset({"convrot"}),
         frozenset({"_common.py", "_norm_dispatch.py", "_prepare_dispatch.py", "_storage.py"}),
@@ -139,6 +140,7 @@ PACKAGE_ARCHETYPES: dict[str, tuple[str, frozenset[str]]] = {
                 "_linear",
                 "_moe",
                 "_moe_router",
+                "_projected_recurrent",
                 "_recurrent",
                 "_sampling",
             }

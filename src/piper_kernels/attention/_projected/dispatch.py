@@ -8,15 +8,16 @@ from typing import cast
 
 import torch
 
-from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._norm import collapse_2d_row_stride
+from piper_kernels._input_activations import PreparedActivation, slice_prepared_seq
+from piper_kernels._norm import collapse_2d_row_stride, slice_seq_norm
 from piper_kernels._norm.reference import apply_core_norm
 from piper_kernels._norm.validation import Norm
 from piper_kernels._residual import (
     ResidualAdd,
     apply_optional_residual,
-    build_fused_residual,
+    build_chunk_fused_residuals,
     can_use_fused_residual,
+    slice_seq_residual,
 )
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
@@ -372,85 +373,14 @@ def _slice_streaming_source(
     if stop - start == seq_len:
         return source, norm
     if isinstance(source, PreparedActivation):
-        return _slice_prepared_seq(source, start, stop), None
+        return slice_prepared_seq(source, start, stop), None
     chunk_in = source[:, start:stop].contiguous()
     chunk_norm = (
         None
         if norm is None
-        else _slice_seq_norm(norm, batch=batch, seq_q=seq_len, start=start, stop=stop)
+        else slice_seq_norm(norm, batch=batch, seq_len=seq_len, start=start, stop=stop)
     )
     return chunk_in, chunk_norm
-
-
-def _slice_seq_broadcast(
-    tensor: torch.Tensor, start: int, stop: int, *, contiguous: bool = False
-) -> torch.Tensor:
-    if tensor.ndim <= 1:
-        return tensor
-    sliced = (
-        (tensor if tensor.shape[0] == 1 else tensor[start:stop])
-        if tensor.ndim == 2
-        else (tensor if tensor.shape[1] == 1 else tensor[:, start:stop])
-    )
-    return sliced.contiguous() if contiguous else sliced
-
-
-def _slice_seq_indices(
-    indices: torch.Tensor, batch: int, seq_q: int, start: int, stop: int
-) -> torch.Tensor:
-    return indices.view(batch, seq_q)[:, start:stop].reshape(-1).contiguous()
-
-
-def _slice_seq_norm(spec: Norm, *, batch: int, seq_q: int, start: int, stop: int) -> Norm:
-    if spec._gate is not None:
-        return spec._with_gate(_slice_seq_broadcast(spec._gate, start, stop, contiguous=True))
-    if not spec.is_modulated:
-        return spec
-    if spec._mod_indices is not None:
-        return spec._with_modulated(
-            spec._mod_scale,
-            spec._mod_shift,
-            indices=_slice_seq_indices(spec._mod_indices, batch, seq_q, start, stop),
-        )
-    chunk_scale = (
-        None
-        if spec._mod_scale is None
-        else _slice_seq_broadcast(spec._mod_scale, start, stop, contiguous=True)
-    )
-    chunk_shift = (
-        None
-        if spec._mod_shift is None
-        else _slice_seq_broadcast(spec._mod_shift, start, stop, contiguous=True)
-    )
-    return spec._with_modulated(chunk_scale, chunk_shift, python_indexing=True)
-
-
-def _slice_prepared_seq(prepared: PreparedActivation, start: int, stop: int) -> PreparedActivation:
-    b, chunk_len = prepared.leading_shape[0], stop - start
-    if prepared.format == "unquantized":
-        return replace(prepared, data=prepared.data[:, start:stop], leading_shape=(b, chunk_len))
-    assert prepared.format == "convrot_int8"
-    assert prepared.scale is not None
-    return replace(
-        prepared,
-        data=prepared.data[:, start:stop].contiguous(),
-        scale=prepared.scale[:, start:stop].contiguous(),
-        leading_shape=(b, chunk_len),
-    )
-
-
-def _slice_seq_residual(
-    s_plan: StreamPlan, *, batch: int, seq_q: int, start: int, stop: int
-) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    res = s_plan.residual
-    if res.residual is None:
-        return None, None, None
-    chunk_res = res.residual[:, start:stop]
-    if res.gate is None:
-        return chunk_res, None, None
-    if res.gate_indices is not None:
-        return chunk_res, res.gate, _slice_seq_indices(res.gate_indices, batch, seq_q, start, stop)
-    return chunk_res, _slice_seq_broadcast(res.gate, start, stop), None
 
 
 def _can_use_streaming(plan: ProjectedAttentionPlan) -> bool:
@@ -902,43 +832,6 @@ def _project_streaming_q_chunk(
     return q_proj_chunk, chunk_attn_gate, chunk_coarse_gate
 
 
-def _build_chunk_fused_residuals(
-    slices: Sequence[tuple[int | None, torch.Tensor, torch.Tensor]],
-    s_plan: StreamPlan,
-    plan: ProjectedAttentionPlan,
-    chunk_rows: int,
-    gate: torch.Tensor | None,
-    idx: torch.Tensor | None,
-) -> list[ResidualAdd] | None:
-    """Build per-slice ``ResidualAdd`` descriptors when eligible, or return ``None``."""
-    if gate is not None and gate.dtype is not plan.dtype:
-        return None
-    assert isinstance(plan.batch, int)
-    clean_gate = None if gate is None else resolve_neg_conj(gate)
-    idx_2d = None if idx is None else idx.view(plan.batch, chunk_rows)
-    fused_adds: list[ResidualAdd] = []
-    for b, merged_2d, target_view in slices:
-        s_idx = idx if (b is None or idx_2d is None) else idx_2d[b]
-        s_gate = (
-            clean_gate[0 if clean_gate.shape[0] == 1 else b]
-            if (b is not None and clean_gate is not None and idx is None and clean_gate.ndim == 3)
-            else clean_gate
-        )
-        fused = build_fused_residual(
-            target=target_view,
-            leading_shape=tuple(target_view.shape[:-1]),
-            rows=merged_2d.shape[0],
-            out_features=s_plan.out_features,
-            residual_gate=s_gate,
-            residual_gate_indices=s_idx,
-            python_indexing=s_plan.residual.python_indexing,
-        )
-        if fused is None:
-            return None
-        fused_adds.append(fused)
-    return fused_adds
-
-
 def _finalize_streaming_chunk(
     attended_chunk: torch.Tensor,
     target_slice: torch.Tensor,
@@ -955,8 +848,14 @@ def _finalize_streaming_chunk(
     batch, chunk_rows, q_heads, head_dim = attended_chunk.shape
     q_width, out_features = q_heads * head_dim, target_slice.shape[-1]
     w, res = s_plan.weights, s_plan.residual
-    chunk_res, chunk_res_gate, chunk_res_idx = _slice_seq_residual(
-        s_plan, batch=plan.batch, seq_q=s_plan.seq_q, start=q_start, stop=q_end
+    chunk_res, chunk_res_gate, chunk_res_idx = slice_seq_residual(
+        res.residual,
+        res.gate,
+        res.gate_indices,
+        batch=plan.batch,
+        seq_len=s_plan.seq_q,
+        start=q_start,
+        stop=q_end,
     )
 
     def _finalize_unfused() -> None:
@@ -977,15 +876,16 @@ def _finalize_streaming_chunk(
     canonical_bias = _canonical_bias(w.o, w.o_bias)
 
     # Split per-batch when target_slice is non-contiguous (batch > 1, chunk_rows < seq_q) or when
-    # a (1, seq_q, out_features) residual gate broadcasts across batch > 1.
+    # a (1, seq_q, D) or (seq_q, D) residual gate broadcasts across batch > 1.
     needs_per_batch_gate = (
         res.residual is not None
         and batch > 1
         and res.gate is not None
         and res.gate_indices is None
-        and res.gate.ndim == 3
-        and res.gate.shape[0] == 1
-        and res.gate.shape[1] != 1
+        and (
+            (res.gate.ndim == 3 and res.gate.shape[0] == 1 and res.gate.shape[1] != 1)
+            or (res.gate.ndim == 2 and res.gate.shape[0] != 1)
+        )
     )
     single_flat = (
         target_slice.is_contiguous() and attended_chunk.is_contiguous() and not needs_per_batch_gate
@@ -1002,8 +902,15 @@ def _finalize_streaming_chunk(
     if chunk_res is None:
         fused_adds = (None,) * len(slices)
     else:
-        fused_adds = _build_chunk_fused_residuals(
-            slices, s_plan, plan, chunk_rows, chunk_res_gate, chunk_res_idx
+        fused_adds = build_chunk_fused_residuals(
+            slices,
+            batch=plan.batch,
+            seq_chunk=chunk_rows,
+            out_features=s_plan.out_features,
+            dtype=plan.dtype,
+            gate=chunk_res_gate,
+            gate_indices=chunk_res_idx,
+            python_indexing=res.python_indexing,
         )
         if fused_adds is None:
             _finalize_unfused()

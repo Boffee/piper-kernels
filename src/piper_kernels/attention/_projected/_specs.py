@@ -6,10 +6,10 @@ from dataclasses import KW_ONLY, dataclass
 from typing import TypeGuard, cast
 
 import torch
-from torch.fx.experimental.symbolic_shapes import has_static_value
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._norm.validation import Norm
+from piper_kernels._validation import is_static_int, resolve_neg_conj
 from piper_kernels.attention._piper import SparsePiperConfig
 from piper_kernels.ops._linear.validation import is_convrot_int8, is_convrot_trellis
 from piper_kernels.weights._dispatch import QuantizedWeight
@@ -17,17 +17,6 @@ from piper_kernels.weights._storage import require_untransposed
 
 ACTIVATION_DTYPES = (torch.float16, torch.bfloat16)
 QUANTIZED_PARAM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-
-
-def is_static_int(value: object) -> TypeGuard[int]:
-    return isinstance(value, int) and has_static_value(value)
-
-
-def resolve_neg_conj(tensor: torch.Tensor) -> torch.Tensor:
-    """Materialize lazy neg/conj views (unconditionally while compiling so proxies stay clean)."""
-    if torch.compiler.is_compiling() or tensor.is_neg() or tensor.is_conj():
-        return torch.resolve_neg(torch.resolve_conj(tensor))
-    return tensor
 
 
 def optional_contiguous(tensor: torch.Tensor | None) -> torch.Tensor | None:

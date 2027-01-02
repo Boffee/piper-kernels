@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 import torch
 
-from piper_kernels._validation import check_tensor_mutability, reject_autograd
+from piper_kernels._validation import check_tensor_mutability, reject_autograd, require_strided
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,8 +177,90 @@ def validate_residual_add(
     )
 
 
+def validate_optional_residual_gate(
+    gate: torch.Tensor | None,
+    gate_indices: torch.Tensor | None,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    out_shape: tuple[int | torch.SymInt, int | torch.SymInt, int | torch.SymInt],
+    allowed_dtypes: tuple[torch.dtype, ...] | None = None,
+    operator: str = "",
+) -> None:
+    """Validate optional broadcast or indexed ``residual_gate`` and ``residual_gate_indices``."""
+    if gate_indices is not None and gate is None:
+        raise ValueError("residual_gate_indices requires residual_gate")
+    if gate is None:
+        return
+    if hasattr(gate, "_storage_tensors"):
+        raise TypeError(
+            f"residual_gate must be an unquantized torch.Tensor, got {type(gate).__name__}"
+        )
+    checked = require_strided(gate, name="residual_gate", allow_neg_conj=True)
+    prefix = f"{operator} " if operator else ""
+    dtype_ok = (
+        checked.dtype in allowed_dtypes
+        if allowed_dtypes is not None
+        else checked.is_floating_point()
+    )
+    if checked.device != device or not dtype_ok:
+        raise ValueError(
+            f"{prefix}residual_gate must be a strided floating-point tensor on {device}"
+        )
+    if gate_indices is not None:
+        if hasattr(gate_indices, "_storage_tensors"):
+            raise TypeError(
+                "residual_gate_indices must be an unquantized torch.Tensor, "
+                f"got {type(gate_indices).__name__}"
+            )
+        rows = out_shape[0] * out_shape[1]
+        if (
+            checked.ndim != 2
+            or checked.shape[-1] != out_shape[2]
+            or checked.stride(-1) != 1
+            or checked.dtype is not dtype
+        ):
+            raise ValueError(
+                "indexed residual_gate must be a 2-D column-contiguous tensor of shape "
+                f"[G, {out_shape[2]}] and dtype {dtype}"
+            )
+        g_rows = checked.shape[0]
+        if torch.compiler.is_compiling() or isinstance(g_rows, torch.SymInt):
+            torch._check(g_rows >= 1, lambda: "indexed residual_gate must have at least 1 row")
+        elif g_rows < 1:
+            raise ValueError(
+                "indexed residual_gate must be a 2-D column-contiguous tensor of shape "
+                f"[G, {out_shape[2]}] and dtype {dtype}"
+            )
+        idx = require_strided(gate_indices, name="residual_gate_indices", allow_neg_conj=False)
+        if (
+            idx.ndim != 1
+            or idx.numel() != rows
+            or idx.dtype not in (torch.int32, torch.int64)
+            or idx.device != device
+            or not idx.is_contiguous()
+        ):
+            raise ValueError(
+                f"residual_gate_indices must be a 1-D contiguous int32/int64 tensor "
+                f"with {rows} elements on {device}"
+            )
+        return
+    try:
+        broadcast = torch.broadcast_shapes(checked.shape, out_shape)
+    except RuntimeError as error:
+        raise ValueError(
+            f"residual_gate shape {tuple(checked.shape)} is not broadcastable "
+            f"to output shape {out_shape}"
+        ) from error
+    if broadcast != out_shape:
+        raise ValueError(
+            f"residual_gate shape {tuple(checked.shape)} expands beyond output shape {out_shape}"
+        )
+
+
 __all__ = [
     "ResidualAdd",
     "ReusableUpdate",
+    "validate_optional_residual_gate",
     "validate_residual_add",
 ]

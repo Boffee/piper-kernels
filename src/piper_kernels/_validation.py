@@ -12,13 +12,14 @@ import math
 import numbers
 from collections.abc import Generator, Sequence
 from contextvars import ContextVar
-from typing import cast
+from typing import TypeGuard, cast
 
 import torch
 from torch._guards import detect_fake_mode  # noqa: TID251 - canonical FakeTensor boundary
 from torch._subclasses.fake_tensor import FakeTensor  # noqa: TID251 - canonical FakeTensor boundary
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.autograd import forward_ad
+from torch.fx.experimental.symbolic_shapes import has_static_value
 
 _CONCRETE_ADDRESS_SPACE = object()
 _UNFUSED_LINEAR_INPUTS: ContextVar[bool] = ContextVar("piper_unfused_linear_inputs", default=False)
@@ -352,10 +353,12 @@ def unfused_linear_inputs(enabled: bool = True) -> Generator[None]:
       consumers (:func:`~piper_kernels.ops.linear`,
       :func:`~piper_kernels.ops.linear_projections`,
       :func:`~piper_kernels.ops.ffn`, :func:`~piper_kernels.ops.moe_ffn`,
+      :func:`~piper_kernels.ops.projected_gated_delta_net`,
       :func:`~piper_kernels.attention.projected_attention`,
       :func:`~piper_kernels.attention.joint_projected_attention`) accept them natively.
     - Composite 2-D projection ops (:func:`~piper_kernels.ops.linear`,
       :func:`~piper_kernels.ops.linear_projections`,
+      :func:`~piper_kernels.ops.projected_gated_delta_net`,
       :func:`~piper_kernels.attention.projected_attention`,
       :func:`~piper_kernels.attention.joint_projected_attention`,
       :func:`~piper_kernels.ops.ffn`) materialize pre-linear transforms
@@ -714,6 +717,63 @@ def is_aligned_inplace_pair(
     )
 
 
+def is_static_int(value: object) -> TypeGuard[int]:
+    """Return whether ``value`` is a concrete Python ``int`` (not a ``bool`` or ``SymInt``)."""
+    return isinstance(value, int) and not isinstance(value, bool) and has_static_value(value)
+
+
+def resolve_neg_conj(tensor: torch.Tensor) -> torch.Tensor:
+    """Materialize lazy neg/conj views (unconditionally while compiling so proxies stay clean)."""
+    if torch.compiler.is_compiling() or tensor.is_neg() or tensor.is_conj():
+        return torch.resolve_neg(torch.resolve_conj(tensor))
+    return tensor
+
+
+def check_nonoverlapping_strides(tensor: torch.Tensor, *, name: str) -> None:
+    """Reject broadcast, negative, or self-overlapping strides on concrete non-empty tensors."""
+    if torch.compiler.is_compiling() or tensor.numel() == 0:
+        return
+    if any(isinstance(v, torch.SymInt) for v in (*tensor.shape, *tensor.stride())):
+        return
+    active: list[tuple[int, int]] = []
+    for dim_idx, (dim_size, stride) in enumerate(zip(tensor.shape, tensor.stride(), strict=True)):
+        if dim_size > 1:
+            if stride == 0:
+                raise ValueError(f"{name} must not use broadcast or self-overlapping strides")
+            if stride < 0:
+                raise ValueError(
+                    f"{name} must have positive strides (got {stride} on dim {dim_idx})"
+                )
+            active.append((stride, dim_size))
+    active.sort()
+    max_span = 0
+    for stride, dim_size in active:
+        if stride <= max_span:
+            raise ValueError(f"{name} must not use broadcast or self-overlapping strides")
+        max_span += (dim_size - 1) * stride
+
+
+def slice_seq_broadcast(
+    tensor: torch.Tensor, start: int, stop: int, *, contiguous: bool = False
+) -> torch.Tensor:
+    """Slice ``[start:stop]`` along the sequence axis of a 1-D/2-D/3-D broadcastable tensor."""
+    if tensor.ndim <= 1:
+        return tensor
+    sliced = (
+        (tensor if tensor.shape[0] == 1 else tensor[start:stop])
+        if tensor.ndim == 2
+        else (tensor if tensor.shape[1] == 1 else tensor[:, start:stop])
+    )
+    return sliced.contiguous() if contiguous else sliced
+
+
+def slice_seq_indices(
+    indices: torch.Tensor, batch: int, seq_len: int, start: int, stop: int
+) -> torch.Tensor:
+    """Slice ``[start:stop]`` from flattened ``[batch * seq_len]`` per-row indices."""
+    return indices.view(batch, seq_len)[:, start:stop].reshape(-1).contiguous()
+
+
 __all__ = [
     "DEFAULT_WORKSPACE_BYTES",
     "INT64_MAX",
@@ -722,6 +782,7 @@ __all__ = [
     "all_finite",
     "autocast_disabled",
     "balance_chunk_size",
+    "check_nonoverlapping_strides",
     "check_tensor_mutability",
     "decode_compile_float",
     "encode_compile_float",
@@ -729,10 +790,14 @@ __all__ = [
     "is_aligned_inplace_pair",
     "is_fake_or_compiling",
     "is_fake_tensor",
+    "is_static_int",
     "is_unfused_linear_inputs",
     "reject_autograd",
     "require_int_in_range",
     "require_strided",
+    "resolve_neg_conj",
+    "slice_seq_broadcast",
+    "slice_seq_indices",
     "spans_overlap",
     "storage_byte_span",
     "strided_byte_span",

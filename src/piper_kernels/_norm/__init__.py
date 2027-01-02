@@ -20,6 +20,7 @@ from .dispatch import (
     plan_mod_launch,
     require_norm_device,
     slice_norm_rows,
+    slice_seq_norm,
 )
 from .kernels import (
     apply_norm_affine_and_post,
@@ -46,6 +47,7 @@ from .validation import (
     norm_row_alignment,
     unflatten_grouped_in_row,
     unpack_input_norm_launch_args,
+    validate_grouped_input_norm,
     validate_input_norm,
     validate_norm,
     validate_norm_instance,
@@ -84,8 +86,10 @@ __all__ = [
     "require_norm_device",
     "resolve_mod_row_offsets",
     "slice_norm_rows",
+    "slice_seq_norm",
     "unflatten_grouped_in_row",
     "unpack_input_norm_launch_args",
+    "validate_grouped_input_norm",
     "validate_input_norm",
     "validate_norm",
     "validate_norm_instance",

@@ -1050,6 +1050,59 @@ def norm_row_alignment(norm: Norm | None, *, grouped_in_row: bool) -> int:
     return group_dim if group_dim is not None and group_dim > 1 else 1
 
 
+def validate_grouped_input_norm(
+    spec: object,
+    ref_tensor: torch.Tensor,
+    *,
+    in_features: int | torch.SymInt,
+    dtype: torch.dtype,
+    has_prepared: bool,
+    operator: str,
+    arg_name: str = "norm",
+) -> tuple[Norm | None, bool]:
+    """Validate optional 1-D or grouped 2-D ``Norm`` on a 3-D ``[B, S, H]`` input tensor."""
+    if spec is None:
+        return None, False
+    if has_prepared:
+        raise ValueError(f"Cannot combine PreparedActivation input with {arg_name}")
+    resolved = validate_norm_instance(
+        spec,
+        operator=operator,
+        arg_name=arg_name,
+        allowed_names=("rms", "layer"),
+        allow_gate=True,
+        allow_modulation=True,
+    )
+    for field_name, tensor in resolved._iter_tensors(include_indices=True):
+        if not isinstance(tensor, torch.Tensor) or hasattr(tensor, "_storage_tensors"):
+            raise TypeError(
+                f"{operator} {arg_name}.{field_name} must be an unquantized torch.Tensor, "
+                f"got {type(tensor).__name__}"
+            )
+    affine_ref = resolved._affine_ref
+    grouped_in_row = False
+    if affine_ref is not None and affine_ref.ndim == 2:
+        g_dim, d_dim = affine_ref.shape
+        if g_dim * d_dim != in_features:
+            raise ValueError(
+                f"{operator} 2-D grouped {arg_name} affine {tuple(affine_ref.shape)} "
+                f"must satisfy G * D == in_features ({in_features})"
+            )
+        if resolved._gate is not None:
+            require_strided(resolved._gate, name="gate", allow_neg_conj=True)
+            if tuple(resolved._gate.shape) != tuple(ref_tensor.shape):
+                raise ValueError(
+                    f"gate shape {tuple(resolved._gate.shape)} must match input shape "
+                    f"{tuple(ref_tensor.shape)}"
+                )
+        val_x, val_norm = unflatten_grouped_in_row(ref_tensor, resolved)
+        grouped_in_row = True
+    else:
+        val_x, val_norm = ref_tensor, resolved
+    validate_norm(val_x, val_norm, dtype=dtype, operator=operator)
+    return resolved, grouped_in_row
+
+
 __all__ = [
     "InputNormLaunchArgs",
     "Norm",
@@ -1059,6 +1112,7 @@ __all__ = [
     "norm_row_alignment",
     "unflatten_grouped_in_row",
     "unpack_input_norm_launch_args",
+    "validate_grouped_input_norm",
     "validate_input_norm",
     "validate_norm",
     "validate_norm_instance",
