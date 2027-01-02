@@ -9,7 +9,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "c120feeb",
-        "src_hash": "e9d646487b06",
+        "src_hash": "8937906ffebe",
         "zero_spill": true
       },
       "gemm": {
@@ -19,7 +19,7 @@
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
         "git": "c120feeb",
-        "src_hash": "e9d646487b06",
+        "src_hash": "8937906ffebe",
         "zero_spill": true,
         "cuda_graph": true
       }

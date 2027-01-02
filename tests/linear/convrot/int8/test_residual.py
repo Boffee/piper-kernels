@@ -368,20 +368,18 @@ def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay():
     [
         ("gfx1201", torch.float16, (32, 32, 256, 4, 1), 16, 256, 256, True),
         ("gfx1201", torch.float16, (64, 64, 256, 8, 1), 64, 256, 512, True),
-        ("gfx1201", torch.float16, (64, 256, 64, 8, 1), 64, 256, 512, True),
+        ("gfx1201", torch.float16, (64, 128, 128, 4, 1), 64, 256, 512, True),
         ("gfx1201", torch.float16, (128, 64, 64, 8, 1), 129, 256, 512, True),
-        ("gfx1201", torch.float16, (128, 256, 64, 8, 1), 64, 256, 512, True),
-        ("gfx1201", torch.bfloat16, (128, 256, 64, 8, 1), 129, 256, 512, True),
         ("gfx1201", torch.bfloat16, (128, 128, 128, 8, 1), 1025, 8192, 2048, True),
-        ("gfx1200", torch.bfloat16, (128, 256, 64, 8, 1), 129, 256, 512, True),
-        ("gfx1100", torch.bfloat16, (128, 256, 64, 8, 1), 129, 256, 512, False),
-        ("gfx1201", torch.float32, (128, 256, 64, 8, 1), 129, 256, 512, False),
+        ("gfx1200", torch.bfloat16, (128, 128, 128, 8, 1), 129, 256, 512, True),
+        ("gfx1201", torch.bfloat16, (64, 64, 256, 8, 1), 129, 256, 335, True),
+        ("gfx1201", torch.bfloat16, (64, 64, 256, 8, 1), 129, 224, 512, True),
+        ("gfx1201", torch.bfloat16, (128, 128, 128, 8, 1), 300000, 8192, 2048, True),
+        ("gfx1100", torch.bfloat16, (128, 128, 128, 8, 1), 129, 256, 512, False),
+        ("gfx1201", torch.float32, (128, 128, 128, 8, 1), 129, 256, 512, False),
         ("gfx1201", torch.bfloat16, (32, 32, 256, 4, 2), 16, 256, 256, False),
-        ("gfx1201", torch.bfloat16, (16, 32, 256, 8, 1), 16, 256, 256, False),
+        ("gfx1201", torch.bfloat16, (128, 256, 64, 8, 1), 129, 256, 512, False),
         ("gfx1201", torch.bfloat16, (128, 512, 64, 8, 1), 129, 256, 512, False),
-        ("gfx1201", torch.bfloat16, (128, 256, 64, 8, 1), 129, 256, 335, False),
-        ("gfx1201", torch.bfloat16, (128, 256, 64, 8, 1), 129, 224, 512, False),
-        ("gfx1201", torch.bfloat16, (128, 128, 128, 8, 1), 300000, 8192, 2048, False),
     ],
 )
 def test_rdna4_residual_epilogue_selection_boundaries(
@@ -437,25 +435,28 @@ def test_rdna4_residual_epilogue_selection_boundaries(
 @_gpu_rdna4
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
-    ("rows", "width", "features", "kind", "bias_dtype", "aligned"),
+    ("rows", "width", "features", "kind", "bias_dtype"),
     [
-        (16, 256, 256, "gated", torch.bfloat16, True),
-        (48, 256, 256, "two", torch.float32, True),
-        (64, 256, 512, "gated", None, True),
-        (129, 256, 4096, "gated", None, True),
-        (129, 256, 4096, "two", torch.float32, True),
-        (1025, 8192, 2048, "two", torch.bfloat16, True),
-        (129, 192, 335, "gated", torch.float16, False),
+        (16, 256, 256, "gated", torch.bfloat16),
+        (48, 256, 256, "two", torch.float32),
+        (64, 256, 512, "gated", None),
+        (129, 256, 4096, "gated", None),
+        (129, 256, 4096, "two", torch.float32),
+        (1025, 8192, 2048, "two", torch.bfloat16),
+        (129, 192, 335, "gated", torch.float16),
+        (129, 192, 335, "two", torch.bfloat16),
+        (128, 128, 128, "gated", torch.bfloat16),
+        (128, 128, 128, "two", torch.float16),
     ],
 )
 def test_amd_residual_projection_preserves_math_and_storage(
-    dtype, rows, width, features, kind, bias_dtype, aligned
+    dtype, rows, width, features, kind, bias_dtype
 ):
     args, residual, start = _case(dtype, rows, width, features, kind, bias_dtype, seed=307)
-    fused = aligned and dtype in (torch.float16, torch.bfloat16)
+    fused = dtype in (torch.float16, torch.bfloat16)
     launched = _verify_residual_projection(args, residual, start, require_exact_residual=fused)
     if fused:
-        assert "int8_residual_gemm_amd_kernel" in launched
+        assert "int8_residual_gemm_kernel" in launched
         assert "residual_add_kernel" not in launched
     else:
         assert "residual_add_kernel" in launched
@@ -466,7 +467,7 @@ def test_amd_residual_projection_preserves_math_and_storage(
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_amd_fused_residual_preserves_projection_rounding(dtype):
     launched = _verify_projection_rounding(dtype, rows=256, features=4096)
-    assert "int8_residual_gemm_amd_kernel" in launched
+    assert "int8_residual_gemm_kernel" in launched
     assert "residual_add_kernel" not in launched
 
 
@@ -474,7 +475,7 @@ def test_amd_fused_residual_preserves_projection_rounding(dtype):
 @_gpu_rdna4
 @pytest.mark.parametrize("kind", ["gated", "two"])
 def test_amd_backend_fallback_keeps_residual_semantics(kind):
-    args, residual, start = _case(torch.bfloat16, 129, 224, 4096, kind, torch.float32, seed=307)
+    args, residual, start = _case(torch.float32, 129, 224, 4096, kind, torch.float32, seed=307)
     amd = int8_dispatch.require_linear_backend(args[0])
     reference = _clone_residual(residual)
     projection = amd.linear_prepared(*args)

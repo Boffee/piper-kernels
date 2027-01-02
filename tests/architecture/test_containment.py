@@ -127,7 +127,6 @@ LDS_ONLY_FENCE_UNSAFE_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
 LDS_ONLY_FENCE_SCHEDULING_BARRIER_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
     {
         ("ops/_conv3d/convrot/int8/dispatch.py", "conv3d_int8_kernel"),
-        ("ops/_linear/convrot/int8/_amd/launch.py", "int8_residual_gemm_amd_kernel"),
     }
 )
 _HOST_READBACK_ATTRS: frozenset[str] = frozenset({"item", "cpu", "tolist", "numpy"})

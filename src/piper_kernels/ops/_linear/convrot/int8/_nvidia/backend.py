@@ -15,7 +15,7 @@ from piper_kernels._triton.targets import (
 from piper_kernels._tuning import TileConfig, select_tile
 from piper_kernels.weights._convrot.int8._packing import fused_preparation_chunks
 
-from .._launch import try_launch_int8_multi
+from .._launch import launch_int8_residual_gemm, try_launch_int8_multi
 from .._planning import select_int8_split_k
 from ..contracts import (
     GemmOperands,
@@ -166,8 +166,6 @@ def _plan_to_launch(plan: LinearExecutionPlan) -> NvidiaGemmLaunch:
         num_warps=plan.gemm_num_warps,
         num_stages=plan.gemm_num_stages,
         group_m=plan.gemm_group_m,
-        specialize_m=plan.gemm_specialize_m,
-        explicit_bias_fma=plan.gemm_explicit_bias_fma,
     )
 
 
@@ -446,7 +444,7 @@ class NvidiaBackend:
                     max_accs_per_thread=max_accs,
                     specialize_m=None if aligned else False,
                 )
-        launch.launch_triton_residual_gemm(operands, _plan_to_launch(plan))
+        launch_int8_residual_gemm(operands, plan)
         return True
 
     def try_launch_prepared_multi(

@@ -1384,7 +1384,7 @@ def test_sm120_triton_residual_fallback_compiles_without_spills(
     # Audit the largest eligible tile (highest register pressure within budget).
     cfg = max(tiles, key=lambda c: c.block_m * c.block_n)
     kern = (
-        nv_kernels.int8_dynamic_m_residual_gemm_nvidia_kernel
+        kernels.int8_dynamic_m_residual_gemm_kernel
         if dynamic_m
         else kernels.int8_residual_gemm_kernel
     )
@@ -1425,6 +1425,7 @@ def test_sm120_triton_residual_fallback_compiles_without_spills(
             "group_m": cfg.group_size_m,
             "explicit_bias_fma": dynamic_m or cfg.group_size_m > 0,
             "per_tile_tail": dynamic_m or bool(cfg.group_size_m),
+            "accumulator_seed": 0,
             "residual_has_reusable_update": reusable,
             "residual_python_indexing": True,
         },
