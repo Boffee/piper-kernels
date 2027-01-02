@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import torch
 import triton
+from torch._prims_common import is_contiguous_or_false
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
@@ -17,7 +18,7 @@ from piper_kernels._triton.grid import dodge_rdna4_wave_cliff
 from piper_kernels._triton.runtime import device_context, supports_device
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels._tuning import row_reduction_num_warps
-from piper_kernels._validation import in_fake_mode
+from piper_kernels._validation import in_fake_mode, slice_seq_broadcast, slice_seq_indices
 
 from .kernels import norm_kernel
 from .reference import apply_grouped_norm_reference, norm_reference
@@ -206,9 +207,9 @@ def collapse_2d_row_stride(
     trailing_dims: int = 1,
 ) -> int | torch.SymInt | None:
     """Return single row stride over leading dims when collapsible, else ``None``."""
-    if tensor.ndim < trailing_dims or tensor.stride(-1) != 1:
+    if tensor.ndim < trailing_dims or not statically_known_true(tensor.stride(-1) == 1):
         return None
-    if tensor.is_contiguous():
+    if is_contiguous_or_false(tensor):
         return math.prod(tensor.shape[-trailing_dims:])
     return _collapse_strided_axes(
         tuple(tensor.shape[:-trailing_dims]), tuple(tensor.stride()[:-trailing_dims])
@@ -217,7 +218,7 @@ def collapse_2d_row_stride(
 
 def collapse_1d_elem_stride(tensor: torch.Tensor) -> int | torch.SymInt | None:
     """Return single element stride over all dims when collapsible to 1-D, else ``None``."""
-    if tensor.is_contiguous():
+    if is_contiguous_or_false(tensor):
         return 1
     return _collapse_strided_axes(tuple(tensor.shape), tuple(tensor.stride()))
 
@@ -778,6 +779,33 @@ def slice_norm_rows(
     return spec._with_modulated(chunk_scale, chunk_shift, python_indexing=True)
 
 
+def slice_seq_norm(spec: Norm, *, batch: int, seq_len: int, start: int, stop: int) -> Norm:
+    """Slice sequence-dependent gate or modulation operands of ``spec`` for ``[start:stop]``."""
+    if stop - start == seq_len:
+        return spec
+    if spec._gate is not None:
+        return spec._with_gate(slice_seq_broadcast(spec._gate, start, stop, contiguous=True))
+    if not spec.is_modulated:
+        return spec
+    if spec._mod_indices is not None:
+        return spec._with_modulated(
+            spec._mod_scale,
+            spec._mod_shift,
+            indices=slice_seq_indices(spec._mod_indices, batch, seq_len, start, stop),
+        )
+    chunk_scale = (
+        None
+        if spec._mod_scale is None
+        else slice_seq_broadcast(spec._mod_scale, start, stop, contiguous=True)
+    )
+    chunk_shift = (
+        None
+        if spec._mod_shift is None
+        else slice_seq_broadcast(spec._mod_shift, start, stop, contiguous=True)
+    )
+    return spec._with_modulated(chunk_scale, chunk_shift, python_indexing=True)
+
+
 def apply_grouped_norm(
     x: torch.Tensor,
     spec: Norm | None,
@@ -816,4 +844,5 @@ __all__ = [
     "plan_mod_launch",
     "require_norm_device",
     "slice_norm_rows",
+    "slice_seq_norm",
 ]

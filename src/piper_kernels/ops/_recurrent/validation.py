@@ -102,18 +102,20 @@ class GdnOpArgs(NamedTuple):
         )
 
 
-def _check_bool(value: object, name: str) -> None:
+def check_bool(value: object, name: str) -> None:
+    """Validate that ``value`` is a ``bool``."""
     if not isinstance(value, bool):
         raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
 
 
-def _check_ge_sym(
+def check_ge_sym(
     value: _Dim,
     minimum: _Dim,
     *,
     sym_msg: str,
     concrete_msg: Callable[[], str] | None = None,
 ) -> None:
+    """Compile-safe ``value >= minimum`` check supporting concrete ints and ``SymInt``."""
     if (
         torch.compiler.is_compiling()
         or isinstance(value, torch.SymInt)
@@ -125,10 +127,10 @@ def _check_ge_sym(
 
 
 def _check_positive_dim(dim: _Dim, name: str) -> None:
-    _check_ge_sym(dim, 1, sym_msg=f"{name} must be >= 1")
+    check_ge_sym(dim, 1, sym_msg=f"{name} must be >= 1")
 
 
-def _check_tensor(
+def check_tensor(
     tensor: torch.Tensor,
     *,
     name: str,
@@ -137,6 +139,7 @@ def _check_tensor(
     shape: tuple[_Dim, ...] | None = None,
     allow_neg_conj: bool = False,
 ) -> None:
+    """Validate strided tensor layout, device, dtype, and optional exact shape."""
     require_strided(tensor, name=name, allow_neg_conj=allow_neg_conj)
     if tensor.device != device:
         raise ValueError(f"{name} must be on {device}, got {tensor.device}")
@@ -170,6 +173,8 @@ def _check_nonoverlapping_state_strides(
     inner_name: str,
 ) -> None:
     """Validate contiguous innermost dim and non-overlapping monotonic outer strides."""
+    if any(isinstance(v, torch.SymInt) for v in (*tensor.shape, *tensor.stride())):
+        return
     if tensor.numel() == 0:
         return
     shape = tensor.shape
@@ -212,7 +217,7 @@ def _validate_conv_params(
     activation_name: str,
 ) -> None:
     validate_nonnegative_int(dilation, f"{operator} {dilation_name} must be a positive int")
-    _check_ge_sym(dilation, 1, sym_msg=f"{operator} {dilation_name} must be >= 1")
+    check_ge_sym(dilation, 1, sym_msg=f"{operator} {dilation_name} must be >= 1")
     if activation is not None and activation != "silu":
         raise ValueError(f"{operator} {activation_name} must be 'silu' or None, got {activation!r}")
 
@@ -225,7 +230,7 @@ def _validate_conv_weight_bias(
     dtype: torch.dtype,
     device: torch.device,
 ) -> tuple[torch.Tensor, _Dim]:
-    _check_tensor(weight, name="weight", device=device, dtypes=(dtype, torch.float32))
+    check_tensor(weight, name="weight", device=device, dtypes=(dtype, torch.float32))
     if weight.ndim == 2:
         weight_2d = weight
     elif weight.ndim == 3 and weight.shape[1] == 1:
@@ -241,7 +246,7 @@ def _validate_conv_weight_bias(
     if kernel_size < 1:
         raise ValueError(f"weight kernel_size must be >= 1, got {kernel_size}")
     if bias is not None:
-        _check_tensor(
+        check_tensor(
             bias, name="bias", device=device, dtypes=(dtype, torch.float32), shape=(channels,)
         )
     return weight_2d, kernel_size
@@ -268,17 +273,17 @@ def _validate_conv_ring_pair(
         raise ValueError(
             f"{operator} conv_state requires conv_state_pos (ring-buffered conv state)"
         )
-    _check_tensor(
+    check_tensor(
         conv_state_pos, name="conv_state_pos", device=device, dtypes=(torch.int32,), shape=(batch,)
     )
-    _check_tensor(conv_state, name="conv_state", device=device, dtypes=(dtype,))
+    check_tensor(conv_state, name="conv_state", device=device, dtypes=(dtype,))
     if conv_state.ndim != 3:
         raise ValueError(
             "conv_state must have shape [num_slots, ring_size, channels], "
             f"got {tuple(conv_state.shape)}"
         )
     min_ring = state_len + 1
-    _check_ge_sym(
+    check_ge_sym(
         conv_state.shape[1],
         min_ring,
         sym_msg="ring conv_state dim 1 must be >= state_len + 1",
@@ -310,7 +315,7 @@ def validate_causal_conv1d(
     commit: bool,
 ) -> tuple[torch.Tensor, _Dim]:
     """Validate all ``causal_conv1d`` metadata before mutating any state."""
-    _check_bool(commit, "commit")
+    check_bool(commit, "commit")
     _validate_conv_params(
         dilation,
         activation,
@@ -333,7 +338,7 @@ def validate_causal_conv1d(
     if state_indices is not None:
         if conv_state is None:
             raise ValueError("state_indices requires conv_state to be provided")
-        _check_tensor(
+        check_tensor(
             state_indices,
             name="state_indices",
             device=device,
@@ -371,11 +376,12 @@ def validate_causal_conv1d(
     return weight_2d, state_len
 
 
-def _validate_decay_lower_bound(
+def validate_decay_lower_bound(
     decay_lower_bound: float | None,
     *,
     operator: str,
 ) -> float | None:
+    """Validate optional finite ``decay_lower_bound <= 0`` across eager and compiled runs."""
     if decay_lower_bound is None:
         return None
     resolved = validate_finite_float(
@@ -408,7 +414,7 @@ def _validate_gdn_qkv_and_gates(
     _check_positive_dim(h_k, "query h_k")
     _check_positive_dim(d_k, "query d_k")
 
-    _check_tensor(key, name="key", device=device, dtypes=(dtype,))
+    check_tensor(key, name="key", device=device, dtypes=(dtype,))
     is_5d = key.ndim == 5
     if key.ndim == 4 and tuple(key.shape) == (batch, seq_len, h_k, d_k):
         n_h: _Dim = 1
@@ -427,7 +433,7 @@ def _validate_gdn_qkv_and_gates(
             f"[{batch}, {seq_len}, {h_k}, n_h, {d_k}], got {tuple(key.shape)}"
         )
 
-    _check_tensor(value, name="value", device=device, dtypes=(dtype,))
+    check_tensor(value, name="value", device=device, dtypes=(dtype,))
     if is_5d:
         if (
             value.ndim != 5
@@ -455,9 +461,9 @@ def _validate_gdn_qkv_and_gates(
 
     gate_dtypes = (dtype, torch.float32)
     beta_shape: tuple[_Dim, ...] = (batch, seq_len, h_v, n_h) if is_5d else (batch, seq_len, h_v)
-    _check_tensor(beta, name="beta", device=device, dtypes=gate_dtypes, shape=beta_shape)
+    check_tensor(beta, name="beta", device=device, dtypes=gate_dtypes, shape=beta_shape)
     if g is not None:
-        _check_tensor(g, name="g", device=device, dtypes=gate_dtypes, shape=(batch, seq_len, h_v))
+        check_tensor(g, name="g", device=device, dtypes=gate_dtypes, shape=(batch, seq_len, h_v))
     return batch, seq_len, h_k, d_k, h_v, d_v, n_h, is_5d
 
 
@@ -495,7 +501,7 @@ def _validate_pending_writeback_mutability(
         max_span += (eff_size - 1) * stride
 
 
-def _validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
+def validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
     pending_key: torch.Tensor | None,
     pending_value: torch.Tensor | None,
     pending_g: torch.Tensor | None,
@@ -510,6 +516,7 @@ def _validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
     dtype: torch.dtype,
     device: torch.device,
 ) -> None:
+    """Validate optional speculative pending replay and writeback buffers."""
     batch, h_k, d_k, h_v, d_v, n_h = dims
     core = (pending_key, pending_value, pending_beta, pending_len)
     provided = sum(t is not None for t in core)
@@ -536,7 +543,7 @@ def _validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
     assert pending_beta is not None
     assert pending_len is not None
 
-    _check_tensor(pending_key, name="pending_key", device=device, dtypes=(dtype,))
+    check_tensor(pending_key, name="pending_key", device=device, dtypes=(dtype,))
     pk_tail = (h_k, n_h, d_k) if is_5d else (h_k, d_k)
     if (
         pending_key.ndim != (5 if is_5d else 4)
@@ -549,7 +556,7 @@ def _validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
         )
     p_cap = pending_key.shape[1]
     if update_pending:
-        _check_ge_sym(
+        check_ge_sym(
             p_cap,
             seq_len,
             sym_msg="pending capacity must be >= seq_len when update_pending=True",
@@ -564,21 +571,21 @@ def _validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
     )
     pb_shape: tuple[_Dim, ...] = (batch, p_cap, h_v, n_h) if is_5d else (batch, p_cap, h_v)
     gate_dtypes = (dtype, torch.float32)
-    _check_tensor(
+    check_tensor(
         pending_value, name="pending_value", device=device, dtypes=(dtype,), shape=pv_shape
     )
-    _check_tensor(
+    check_tensor(
         pending_beta, name="pending_beta", device=device, dtypes=gate_dtypes, shape=pb_shape
     )
     if pending_g is not None:
-        _check_tensor(
+        check_tensor(
             pending_g,
             name="pending_g",
             device=device,
             dtypes=gate_dtypes,
             shape=(batch, p_cap, h_v),
         )
-    _check_tensor(
+    check_tensor(
         pending_len, name="pending_len", device=device, dtypes=(torch.int32,), shape=(batch,)
     )
     if update_pending and not torch.compiler.is_compiling():
@@ -592,7 +599,7 @@ def _validate_gdn_pending(  # noqa: PLR0913 - pending replay + writeback checks
                 _validate_pending_writeback_mutability(name, t, seq_len)
 
 
-def _validate_gdn_state(
+def validate_gdn_state(
     state: torch.Tensor,
     *,
     batch: _Dim,
@@ -603,7 +610,8 @@ def _validate_gdn_state(
     state_indices: torch.Tensor | None,
     will_mutate: bool,
 ) -> None:
-    _check_tensor(state, name="state", device=device, dtypes=SUPPORTED_DTYPES)
+    """Validate recurrent ``state`` tensor metadata, strides, and mutability."""
+    check_tensor(state, name="state", device=device, dtypes=SUPPORTED_DTYPES)
     if state.ndim != 4 or tuple(state.shape[1:]) != (h_v, d_k, d_v):
         raise ValueError(
             f"state must have shape [num_slots, {h_v}, {d_k}, {d_v}], got {tuple(state.shape)}"
@@ -616,7 +624,7 @@ def _validate_gdn_state(
     _check_mutable_inference(state, "state", will_mutate=will_mutate)
 
 
-def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation in one helper
+def validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation in one helper
     conv_weight: torch.Tensor | None,
     conv_bias: torch.Tensor | None,
     conv_state: torch.Tensor | None,
@@ -631,11 +639,13 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
     state_indices: torch.Tensor | None,
     commit: bool,
     update_pending: bool,
+    operator: str = "gated_delta_net",
 ) -> tuple[torch.Tensor | None, bool]:
+    """Validate optional fused causal conv1d weight, bias, and circular ring buffer."""
     _validate_conv_params(
         conv_dilation,
         conv_activation,
-        operator="gated_delta_net",
+        operator=operator,
         dilation_name="conv_dilation",
         activation_name="conv_activation",
     )
@@ -657,7 +667,7 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
     _validate_conv_ring_pair(
         conv_state,
         conv_state_pos,
-        operator="gated_delta_net",
+        operator=operator,
         batch=batch,
         state_len=state_len,
         channels=conv_channels,
@@ -669,7 +679,7 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
     if conv_state is not None and update_pending and has_state_len:
         min_ring = state_len + seq_len
         ring_size = conv_state.shape[1]
-        _check_ge_sym(
+        check_ge_sym(
             ring_size,
             min_ring,
             sym_msg=(
@@ -683,38 +693,41 @@ def _validate_gdn_conv(  # noqa: PLR0913 - groups fused conv metadata validation
     return weight_2d, will_mutate_conv
 
 
-def _validate_gdn_scalar_flags(
+def validate_gdn_scalar_flags(
     use_qk_l2norm: bool,
     commit: bool,
     update_pending: bool,
     allow_neg_eigval: bool,
     scale: float | None,
     l2norm_eps: float | None,
+    *,
+    operator: str = "gated_delta_net",
 ) -> tuple[float | None, float]:
-    _check_bool(use_qk_l2norm, "use_qk_l2norm")
-    _check_bool(commit, "commit")
-    _check_bool(update_pending, "update_pending")
-    _check_bool(allow_neg_eigval, "allow_neg_eigval")
+    """Validate boolean flags, ``scale``, and ``l2norm_eps`` for GDN operators."""
+    check_bool(use_qk_l2norm, "use_qk_l2norm")
+    check_bool(commit, "commit")
+    check_bool(update_pending, "update_pending")
+    check_bool(allow_neg_eigval, "allow_neg_eigval")
     if update_pending and commit:
         raise ValueError("update_pending=True requires commit=False")
     resolved_scale = (
         None
         if scale is None
-        else validate_finite_float(scale, "gated_delta_net scale must be a finite float")
+        else validate_finite_float(scale, f"{operator} scale must be a finite float")
     )
     if l2norm_eps is None:
         return resolved_scale, 1e-6
     resolved_eps = validate_finite_float(
-        l2norm_eps, "gated_delta_net l2norm_eps must be finite and non-negative"
+        l2norm_eps, f"{operator} l2norm_eps must be finite and non-negative"
     )
     if torch.compiler.is_compiling() or isinstance(resolved_eps, torch.SymFloat):
-        torch._check(resolved_eps >= 0.0, lambda: "gated_delta_net l2norm_eps must be >= 0")
+        torch._check(resolved_eps >= 0.0, lambda: f"{operator} l2norm_eps must be >= 0")
     elif resolved_eps < 0.0:
-        raise ValueError(f"gated_delta_net l2norm_eps must be >= 0, got {resolved_eps}")
+        raise ValueError(f"{operator} l2norm_eps must be >= 0, got {resolved_eps}")
     return resolved_scale, resolved_eps
 
 
-def _validate_gdn_softplus(
+def validate_gdn_softplus(
     a_log: torch.Tensor | None,
     dt_bias: torch.Tensor | None,
     *,
@@ -722,15 +735,16 @@ def _validate_gdn_softplus(
     h_v: _Dim,
     device: torch.device,
 ) -> None:
+    """Validate optional ``a_log`` and ``dt_bias`` decay-gate parameters."""
     if a_log is None:
         if dt_bias is not None:
             raise ValueError("dt_bias requires a_log to be provided")
         return
     if not has_g:
         raise ValueError("a_log requires g to be provided")
-    _check_tensor(a_log, name="a_log", device=device, dtypes=SUPPORTED_DTYPES, shape=(h_v,))
+    check_tensor(a_log, name="a_log", device=device, dtypes=SUPPORTED_DTYPES, shape=(h_v,))
     if dt_bias is not None:
-        _check_tensor(dt_bias, name="dt_bias", device=device, dtypes=SUPPORTED_DTYPES, shape=(h_v,))
+        check_tensor(dt_bias, name="dt_bias", device=device, dtypes=SUPPORTED_DTYPES, shape=(h_v,))
 
 
 def _validate_gdn_out_norm(
@@ -796,7 +810,7 @@ def _check_gdn_overlaps(
 
 def validate_gated_delta_net(args: GdnOpArgs) -> ValidatedGdnArgs:
     """Validate all ``gated_delta_net`` metadata before mutating any state."""
-    resolved_scale, resolved_eps = _validate_gdn_scalar_flags(
+    resolved_scale, resolved_eps = validate_gdn_scalar_flags(
         args.use_qk_l2norm,
         args.commit,
         args.update_pending,
@@ -805,7 +819,7 @@ def validate_gated_delta_net(args: GdnOpArgs) -> ValidatedGdnArgs:
         args.l2norm_eps,
     )
     validate_workspace_bytes(args.workspace_bytes, operator="gated_delta_net")
-    resolved_decay_lower_bound = _validate_decay_lower_bound(
+    resolved_decay_lower_bound = validate_decay_lower_bound(
         args.decay_lower_bound, operator="gated_delta_net"
     )
     if resolved_decay_lower_bound is not None and args.g is None:
@@ -817,7 +831,7 @@ def validate_gated_delta_net(args: GdnOpArgs) -> ValidatedGdnArgs:
     device, dtype = args.query.device, args.query.dtype
     dims: _GdnDims = (batch, h_k, d_k, h_v, d_v, n_h)
 
-    _validate_gdn_softplus(
+    validate_gdn_softplus(
         args.a_log, args.dt_bias, has_g=args.g is not None, h_v=h_v, device=device
     )
     resolved_norm_eps, resolved_norm_offset = _validate_gdn_out_norm(
@@ -829,7 +843,7 @@ def validate_gated_delta_net(args: GdnOpArgs) -> ValidatedGdnArgs:
         args.norm_gate_type,
         args.norm_before_gate,
     )
-    _validate_gdn_pending(
+    validate_gdn_pending(
         args.pending_key,
         args.pending_value,
         args.pending_g,
@@ -847,7 +861,7 @@ def validate_gated_delta_net(args: GdnOpArgs) -> ValidatedGdnArgs:
     if args.state_indices is not None:
         if args.state is None and args.conv_state is None:
             raise ValueError("state_indices requires state or conv_state to be provided")
-        _check_tensor(
+        check_tensor(
             args.state_indices,
             name="state_indices",
             device=device,
@@ -855,7 +869,7 @@ def validate_gated_delta_net(args: GdnOpArgs) -> ValidatedGdnArgs:
             shape=(batch,),
         )
 
-    conv_weight_2d, will_mutate_conv = _validate_gdn_conv(
+    conv_weight_2d, will_mutate_conv = validate_gdn_conv(
         args.conv_weight,
         args.conv_bias,
         args.conv_state,
@@ -873,7 +887,7 @@ def validate_gated_delta_net(args: GdnOpArgs) -> ValidatedGdnArgs:
 
     will_mutate_state = args.commit or args.pending_key is not None
     if args.state is not None:
-        _validate_gdn_state(
+        validate_gdn_state(
             args.state,
             batch=batch,
             h_v=h_v,
@@ -933,8 +947,8 @@ def validate_softplus_decay_gates(
     allow_neg_eigval: bool = False,
 ) -> float | None:
     """Validate inputs for ``softplus_decay_gates``."""
-    _check_bool(allow_neg_eigval, "allow_neg_eigval")
-    resolved_lower_bound = _validate_decay_lower_bound(
+    check_bool(allow_neg_eigval, "allow_neg_eigval")
+    resolved_lower_bound = validate_decay_lower_bound(
         decay_lower_bound, operator="softplus_decay_gates"
     )
     require_strided(a, name="a", allow_neg_conj=True)
@@ -944,11 +958,11 @@ def validate_softplus_decay_gates(
         raise ValueError(f"a dtype must be float16, bfloat16, or float32, got {a.dtype}")
     device, num_heads = a.device, a.shape[-1]
 
-    _check_tensor(b, name="b", device=device, dtypes=SUPPORTED_DTYPES, allow_neg_conj=True)
+    check_tensor(b, name="b", device=device, dtypes=SUPPORTED_DTYPES, allow_neg_conj=True)
     if tuple(b.shape) != tuple(a.shape):
         raise ValueError(f"b shape {tuple(b.shape)} must match a shape {tuple(a.shape)}")
 
-    _check_tensor(
+    check_tensor(
         a_log,
         name="a_log",
         device=device,
@@ -957,7 +971,7 @@ def validate_softplus_decay_gates(
         allow_neg_conj=True,
     )
     if dt_bias is not None:
-        _check_tensor(
+        check_tensor(
             dt_bias,
             name="dt_bias",
             device=device,
@@ -992,9 +1006,18 @@ __all__ = [
     "SUPPORTED_DTYPES",
     "GdnOpArgs",
     "ValidatedGdnArgs",
+    "check_bool",
+    "check_ge_sym",
+    "check_tensor",
     "require_supported_recurrent_device",
     "require_supported_recurrent_target",
     "validate_causal_conv1d",
+    "validate_decay_lower_bound",
     "validate_gated_delta_net",
+    "validate_gdn_conv",
+    "validate_gdn_pending",
+    "validate_gdn_scalar_flags",
+    "validate_gdn_softplus",
+    "validate_gdn_state",
     "validate_softplus_decay_gates",
 ]

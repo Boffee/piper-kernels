@@ -11,11 +11,12 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._norm.validation import (
     Norm,
-    unflatten_grouped_in_row,
-    validate_norm,
+    validate_grouped_input_norm,
     validate_norm_instance,
 )
+from piper_kernels._residual import validate_optional_residual_gate
 from piper_kernels._validation import (
+    check_nonoverlapping_strides,
     check_tensor_mutability,
     in_fake_mode,
     is_aligned_inplace_pair,
@@ -28,7 +29,6 @@ from piper_kernels._validation import (
 from piper_kernels.attention._validation import (
     validate_attention_gate,
     validate_attention_sinks,
-    validate_nonoverlapping_strides,
 )
 from piper_kernels.ops._linear.validation import validate_prepared_compatibility
 from piper_kernels.weights._dispatch import QuantizedWeight
@@ -103,43 +103,15 @@ def _validate_rope_pair(
 
 
 def _validate_input_norm(spec: Norm | None, primary: PrimaryInput, *, operator: str) -> Norm | None:
-    if spec is None:
-        return None
-    if primary.prepared is not None:
-        raise ValueError("Cannot combine PreparedActivation input with norm")
-    resolved = validate_norm_instance(
+    resolved, _ = validate_grouped_input_norm(
         spec,
+        primary.ref_tensor,
+        in_features=primary.in_features,
+        dtype=primary.dtype,
+        has_prepared=primary.prepared is not None,
         operator=operator,
         arg_name="norm",
-        allowed_names=("rms", "layer"),
-        allow_gate=True,
-        allow_modulation=True,
     )
-    for field_name, tensor in resolved._iter_tensors(include_indices=True):
-        if not isinstance(tensor, torch.Tensor) or isinstance(tensor, QuantizedWeight):
-            raise TypeError(
-                f"{operator} norm.{field_name} must be an unquantized torch.Tensor, "
-                f"got {type(tensor).__name__}"
-            )
-    affine_ref = resolved._affine_ref
-    if affine_ref is not None and affine_ref.ndim == 2:
-        g, d = affine_ref.shape
-        if g * d != primary.in_features:
-            raise ValueError(
-                f"{operator} 2-D grouped norm affine {tuple(affine_ref.shape)} "
-                f"must satisfy G * D == in_features ({primary.in_features})"
-            )
-        if resolved._gate is not None:
-            require_strided(resolved._gate, name="gate", allow_neg_conj=True)
-            if tuple(resolved._gate.shape) != tuple(primary.ref_tensor.shape):
-                raise ValueError(
-                    f"gate shape {tuple(resolved._gate.shape)} must match x shape "
-                    f"{tuple(primary.ref_tensor.shape)}"
-                )
-        val_x, val_norm = unflatten_grouped_in_row(primary.ref_tensor, resolved)
-    else:
-        val_x, val_norm = primary.ref_tensor, resolved
-    validate_norm(val_x, val_norm, dtype=primary.dtype, operator=operator)
     return resolved
 
 
@@ -269,63 +241,6 @@ def _parse_primary_input(
     return primary
 
 
-def _validate_residual_gate(
-    *,
-    device: torch.device,
-    dtype: torch.dtype,
-    out_shape: tuple[int | torch.SymInt, int | torch.SymInt, int],
-    gate: torch.Tensor | None,
-    gate_indices: torch.Tensor | None,
-    operator: str,
-) -> None:
-    if gate_indices is not None and gate is None:
-        raise ValueError("residual_gate_indices requires residual_gate")
-    if gate is None:
-        return
-    if not is_strided_float(gate, device=device):
-        raise ValueError(
-            f"{operator} residual_gate must be a strided floating-point tensor on {device}"
-        )
-    if gate_indices is not None:
-        rows = out_shape[0] * out_shape[1]
-        if (
-            gate.ndim != 2
-            or gate.shape[0] < 1
-            or gate.shape[-1] != out_shape[2]
-            or gate.stride(-1) != 1
-            or gate.dtype is not dtype
-        ):
-            raise ValueError(
-                "indexed residual_gate must be a 2-D column-contiguous tensor of shape "
-                f"[G, {out_shape[2]}] and dtype {dtype}"
-            )
-        if (
-            not isinstance(gate_indices, torch.Tensor)
-            or gate_indices.ndim != 1
-            or gate_indices.numel() != rows
-            or gate_indices.dtype not in (torch.int32, torch.int64)
-            or gate_indices.device != device
-            or gate_indices.layout is not torch.strided
-            or not gate_indices.is_contiguous()
-        ):
-            raise ValueError(
-                f"residual_gate_indices must be a 1-D contiguous int32/int64 tensor "
-                f"with {rows} elements on {device}"
-            )
-        return
-    try:
-        broadcast = torch.broadcast_shapes(gate.shape, out_shape)
-    except RuntimeError as error:
-        raise ValueError(
-            f"residual_gate shape {tuple(gate.shape)} is not broadcastable "
-            f"to output shape {out_shape}"
-        ) from error
-    if broadcast != out_shape:
-        raise ValueError(
-            f"residual_gate shape {tuple(gate.shape)} expands beyond output shape {out_shape}"
-        )
-
-
 def _validate_out_storage(
     out: torch.Tensor,
     *,
@@ -341,14 +256,7 @@ def _validate_out_storage(
     require_strided(out, name=f"{operator} out", allow_neg_conj=False)
     if not torch.compiler.is_compiling():
         check_tensor_mutability(out, name="out")
-        if not out.is_contiguous() and not any(
-            isinstance(v, torch.SymInt) for v in (*out.shape, *out.stride())
-        ):
-            validate_nonoverlapping_strides(
-                out,
-                tuple(int(d) for d in out.shape),
-                f"{operator} out must not use broadcast or self-overlapping strides",
-            )
+        check_nonoverlapping_strides(out, name=f"{operator} out")
 
 
 def _validate_residual_and_out(  # noqa: PLR0913
@@ -376,12 +284,12 @@ def _validate_residual_and_out(  # noqa: PLR0913
                 f"{operator} residual must be a strided {dtype} tensor of shape "
                 f"{out_shape} on {device}"
             )
-        _validate_residual_gate(
+        validate_optional_residual_gate(
+            residual_gate,
+            residual_gate_indices,
             device=device,
             dtype=dtype,
             out_shape=out_shape,
-            gate=residual_gate,
-            gate_indices=residual_gate_indices,
             operator=operator,
         )
     out_aliases = False

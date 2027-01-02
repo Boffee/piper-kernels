@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 import triton as _triton
@@ -17,6 +18,9 @@ from piper_kernels._validation import (
     check_tensor_mutability,
     is_aligned_inplace_pair,
     is_fake_or_compiling,
+    resolve_neg_conj,
+    slice_seq_broadcast,
+    slice_seq_indices,
     tensors_may_overlap,
 )
 
@@ -297,6 +301,71 @@ def _can_apply_optional_residual_triton(
     )
 
 
+def slice_seq_residual(
+    residual: torch.Tensor | None,
+    gate: torch.Tensor | None,
+    gate_indices: torch.Tensor | None,
+    *,
+    batch: int,
+    seq_len: int,
+    start: int,
+    stop: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Slice ``[start:stop]`` from optional 3-D residual and its broadcast or indexed gate."""
+    if residual is None:
+        return None, None, None
+    chunk_res = residual[:, start:stop]
+    if gate is None:
+        return chunk_res, None, None
+    if gate_indices is not None:
+        return chunk_res, gate, slice_seq_indices(gate_indices, batch, seq_len, start, stop)
+    return chunk_res, slice_seq_broadcast(gate, start, stop), None
+
+
+def build_chunk_fused_residuals(
+    slices: Sequence[tuple[int | None, torch.Tensor, torch.Tensor]],
+    *,
+    batch: int,
+    seq_chunk: int,
+    out_features: int,
+    dtype: torch.dtype,
+    gate: torch.Tensor | None,
+    gate_indices: torch.Tensor | None,
+    python_indexing: bool,
+) -> list[ResidualAdd] | None:
+    """Build per-slice ``ResidualAdd`` descriptors when eligible, or return ``None``."""
+    if gate is not None and gate.dtype is not dtype:
+        return None
+    clean_gate = None if gate is None else resolve_neg_conj(gate)
+    idx_2d = None if gate_indices is None else gate_indices.view(batch, seq_chunk)
+    fused_adds: list[ResidualAdd] = []
+    for b, merged_2d, target_view in slices:
+        s_idx = gate_indices if (b is None or idx_2d is None) else idx_2d[b]
+        s_gate = (
+            clean_gate[0 if clean_gate.shape[0] == 1 else b]
+            if (
+                b is not None
+                and clean_gate is not None
+                and gate_indices is None
+                and clean_gate.ndim == 3
+            )
+            else clean_gate
+        )
+        fused = build_fused_residual(
+            target=target_view,
+            leading_shape=tuple(target_view.shape[:-1]),
+            rows=merged_2d.shape[0],
+            out_features=out_features,
+            residual_gate=s_gate,
+            residual_gate_indices=s_idx,
+            python_indexing=python_indexing,
+        )
+        if fused is None:
+            return None
+        fused_adds.append(fused)
+    return fused_adds
+
+
 def apply_optional_residual(
     projection: torch.Tensor,
     *,
@@ -361,7 +430,9 @@ __all__ = [
     "apply_optional_residual",
     "apply_residual_add",
     "apply_residual_add_triton",
+    "build_chunk_fused_residuals",
     "build_fused_residual",
     "can_use_fused_residual",
     "prepare_residual_target",
+    "slice_seq_residual",
 ]

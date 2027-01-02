@@ -7,6 +7,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.ops`: added `projected_gated_delta_net` to execute optional `input_norm`,
+  optional `input_mask`, sibling input projections (`qkv_weight`, optional `z_weight`,
+  optional `a_weight`, `b_weight`), optional causal depthwise 1-D convolution, Gated
+  DeltaNet / Gated DeltaProduct recurrence, optional per-head `out_norm` and gating,
+  `o_weight` output projection, and optional gated/indexed `residual` / `out` in aligned
+  64-token time windows bounded by `workspace_bytes` — supporting unquantized,
+  `ConvRotInt8Tensor`, `ConvRotTrellisTensor`, and mixed weights, cached LLM `state` /
+  `conv_state` / `pending_*`, `unfused_linear_inputs()`, `torch.compile(fullgraph=True,
+  dynamic=True)`, and CUDA graphs without adding new `custom_op`s or GPU kernels.
 - `piper_kernels.attention`: added `AttentionStream` and `joint_projected_attention` for
   multi-stream (MMDiT) dense and block-sparse projected attention on top of the unified
   streaming GPU engine — supporting per-stream weights (unquantized, `ConvRotInt8Tensor`,

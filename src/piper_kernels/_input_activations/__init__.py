@@ -19,6 +19,7 @@ from .activations import (
     apply_activation,
     pack_activation_op_params,
     parse_activation,
+    slice_prepared_seq,
     validate_activation_args,
     validate_activation_op_args,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "apply_activation",
     "pack_activation_op_params",
     "parse_activation",
+    "slice_prepared_seq",
     "validate_activation_args",
     "validate_activation_op_args",
 ]

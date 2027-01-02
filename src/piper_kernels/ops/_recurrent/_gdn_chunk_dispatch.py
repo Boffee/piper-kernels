@@ -116,16 +116,7 @@ def _slice_out_norm(out_norm: Norm | None, start: int, stop: int) -> Norm | None
         return out_norm
     if start == 0 and stop == out_norm._gate.shape[1]:
         return out_norm
-    base = Norm.rms(
-        out_norm._weight,
-        eps=out_norm._eps_value,
-        weight_offset=out_norm._weight_offset_value,
-    )
-    return base.gated(
-        out_norm._gate[:, start:stop],
-        gate_type=out_norm._gate_type,
-        norm_before_gate=out_norm._norm_before_gate,
-    )
+    return out_norm._with_gate(out_norm._gate[:, start:stop])
 
 
 def _dtype_key(dtype: torch.dtype) -> GdnDtypeKey:
@@ -189,6 +180,33 @@ class _GdnChunkScratch:
     v_new_buf: torch.Tensor
 
 
+def gdn_wy_bytes_per_block(
+    *,
+    batch: int,
+    h_k: int,
+    d_k: int,
+    h_v: int,
+    d_v: int,
+    n_h: int,
+    elem_bytes: int,
+    has_g: bool,
+) -> int:
+    """Return exact WY chunk-scratch bytes allocated per aligned ``GDN_CHUNK_SIZE`` block."""
+    block_tokens = GDN_CHUNK_SIZE
+    dp_per_block = block_tokens * n_h
+    return (
+        batch * h_k * block_tokens * d_k * elem_bytes  # q_prep
+        + batch * h_k * dp_per_block * d_k * elem_bytes  # k_prep
+        + (batch * h_v * dp_per_block * 4 if has_g else 0)  # g_cum
+        + batch * h_v * n_h * (block_tokens * block_tokens) * 4  # a_buf
+        + batch * h_v * n_h * (block_tokens * block_tokens) * elem_bytes  # t_buf
+        + batch * h_v * dp_per_block * d_k * elem_bytes  # w_buf
+        + batch * h_v * dp_per_block * d_v * 4  # u_buf
+        + batch * h_v * d_k * d_v * elem_bytes  # h_buf
+        + batch * h_v * dp_per_block * d_v * elem_bytes  # v_new_buf
+    )
+
+
 def gdn_chunk_bytes_per_block(
     spec: GdnLaunchSpec,
     *,
@@ -202,17 +220,15 @@ def gdn_chunk_bytes_per_block(
     d_v = spec.value.shape[4]
     elem_bytes = spec.query.dtype.itemsize
     block_tokens = GDN_CHUNK_SIZE
-    dp_per_block = block_tokens * n_h
-    wy_bytes = (
-        batch * h_k * block_tokens * d_k * elem_bytes  # q_prep
-        + batch * h_k * dp_per_block * d_k * elem_bytes  # k_prep
-        + (batch * h_v * dp_per_block * 4 if spec.g is not None else 0)  # g_cum
-        + batch * h_v * n_h * (block_tokens * block_tokens) * 4  # a_buf
-        + batch * h_v * n_h * (block_tokens * block_tokens) * elem_bytes  # t_buf
-        + batch * h_v * dp_per_block * d_k * elem_bytes  # w_buf
-        + batch * h_v * dp_per_block * d_v * 4  # u_buf
-        + batch * h_v * d_k * d_v * elem_bytes  # h_buf
-        + batch * h_v * dp_per_block * d_v * elem_bytes  # v_new_buf
+    wy_bytes = gdn_wy_bytes_per_block(
+        batch=batch,
+        h_k=h_k,
+        d_k=d_k,
+        h_v=h_v,
+        d_v=d_v,
+        n_h=n_h,
+        elem_bytes=elem_bytes,
+        has_g=spec.g is not None,
     )
     conv_bytes = 0
     if spec.conv_weight is not None:
@@ -545,16 +561,15 @@ def _launch_gdn_chunk_window(  # noqa: PLR0913 - launches stages 0-4 on one sequ
 _STATE_TRANSFER_BLOCK_N = 256
 
 
-def _transfer_carry_state(
+def transfer_gdn_state_slots(
     carry_state: torch.Tensor,
-    spec: GdnLaunchSpec,
+    user_state: torch.Tensor,
+    state_indices: torch.Tensor | None,
     *,
     to_carry: bool,
 ) -> None:
-    """Copy or indexed-gather/scatter between ``spec.state`` and contiguous FP32 ``carry_state``."""
-    user_state = spec.state
-    assert user_state is not None
-    if spec.state_indices is None:
+    """Copy or indexed-gather/scatter between ``user_state`` and contiguous FP32 ``carry_state``."""
+    if state_indices is None:
         if to_carry:
             carry_state.copy_(user_state)
         else:
@@ -566,13 +581,13 @@ def _transfer_carry_state(
         kernels.gdn_state_slot_transfer_kernel[grid](
             user_state,
             carry_state,
-            spec.state_indices,
+            state_indices,
             user_state.shape[0],
             h_v,
             d_k,
             d_v,
             *user_state.stride(),
-            stride0(spec.state_indices),
+            stride0(state_indices),
             to_carry=to_carry,
             block_n=_STATE_TRANSFER_BLOCK_N,
             num_warps=4,
@@ -587,7 +602,7 @@ def _init_carry_state(spec: GdnLaunchSpec) -> torch.Tensor:
     if spec.state is None or spec.state.shape[0] == 0:
         return torch.zeros((batch, h_v, d_k, d_v), dtype=torch.float32, device=device)
     carry_state = torch.empty((batch, h_v, d_k, d_v), dtype=torch.float32, device=device)
-    _transfer_carry_state(carry_state, spec, to_carry=True)
+    transfer_gdn_state_slots(carry_state, spec.state, spec.state_indices, to_carry=True)
     return carry_state
 
 
@@ -803,7 +818,8 @@ def launch_gdn_chunked(
             )
 
     if ctx.carry_state is not None and gdn_commit:
-        _transfer_carry_state(ctx.carry_state, spec, to_carry=False)
+        assert spec.state is not None
+        transfer_gdn_state_slots(ctx.carry_state, spec.state, spec.state_indices, to_carry=False)
 
     if ctx.conv is not None and (spec.commit or spec.update_pending):
         commit_qkv_conv_windows(
@@ -824,7 +840,9 @@ __all__ = [
     "OutNormArgs",
     "apply_out_norm_fallback",
     "gdn_chunk_bytes_per_block",
+    "gdn_wy_bytes_per_block",
     "launch_gdn_chunked",
     "select_gdn_chunk_window_tokens",
+    "transfer_gdn_state_slots",
     "unpack_out_norm",
 ]

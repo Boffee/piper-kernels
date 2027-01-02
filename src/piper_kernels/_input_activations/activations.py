@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, overload
 
 import torch
@@ -61,6 +61,20 @@ class PreparedActivation:
     scale: torch.Tensor | None = None
     group_size: int = 0
     input_scale_source: torch.Tensor | None = None
+
+
+def slice_prepared_seq(prepared: PreparedActivation, start: int, stop: int) -> PreparedActivation:
+    """Slice ``[start:stop]`` along the sequence axis of a 3-D ``PreparedActivation``."""
+    b, win_len = prepared.leading_shape[0], stop - start
+    if prepared.format == "unquantized":
+        return replace(prepared, data=prepared.data[:, start:stop], leading_shape=(b, win_len))
+    assert prepared.scale is not None
+    return replace(
+        prepared,
+        data=prepared.data[:, start:stop].contiguous(),
+        scale=prepared.scale[:, start:stop].contiguous(),
+        leading_shape=(b, win_len),
+    )
 
 
 # Omit ``slots=True``: Python 3.14 frozen+slots raises TypeError on @property writes.
@@ -704,6 +718,7 @@ __all__ = [
     "apply_activation",
     "pack_activation_op_params",
     "parse_activation",
+    "slice_prepared_seq",
     "validate_activation_args",
     "validate_activation_op_args",
 ]

@@ -19,6 +19,7 @@ from . import kernels
 from ._amd.backend import BACKEND as _AMD_BACKEND
 from ._conv1d_dispatch import (
     can_launch_softplus_decay_gates,
+    launch_causal_conv1d_commit_state,
     launch_causal_conv1d_impl,
     launch_softplus_decay_gates,
     pack_qkv_for_conv,
@@ -29,7 +30,9 @@ from ._conv1d_dispatch import (
 from ._gdn_chunk_dispatch import (
     GdnLaunchSpec,
     apply_out_norm_fallback,
+    gdn_wy_bytes_per_block,
     launch_gdn_chunked,
+    transfer_gdn_state_slots,
     unpack_out_norm,
 )
 from ._nvidia.backend import BACKEND as _NVIDIA_BACKEND
@@ -92,6 +95,35 @@ def launch_causal_conv1d(
         state_indices=state_indices,
         commit=commit,
         plan=plan,
+    )
+
+
+def commit_causal_conv1d_state(
+    x: torch.Tensor,
+    *,
+    state_len: int,
+    conv_state: torch.Tensor,
+    conv_state_pos: torch.Tensor,
+    state_indices: torch.Tensor | None,
+    ring_offset: int = 0,
+    backend: RecurrentBackend | None = None,
+) -> None:
+    """Commit tokens from ``x`` into ring ``conv_state`` at ``conv_state_pos + ring_offset``."""
+    target = require_recurrent_target(x.device, operator="causal_conv1d")
+    batch, seq_len, channels = x.shape
+    plan = select_recurrent_backend(target, backend).plan_conv1d(
+        target,
+        CausalConv1dInputs(channels=channels, seq_len=seq_len, batch=batch),
+        num_sms=device_multiprocessor_count(x.device),
+    )
+    launch_causal_conv1d_commit_state(
+        x,
+        state_len=state_len,
+        conv_state=conv_state,
+        conv_state_pos=conv_state_pos,
+        state_indices=state_indices,
+        plan=plan,
+        ring_offset=ring_offset,
     )
 
 
@@ -448,8 +480,11 @@ def launch_gated_delta_net(  # noqa: PLR0913 - validated gated_delta_net operand
 
 __all__ = [
     "can_launch_softplus_decay_gates",
+    "commit_causal_conv1d_state",
+    "gdn_wy_bytes_per_block",
     "launch_causal_conv1d",
     "launch_gated_delta_net",
     "launch_softplus_decay_gates",
     "select_recurrent_backend",
+    "transfer_gdn_state_slots",
 ]
