@@ -1674,7 +1674,7 @@ def test_prefill_chunk_balance_and_rdna4_schedules() -> None:
             intermediate_size=1024,
             gate_up_out=2048,
         )
-        assert amd_be.plan_int8_prefill(small_in).block_m <= 32
+        assert amd_be.plan_int8_prefill(small_in).block_m <= 64
         assert amd_be.plan_int8_prefill(large_in).block_m == 128
 
 

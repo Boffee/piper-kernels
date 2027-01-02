@@ -116,7 +116,6 @@ def test_amd_arch_tuning_invariants_and_rejections() -> None:
     gfx1201 = amd_tuning.ARCH_TUNINGS["gfx1201"]
 
     assert gfx1200 == gfx1201
-    assert gfx1201.weighted_reduce.num_warps == 4
     assert {16, 32, 64, 128} <= {e.config.block_m for e in gfx1201.int8_gemm.tiles}
     assert any(e.config.block_m == 64 for e in gfx1201.trellis_gemm.tiles)
 

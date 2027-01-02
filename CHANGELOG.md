@@ -17,6 +17,15 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `scripts/autotune`, AMD `gfx1201` tuning tables: refreshed all 65 stale AMD RDNA4 (`gfx1201`)
+  autotune stages on RX 9070 XT to 70/70 `FRESH` with zero register/scratch spills across all
+  12 updated operator tables (picking up speedups in `hyper_connections.mhc_proj` / `tc_down` /
+  `tc_max_rows`, `moe.weighted_reduce` / `trellis_gemm`, `moe_router.topk`,
+  `convrot_int8_conv3d`, `trellis_kv.tail_d128`, and `trellis_linear.gemv` / `gemm_max_rows`),
+  removed the `_WARM_GRAPH_LIGHT_KERNEL_MS` warmup-floor discontinuity in `bench_cudagraph_ms`
+  so multi-launch cold-weight/page-table rings always get full 40 ms boost-clock warmup, and
+  switched `tune_stage` to lazy rank-ordered spill precompilation/verification for top-K
+  finalists.
 - `piper_kernels.weights`: accepted any untransposed `QuantizedWeight` (`ConvRotInt8Tensor`,
   `Fp8Tensor`, `Mxfp4Tensor`, `Mxfp8Tensor`, and `ConvRotTrellisTensor`) directly in
   `ConvRotTrellisTensor.from_hp` and `ConvRotInt8Tensor.from_hp` via bounded-VRAM chunked FP32

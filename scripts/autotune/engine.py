@@ -564,7 +564,6 @@ _WARM_GRAPH_TARGET_REPLAY_MS = 2.0
 _WARM_GRAPH_CAL_LAUNCHES = 5
 _WARM_GRAPH_MAX_INNER = 500
 _WARM_GRAPH_MIN_WARMUP_MS = 40
-_WARM_GRAPH_LIGHT_KERNEL_MS = 0.3
 
 
 def _capture_warm_cudagraph(
@@ -650,11 +649,10 @@ def bench_cudagraph_ms(
             graph, n_inner, est_inner_ms = _capture_warm_cudagraph(stream, fn)
             torch.cuda.synchronize()
             est_ms = max(0.01, est_inner_ms * n_inner)
-            eff_warmup_ms = (
-                max(warmup_ms, _WARM_GRAPH_MIN_WARMUP_MS)
-                if est_inner_ms < _WARM_GRAPH_LIGHT_KERNEL_MS
-                else warmup_ms
-            )
+            # Apply the boost-clock warmup floor uniformly across warm graphs (including
+            # multi-launch cold-weight/page-table rings whose composite est_inner_ms > 0.3 ms);
+            # ultra-heavy kernels (>=20 ms) naturally clamp to n_warmup=2 via int(40 / est_ms).
+            eff_warmup_ms = max(warmup_ms, _WARM_GRAPH_MIN_WARMUP_MS)
             n_warmup = max(2, min(30, int(eff_warmup_ms / est_ms)))
             # Cap warm replays at 50 (~100 ms at ~2 ms/replay) to stay below sustained-TDP cliffs.
             n_repeat = max(10, min(50, int(rep_ms / est_ms)))
@@ -763,55 +761,66 @@ def _normalize_runners[CfgT](
     return (raw,) if callable(raw) else tuple(raw)
 
 
-def _iter_candidate_probes[ShapeT, CfgT](
-    defn: StageDefinition[ShapeT, CfgT],
-    harness: StageHarness[ShapeT, CfgT],
-    shape: ShapeT,
+def _iter_candidate_probes[CfgT](
     runners: Sequence[CandidateRunner[CfgT]],
     candidates: Sequence[CfgT],
-    seen_spill_keys: set[Hashable],
 ) -> Iterator[Callable[[], object]]:
-    """Yield lazy zero-launch precompile probes for ``candidates`` across runners and spills."""
+    """Yield lazy zero-launch precompile probes for ``candidates`` across runners."""
     for cand in candidates:
         for runner in runners:
             yield lambda r=runner, c=cand: r(c)
-        if harness.spills is not None:
-            if defn.spill_key is not None:
-                key = defn.spill_key(shape, cand)
-                if key in seen_spill_keys:
-                    continue
-                seen_spill_keys.add(key)
-            spills_fn = harness.spills
-            yield lambda sp=spills_fn, s=shape, c=cand: sp(s, c)
+
+
+def _eval_spills[ShapeT, CfgT](
+    ctx: _TuneContext[ShapeT, CfgT],
+    shape: ShapeT,
+    cand: CfgT,
+    *,
+    pool: PrecompilePool | None = None,
+    seen_hashes: set[str] | None = None,
+) -> tuple[int | None, float]:
+    """Evaluate spill probes for ``cand`` (memoized via ``spill_key``), precompiling in parallel."""
+    harness, defn = ctx.harness, ctx.defn
+    if harness.spills is None:
+        return None, 0.0
+    memo_key = defn.spill_key(shape, cand) if defn.spill_key is not None else None
+    if memo_key is not None and memo_key in ctx.spill_memo:
+        return ctx.spill_memo[memo_key], 0.0
+    pre_dt = 0.0
+    if pool is not None:
+        t_pre = time.perf_counter()
+        spills_fn = harness.spills
+        jobs = pool.capture(
+            [lambda sp=spills_fn, s=shape, c=cand: sp(s, c)],
+            skip_errors=(OutOfResources,),
+            seen_hashes=seen_hashes,
+        )
+        if jobs:
+            batch = pool.submit_batches([jobs])[0]
+            try:
+                batch.wait()
+            finally:
+                batch.cancel()
+        pre_dt = time.perf_counter() - t_pre
+    sp = harness.spills(shape, cand)
+    if memo_key is not None:
+        ctx.spill_memo[memo_key] = sp
+    return sp, pre_dt
 
 
 def _screen[ShapeT, CfgT](
     ctx: _TuneContext[ShapeT, CfgT],
-    shape: ShapeT,
     runners: Sequence[CandidateRunner[CfgT]],
     refs: Sequence[torch.Tensor | None],
     candidates: Sequence[CfgT],
     state: _ScreenState[CfgT],
 ) -> None:
-    defn, harness, opts = ctx.defn, ctx.harness, ctx.opts
+    harness, opts = ctx.harness, ctx.opts
     check_fn = harness.check or default_allclose
     for cand in candidates:
         if cand in state.coarse:
             continue
         try:
-            if harness.spills is None:
-                sp = None
-            elif defn.spill_key is not None:
-                memo_key = defn.spill_key(shape, cand)
-                if memo_key not in ctx.spill_memo:
-                    ctx.spill_memo[memo_key] = harness.spills(shape, cand)
-                sp = ctx.spill_memo[memo_key]
-            else:
-                sp = harness.spills(shape, cand)
-            state.spills[cand] = sp
-            if opts.require_zero_spill and sp is not None and sp > 0:
-                _reject(state, cand, "spill")
-                continue
             if not _verify_candidate(runners, refs, cand, check_fn):
                 _reject(state, cand, "parity")
                 continue
@@ -828,21 +837,51 @@ def _screen[ShapeT, CfgT](
             _reject(state, cand, "oom")
 
 
-def _select_finalists[CfgT](
+def _select_finalists[ShapeT, CfgT](
+    ctx: _TuneContext[ShapeT, CfgT],
+    shape: ShapeT,
     ranked: Sequence[tuple[float, CfgT]],
     *,
     prod: CfgT | None,
     state: _ScreenState[CfgT],
-    opts: TournamentConfig,
-) -> list[CfgT]:
-    """Select top-k finalists within ``coarse_margin``, always retaining a valid ``prod``."""
-    finalists: list[CfgT] = []
-    if ranked:
-        cutoff = ranked[0][0] * opts.coarse_margin
-        finalists = [cand for ms, cand in ranked if ms <= cutoff][: opts.top_k]
-    if prod is not None and state.coarse.get(prod) is not None and prod not in finalists:
+    pool: PrecompilePool | None = None,
+    seen_hashes: set[str] | None = None,
+) -> tuple[list[CfgT], float]:
+    """Select top-k finalists within ``coarse_margin``, checking spills lazily in rank order."""
+    opts = ctx.opts
+    spill_pre_s = 0.0
+
+    def _accept(cand: CfgT) -> bool:
+        nonlocal spill_pre_s
+        if ctx.harness.spills is None:
+            return True
+        try:
+            sp, dt = _eval_spills(ctx, shape, cand, pool=pool, seen_hashes=seen_hashes)
+        except OutOfResources:
+            _reject(state, cand, "oom")
+            return False
+        spill_pre_s += dt
+        state.spills[cand] = sp
+        if opts.require_zero_spill and sp is not None and sp > 0:
+            _reject(state, cand, "spill")
+            return False
+        return True
+
+    selected: list[tuple[float, CfgT]] = []
+    for ms, cand in ranked:
+        if selected and (len(selected) >= opts.top_k or ms > selected[0][0] * opts.coarse_margin):
+            break
+        if _accept(cand):
+            selected.append((ms, cand))
+    finalists = [cand for _, cand in selected]
+    if (
+        prod is not None
+        and state.coarse.get(prod) is not None
+        and prod not in finalists
+        and _accept(prod)
+    ):
         finalists.append(prod)
-    return finalists
+    return finalists, spill_pre_s
 
 
 @dataclass(slots=True)
@@ -890,8 +929,11 @@ def _tune_one_shape[ShapeT, CfgT](
     prod: CfgT | None,
     ref_cfg: CfgT | None,
     cands: Sequence[CfgT],
-) -> tuple[ShapeResult[ShapeT, CfgT], float, float, float]:
-    """Run prep, coarse screening, and fine scoring for a single shape."""
+    *,
+    pool: PrecompilePool | None = None,
+    seen_hashes: set[str] | None = None,
+) -> tuple[ShapeResult[ShapeT, CfgT], float, float, float, float]:
+    """Run prep, coarse screening, lazy rank-ordered spill checks, and fine scoring."""
     harness, opts = ctx.harness, ctx.opts
 
     t0 = time.perf_counter()
@@ -907,15 +949,17 @@ def _tune_one_shape[ShapeT, CfgT](
 
     t1 = time.perf_counter()
     state: _ScreenState[CfgT] = _ScreenState()
-    _screen(ctx, shape, runners, refs, cands, state)
-    coarse_s = time.perf_counter() - t1
-
-    t2 = time.perf_counter()
+    _screen(ctx, runners, refs, cands, state)
     ranked = sorted(
         ((ms, c) for c, ms in state.coarse.items() if ms is not None),
         key=lambda x: x[0],
     )
-    finalists = _select_finalists(ranked, prod=prod, state=state, opts=opts)
+    finalists, spill_pre_s = _select_finalists(
+        ctx, shape, ranked, prod=prod, state=state, pool=pool, seen_hashes=seen_hashes
+    )
+    coarse_s = max(0.0, time.perf_counter() - t1 - spill_pre_s)
+
+    t2 = time.perf_counter()
     if not finalists:
         raise RuntimeError(
             f"No valid candidate passed for {ctx.report_name} shape={shape} "
@@ -933,13 +977,11 @@ def _tune_one_shape[ShapeT, CfgT](
         )
         for c in finalists
     }
-    fine_s = time.perf_counter() - t2
-
-    best_cfg = min(fine, key=lambda c: fine[c])
-    best_ms = fine[best_cfg]
+    best_cfg, best_ms = min(fine.items(), key=lambda kv: kv[1])
     prod_ms = fine.get(prod) if prod is not None else None
     if prod is not None and prod_ms is not None and prod_ms <= best_ms * (1.0 + opts.stability_pct):
         best_cfg, best_ms = prod, prod_ms
+    fine_s = time.perf_counter() - t2
 
     calibration, cal_s = _calibrate_winner(ctx, shape, best_cfg)
     fine_s += cal_s
@@ -965,7 +1007,7 @@ def _tune_one_shape[ShapeT, CfgT](
         prod_rejected=prod_rejected,
         calibration=calibration,
     )
-    return result, prep_s, coarse_s, fine_s
+    return result, prep_s, coarse_s, fine_s, spill_pre_s
 
 
 def _resolve_shape_plan[ShapeT, CfgT](
@@ -1013,7 +1055,7 @@ def _tune_adaptive_threshold(
         prod, ref_cfg, cands = _resolve_shape_plan(
             defn, target, arch_tuning, pt, validator, ctx.report_name
         )
-        res, p_dt, c_dt, f_dt = _tune_one_shape(ctx, pt, prod, ref_cfg, cands)
+        res, p_dt, c_dt, f_dt, _ = _tune_one_shape(ctx, pt, prod, ref_cfg, cands)
         prep_s += p_dt
         coarse_s += c_dt
         fine_s += f_dt
@@ -1109,19 +1151,19 @@ def tune_stage[ShapeT, CfgT](
     results: list[ShapeResult[ShapeT, CfgT]] = []
     with pool_ctx as active_pool:
         shape_batches: Sequence[PrecompileBatch | None] = (None,) * len(shape_plans)
+        seen_hashes: set[str] | None = None
         if active_pool is not None:
             # Capture one shape at a time so fixture prep kernels run live outside capture
             # and uncached per-shape GPU fixtures are released before the next shape, then
             # submit per-shape batches so GPU tuning overlaps with background CPU compiles.
             t_pre = time.perf_counter()
-            seen_spills: set[Hashable] = set()
-            seen_hashes: set[str] = set()
+            seen_hashes = set()
             shape_jobs: list[list[CompileJob]] = []
             for shape, _prod, _ref_cfg, cands in shape_plans:
                 runners = _normalize_runners(harness.runners(shape))
                 shape_jobs.append(
                     active_pool.capture(
-                        _iter_candidate_probes(defn, harness, shape, runners, cands, seen_spills),
+                        _iter_candidate_probes(runners, cands),
                         skip_errors=(OutOfResources,),
                         seen_hashes=seen_hashes,
                     )
@@ -1138,11 +1180,14 @@ def tune_stage[ShapeT, CfgT](
                     t_wait = time.perf_counter()
                     batch.wait()
                     precompile_s += time.perf_counter() - t_wait
-                res, prep_dt, coarse_dt, fine_dt = _tune_one_shape(ctx, shape, prod, ref_cfg, cands)
+                res, prep_dt, coarse_dt, fine_dt, spill_pre_dt = _tune_one_shape(
+                    ctx, shape, prod, ref_cfg, cands, pool=active_pool, seen_hashes=seen_hashes
+                )
                 results.append(res)
                 prep_s += prep_dt
                 coarse_s += coarse_dt
                 fine_s += fine_dt
+                precompile_s += spill_pre_dt
         finally:
             for batch in reversed(shape_batches):
                 if batch is not None:

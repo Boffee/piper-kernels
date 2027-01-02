@@ -713,7 +713,13 @@ def test_trellis_rdna4_gluon_w8a8_compiles_without_spills(
     ("target", "rows", "block_size", "excluded_key"),
     [
         _target_param("gfx1201", 4, 256, "gemm", cid="gemm-m4"),
-        _target_param("gfx1201", 1025, 256, "gemm", cid="gemm-over-max"),
+        _target_param(
+            "gfx1201",
+            (amd_tuning.ARCH_TUNINGS["gfx1201"].gemm_max_rows.limit or 1280) + 1,
+            256,
+            "gemm",
+            cid="gemm-over-max",
+        ),
         _target_param("gfx1201", 16, 32, "gemm", cid="gemm-bs32"),
         _target_param(120, 8, 256, "gemm", cid="gemm-m8"),
         _target_param(120, 769, 256, "gemm", cid="gemm-over-max"),

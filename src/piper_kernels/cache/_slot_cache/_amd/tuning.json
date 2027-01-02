@@ -8,8 +8,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "e1c11d67",
-        "src_hash": "81e9c6c0e2b3",
+        "git": "c120feeb",
+        "src_hash": "58dcaa3ebd84",
         "zero_spill": true
       },
       "ewma": {
@@ -18,8 +18,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "e1c11d67",
-        "src_hash": "81e9c6c0e2b3",
+        "git": "c120feeb",
+        "src_hash": "58dcaa3ebd84",
         "zero_spill": true
       },
       "transfer": {
@@ -28,8 +28,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "e1c11d67",
-        "src_hash": "81e9c6c0e2b3",
+        "git": "c120feeb",
+        "src_hash": "58dcaa3ebd84",
         "zero_spill": true
       }
     },
