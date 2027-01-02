@@ -85,6 +85,8 @@ class _PrepareKeyFn(Protocol):
         block_lengths: torch.Tensor | None = None,
         emit_summaries: bool = False,
         mean_pool_summary: bool = False,
+        out: PreparedKeyOperands | None = None,
+        global_block_offset: int = 0,
         prep_num_warps: int = 4,
         transform: QKPrepInputs | None = None,
     ) -> PreparedKeyOperands: ...
@@ -96,6 +98,8 @@ class _PrepareValueFn(Protocol):
         value: torch.Tensor,
         *,
         block_lengths: torch.Tensor | None = None,
+        out: PreparedValueOperands | None = None,
+        global_block_offset: int = 0,
     ) -> PreparedValueOperands: ...
 
 
@@ -210,9 +214,11 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         block_lengths: torch.Tensor | None = None,
         emit_summaries: bool = False,
         mean_pool_summary: bool = False,
+        out: PreparedKeyOperands | None = None,
+        global_block_offset: int = 0,
         transform: QKPrepInputs | None = None,
     ) -> PreparedKeyOperands:
-        """Quantize a single BHSD key tensor into Unified K64 INT8 storage."""
+        """Quantize a BHSD key tensor or chunk into Unified K64 INT8 storage."""
         prep = self._plan_prep_for_device(key.device, key.shape[-1])
         return self._prepare_key_fn(
             key,
@@ -220,6 +226,8 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
             block_lengths=block_lengths,
             emit_summaries=emit_summaries,
             mean_pool_summary=mean_pool_summary,
+            out=out,
+            global_block_offset=global_block_offset,
             prep_num_warps=prep.num_warps,
             transform=transform,
         )
@@ -229,9 +237,16 @@ class PiperBackendBase[ArchT: HasMinmaxScore]:
         value: torch.Tensor,
         *,
         block_lengths: torch.Tensor | None = None,
+        out: PreparedValueOperands | None = None,
+        global_block_offset: int = 0,
     ) -> PreparedValueOperands:
-        """Quantize a single BHSD value tensor into 5-D tile-packed V64 INT8 storage."""
-        return self._prepare_value_fn(value, block_lengths=block_lengths)
+        """Quantize a BHSD value tensor or chunk into 5-D tile-packed V64 INT8 storage."""
+        return self._prepare_value_fn(
+            value,
+            block_lengths=block_lengths,
+            out=out,
+            global_block_offset=global_block_offset,
+        )
 
     def prepare_query(
         self,

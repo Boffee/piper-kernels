@@ -14,6 +14,7 @@ from piper_kernels._norm.validation import (
 from piper_kernels._validation import (
     check_tensor_mutability,
     in_fake_mode,
+    is_aligned_inplace_pair,
     reject_autograd,
     require_strided,
     tensors_may_overlap,
@@ -333,7 +334,8 @@ def _validate_residual_and_out(
     residual_gate_indices: torch.Tensor | None,
     python_indexing: bool,
     out: torch.Tensor | None,
-    non_residual_operands: tuple[torch.Tensor | None, ...],
+    primary_tensor: torch.Tensor,
+    other_operands: tuple[torch.Tensor | None, ...],
 ) -> ResidualSpec:
     if not isinstance(python_indexing, bool):
         raise TypeError("projected_attention python_indexing must be boolean")
@@ -356,10 +358,21 @@ def _validate_residual_and_out(
     out_aliases = False
     if out is not None:
         _validate_out_storage(out, device=device, dtype=dtype, out_shape=out_shape)
-        out_aliases = any(
-            operand is not None and _tensors_may_overlap(out, operand)
-            for operand in non_residual_operands
-        ) or (residual is not None and out is not residual and _tensors_may_overlap(out, residual))
+        out_aliases = (
+            any(
+                operand is not None and _tensors_may_overlap(out, operand)
+                for operand in other_operands
+            )
+            or (
+                _tensors_may_overlap(out, primary_tensor)
+                and not is_aligned_inplace_pair(out, primary_tensor)
+            )
+            or (
+                residual is not None
+                and _tensors_may_overlap(out, residual)
+                and not is_aligned_inplace_pair(out, residual)
+            )
+        )
     return ResidualSpec(
         residual=residual,
         gate=residual_gate,
@@ -424,7 +437,7 @@ def _validate_attn_gate_weight(
         )
 
 
-def _collect_non_residual_operands(
+def _collect_other_operands(
     primary: PrimaryInput,
     *,
     kv_input: torch.Tensor | None,
@@ -436,21 +449,23 @@ def _collect_non_residual_operands(
     attn_gate: torch.Tensor | None,
     residual_gate: torch.Tensor | None,
     residual_gate_indices: torch.Tensor | None,
-) -> tuple[torch.Tensor | None, ...]:
-    """Collect all non-residual tensor operands for ``out`` aliasing and autograd rejection."""
-    input_ops: tuple[torch.Tensor | None, ...] = (
-        (primary.prepared.data, primary.prepared.scale)
-        if primary.prepared is not None
-        else (primary.ref_tensor,)
-    )
+) -> tuple[torch.Tensor, tuple[torch.Tensor | None, ...]]:
+    """Return ``(primary_tensor, other_operands)`` for ``out`` aliasing and autograd rejection.
+
+    ``primary_tensor`` (and ``residual``) may safely alias ``out`` when they form an aligned
+    contiguous in-place pair; any overlap with ``other_operands`` disables direct ``out`` writes.
+    """
+    primary_tensor = primary.prepared.data if primary.prepared is not None else primary.ref_tensor
+    prep_scale = primary.prepared.scale if primary.prepared is not None else None
+    cross_kv = None if kv_input is primary_tensor else kv_input
     norm_tensors = (
         tuple(t for _, t in resolved_norm._iter_tensors(include_indices=True))
         if resolved_norm is not None
         else ()
     )
-    return (
-        *input_ops,
-        kv_input,
+    return primary_tensor, (
+        prep_scale,
+        cross_kv,
         weights.q,
         weights.k,
         weights.v,
@@ -621,7 +636,7 @@ def validate_projected_attention(  # noqa: PLR0913
         for weight in primary_weights:
             validate_prepared_compatibility(prepared, weight)
 
-    non_residual_operands = _collect_non_residual_operands(
+    primary_tensor, other_operands = _collect_other_operands(
         primary,
         kv_input=kv_input,
         weights=weights,
@@ -642,9 +657,17 @@ def validate_projected_attention(  # noqa: PLR0913
         residual_gate_indices=residual_gate_indices,
         python_indexing=python_indexing,
         out=out,
-        non_residual_operands=non_residual_operands,
+        primary_tensor=primary_tensor,
+        other_operands=other_operands,
     )
-    reject_autograd(*non_residual_operands, residual, out, operator="projected_attention")
+    reject_autograd(
+        primary_tensor,
+        kv_input,
+        *other_operands,
+        residual,
+        out,
+        operator="projected_attention",
+    )
     is_meta_or_fake = input_device.type == "meta" or (
         not torch.compiler.is_compiling() and in_fake_mode((primary.ref_tensor,))
     )

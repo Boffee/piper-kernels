@@ -784,7 +784,8 @@ class LinearBackend:
         n, k = weight_qdata.shape
         plan = self.default_execution_plan(weight_qdata, target=target, rows=m)
         target = AcceleratorTarget.from_device(input_qdata.device) if target is None else target
-        output = residual_add.output.view(-1, n)[row_offset : row_offset + m]
+        out_rows = math.prod(residual_add.output.shape[:-1])
+        output = residual_add.output.view(out_rows, n)[row_offset : row_offset + m]
         if not m or not n:
             return output.view(*leading_shape, n)
         if self.vendor.try_launch_prepared_residual(

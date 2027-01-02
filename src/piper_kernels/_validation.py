@@ -386,11 +386,20 @@ def autocast_disabled(device: torch.device) -> contextlib.AbstractContextManager
     return contextlib.nullcontext()
 
 
-def check_tensor_mutability(tensor: torch.Tensor, *, name: str) -> None:
+def check_tensor_mutability(
+    tensor: torch.Tensor, *, name: str, allow_non_inference_view: bool = False
+) -> None:
     """Validate that ``tensor`` may be mutated in the current inference-mode context."""
+    if is_fake_or_compiling((tensor,)):
+        return
     if tensor.is_inference() and not torch.is_inference_mode_enabled():
         raise RuntimeError(f"Cannot mutate inference {name} outside InferenceMode")
-    if tensor._is_view() and torch.is_inference_mode_enabled() and not tensor.is_inference():
+    if (
+        not allow_non_inference_view
+        and tensor._is_view()
+        and torch.is_inference_mode_enabled()
+        and not tensor.is_inference()
+    ):
         raise RuntimeError(f"Cannot mutate a non-inference {name} view in inference_mode")
 
 
@@ -571,6 +580,49 @@ def tensors_may_overlap(
     )
 
 
+def is_aligned_inplace_pair(
+    out: torch.Tensor,
+    inp: torch.Tensor,
+    *,
+    flatten_groups: bool = False,
+) -> bool:
+    """Return whether ``out`` and ``inp`` address identical storage in contiguous row order."""
+    if not flatten_groups and out is inp:
+        return bool(
+            out.is_contiguous()
+            and (torch.compiler.is_compiling() or not (out.is_neg() or out.is_conj()))
+        )
+    if torch.compiler.is_compiling():
+        return False
+    out_u, inp_u = unwrap_functional(out), unwrap_functional(inp)
+    out_off, inp_off = out_u.storage_offset(), inp_u.storage_offset()
+    out_id = _overlap_storage_identity(out_u)
+    inp_id = _overlap_storage_identity(inp_u)
+    if (
+        out_u.device != inp_u.device
+        or out_u.dtype is not inp_u.dtype
+        or not out_u.is_contiguous()
+        or not inp_u.is_contiguous()
+        or out_u.is_neg()
+        or out_u.is_conj()
+        or inp_u.is_neg()
+        or inp_u.is_conj()
+        or out_id is None
+        or out_id != inp_id
+        or not isinstance(out_off, int)
+        or not isinstance(inp_off, int)
+        or out_off != inp_off
+    ):
+        return False
+    if not flatten_groups:
+        return out_u.shape == inp_u.shape
+    return (
+        inp_u.ndim >= 2
+        and tuple(out_u.shape[:-1]) == tuple(inp_u.shape[:-2])
+        and out_u.shape[-1] == inp_u.shape[-2] * inp_u.shape[-1]
+    )
+
+
 __all__ = [
     "DEFAULT_WORKSPACE_BYTES",
     "INT64_MAX",
@@ -583,6 +635,7 @@ __all__ = [
     "decode_compile_float",
     "encode_compile_float",
     "in_fake_mode",
+    "is_aligned_inplace_pair",
     "is_fake_or_compiling",
     "is_fake_tensor",
     "reject_autograd",

@@ -410,7 +410,13 @@ def piper_prepare_query_amd_kernel(
         )
 
 
-@gluon.jit(do_not_specialize=(*amd_quantization.PREP_QK_DO_NOT_SPECIALIZE, "sparse_key_blocks"))
+@gluon.jit(
+    do_not_specialize=(
+        *amd_quantization.PREP_QK_DO_NOT_SPECIALIZE,
+        "sparse_key_blocks",
+        "global_block_offset",
+    )
+)
 def piper_prepare_key_amd_kernel(
     key_ptr,
     key_int8_ptr,
@@ -426,6 +432,7 @@ def piper_prepare_key_amd_kernel(
     logical_sequence_length,
     storage_tiles,
     sparse_key_blocks,
+    global_block_offset,
     stride_b,
     stride_h,
     stride_n,
@@ -451,7 +458,8 @@ def piper_prepare_key_amd_kernel(
     )
     batch_head_64 = batch_head_index.to(gl.int64)
     storage_tiles_64 = storage_tiles.to(gl.int64)
-    tile_index_64 = tile_index.to(gl.int64)
+    out_tile = tile_index + global_block_offset
+    out_tile_64 = tile_index.to(gl.int64) + global_block_offset.to(gl.int64)
     storage_rows = storage_tiles_64 * amd_quantization.GL_TILE_ROWS
     scale_batch_base = batch_index.to(gl.int64) * heads.to(gl.int64) * storage_rows
 
@@ -490,9 +498,10 @@ def piper_prepare_key_amd_kernel(
                 has_rope,
                 partial_rope,
                 half_idx,
+                global_block_offset,
             )
             if emit_summaries and not mean_pool_summary:  # noqa: SIM102
-                if tile_index < sparse_key_blocks:
+                if out_tile < sparse_key_blocks:
                     cmax, cmin = amd_quantization.reduce_column_minmax_vec(
                         values,
                         row_valid,
@@ -511,14 +520,14 @@ def piper_prepare_key_amd_kernel(
                 valid_total = valid_total + gl.sum(row_valid.to(gl.int32), axis=0)
 
         if emit_summaries and not mean_pool_summary:  # noqa: SIM102
-            if tile_index < sparse_key_blocks:
+            if out_tile < sparse_key_blocks:
                 _store_key_minmax_summaries(
                     key_summary_ptr,
                     key_aux_ptr,
                     cmax_acc,
                     cmin_acc,
                     batch_head_index,
-                    tile_index,
+                    out_tile,
                     sparse_key_blocks,
                     head_base,
                     heads,
@@ -533,12 +542,12 @@ def piper_prepare_key_amd_kernel(
         )
         raw_mean = gl.div_rn(raw_sum, valid_count_f32)
         if emit_summaries and mean_pool_summary:  # noqa: SIM102
-            if tile_index < sparse_key_blocks:
+            if out_tile < sparse_key_blocks:
                 amd_quantization.store_summary_vec(
                     key_summary_ptr,
                     raw_mean,
                     batch_head_index,
-                    tile_index,
+                    out_tile,
                     sparse_key_blocks,
                     head_base,
                     heads,
@@ -552,7 +561,7 @@ def piper_prepare_key_amd_kernel(
             key_center_scale_ptr,
             batch_head_64,
             storage_tiles_64,
-            tile_index_64,
+            out_tile_64,
             head_base,
             heads,
             256,
@@ -586,6 +595,7 @@ def piper_prepare_key_amd_kernel(
                 has_rope,
                 partial_rope,
                 half_idx,
+                global_block_offset,
             )
             rotated = amd_quantization.apply_signed_hadamard_vec(values, 256)
             _quantize_store_key_half(
@@ -595,10 +605,10 @@ def piper_prepare_key_amd_kernel(
                 key_int8_ptr,
                 key_scale_ptr,
                 batch_head_index,
-                tile_index,
+                out_tile,
                 storage_tiles,
                 scale_batch_base,
-                tile_index_64,
+                out_tile_64,
                 storage_rows,
                 head_base,
                 heads,
@@ -636,6 +646,7 @@ def piper_prepare_key_amd_kernel(
         has_rope,
         partial_rope,
         0,
+        global_block_offset,
     )
     valid_count_f32 = (
         gl.maximum(gl.sum(row_valid.to(gl.int32), axis=0), 1).to(gl.float32)
@@ -643,13 +654,13 @@ def piper_prepare_key_amd_kernel(
         else amd_quantization.GL_TILE_ROWS_F32
     )
     if emit_summaries:  # noqa: SIM102
-        if tile_index < sparse_key_blocks:
+        if out_tile < sparse_key_blocks:
             if mean_pool_summary:
                 amd_quantization.store_summary_vec(
                     key_summary_ptr,
                     amd_quantization.reduce_column_mean_vec(values, valid_count_f32, head_dim),
                     batch_head_index,
-                    tile_index,
+                    out_tile,
                     sparse_key_blocks,
                     head_base,
                     heads,
@@ -670,7 +681,7 @@ def piper_prepare_key_amd_kernel(
                     cmax,
                     cmin,
                     batch_head_index,
-                    tile_index,
+                    out_tile,
                     sparse_key_blocks,
                     head_base,
                     heads,
@@ -691,7 +702,7 @@ def piper_prepare_key_amd_kernel(
         key_center_scale_ptr,
         batch_head_64,
         storage_tiles_64,
-        tile_index_64,
+        out_tile_64,
         head_base,
         heads,
         head_dim,
@@ -704,10 +715,10 @@ def piper_prepare_key_amd_kernel(
         key_int8_ptr,
         key_scale_ptr,
         batch_head_index,
-        tile_index,
+        out_tile,
         storage_tiles,
         scale_batch_base,
-        tile_index_64,
+        out_tile_64,
         storage_rows,
         head_base,
         heads,
@@ -718,7 +729,9 @@ def piper_prepare_key_amd_kernel(
     )
 
 
-@gluon.jit(do_not_specialize=amd_quantization.PREP_COMMON_DO_NOT_SPECIALIZE)
+@gluon.jit(
+    do_not_specialize=(*amd_quantization.PREP_COMMON_DO_NOT_SPECIALIZE, "global_block_offset")
+)
 def piper_prepare_value_amd_kernel(
     value_ptr,
     value_int8_ptr,
@@ -727,6 +740,7 @@ def piper_prepare_value_amd_kernel(
     block_lengths_ptr,
     logical_sequence_length,
     storage_tiles,
+    global_block_offset,
     stride_b,
     stride_h,
     stride_n,
@@ -744,7 +758,8 @@ def piper_prepare_value_amd_kernel(
     )
     batch_64 = batch_index.to(gl.int64)
     storage_tiles_64 = storage_tiles.to(gl.int64)
-    tile_index_64 = tile_index.to(gl.int64)
+    out_tile = tile_index + global_block_offset
+    out_tile_64 = tile_index.to(gl.int64) + global_block_offset.to(gl.int64)
     storage_rows = storage_tiles_64 * amd_quantization.GL_TILE_ROWS
     scale_batch_base = batch_64 * heads.to(gl.int64) * storage_rows
     stride_oh = storage_tiles_64 * head_dim * amd_quantization.GL_TILE_ROWS
@@ -781,6 +796,7 @@ def piper_prepare_value_amd_kernel(
             mask_heads,
             aligned_16b,
             half_idx,
+            global_block_offset,
         )
         val_sum = values if half_idx == 0 else (val_sum + values)
         if mask_rows:
@@ -799,7 +815,7 @@ def piper_prepare_value_amd_kernel(
         value_mean_ptr,
         mean_bf16,
         batch_head_index,
-        tile_index,
+        out_tile,
         storage_tiles,
         head_base,
         heads,
@@ -828,6 +844,7 @@ def piper_prepare_value_amd_kernel(
                 mask_heads,
                 aligned_16b,
                 half_idx,
+                global_block_offset,
             )
         else:
             values = val_sum
@@ -841,7 +858,7 @@ def piper_prepare_value_amd_kernel(
             value_scale_ptr,
             batch_64,
             scale_batch_base,
-            tile_index_64,
+            out_tile_64,
             storage_rows,
             stride_ob,
             stride_oh,

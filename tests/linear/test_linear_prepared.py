@@ -25,6 +25,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._norm.reference import norm_reference
+from piper_kernels._residual import ResidualAdd, build_fused_residual
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.ops import (
     Activation,
@@ -38,6 +39,7 @@ from piper_kernels.ops import (
     norm,
     prepare_input,
 )
+from piper_kernels.ops._linear import dispatch as linear_dispatch
 from piper_kernels.ops._linear.convrot.int8 import reference as int8_reference
 from piper_kernels.weights import ConvRotInt8Tensor, ConvRotTrellisTensor, QuantizedWeight
 from piper_kernels.weights.trellis import TrellisLayout
@@ -2326,3 +2328,151 @@ def test_prepare_input_fused_adaln_compile_fullgraph_dynamic_gpu() -> None:
             assert torch.equal(qc, qe)
             torch.testing.assert_close(sc_out, se_out, rtol=0.0, atol=0.0)
         assert ctr_idx.frame_count == 1
+
+
+def _assert_prepared_residual_version_bump(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    dtype: torch.dtype,
+) -> None:
+    dev, n = x.device, weight.shape[0]
+    buf = torch.randn(16, n, device=dev, dtype=dtype, requires_grad=True)
+    loss = (buf * buf).sum()
+    v0 = buf._version
+    with torch.no_grad():
+        prep_s = prepare_input(x[:16], weight)
+        fused_s = build_fused_residual(
+            target=buf.detach(), leading_shape=(16,), rows=16, out_features=n
+        )
+        assert fused_s is not None
+        with pytest.raises(ValueError, match="Cannot specify both out and residual_add"):
+            linear_dispatch.execute_validated_linear_prepared(
+                prep_s, weight, bias, out=buf.detach(), residual_add=fused_s
+            )
+        linear_dispatch.execute_validated_linear_prepared(
+            prep_s, weight, bias, residual_add=fused_s
+        )
+    assert buf._version > v0
+    with pytest.raises(RuntimeError, match="inplace operation"):
+        loss.backward()
+
+    # Autograd-tracked tensors under grad_enabled must be rejected before mutating output.
+    leaf = torch.ones(16, n, device=dev, dtype=dtype, requires_grad=True)
+    before_leaf = leaf.detach().clone()
+    prep_g = prepare_input(x[:16], weight)
+    fused_g = build_fused_residual(target=leaf, leading_shape=(16,), rows=16, out_features=n)
+    assert fused_g is not None
+    with pytest.raises(RuntimeError, match="inference-only"):
+        linear_dispatch.execute_validated_linear_prepared(
+            prep_g, weight, bias, residual_add=fused_g
+        )
+    assert torch.equal(leaf.detach(), before_leaf)
+
+    # Mutating an inference tensor outside inference_mode must fail before mutating output.
+    with torch.inference_mode():
+        inf_target = torch.ones(16, n, device=dev, dtype=dtype)
+        fused_inf = build_fused_residual(
+            target=inf_target, leading_shape=(16,), rows=16, out_features=n
+        )
+    assert fused_inf is not None
+    before_inf = inf_target.clone()
+    with pytest.raises(RuntimeError, match="InferenceMode"):
+        linear_dispatch.execute_validated_linear_prepared(
+            prep_g, weight, bias, residual_add=fused_inf
+        )
+    assert torch.equal(inf_target, before_inf)
+
+
+@pytest.mark.parametrize("kind", ["int8", "trellis", "bf16", "fp16"])
+@_int8_gpu
+def test_execute_validated_linear_prepared_residual_add_gpu(kind: str) -> None:
+    """Verify execute_validated_linear_prepared residual_add fusion, row_offset, and version."""
+    if kind == "trellis" and not (sm80_plus_available() or rdna4_available()):
+        pytest.skip("requires NVIDIA SM80+ or AMD RDNA4 for Trellis")
+    dev = torch.device("cuda", 0)
+    torch.manual_seed(3401 + len(kind))
+    dtype = torch.float16 if kind == "fp16" else _BF16
+    total_rows, k, n = 48, 256, 256
+    x = torch.randn(total_rows, k, device=dev, dtype=dtype) * 0.4
+    bias = torch.randn(n, device=dev, dtype=dtype) * 0.05
+    if kind == "int8":
+        weight: torch.Tensor = _make_int8(n, k, gs=64, dtype=dtype, device=dev)
+        ref_w = weight.dequantize()
+    elif kind == "trellis":
+        weight = _make_trellis(n, k, bs=64, gs=64, dtype=dtype, device=dev)
+        ref_w = weight.dequantize()
+    else:
+        weight = torch.randn(n, k, device=dev, dtype=dtype) * 0.05
+        ref_w = weight
+
+    base_init = torch.randn(total_rows, n, device=dev, dtype=dtype) * 0.3
+    gate = torch.randn(4, n, device=dev, dtype=dtype) * 0.5
+    indices = torch.arange(total_rows, device=dev, dtype=torch.int32) % 4
+    expected = (
+        base_init.float() + gate.index_select(0, indices).float() * F.linear(x, ref_w, bias).float()
+    ).to(dtype)
+
+    with torch.inference_mode():
+        target = base_init.clone()
+        res_add = ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
+        launched_all: list[str] = []
+        for start in (0, 16, 32):
+            stop = start + 16
+            prep = prepare_input(x[start:stop], weight)
+            chunk_out, launched = _record_launches(
+                lambda _p=prep, _s=start: linear_dispatch.execute_validated_linear_prepared(
+                    _p, weight, bias, residual_add=res_add, row_offset=_s
+                )
+            )
+            launched_all.extend(launched)
+            assert chunk_out.data_ptr() == target[start:stop].data_ptr()
+        torch.cuda.synchronize()
+
+    if kind == "int8":
+        # ConvRot INT8 fuses residual directly into the GEMM epilogue without residual_add_kernel.
+        assert not any(n_k == "residual_add_kernel" for n_k in launched_all), launched_all
+    else:
+        assert any(n_k == "residual_add_kernel" for n_k in launched_all), launched_all
+    tol = 6e-2 if kind in ("int8", "trellis") else 2e-2
+    torch.testing.assert_close(target, expected, rtol=tol, atol=tol)
+    _assert_prepared_residual_version_bump(x, weight, bias, dtype)
+
+
+def test_execute_validated_linear_prepared_residual_add_meta_and_validation() -> None:
+    """Validate meta-device execution and malformed residual_add rejections."""
+    xm = torch.empty(2, 8, 64, device="meta", dtype=_BF16)
+    wm = _make_meta_int8(32, 64, gs=64)
+    prep = prepare_input(xm, wm)
+    base = torch.empty(2, 8, 32, device="meta", dtype=_BF16)
+    gate = torch.empty(1, 32, device="meta", dtype=_BF16)
+    idx = torch.empty(16, device="meta", dtype=torch.int32)
+    res_add = ResidualAdd(base=base, gate=gate, gate_indices=idx, python_indexing=False)
+    out_m = linear_dispatch.execute_validated_linear_prepared(prep, wm, None, residual_add=res_add)
+    assert out_m.shape == (2, 8, 32)
+    assert out_m.device.type == "meta"
+
+    with pytest.raises(ValueError, match="row_offset"):
+        linear_dispatch.execute_validated_linear_prepared(
+            prep, wm, None, residual_add=res_add, row_offset=-1
+        )
+    with pytest.raises(ValueError, match="residual add base"):
+        linear_dispatch.execute_validated_linear_prepared(
+            prep, wm, None, residual_add=res_add, row_offset=1
+        )
+
+    # Zero-feature (out_features == 0) residual update must validate bounds and avoid view(-1, 0).
+    w0 = torch.empty(0, 64, device="meta", dtype=_BF16)
+    p0 = prepare_input(xm, w0)
+    res0 = ResidualAdd(
+        base=torch.empty(2, 8, 0, device="meta", dtype=_BF16),
+        gate=torch.empty(1, 0, device="meta", dtype=_BF16),
+        gate_indices=idx,
+        python_indexing=False,
+    )
+    out0 = linear_dispatch.execute_validated_linear_prepared(p0, w0, None, residual_add=res0)
+    assert out0.shape == (2, 8, 0)
+    with pytest.raises(ValueError, match="residual add base"):
+        linear_dispatch.execute_validated_linear_prepared(
+            p0, w0, None, residual_add=res0, row_offset=1
+        )

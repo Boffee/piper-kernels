@@ -1071,3 +1071,153 @@ def test_per_operand_sparse_summaries_and_mean_pool_match_full(
     if lengths is not None:
         with pytest.raises(ValueError, match="block_lengths must cover key tile count"):
             backend.prepare_key(k, block_lengths=lengths[:-1])
+
+
+def _assert_chunked_kv_validation_errors(
+    backend: contracts.SparsePiperBackend,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out_k: contracts.PreparedKeyOperands,
+    out_v: contracts.PreparedValueOperands,
+) -> None:
+    with pytest.raises(ValueError, match="global_block_offset must be non-negative"):
+        backend.prepare_key(k[:, :, :64], out=out_k, global_block_offset=-1)
+    with pytest.raises(ValueError, match="global_block_offset requires preallocated out"):
+        backend.prepare_key(k[:, :, :64], global_block_offset=1)
+    with pytest.raises(ValueError, match="global_block_offset requires preallocated out"):
+        backend.prepare_value(v[:, :, :64], global_block_offset=1)
+    with pytest.raises(ValueError, match="exceed out tile count"):
+        backend.prepare_key(k[:, :, :64], out=out_k, global_block_offset=4)
+    with pytest.raises(ValueError, match="exceed out tile count"):
+        backend.prepare_value(v[:, :, :64], out=out_v, global_block_offset=4)
+    with pytest.raises(ValueError, match="interior key chunk must be K64-aligned"):
+        backend.prepare_key(k[:, :, :50], out=out_k, global_block_offset=0)
+    with pytest.raises(ValueError, match="interior value chunk must be K64-aligned"):
+        backend.prepare_value(v[:, :, :50], out=out_v, global_block_offset=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize(
+    ("padded", "mean_pool", "partial_rope"),
+    [
+        pytest.param(False, False, False, id="ragged-minmax-fullrope"),
+        pytest.param(True, False, True, id="blklen-minmax-partialrope"),
+        pytest.param(False, True, True, id="ragged-mean-partialrope"),
+        pytest.param(True, True, False, id="blklen-mean-fullrope"),
+    ],
+)
+def test_chunked_prepare_key_and_value_out_match_unchunked_bit_exact(
+    head_dim: int,
+    padded: bool,
+    mean_pool: bool,
+    partial_rope: bool,
+) -> None:
+    """Verify chunked prepare_key/prepare_value via out=+global_block_offset are bit-exact."""
+    if not sparse_piper_native_available():
+        pytest.skip("requires native Piper attention")
+    torch.manual_seed(1024 + head_dim + int(padded) * 3 + int(mean_pool) * 7 + int(partial_rope))
+    batch, kv_heads = 2, 3  # odd kv_heads exercises AMD D=64 mask_heads too
+    rows = 4 * 64 if padded else 3 * 64 + 13
+    sparse_key_blocks = 2  # strictly < total_tiles (4) to test prefix-only summaries
+    k = torch.randn(batch, rows, kv_heads, head_dim, device="cuda", dtype=torch.bfloat16).transpose(
+        1, 2
+    )
+    v = torch.randn_like(k)
+    lengths = torch.tensor([64, 19, 64, 7], device="cuda", dtype=torch.int32) if padded else None
+    if lengths is not None:
+        valid = (torch.arange(64, device="cuda")[None, :] < lengths[:, None]).reshape(1, 1, rows, 1)
+        k = torch.where(valid, k, float("nan"))
+        v = torch.where(valid, v, float("nan"))
+    rotary_dim = (head_dim // 4) * 3 if partial_rope else head_dim
+    kw = (torch.randn(head_dim, device="cuda", dtype=torch.float32) * 0.1 + 1.0).contiguous()
+    cos, sin = _make_rope_pair(rows, rotary_dim, device="cuda", dtype=torch.bfloat16, seed=47)
+    k_tr = contracts.QKPrepInputs(norm_weight=kw, norm_eps=1e-5, cos=cos, sin=sin)
+
+    backend = dispatch.select_attention_backend(k)
+    assert backend is not None
+
+    ref_k = backend.prepare_key(
+        k,
+        sparse_key_blocks=sparse_key_blocks,
+        block_lengths=lengths,
+        emit_summaries=True,
+        mean_pool_summary=mean_pool,
+        transform=k_tr,
+    )
+    ref_v = backend.prepare_value(v, block_lengths=lengths)
+
+    # Stream in mixed chunk sizes (128, 64, ragged tail) into preallocated full-sequence storage.
+    out_k = dispatch.allocate_key_operands(
+        batch=batch,
+        kv_heads=kv_heads,
+        logical_sequence_length=rows,
+        head_dim=head_dim,
+        device=k.device,
+        sparse_key_blocks=sparse_key_blocks,
+        block_lengths=lengths,
+        emit_summaries=True,
+        mean_pool_summary=mean_pool,
+    )
+    out_v = dispatch.allocate_value_operands(
+        batch=batch,
+        kv_heads=kv_heads,
+        logical_sequence_length=rows,
+        head_dim=head_dim,
+        device=v.device,
+        block_lengths=lengths,
+    )
+    chunk_bounds = ((0, 128), (128, 192), (192, rows))
+    with capture_triton_launch_metadata() as records:
+        for start, stop in chunk_bounds:
+            offset = start // 64
+            chunk_tr = contracts.QKPrepInputs(
+                norm_weight=kw,
+                norm_eps=1e-5,
+                cos=cos[start:stop],
+                sin=sin[start:stop],
+            )
+            got_k = backend.prepare_key(
+                k[:, :, start:stop],
+                sparse_key_blocks=sparse_key_blocks,
+                block_lengths=lengths,
+                emit_summaries=True,
+                mean_pool_summary=mean_pool,
+                out=out_k,
+                global_block_offset=offset,
+                transform=chunk_tr,
+            )
+            got_v = backend.prepare_value(
+                v[:, :, start:stop],
+                block_lengths=lengths,
+                out=out_v,
+                global_block_offset=offset,
+            )
+            assert got_k is out_k
+            assert got_v is out_v
+        torch.cuda.synchronize()
+
+    for lhs, rhs in (
+        (out_k.key, ref_k.key),
+        (out_k.key_scale, ref_k.key_scale),
+        (out_k.key_center, ref_k.key_center),
+        (out_k.key_center_scale, ref_k.key_center_scale),
+        (out_k.key_summary, ref_k.key_summary),
+        (out_k.key_aux, ref_k.key_aux),
+        (out_v.value, ref_v.value),
+        (out_v.value_scale_multiplier, ref_v.value_scale_multiplier),
+        (out_v.value_mean, ref_v.value_mean),
+    ):
+        assert lhs is not None
+        assert rhs is not None
+        torch.testing.assert_close(lhs, rhs, atol=0, rtol=0)
+
+    # Verify single binary reuse across global_block_offset=0, 2, 3 (no extra specializations).
+    if not rdna4_available():
+        for name in ("piper_prepare_key_kernel", "piper_prepare_value_kernel"):
+            fns = [rec["function"] for rec in records if rec.get("name") == name]
+            assert len(fns) == len(chunk_bounds), (name, fns)
+            assert len(set(fns)) == 1, (name, fns)
+
+    if head_dim == 128 and not padded and not mean_pool and not partial_rope:
+        _assert_chunked_kv_validation_errors(backend, k, v, out_k, out_v)

@@ -29,6 +29,7 @@ PREP_KEY_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "storage_sequence_length",
     "tile_count",
     "sparse_key_blocks",
+    "global_block_offset",
     "stride_kb",
     "stride_kh",
     "stride_kn",
@@ -39,6 +40,8 @@ PREP_KEY_DO_NOT_SPECIALIZE: tuple[str, ...] = (
 )
 PREP_VALUE_DO_NOT_SPECIALIZE: tuple[str, ...] = (
     "logical_sequence_length",
+    "tile_count",
+    "global_block_offset",
     "stride_vb",
     "stride_vh",
     "stride_vn",
@@ -396,6 +399,7 @@ def piper_prepare_key_kernel(
     storage_sequence_length,
     tile_count,
     sparse_key_blocks,
+    global_block_offset,
     stride_kb,
     stride_kh,
     stride_kn,
@@ -416,16 +420,17 @@ def piper_prepare_key_kernel(
     """K64-mean-center and per-token quantize K with optional RMSNorm, RoPE, and summaries."""
     pid0 = tl.program_id(0)
     pid1 = tl.program_id(1)
-    key_block = tl.where(heads_inner != 0, pid1, pid0).to(tl.int64)
+    key_block_i32 = tl.where(heads_inner != 0, pid1, pid0)
     head = tl.where(heads_inner != 0, pid0, pid1).to(tl.int64)
     batch = tl.program_id(2).to(tl.int64)
     head_block = batch * heads + head
     in_base = batch * stride_kb + head * stride_kh
-    block_start = key_block * block_n
+    block_start = key_block_i32.to(tl.int64) * block_n
+    out_block_i32 = global_block_offset + key_block_i32
     offsets_d = tl.arange(0, head_dim)
     block_length = block_n
     if mask_block_lengths:
-        block_length = tl.load(block_lengths_ptr + key_block)
+        block_length = tl.load(block_lengths_ptr + out_block_i32)
 
     use_two_pass: tl.constexpr = (
         (head_dim >= 128)
@@ -491,7 +496,7 @@ def piper_prepare_key_kernel(
                 partial_rope,
             )
             if emit_summaries and not mean_pool_summary:  # noqa: SIM102
-                if key_block < sparse_key_blocks:
+                if out_block_i32 < sparse_key_blocks:
                     summary_max = tl.maximum(
                         summary_max,
                         tl.max(tl.where(valid_rows[:, None], vals, -float("inf")), axis=0),
@@ -503,10 +508,11 @@ def piper_prepare_key_kernel(
             raw_sum += tl.sum(vals, axis=0)
             valid_total += tl.sum(valid_rows.to(tl.float32), axis=0)
 
+        out_block = out_block_i32.to(tl.int64)
         if emit_summaries:  # noqa: SIM102
-            if key_block < sparse_key_blocks:
+            if out_block_i32 < sparse_key_blocks:
                 summary_offsets = (
-                    head_block * sparse_key_blocks + key_block
+                    head_block * sparse_key_blocks + out_block
                 ) * head_dim + offsets_d
                 if mean_pool_summary:
                     tl.store(
@@ -530,7 +536,7 @@ def piper_prepare_key_kernel(
         _store_key_center_tile(
             key_center_ptr,
             key_center_scale_ptr,
-            head_block * tile_count + key_block,
+            head_block * tile_count + out_block,
             center_0,
             center_1,
             center_scale_0,
@@ -539,6 +545,7 @@ def piper_prepare_key_kernel(
             head_dim,
         )
 
+        out_row_offset = global_block_offset.to(tl.int64) * block_n
         for s in range(block_n // sub_rows):
             vals, valid_rows, offsets_n = _load_and_transform_subtile(
                 key_ptr,
@@ -566,15 +573,16 @@ def piper_prepare_key_kernel(
             centered = tl.where(valid_rows[:, None], rot - rotated_center[None, :], 0.0)
             key_scale = piper_int8_scale(tl.max(tl.abs(centered), axis=1))
             quantized = round_to_int8(centered / key_scale[:, None], symmetric=tl.constexpr(True))
+            out_rows = out_row_offset + offsets_n
             tl.store(
                 key_int8_ptr
                 + head_block * storage_sequence_length * head_dim
-                + offsets_n[:, None] * head_dim
+                + out_rows[:, None] * head_dim
                 + offsets_d[None, :],
                 quantized,
             )
             tl.store(
-                key_scale_ptr + head_block * storage_sequence_length + offsets_n,
+                key_scale_ptr + head_block * storage_sequence_length + out_rows,
                 key_scale,
             )
         return
@@ -601,11 +609,12 @@ def piper_prepare_key_kernel(
         has_rope,
         partial_rope,
     )
+    out_block = out_block_i32.to(tl.int64)
     if emit_summaries:  # noqa: SIM102 - keep constexpr guard outer so LLVM strips prefix branch
         # Only the sparse prefix needs routing summaries; the dense suffix still
         # needs quantization, but every query attends to it without routing.
-        if key_block < sparse_key_blocks:
-            summary_offsets = (head_block * sparse_key_blocks + key_block) * head_dim + offsets_d
+        if out_block_i32 < sparse_key_blocks:
+            summary_offsets = (head_block * sparse_key_blocks + out_block) * head_dim + offsets_d
             if mean_pool_summary:
                 valid_count = tl.maximum(tl.sum(valid_rows.to(tl.float32), axis=0), 1.0)
                 tl.store(key_summary_ptr + summary_offsets, tl.sum(values, axis=0) / valid_count)
@@ -622,15 +631,16 @@ def piper_prepare_key_kernel(
     centered = tl.where(valid_rows[:, None], rot - rotated_center[None, :], 0.0)
     key_scale = piper_int8_scale(tl.max(tl.abs(centered), axis=1))
     quantized = round_to_int8(centered / key_scale[:, None], symmetric=tl.constexpr(True))
+    out_rows = global_block_offset.to(tl.int64) * block_n + offsets_n
     tl.store(
         key_int8_ptr
         + head_block * storage_sequence_length * head_dim
-        + offsets_n[:, None] * head_dim
+        + out_rows[:, None] * head_dim
         + offsets_d[None, :],
         quantized,
     )
     tl.store(
-        key_scale_ptr + head_block * storage_sequence_length + offsets_n,
+        key_scale_ptr + head_block * storage_sequence_length + out_rows,
         key_scale,
     )
     center_0, center_1, center_scale_0, center_scale_1 = piper_storage.encode_residual_int8_tile(
@@ -639,7 +649,7 @@ def piper_prepare_key_kernel(
     _store_key_center_tile(
         key_center_ptr,
         key_center_scale_ptr,
-        head_block * tile_count + key_block,
+        head_block * tile_count + out_block,
         center_0,
         center_1,
         center_scale_0,
@@ -657,6 +667,8 @@ def piper_prepare_value_kernel(
     output_ptr,
     block_lengths_ptr,
     logical_sequence_length,
+    tile_count,
+    global_block_offset,
     stride_vb,
     stride_vh,
     stride_vn,
@@ -673,15 +685,17 @@ def piper_prepare_value_kernel(
     head = tl.where(heads_inner != 0, pid0, pid1).to(tl.int64)
     batch = tl.program_id(2).to(tl.int64)
     batch_head = batch * heads + head
-    tile_count = tl.cdiv(logical_sequence_length, block_n).to(tl.int64)
-    storage_sequence_length = tile_count * block_n
+    total_tiles = tile_count.to(tl.int64)
+    out_block = global_block_offset.to(tl.int64) + key_block
+    out_row_offset = global_block_offset.to(tl.int64) * block_n
+    storage_sequence_length = total_tiles * block_n
     in_base = batch * stride_vb + head * stride_vh
     block_start = key_block * block_n
     block_length = block_n
     if mask_block_lengths:
-        block_length = tl.load(block_lengths_ptr + key_block)
+        block_length = tl.load(block_lengths_ptr + out_block)
     offsets_d = tl.arange(0, head_dim)
-    tile_out_base = output_ptr + (batch_head * tile_count + key_block) * head_dim * block_n
+    tile_out_base = output_ptr + (batch_head * total_tiles + out_block) * head_dim * block_n
 
     if head_dim == 256:
         # Subtile K64 in 4x16 rows so D=256 stays zero-spill in registers.
@@ -706,7 +720,7 @@ def piper_prepare_value_kernel(
             valid_total += tl.sum(valid_rows.to(tl.float32), axis=0)
         mean_bf16 = (value_sum / tl.maximum(valid_total, 1.0)).to(tl.bfloat16)
         tl.store(
-            value_mean_ptr + (batch_head * tile_count + key_block) * head_dim + offsets_d,
+            value_mean_ptr + (batch_head * total_tiles + out_block) * head_dim + offsets_d,
             mean_bf16,
         )
         mean_fp32 = mean_bf16.to(tl.float32)
@@ -727,7 +741,8 @@ def piper_prepare_value_kernel(
             )
             quantized, v_scale_out = _quantize_value_rows(vals, valid_rows, mean_fp32, mean_floor)
             tl.store(
-                value_scale_ptr + batch_head * storage_sequence_length + offsets_n, v_scale_out
+                value_scale_ptr + batch_head * storage_sequence_length + out_row_offset + offsets_n,
+                v_scale_out,
             )
             tl.store(
                 tile_out_base + offsets_d[:, None] * block_n + rows[None, :], tl.trans(quantized)
@@ -750,13 +765,16 @@ def piper_prepare_value_kernel(
     valid_count = tl.maximum(tl.sum(valid_rows.to(tl.float32), axis=0), 1.0)
     value_mean = (tl.sum(value, axis=0) / valid_count).to(tl.bfloat16)
     tl.store(
-        value_mean_ptr + (batch_head * tile_count + key_block) * head_dim + offsets_d,
+        value_mean_ptr + (batch_head * total_tiles + out_block) * head_dim + offsets_d,
         value_mean,
     )
     mean_fp32 = value_mean.to(tl.float32)
     mean_floor = tl.max(tl.abs(mean_fp32), axis=0) * piper_storage.VALUE_MEAN_SCALE_FLOOR
     quantized, v_scale_out = _quantize_value_rows(value, valid_rows, mean_fp32, mean_floor)
-    tl.store(value_scale_ptr + batch_head * storage_sequence_length + offsets_n, v_scale_out)
+    tl.store(
+        value_scale_ptr + batch_head * storage_sequence_length + out_row_offset + offsets_n,
+        v_scale_out,
+    )
     tl.store(tile_out_base + offsets_d[:, None] * block_n + rows[None, :], tl.trans(quantized))
 
 

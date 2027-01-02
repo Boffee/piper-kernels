@@ -481,6 +481,8 @@ class SparsePiperBackend(Protocol):
         block_lengths: torch.Tensor | None = None,
         emit_summaries: bool = False,
         mean_pool_summary: bool = False,
+        out: PreparedKeyOperands | None = None,
+        global_block_offset: int = 0,
         transform: QKPrepInputs | None = None,
     ) -> PreparedKeyOperands: ...
 
@@ -489,6 +491,8 @@ class SparsePiperBackend(Protocol):
         value: torch.Tensor,
         *,
         block_lengths: torch.Tensor | None = None,
+        out: PreparedValueOperands | None = None,
+        global_block_offset: int = 0,
     ) -> PreparedValueOperands: ...
 
     def prepare_query(

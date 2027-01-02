@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
 import triton
@@ -55,10 +55,19 @@ type LaunchQueryPrepFn = Callable[
     None,
 ]
 type LaunchKeyPrepFn = Callable[
-    [torch.Tensor, PreparedKeyOperands, QKPrepInputs | None, bool],
+    [
+        torch.Tensor,
+        PreparedKeyOperands,
+        torch.Tensor | None,
+        int,
+        QKPrepInputs | None,
+        bool,
+    ],
     None,
 ]
-type LaunchValuePrepFn = Callable[[torch.Tensor, PreparedValueOperands], None]
+type LaunchValuePrepFn = Callable[
+    [torch.Tensor, PreparedValueOperands, torch.Tensor | None, int], None
+]
 
 
 def select_single_load_block_k(sparse_key_blocks: int) -> int | None:
@@ -365,19 +374,21 @@ def _launch_triton_query(
 def _launch_triton_key(
     key: torch.Tensor,
     operands: PreparedKeyOperands,
+    block_lengths: torch.Tensor | None,
+    global_block_offset: int = 0,
     transform: QKPrepInputs | None = None,
     mean_pool_summary: bool = False,
     *,
     num_warps: int,
 ) -> None:
     """Launch unified Triton K64-centered K quantization with optional norm, RoPE, and summaries."""
-    _batch, kv_heads, logical_length, head_dim = key.shape
-    storage_length = operands.key.shape[2]
-    tile_count = storage_length // TILE_ROWS
+    _batch, kv_heads, chunk_logical_length, head_dim = key.shape
+    chunk_tiles = padded_sequence_length(chunk_logical_length) // TILE_ROWS
+    total_storage_length = operands.key.shape[2]
+    total_tiles = total_storage_length // TILE_ROWS
     emit_summaries = operands.key_summary is not None
     eff_mean_pool = emit_summaries and mean_pool_summary
-    block_lengths = operands.block_lengths
-    key_grid, key_heads_inner = select_block_grid(key, tile_count)
+    key_grid, key_heads_inner = select_block_grid(key, chunk_tiles)
     (
         norm_weight,
         cos,
@@ -404,10 +415,11 @@ def _launch_triton_key(
             norm_weight,
             cos,
             sin,
-            logical_length,
-            storage_length,
-            tile_count,
+            chunk_logical_length,
+            total_storage_length,
+            total_tiles,
             operands.sparse_key_blocks,
+            global_block_offset,
             key.stride(0),
             key.stride(1),
             key.stride(2),
@@ -432,12 +444,14 @@ def _launch_triton_key(
 def _launch_triton_value(
     value: torch.Tensor,
     operands: PreparedValueOperands,
+    block_lengths: torch.Tensor | None,
+    global_block_offset: int = 0,
 ) -> None:
     """Launch per-K64-tile Triton V mean-centering and 5-D packing kernel."""
-    _batch, kv_heads, logical_length, head_dim = value.shape
-    tile_count = operands.value_mean.shape[2]
-    block_lengths = operands.block_lengths
-    value_grid, value_heads_inner = select_block_grid(value, tile_count)
+    _batch, kv_heads, chunk_logical_length, head_dim = value.shape
+    chunk_tiles = padded_sequence_length(chunk_logical_length) // TILE_ROWS
+    total_tiles = operands.value_mean.shape[2]
+    value_grid, value_heads_inner = select_block_grid(value, chunk_tiles)
     with device_context(value.device):
         piper_prepare_value_kernel[value_grid](
             value,
@@ -445,7 +459,9 @@ def _launch_triton_value(
             operands.value_scale_multiplier,
             operands.value,
             block_lengths if block_lengths is not None else operands.value_scale_multiplier,
-            logical_length,
+            chunk_logical_length,
+            total_tiles,
+            global_block_offset,
             value.stride(0),
             value.stride(1),
             value.stride(2),
@@ -548,6 +564,203 @@ def prepare_query_operand(
     return operands
 
 
+def _check_nonneg_int(value: int, message: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{message}, got {value}")
+
+
+def _check_buffers(
+    device: torch.device,
+    specs: Sequence[tuple[str, torch.Tensor | None, tuple[int, ...], torch.dtype]],
+) -> None:
+    for name, tensor, expected_shape, dtype in specs:
+        if (
+            tensor is None
+            or tensor.shape != expected_shape
+            or tensor.dtype is not dtype
+            or tensor.device != device
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                f"{name} must be contiguous {dtype} of shape {expected_shape} on {device}"
+            )
+
+
+def _validate_kv_block_lengths(
+    block_lengths: torch.Tensor | None, required_blocks: int, device: torch.device, kind: str
+) -> None:
+    if block_lengths is not None and (
+        block_lengths.numel() < required_blocks
+        or block_lengths.device != device
+        or block_lengths.dtype is not torch.int32
+        or not block_lengths.is_contiguous()
+    ):
+        raise ValueError(
+            f"block_lengths must cover {kind} tile count ({required_blocks}) "
+            f"as contiguous INT32 on {device}"
+        )
+
+
+def _validate_kv_chunk_offset(
+    global_block_offset: int,
+    chunk_logical_length: int,
+    total_tiles: int,
+    total_logical_length: int,
+    name: str,
+) -> None:
+    chunk_tiles = padded_sequence_length(chunk_logical_length) // TILE_ROWS
+    if global_block_offset + chunk_tiles > total_tiles:
+        raise ValueError(
+            f"{name} chunk blocks [{global_block_offset}:{global_block_offset + chunk_tiles}] "
+            f"exceed out tile count ({total_tiles})"
+        )
+    if global_block_offset * TILE_ROWS + chunk_logical_length > total_logical_length:
+        raise ValueError(
+            f"{name} chunk rows exceed out logical_sequence_length ({total_logical_length})"
+        )
+    if chunk_logical_length % TILE_ROWS != 0 and global_block_offset + chunk_tiles < total_tiles:
+        raise ValueError(
+            f"interior {name} chunk must be K{TILE_ROWS}-aligned, got {chunk_logical_length}"
+        )
+
+
+def allocate_key_operands(
+    *,
+    batch: int,
+    kv_heads: int,
+    logical_sequence_length: int,
+    head_dim: int,
+    device: torch.device,
+    sparse_key_blocks: int = 0,
+    block_lengths: torch.Tensor | None = None,
+    emit_summaries: bool = False,
+    mean_pool_summary: bool = False,
+) -> PreparedKeyOperands:
+    """Allocate full-sequence Unified K64 K storage (and optional routing summaries)."""
+    _check_nonneg_int(sparse_key_blocks, "sparse_key_blocks must be a non-negative integer")
+    storage_len = padded_sequence_length(logical_sequence_length)
+    tiles = storage_len // TILE_ROWS
+    if emit_summaries and sparse_key_blocks > tiles:
+        raise ValueError(
+            f"sparse_key_blocks ({sparse_key_blocks}) cannot exceed key tile count ({tiles})"
+        )
+    _validate_kv_block_lengths(block_lengths, tiles, device, "key")
+    bh = (batch, kv_heads)
+    summary = (
+        torch.empty((*bh, sparse_key_blocks, head_dim), device=device, dtype=torch.float32)
+        if emit_summaries
+        else None
+    )
+    return PreparedKeyOperands(
+        key=torch.empty((*bh, storage_len, head_dim), device=device, dtype=torch.int8),
+        key_scale=torch.empty((*bh, storage_len), device=device, dtype=torch.float32),
+        key_center=torch.empty((*bh, tiles, 2, head_dim), device=device, dtype=torch.int8),
+        key_center_scale=torch.empty((*bh, tiles, 2), device=device, dtype=torch.float32),
+        logical_sequence_length=logical_sequence_length,
+        block_lengths=block_lengths,
+        sparse_key_blocks=sparse_key_blocks,
+        key_summary=summary,
+        key_aux=(
+            (summary[:, :, :0] if mean_pool_summary else torch.empty_like(summary))
+            if summary is not None
+            else None
+        ),
+    )
+
+
+def allocate_value_operands(
+    *,
+    batch: int,
+    kv_heads: int,
+    logical_sequence_length: int,
+    head_dim: int,
+    device: torch.device,
+    block_lengths: torch.Tensor | None = None,
+) -> PreparedValueOperands:
+    """Allocate full-sequence 5-D tile-packed V64 storage and BF16 per-tile means."""
+    storage_len = padded_sequence_length(logical_sequence_length)
+    tiles = storage_len // TILE_ROWS
+    _validate_kv_block_lengths(block_lengths, tiles, device, "value")
+    bh = (batch, kv_heads)
+    v_shape = value_storage_shape(batch, kv_heads, storage_len, head_dim)
+    return PreparedValueOperands(
+        value=torch.empty(v_shape, device=device, dtype=torch.int8),
+        value_scale_multiplier=torch.empty((*bh, storage_len), device=device, dtype=torch.float32),
+        value_mean=torch.empty((*bh, tiles, head_dim), device=device, dtype=torch.bfloat16),
+        logical_sequence_length=logical_sequence_length,
+        block_lengths=block_lengths,
+    )
+
+
+def _validate_key_out(
+    key: torch.Tensor,
+    out: PreparedKeyOperands,
+    global_block_offset: int,
+    emit_summaries: bool,
+    mean_pool_summary: bool,
+) -> None:
+    batch, kv_heads, logical_length, head_dim = key.shape
+    if out.key.ndim != 4 or out.key.shape[2] % TILE_ROWS != 0:
+        raise ValueError("preallocated out.key must be 4-D with K64-aligned storage length")
+    total_storage = out.key.shape[2]
+    total_tiles = total_storage // TILE_ROWS
+    if emit_summaries and out.key_summary is None:
+        raise ValueError("preallocated key out lacks key_summary storage for emit_summaries=True")
+    bh = (batch, kv_heads)
+    specs: list[tuple[str, torch.Tensor | None, tuple[int, ...], torch.dtype]] = [
+        ("out.key", out.key, (*bh, total_storage, head_dim), torch.int8),
+        ("out.key_scale", out.key_scale, (*bh, total_storage), torch.float32),
+        ("out.key_center", out.key_center, (*bh, total_tiles, 2, head_dim), torch.int8),
+        ("out.key_center_scale", out.key_center_scale, (*bh, total_tiles, 2), torch.float32),
+    ]
+    if out.key_summary is not None:
+        if not 0 <= out.sparse_key_blocks <= total_tiles:
+            raise ValueError(
+                f"preallocated out.sparse_key_blocks ({out.sparse_key_blocks}) "
+                f"must be in [0, {total_tiles}]"
+            )
+        exp_sum = (*bh, out.sparse_key_blocks, head_dim)
+        specs.append(("out.key_summary", out.key_summary, exp_sum, torch.float32))
+        if not mean_pool_summary:
+            specs.append(("out.key_aux", out.key_aux, exp_sum, torch.float32))
+    _check_buffers(key.device, specs)
+    _validate_kv_chunk_offset(
+        global_block_offset, logical_length, total_tiles, out.logical_sequence_length, "key"
+    )
+
+
+def _validate_value_out(
+    value: torch.Tensor, out: PreparedValueOperands, global_block_offset: int
+) -> None:
+    batch, kv_heads, logical_length, head_dim = value.shape
+    if out.value_mean.ndim != 4:
+        raise ValueError("preallocated out.value_mean must be 4-D")
+    total_tiles = out.value_mean.shape[2]
+    total_storage = total_tiles * TILE_ROWS
+    v_shape = value_storage_shape(batch, kv_heads, total_storage, head_dim)
+    _check_buffers(
+        value.device,
+        (
+            (
+                "out.value_mean",
+                out.value_mean,
+                (batch, kv_heads, total_tiles, head_dim),
+                torch.bfloat16,
+            ),
+            ("out.value", out.value, v_shape, torch.int8),
+            (
+                "out.value_scale_multiplier",
+                out.value_scale_multiplier,
+                (batch, kv_heads, total_storage),
+                torch.float32,
+            ),
+        ),
+    )
+    _validate_kv_chunk_offset(
+        global_block_offset, logical_length, total_tiles, out.logical_sequence_length, "value"
+    )
+
+
 def prepare_key_operand(
     key: torch.Tensor,
     *,
@@ -555,93 +768,55 @@ def prepare_key_operand(
     block_lengths: torch.Tensor | None = None,
     emit_summaries: bool = False,
     mean_pool_summary: bool = False,
+    out: PreparedKeyOperands | None = None,
+    global_block_offset: int = 0,
     launch_key: LaunchKeyPrepFn | None = None,
     prep_num_warps: int = 4,
     transform: QKPrepInputs | None = None,
 ) -> PreparedKeyOperands:
-    """Allocate Unified K64 K storage and quantize one BHSD key tensor."""
-    if (
-        isinstance(sparse_key_blocks, bool)
-        or not isinstance(sparse_key_blocks, int)
-        or sparse_key_blocks < 0
-    ):
-        raise ValueError(
-            f"sparse_key_blocks must be a non-negative integer, got {sparse_key_blocks}"
-        )
+    """Allocate (or reuse ``out``) Unified K64 K storage and quantize one BHSD key tensor/chunk."""
+    _check_nonneg_int(global_block_offset, "global_block_offset must be non-negative")
     batch, kv_heads, logical_length, head_dim = key.shape
     resolved_transform = validate_qk_prep_inputs(
-        transform,
-        head_dim=head_dim,
-        logical_sequence_length=logical_length,
-        device=key.device,
+        transform, head_dim=head_dim, logical_sequence_length=logical_length, device=key.device
     )
-    storage_length = padded_sequence_length(logical_length)
-    tile_count = storage_length // TILE_ROWS
-    if emit_summaries and sparse_key_blocks > tile_count:
-        raise ValueError(
-            f"sparse_key_blocks ({sparse_key_blocks}) cannot exceed key tile count ({tile_count})"
-        )
-    if block_lengths is not None and block_lengths.numel() < tile_count:
-        raise ValueError(
-            f"block_lengths must cover key tile count ({tile_count}), got {block_lengths.numel()}"
-        )
-    key_int8 = torch.empty(
-        (batch, kv_heads, storage_length, head_dim),
-        device=key.device,
-        dtype=torch.int8,
-    )
-    key_scale = torch.empty(
-        (batch, kv_heads, storage_length),
-        device=key.device,
-        dtype=torch.float32,
-    )
-    key_center = torch.empty(
-        (batch, kv_heads, tile_count, 2, head_dim),
-        device=key.device,
-        dtype=torch.int8,
-    )
-    key_center_scale = torch.empty(
-        (batch, kv_heads, tile_count, 2),
-        device=key.device,
-        dtype=torch.float32,
-    )
-    key_summary = (
-        torch.empty(
-            (batch, kv_heads, sparse_key_blocks, head_dim),
+    chunk_tiles = padded_sequence_length(logical_length) // TILE_ROWS
+    if out is None:
+        if global_block_offset != 0:
+            raise ValueError("global_block_offset requires preallocated out")
+        operands = allocate_key_operands(
+            batch=batch,
+            kv_heads=kv_heads,
+            logical_sequence_length=logical_length,
+            head_dim=head_dim,
             device=key.device,
-            dtype=torch.float32,
+            sparse_key_blocks=sparse_key_blocks,
+            block_lengths=block_lengths,
+            emit_summaries=emit_summaries,
+            mean_pool_summary=mean_pool_summary,
         )
-        if emit_summaries
-        else None
-    )
-    key_aux = (
-        (key_summary[:, :, :0] if mean_pool_summary else torch.empty_like(key_summary))
-        if key_summary is not None
-        else None
-    )
-    operands = PreparedKeyOperands(
-        key=key_int8,
-        key_scale=key_scale,
-        key_center=key_center,
-        key_center_scale=key_center_scale,
-        logical_sequence_length=logical_length,
-        block_lengths=block_lengths,
-        sparse_key_blocks=sparse_key_blocks,
-        key_summary=key_summary,
-        key_aux=key_aux,
-    )
-    if batch > 0 and kv_heads > 0 and tile_count > 0:
-        eff_mean_pool = emit_summaries and mean_pool_summary
+        eff_block_lengths = block_lengths
+    else:
+        _validate_key_out(key, out, global_block_offset, emit_summaries, mean_pool_summary)
+        operands = out
+        eff_block_lengths = out.block_lengths if block_lengths is None else block_lengths
+        _validate_kv_block_lengths(
+            eff_block_lengths, global_block_offset + chunk_tiles, key.device, "key"
+        )
+    if batch > 0 and kv_heads > 0 and chunk_tiles > 0:
+        eff_mean_pool = (operands.key_summary is not None) and mean_pool_summary
+        launch_args = (
+            key,
+            operands,
+            eff_block_lengths,
+            global_block_offset,
+            resolved_transform,
+            eff_mean_pool,
+        )
         if launch_key is not None:
-            launch_key(key, operands, resolved_transform, eff_mean_pool)
+            launch_key(*launch_args)
         else:
-            _launch_triton_key(
-                key,
-                operands,
-                resolved_transform,
-                eff_mean_pool,
-                num_warps=prep_num_warps,
-            )
+            _launch_triton_key(*launch_args, num_warps=prep_num_warps)
     return operands
 
 
@@ -649,39 +824,37 @@ def prepare_value_operand(
     value: torch.Tensor,
     *,
     block_lengths: torch.Tensor | None = None,
+    out: PreparedValueOperands | None = None,
+    global_block_offset: int = 0,
     launch_value: LaunchValuePrepFn | None = None,
 ) -> PreparedValueOperands:
-    """Allocate 5-D tile-packed V64 storage and quantize one BHSD value tensor."""
+    """Allocate (or reuse ``out``) 5-D V64 storage and quantize one BHSD value tensor/chunk."""
+    _check_nonneg_int(global_block_offset, "global_block_offset must be non-negative")
     batch, kv_heads, logical_length, head_dim = value.shape
-    storage_length = padded_sequence_length(logical_length)
-    tile_count = storage_length // TILE_ROWS
-    value_int8 = torch.empty(
-        value_storage_shape(batch, kv_heads, storage_length, head_dim),
-        device=value.device,
-        dtype=torch.int8,
-    )
-    value_scale_multiplier = torch.empty(
-        (batch, kv_heads, storage_length),
-        device=value.device,
-        dtype=torch.float32,
-    )
-    value_mean = torch.empty(
-        (batch, kv_heads, tile_count, head_dim),
-        device=value.device,
-        dtype=torch.bfloat16,
-    )
-    operands = PreparedValueOperands(
-        value=value_int8,
-        value_scale_multiplier=value_scale_multiplier,
-        value_mean=value_mean,
-        logical_sequence_length=logical_length,
-        block_lengths=block_lengths,
-    )
-    if batch > 0 and kv_heads > 0 and tile_count > 0:
-        if launch_value is not None:
-            launch_value(value, operands)
-        else:
-            _launch_triton_value(value, operands)
+    chunk_tiles = padded_sequence_length(logical_length) // TILE_ROWS
+    if out is None:
+        if global_block_offset != 0:
+            raise ValueError("global_block_offset requires preallocated out")
+        operands = allocate_value_operands(
+            batch=batch,
+            kv_heads=kv_heads,
+            logical_sequence_length=logical_length,
+            head_dim=head_dim,
+            device=value.device,
+            block_lengths=block_lengths,
+        )
+        eff_block_lengths = block_lengths
+    else:
+        _validate_value_out(value, out, global_block_offset)
+        operands = out
+        eff_block_lengths = out.block_lengths if block_lengths is None else block_lengths
+        _validate_kv_block_lengths(
+            eff_block_lengths, global_block_offset + chunk_tiles, value.device, "value"
+        )
+    if batch > 0 and kv_heads > 0 and chunk_tiles > 0:
+        (launch_value or _launch_triton_value)(
+            value, operands, eff_block_lengths, global_block_offset
+        )
     return operands
 
 
@@ -689,6 +862,8 @@ __all__ = [
     "LaunchKeyPrepFn",
     "LaunchQueryPrepFn",
     "LaunchValuePrepFn",
+    "allocate_key_operands",
+    "allocate_value_operands",
     "build_force_block_bitmask",
     "minmax_scores",
     "prepare_key_operand",

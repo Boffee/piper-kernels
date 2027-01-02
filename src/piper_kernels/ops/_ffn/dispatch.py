@@ -27,7 +27,11 @@ from piper_kernels._residual import (
     prepare_residual_target,
     validate_residual_add,
 )
-from piper_kernels._validation import is_fake_or_compiling, tensors_may_overlap
+from piper_kernels._validation import (
+    is_aligned_inplace_pair,
+    is_fake_or_compiling,
+    tensors_may_overlap,
+)
 from piper_kernels.ops._linear._norm_dispatch import as_2d_view, can_view_2d
 from piper_kernels.ops._linear.convrot.int8 import dispatch as int8_backend
 from piper_kernels.ops._linear.ops import linear, prepare_input
@@ -45,33 +49,6 @@ from .validation import (
     resolve_generic_chunk_rows,
     validate_convrot_int8_ffn,
 )
-
-
-def _is_aligned_inplace_pair(
-    out: torch.Tensor,
-    inp: torch.Tensor,
-    *,
-    flatten_groups: bool = False,
-) -> bool:
-    """Return whether ``out`` and ``inp`` address identical elements in contiguous row order."""
-    if not flatten_groups and out is inp:
-        return bool(out.is_contiguous())
-    if torch.compiler.is_compiling():
-        return False
-    if not (
-        out.is_contiguous()
-        and inp.is_contiguous()
-        and out.dtype is inp.dtype
-        and out.storage_offset() == inp.storage_offset()
-    ):
-        return False
-    if not flatten_groups:
-        return out.shape == inp.shape and out.stride() == inp.stride()
-    return (
-        inp.ndim >= 2
-        and tuple(out.shape[:-1]) == tuple(inp.shape[:-2])
-        and out.shape[-1] == inp.shape[-2] * inp.shape[-1]
-    )
 
 
 def _protect_aliased_norm(out: torch.Tensor, norm: Norm | None) -> Norm | None:
@@ -136,21 +113,21 @@ def protect_aliased_operands(
         prep_data = protected_input.data
         prep_scale = _clone_if_overlapping(protected_input.scale)
         if tensors_may_overlap(out, prep_data, conservative_under_compile=True) and (
-            pre_copies_residual or not _is_aligned_inplace_pair(out, prep_data)
+            pre_copies_residual or not is_aligned_inplace_pair(out, prep_data)
         ):
             prep_data = prep_data.clone(memory_format=torch.contiguous_format)
         if prep_data is not protected_input.data or prep_scale is not protected_input.scale:
             protected_input = replace(protected_input, data=prep_data, scale=prep_scale)
     elif tensors_may_overlap(out, protected_input, conservative_under_compile=True) and (
         pre_copies_residual
-        or not _is_aligned_inplace_pair(out, protected_input, flatten_groups=flatten_groups)
+        or not is_aligned_inplace_pair(out, protected_input, flatten_groups=flatten_groups)
     ):
         protected_input = protected_input.clone(memory_format=torch.contiguous_format)
     if (
         residual is not None
         and out is not residual
         and tensors_may_overlap(out, residual, conservative_under_compile=True)
-        and not _is_aligned_inplace_pair(out, residual)
+        and not is_aligned_inplace_pair(out, residual)
     ):
         residual = residual.clone(memory_format=torch.contiguous_format)
     return (

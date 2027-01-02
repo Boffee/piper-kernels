@@ -10,11 +10,12 @@ import triton
 from torch.nn import functional as F  # noqa: N812
 
 from piper_kernels._input_activations import PreparedActivation
+from piper_kernels._residual import ResidualAdd, apply_residual_add, validate_residual_add
 from piper_kernels._triton import runtime
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._validation import autocast_disabled
+from piper_kernels._validation import autocast_disabled, reject_autograd
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight
@@ -237,31 +238,56 @@ def _execute_convrot_int8_prepared(
     )
 
 
-def execute_validated_linear_prepared(
+def _execute_prepared_with_residual(
     prepared: PreparedActivation,
     weight: torch.Tensor,
     canonical_bias: torch.Tensor | None,
-    *,
-    out: torch.Tensor | None = None,
+    residual_add: ResidualAdd,
+    row_offset: int,
 ) -> torch.Tensor:
-    """Execute one validated prepared linear projection for unquantized, INT8, or Trellis weight.
-
-    When ``out`` is supplied (contiguous eager GPU ``(*leading_shape, out_features)`` buffer),
-    writes directly into caller storage and bumps autograd version counters for native Triton
-    launches.
-    """
-    if out is None:
-        if is_convrot_int8(weight):
-            return _execute_convrot_int8_prepared(prepared, weight, canonical_bias)
-
+    out_features = weight.shape[0]
+    validate_residual_add(
+        prepared.data,
+        residual_add,
+        out_features,
+        dtype=prepared.logical_dtype,
+        row_offset=row_offset,
+    )
+    reject_autograd(weight, canonical_bias, operator="linear")
+    rows = math.prod(prepared.leading_shape)
+    if prepared.data.device.type == "meta":
+        out_2d = residual_add.output.view(math.prod(residual_add.output.shape[:-1]), out_features)
+        return out_2d[row_offset : row_offset + rows].view(*prepared.leading_shape, out_features)
+    if is_convrot_int8(weight):
+        assert prepared.scale is not None
+        result = int8_dispatch.require_linear_backend(prepared.data).linear_prepared_residual(
+            prepared.data,
+            prepared.scale,
+            weight.qdata,
+            weight.scale,
+            canonical_bias,
+            residual_add,
+            row_offset=row_offset,
+        )
+    else:
         if is_convrot_trellis(weight):
             assert prepared.scale is not None
-            return trellis_ops.run_prepared_linear(
+            proj = trellis_ops.run_prepared_linear(
                 prepared.data, prepared.scale, weight, canonical_bias
             )
+        else:
+            proj = F.linear(prepared.data, weight, canonical_bias)
+        result = apply_residual_add(proj, residual_add, row_offset)
+    torch.autograd.graph.increment_version(residual_add.output)
+    return result
 
-        return F.linear(prepared.data, weight, canonical_bias)
 
+def _execute_prepared_into_out(
+    prepared: PreparedActivation,
+    weight: torch.Tensor,
+    canonical_bias: torch.Tensor | None,
+    out: torch.Tensor,
+) -> torch.Tensor:
     expected_shape = (*prepared.leading_shape, weight.shape[0])
     if (
         out.shape != expected_shape
@@ -324,6 +350,41 @@ def execute_validated_linear_prepared(
         )
         torch.addmm(bias_cast, in_2d, weight_resolved.T, out=out_2d)
     return out
+
+
+def execute_validated_linear_prepared(
+    prepared: PreparedActivation,
+    weight: torch.Tensor,
+    canonical_bias: torch.Tensor | None,
+    *,
+    out: torch.Tensor | None = None,
+    residual_add: ResidualAdd | None = None,
+    row_offset: int = 0,
+) -> torch.Tensor:
+    """Execute one validated prepared linear projection for unquantized, INT8, or Trellis weight.
+
+    When ``out`` is supplied (contiguous eager GPU ``(*leading_shape, out_features)`` buffer),
+    writes directly into caller storage and bumps autograd version counters for native Triton
+    launches. When ``residual_add`` is supplied (``out`` must be ``None``), fuses the residual
+    epilogue directly into the ConvRot INT8 GEMM or applies the zero-scratch Triton residual
+    update for Trellis/unquantized weights and bumps autograd version on ``residual_add.output``.
+    """
+    if residual_add is not None:
+        if out is not None:
+            raise ValueError("Cannot specify both out and residual_add")
+        return _execute_prepared_with_residual(
+            prepared, weight, canonical_bias, residual_add, row_offset
+        )
+    if out is not None:
+        return _execute_prepared_into_out(prepared, weight, canonical_bias, out)
+    if is_convrot_int8(weight):
+        return _execute_convrot_int8_prepared(prepared, weight, canonical_bias)
+    if is_convrot_trellis(weight):
+        assert prepared.scale is not None
+        return trellis_ops.run_prepared_linear(
+            prepared.data, prepared.scale, weight, canonical_bias
+        )
+    return F.linear(prepared.data, weight, canonical_bias)
 
 
 def _group_batched_projections(

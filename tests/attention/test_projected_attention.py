@@ -792,8 +792,8 @@ def test_gpu_convrot_int8_dense_k64_window_short_and_cross_attention(head_dim: i
         with _CapturePiperOps() as cap, capture_triton_launches() as launched:
             actual = fix.call(x_win, workspace_bytes=1, **kw)
             torch.cuda.synchronize()
-        assert sum("piper_prepare_key" in name for name in launched) == 1, launched
-        assert sum("piper_prepare_value" in name for name in launched) == 1, launched
+        assert sum("piper_prepare_key" in name for name in launched) == 4, launched
+        assert sum("piper_prepare_value" in name for name in launched) == 4, launched
         assert sum("piper_attention_" in name for name in launched) > 1, launched
         assert not any("qkv_prepare_kernel" in name for name in launched), launched
         assert not any(op.endswith("piper_attention.default") for op in cap.ops)
@@ -909,8 +909,8 @@ def test_gpu_convrot_int8_sparse_fast_path_parity(
         torch.cuda.synchronize()
     assert actual is res_buf
     assert actual.data_ptr() == ptr_before
-    assert sum("piper_prepare_key" in name for name in launched) == 1, launched
-    assert sum("piper_prepare_value" in name for name in launched) == 1, launched
+    assert sum("piper_prepare_key" in name for name in launched) == 4, launched
+    assert sum("piper_prepare_value" in name for name in launched) == 4, launched
     assert sum("piper_prepare_query" in name for name in launched) == 4, launched
     assert sum("piper_attention_" in name for name in launched) == 4, launched
     assert not any("qkv_prepare_kernel" in name for name in launched), launched
@@ -1661,8 +1661,8 @@ def test_gpu_convrot_int8_sparse_gqa_output_op_and_dynamic_compile(
             x_e, coarse_gate_weight=cgw, coarse_gate_bias=cgb, workspace_bytes=1, **sp_e
         )
         torch.cuda.synchronize()
-    assert sum("piper_prepare_key" in name for name in launched) == 1, launched
-    assert sum("piper_prepare_value" in name for name in launched) == 1, launched
+    assert sum("piper_prepare_key" in name for name in launched) == 3, launched
+    assert sum("piper_prepare_value" in name for name in launched) == 3, launched
     assert sum("piper_attention_" in name for name in launched) == 3, launched
     assert not any("qkv_prepare_kernel" in name for name in launched), launched
     assert not any(op.endswith("sparse_piper_attention.default") for op in cap.ops)
