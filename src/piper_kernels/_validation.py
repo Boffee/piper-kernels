@@ -471,16 +471,20 @@ def check_tensor_mutability(
         raise RuntimeError(f"Cannot mutate a non-inference {name} view in inference_mode")
 
 
+def _has_symbolic_geometry(tensor: torch.Tensor) -> bool:
+    return (
+        isinstance(tensor.storage_offset(), torch.SymInt)
+        or any(isinstance(s, torch.SymInt) for s in tensor.shape)
+        or any(isinstance(st, torch.SymInt) for st in tensor.stride())
+    )
+
+
 def tensor_storage_key(tensor: torch.Tensor) -> int | None:
     """Return a storage identity key (``data_ptr`` for real tensors, ``_cdata`` for FakeTensors)."""
     if torch.compiler.is_compiling() or tensor.device.type == "meta":
         return None
     if isinstance(tensor, FakeTensor):
-        if (
-            isinstance(tensor.storage_offset(), torch.SymInt)
-            or any(isinstance(d, torch.SymInt) for d in tensor.shape)
-            or any(isinstance(s, torch.SymInt) for s in tensor.stride())
-        ):
+        if _has_symbolic_geometry(tensor):
             return None
         return int(tensor.untyped_storage()._cdata)
     ptr = tensor.untyped_storage().data_ptr()
@@ -533,15 +537,11 @@ def _tensor_byte_geometry(
     tensor: torch.Tensor, base_ptr: int
 ) -> tuple[int, int, tuple[tuple[int, int], ...]] | None:
     """Return ``(start_byte, end_byte, periodic_reps)`` or ``None`` if symbolic."""
+    if _has_symbolic_geometry(tensor):
+        return None
     shape = tensor.shape
     strides = tensor.stride()
     offset = tensor.storage_offset()
-    if (
-        isinstance(offset, torch.SymInt)
-        or any(isinstance(s, torch.SymInt) for s in shape)
-        or any(isinstance(st, torch.SymInt) for st in strides)
-    ):
-        return None
     elem_size = tensor.element_size()
     start = base_ptr + int(offset) * elem_size
     if tensor.is_contiguous():
@@ -653,41 +653,62 @@ def is_aligned_inplace_pair(
     inp: torch.Tensor,
     *,
     flatten_groups: bool = False,
+    require_contiguous: bool = True,
 ) -> bool:
-    """Return whether ``out`` and ``inp`` address identical storage in contiguous row order."""
+    """Return whether ``out`` and ``inp`` address identical storage in matching order.
+
+    When ``require_contiguous=True`` (default), both tensors must be contiguous
+    in row order (optionally flattening ``inp``'s last two dimensions when
+    ``flatten_groups=True``). When ``require_contiguous=False``, arbitrary
+    matching strided views with concrete geometry are accepted.
+    """
+    if flatten_groups and not require_contiguous:
+        raise ValueError("flatten_groups requires require_contiguous=True")
     if not flatten_groups and out is inp:
         return bool(
-            out.is_contiguous()
-            and (torch.compiler.is_compiling() or not (out.is_neg() or out.is_conj()))
+            (not require_contiguous or out.is_contiguous())
+            and (torch.compiler.is_dynamo_compiling() or not (out.is_neg() or out.is_conj()))
         )
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_dynamo_compiling():
         return False
     out_u, inp_u = unwrap_functional(out), unwrap_functional(inp)
-    out_off, inp_off = out_u.storage_offset(), inp_u.storage_offset()
     out_id = _overlap_storage_identity(out_u)
     inp_id = _overlap_storage_identity(inp_u)
     if (
         out_u.device != inp_u.device
         or out_u.dtype is not inp_u.dtype
-        or not out_u.is_contiguous()
-        or not inp_u.is_contiguous()
         or out_u.is_neg()
         or out_u.is_conj()
         or inp_u.is_neg()
         or inp_u.is_conj()
         or out_id is None
-        or out_id != inp_id
-        or not isinstance(out_off, int)
-        or not isinstance(inp_off, int)
-        or out_off != inp_off
+        or inp_id is None
+        or out_id[0] != inp_id[0]
+        or _has_symbolic_geometry(out_u)
+        or _has_symbolic_geometry(inp_u)
+        or out_id[1] + int(out_u.storage_offset()) * out_u.element_size()
+        != inp_id[1] + int(inp_u.storage_offset()) * inp_u.element_size()
     ):
         return False
-    if not flatten_groups:
-        return out_u.shape == inp_u.shape
-    return (
-        inp_u.ndim >= 2
-        and tuple(out_u.shape[:-1]) == tuple(inp_u.shape[:-2])
-        and out_u.shape[-1] == inp_u.shape[-2] * inp_u.shape[-1]
+    out_shape, inp_shape = out_u.shape, inp_u.shape
+    if require_contiguous:
+        return (
+            out_u.is_contiguous()
+            and inp_u.is_contiguous()
+            and (
+                out_shape == inp_shape
+                if not flatten_groups
+                else (
+                    inp_u.ndim >= 2
+                    and tuple(out_shape[:-1]) == tuple(inp_shape[:-2])
+                    and out_shape[-1] == inp_shape[-2] * inp_shape[-1]
+                )
+            )
+        )
+    return out_shape == inp_shape and all(
+        out_st == inp_st
+        for size, out_st, inp_st in zip(out_shape, out_u.stride(), inp_u.stride(), strict=True)
+        if size > 1
     )
 
 
