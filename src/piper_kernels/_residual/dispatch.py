@@ -5,15 +5,38 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import triton as _triton
+from torch.autograd import forward_ad
 
 from piper_kernels._triton.runtime import device_context, supports_device
+from piper_kernels._validation import (
+    SUPPORTED_LOGICAL_DTYPES,
+    check_tensor_mutability,
+    is_aligned_inplace_pair,
+    is_fake_or_compiling,
+    tensors_may_overlap,
+)
 
 from . import kernels as _kernels
 from .validation import ResidualAdd
 
 _EPILOGUE_BLOCK_SIZE = 256
+
+
+def _slice_residual_rows(
+    projection: torch.Tensor,
+    residual_add: ResidualAdd,
+    row_offset: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    features = projection.shape[-1]
+    rows = math.prod(projection.shape[:-1])
+    end = row_offset + rows
+    base = residual_add.base.view(math.prod(residual_add.base.shape[:-1]), features)
+    output = residual_add.output.view(math.prod(residual_add.output.shape[:-1]), features)
+    return projection.view(rows, features), base[row_offset:end], output[row_offset:end], rows
 
 
 def apply_residual_add_triton(
@@ -30,11 +53,10 @@ def apply_residual_add_triton(
     the chunk must fit there. The result has ``projection``'s shape.
     The owning entry point validates the full residual before chunk execution.
     """
+    projection_rows, base, output, _rows = _slice_residual_rows(
+        projection, residual_add, row_offset
+    )
     features = projection.shape[-1]
-    projection_rows = projection.view(-1, features)
-    rows = projection_rows.shape[0]
-    base = residual_add.base.view(-1, features)[row_offset : row_offset + rows]
-    output = residual_add.output.view(-1, features)[row_offset : row_offset + rows]
     elements = projection.numel()
     if elements:
         gate = residual_add.gate
@@ -73,11 +95,7 @@ def apply_residual_add(
     if not torch.compiler.is_compiling() and supports_device(projection.device):
         return apply_residual_add_triton(projection, residual_add, row_offset)
 
-    features = projection.shape[-1]
-    projection_rows = projection.view(-1, features)
-    rows = projection_rows.shape[0]
-    base = residual_add.base.view(-1, features)[row_offset : row_offset + rows]
-    output = residual_add.output.view(-1, features)[row_offset : row_offset + rows]
+    projection_rows, base, output, rows = _slice_residual_rows(projection, residual_add, row_offset)
     if projection.numel():
         indices = residual_add.gate_indices[row_offset : row_offset + rows]
         if residual_add.python_indexing:
@@ -118,6 +136,8 @@ def prepare_residual_target(
     """Prepare the contiguous target buffer receiving a fused residual update."""
     if out is residual:
         return residual
+    if out is not None and is_aligned_inplace_pair(out, residual):
+        return out
     if out is None:
         return residual.clone(memory_format=torch.contiguous_format)
     out.copy_(residual)
@@ -139,10 +159,24 @@ def can_use_fused_residual(
         return False
     if residual_gate is None:
         return True
-    if residual is not None and residual_gate.dtype is not residual.dtype:
+    if residual is not None and (
+        residual_gate.dtype is not residual.dtype or residual_gate.device != residual.device
+    ):
         return False
     if residual_gate_indices is not None:
-        return True
+        rows = math.prod(leading_shape)
+        return bool(
+            residual_gate.ndim == 2
+            and residual_gate.shape[0] >= 1
+            and residual_gate.shape[-1] == out_features
+            and residual_gate.stride(-1) == 1
+            and residual_gate_indices.ndim == 1
+            and residual_gate_indices.numel() == rows
+            and residual_gate_indices.dtype in (torch.int32, torch.int64)
+            and residual_gate_indices.device == residual_gate.device
+            and residual_gate_indices.layout is torch.strided
+            and residual_gate_indices.is_contiguous()
+        )
     shape = tuple(residual_gate.shape)
     if _is_unit_broadcast_gate(shape, len(leading_shape), out_features):
         return residual_gate.stride(-1) == 1
@@ -207,6 +241,62 @@ def build_fused_residual(
     return ResidualAdd(base=target, gate=gate, gate_indices=indices, python_indexing=False)
 
 
+def _can_apply_optional_residual_triton(
+    projection: torch.Tensor,
+    residual: torch.Tensor,
+    residual_gate: torch.Tensor | None,
+    residual_gate_indices: torch.Tensor | None,
+    out: torch.Tensor | None,
+) -> bool:
+    """Return whether ``apply_optional_residual`` can run zero-scratch via Triton."""
+    if (
+        is_fake_or_compiling((projection, residual, residual_gate, residual_gate_indices, out))
+        or not supports_device(projection.device)
+        or projection.ndim < 1
+        or projection.dtype not in SUPPORTED_LOGICAL_DTYPES
+        or not projection.is_contiguous()
+    ):
+        return False
+    grad_on = torch.is_grad_enabled()
+    spec = (projection.shape, projection.dtype, projection.device)
+    if any(
+        t is not None
+        and (
+            t.layout is not torch.strided
+            or t.is_neg()
+            or t.is_conj()
+            or (grad_on and t.requires_grad)
+            or forward_ad.unpack_dual(t).tangent is not None
+        )
+        for t in (projection, residual, residual_gate, out)
+    ) or any(
+        t is not None and ((t.shape, t.dtype, t.device) != spec or not t.is_contiguous())
+        for t in (residual, out)
+    ):
+        return False
+    if out is not None:
+        aligned_res = is_aligned_inplace_pair(out, residual)
+        aligned_both = aligned_res and is_aligned_inplace_pair(out, projection)
+        if any(
+            t is not None and not ok and tensors_may_overlap(out, t)
+            for t, ok in (
+                (residual, aligned_res),
+                (projection, aligned_both),
+                (residual_gate, False),
+                (residual_gate_indices, False),
+            )
+        ):
+            return False
+    return can_use_fused_residual(
+        leading_shape=tuple(projection.shape[:-1]),
+        out_features=projection.shape[-1],
+        residual=residual,
+        residual_gate=residual_gate,
+        residual_gate_indices=residual_gate_indices,
+        out=out,
+    )
+
+
 def apply_optional_residual(
     projection: torch.Tensor,
     *,
@@ -217,11 +307,32 @@ def apply_optional_residual(
     out: torch.Tensor | None,
 ) -> torch.Tensor:
     """Apply optional gated/indexed FP32 residual addition and optional copy into ``out``."""
+    if out is not None:
+        check_tensor_mutability(out, name="out", allow_non_inference_view=True)
     if residual is None:
         if out is None:
             return projection
         out.copy_(projection)
         return out
+    if _can_apply_optional_residual_triton(
+        projection, residual, residual_gate, residual_gate_indices, out
+    ):
+        leading_shape = tuple(projection.shape[:-1])
+        target = prepare_residual_target(residual, out)
+        residual_add = build_fused_residual(
+            target=target,
+            leading_shape=leading_shape,
+            rows=math.prod(leading_shape),
+            out_features=projection.shape[-1],
+            residual_gate=residual_gate,
+            residual_gate_indices=residual_gate_indices,
+            python_indexing=python_indexing,
+        )
+        assert residual_add is not None
+        apply_residual_add_triton(projection, residual_add)
+        if out is not None:
+            torch.autograd.graph.increment_version(out)
+        return target
     if residual_gate is None:
         result = (residual.float() + projection.float()).to(projection.dtype)
     elif residual_gate_indices is not None:

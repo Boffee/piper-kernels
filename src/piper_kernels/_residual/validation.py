@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 import torch
 
+from piper_kernels._validation import check_tensor_mutability, reject_autograd
+
 
 @dataclass(frozen=True, slots=True)
 class ReusableUpdate:
@@ -89,32 +91,49 @@ def validate_residual_add(
     output_features: int | torch.SymInt,
     *,
     dtype: torch.dtype | None = None,
+    row_offset: int | None = None,
 ) -> None:
     """Validate update metadata for one row per leading position of ``input``.
 
-    ``input`` supplies the row shape and device (and logical dtype unless
-    ``dtype`` overrides it for an already-quantized input). Index values are
-    caller preconditions under the library validation contract.
+    When ``row_offset`` is ``None``, storage and indices must match ``input``'s
+    shape/rows exactly; otherwise they must cover ``[row_offset : row_offset + rows]``.
     """
+    if row_offset is not None and (
+        isinstance(row_offset, bool) or not isinstance(row_offset, int) or row_offset < 0
+    ):
+        raise ValueError(f"residual add row_offset must be a non-negative int, got {row_offset}")
     expected_dtype = input.dtype if dtype is None else dtype
     reusable = residual_add.reusable
     expected_shape = (*input.shape[:-1], output_features)
+    rows = math.prod(input.shape[:-1])
+    required_rows = rows if row_offset is None else row_offset + rows
+    compiling = torch.compiler.is_compiling()
     for name, tensor in (
         ("base", residual_add.base),
         ("reusable update", None if reusable is None else reusable.update),
     ):
         if tensor is None:
             continue
+        shape_ok = (
+            tensor.shape == expected_shape
+            if row_offset is None
+            else (
+                tensor.ndim >= 1
+                and tensor.shape[-1] == output_features
+                and required_rows <= math.prod(tensor.shape[:-1])
+            )
+        )
         if (
-            tensor.shape != expected_shape
+            not shape_ok
             or tensor.dtype is not expected_dtype
             or tensor.device != input.device
             or tensor.layout is not torch.strided
             or not tensor.is_contiguous()
+            or (not compiling and (tensor.is_neg() or tensor.is_conj()))
         ):
             raise ValueError(
-                f"residual add {name} must be a contiguous strided tensor "
-                f"with shape {expected_shape}, dtype {expected_dtype}, and device {input.device}"
+                f"residual add {name} must be a contiguous strided {expected_dtype} tensor "
+                f"with trailing width {output_features} on {input.device}"
             )
     gates = (residual_add.gate, *(() if reusable is None else (reusable.gate,)))
     for gate in gates:
@@ -126,29 +145,36 @@ def validate_residual_add(
             or gate.shape[0] < 1
             or gate.shape[-1] != output_features
             or gate.stride(-1) != 1
+            or (not compiling and (gate.is_neg() or gate.is_conj()))
         ):
             raise ValueError(
                 "residual add gates must be nonempty two-dimensional column-contiguous "
                 f"strided tensors with last dimension {output_features}, dtype "
                 f"{expected_dtype}, and device {input.device}"
             )
-    rows = math.prod(input.shape[:-1])
-    gate_indices = residual_add.gate_indices
+    idx = residual_add.gate_indices
     if (
-        gate_indices.numel() != rows
-        or gate_indices.ndim != 1
-        or gate_indices.dtype not in (torch.int32, torch.int64)
-        or gate_indices.device != input.device
-        or gate_indices.layout is not torch.strided
-        or not gate_indices.is_contiguous()
+        (idx.numel() != rows if row_offset is None else idx.numel() < required_rows)
+        or idx.ndim != 1
+        or idx.dtype not in (torch.int32, torch.int64)
+        or idx.device != input.device
+        or idx.layout is not torch.strided
+        or not idx.is_contiguous()
     ):
         raise ValueError(
             "residual add indices must be a one-dimensional contiguous INT32 or INT64 "
-            f"tensor with {rows} elements on {input.device}"
+            f"tensor covering {required_rows} elements on {input.device}"
         )
-    tensors = (residual_add.base, *gates, *(() if reusable is None else (reusable.update,)))
-    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
-        raise RuntimeError("residual adds are inference-only and do not support autograd")
+    reject_autograd(
+        input,
+        residual_add.base,
+        *gates,
+        None if reusable is None else reusable.update,
+        operator="residual add",
+    )
+    check_tensor_mutability(
+        residual_add.output, name="residual output", allow_non_inference_view=True
+    )
 
 
 __all__ = [

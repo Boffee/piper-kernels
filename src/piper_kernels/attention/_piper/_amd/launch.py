@@ -25,6 +25,7 @@ from ..contracts import (
     PreparedQueryOperands,
     PreparedValueOperands,
     QKPrepInputs,
+    padded_sequence_length,
     unpack_qk_prep_inputs,
 )
 from .kernels import (
@@ -144,23 +145,27 @@ def launch_query_preparation(
 def launch_key_preparation(
     key: torch.Tensor,
     operands: PreparedKeyOperands,
+    block_lengths: torch.Tensor | None,
+    global_block_offset: int = 0,
     transform: QKPrepInputs | None = None,
     mean_pool_summary: bool = False,
 ) -> None:
     """Populate preallocated Piper K storage via the vectorized 8-warp RDNA4 Gluon kernel."""
-    batch, kv_heads, kv_logical_length, head_dim = key.shape
-    kv_storage_length = operands.key.shape[2]
-    kv_tiles = kv_storage_length // TILE_ROWS
-    if batch == 0 or kv_heads == 0 or kv_tiles == 0:
+    batch, kv_heads, chunk_logical_length, head_dim = key.shape
+    chunk_storage_length = padded_sequence_length(chunk_logical_length)
+    chunk_tiles = chunk_storage_length // TILE_ROWS
+    total_tiles = operands.key.shape[2] // TILE_ROWS
+    if batch == 0 or kv_heads == 0 or chunk_tiles == 0:
         return
-    block_lengths = operands.block_lengths
     emit_summaries = operands.key_summary is not None
     eff_mean_pool = emit_summaries and mean_pool_summary
     mask_block_lengths = block_lengths is not None
-    kv_mask_rows = (kv_logical_length != kv_storage_length) or mask_block_lengths
+    kv_mask_rows = (chunk_logical_length != chunk_storage_length) or mask_block_lengths
     heads_per_program = 2 if head_dim == 64 else 1
     mask_kv_heads = head_dim == 64 and (kv_heads % 2 != 0)
-    key_grid, key_heads_inner = select_block_grid(key, kv_tiles, cols_per_program=heads_per_program)
+    key_grid, key_heads_inner = select_block_grid(
+        key, chunk_tiles, cols_per_program=heads_per_program
+    )
     (
         norm_weight,
         cos,
@@ -187,9 +192,10 @@ def launch_key_preparation(
             norm_weight,
             cos,
             sin,
-            kv_logical_length,
-            kv_tiles,
+            chunk_logical_length,
+            total_tiles,
             operands.sparse_key_blocks,
+            global_block_offset,
             key.stride(0),
             key.stride(1),
             key.stride(2),
@@ -218,20 +224,22 @@ def launch_key_preparation(
 def launch_value_preparation(
     value: torch.Tensor,
     operands: PreparedValueOperands,
+    block_lengths: torch.Tensor | None,
+    global_block_offset: int = 0,
 ) -> None:
     """Populate preallocated 5-D Piper V storage via the vectorized 8-warp RDNA4 Gluon kernel."""
-    batch, kv_heads, kv_logical_length, head_dim = value.shape
-    kv_tiles = operands.value_mean.shape[2]
-    kv_storage_length = kv_tiles * TILE_ROWS
-    if batch == 0 or kv_heads == 0 or kv_tiles == 0:
+    batch, kv_heads, chunk_logical_length, head_dim = value.shape
+    chunk_storage_length = padded_sequence_length(chunk_logical_length)
+    chunk_tiles = chunk_storage_length // TILE_ROWS
+    total_tiles = operands.value_mean.shape[2]
+    if batch == 0 or kv_heads == 0 or chunk_tiles == 0:
         return
-    block_lengths = operands.block_lengths
     mask_block_lengths = block_lengths is not None
-    kv_mask_rows = (kv_logical_length != kv_storage_length) or mask_block_lengths
+    kv_mask_rows = (chunk_logical_length != chunk_storage_length) or mask_block_lengths
     heads_per_program = 2 if head_dim == 64 else 1
     mask_kv_heads = head_dim == 64 and (kv_heads % 2 != 0)
     value_grid, value_heads_inner = select_block_grid(
-        value, kv_tiles, cols_per_program=heads_per_program
+        value, chunk_tiles, cols_per_program=heads_per_program
     )
     with device_context(value.device):
         piper_prepare_value_amd_kernel[value_grid](
@@ -240,8 +248,9 @@ def launch_value_preparation(
             operands.value_scale_multiplier,
             operands.value_mean,
             block_lengths if block_lengths is not None else operands.value_scale_multiplier,
-            kv_logical_length,
-            kv_tiles,
+            chunk_logical_length,
+            total_tiles,
+            global_block_offset,
             value.stride(0),
             value.stride(1),
             value.stride(2),

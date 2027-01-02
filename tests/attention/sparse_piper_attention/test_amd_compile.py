@@ -450,6 +450,9 @@ def test_vectorized_preparation_compiles_for_rdna4(
         assert "%softmax_scale: f32" in compiled.asm["ttgir"]
     elif kind == "key":
         assert "sparse_key_blocks" in kernel.do_not_specialize
+        assert "global_block_offset" in kernel.do_not_specialize
+    elif kind == "value":
+        assert "global_block_offset" in kernel.do_not_specialize
 
 
 @pytest.mark.parametrize(

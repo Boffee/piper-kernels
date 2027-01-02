@@ -426,8 +426,8 @@ def test_gpu_attn_gate_weight_fusion_and_budget_routing(
                 )
                 torch.cuda.synchronize()
             assert sum("piper_attention_" in n for n in launched_tight) > 1, launched_tight
-            assert sum("piper_prepare_key" in n for n in launched_tight) == 1, launched_tight
-            assert sum("piper_prepare_value" in n for n in launched_tight) == 1, launched_tight
+            assert sum("piper_prepare_key" in n for n in launched_tight) == 3, launched_tight
+            assert sum("piper_prepare_value" in n for n in launched_tight) == 3, launched_tight
             torch.testing.assert_close(out_tight, out, rtol=3e-2, atol=3e-2)
         ref = projected_attention_sdpa_oracle(x, *refs, attn_gate_weight=ag_r, **kw)
     torch.testing.assert_close(out, ref, rtol=9e-2, atol=9e-2)
@@ -458,8 +458,8 @@ def test_gpu_attn_gate_weight_fusion_and_budget_routing(
             ref_sp = projected_attention(
                 x[:1], *refs, coarse_gate_weight=cg_hp, attn_gate_weight=ag_r, **sp_kw
             )
-        assert sum("piper_prepare_key" in n for n in launched_sp) == 1, launched_sp
-        assert sum("piper_prepare_value" in n for n in launched_sp) == 1, launched_sp
+        assert sum("piper_prepare_key" in n for n in launched_sp) == 3, launched_sp
+        assert sum("piper_prepare_value" in n for n in launched_sp) == 3, launched_sp
         assert sum("piper_attention_" in n for n in launched_sp) > 1, launched_sp
         torch.testing.assert_close(out_sp, ref_sp, rtol=8e-2, atol=8e-2)
 
@@ -574,8 +574,8 @@ def test_gpu_qkv_prepare_fusion_and_layernorm_fallback() -> None:
             out_c = projected_attention(x, *ws, workspace_bytes=1, **kw)
             torch.cuda.synchronize()
         assert not any("qkv_prepare_kernel" in n for n in launched_c), launched_c
-        assert sum("piper_prepare_key" in n for n in launched_c) == 1, launched_c
-        assert sum("piper_prepare_value" in n for n in launched_c) == 1, launched_c
+        assert sum("piper_prepare_key" in n for n in launched_c) == 4, launched_c
+        assert sum("piper_prepare_value" in n for n in launched_c) == 4, launched_c
         assert sum("piper_prepare_query" in n for n in launched_c) == 4, launched_c
         assert sum("piper_attention_" in n for n in launched_c) == 4, launched_c
         ref = projected_attention_sdpa_oracle(x, *refs, **kw)
@@ -1168,8 +1168,8 @@ def test_gpu_streaming_8192_cap_single_window_spec_and_inplace_residual() -> Non
         with capture_triton_launches() as launched_long:
             out_long = projected_attention(x_long, *ws_cap, head_dim=hd_cap, is_causal=True)
             torch.cuda.synchronize()
-        assert sum("piper_prepare_key" in n for n in launched_long) == 1, launched_long
-        assert sum("piper_prepare_value" in n for n in launched_long) == 1, launched_long
+        assert sum("piper_prepare_key" in n for n in launched_long) == 2, launched_long
+        assert sum("piper_prepare_value" in n for n in launched_long) == 2, launched_long
         assert sum("piper_prepare_query" in n for n in launched_long) == 2, launched_long
         assert sum("piper_attention_" in n for n in launched_long) == 2, launched_long
         out_tight = projected_attention(
@@ -1603,8 +1603,8 @@ def test_gpu_streaming_sparse_parity_routing_coarse_and_chunking(
         assert not any("sparse_piper_block_summary_kernel" in n for n in launched_tight), (
             launched_tight
         )
-        assert sum("piper_prepare_key" in n for n in launched_tight) == 1, launched_tight
-        assert sum("piper_prepare_value" in n for n in launched_tight) == 1, launched_tight
+        assert sum("piper_prepare_key" in n for n in launched_tight) == num_blocks, launched_tight
+        assert sum("piper_prepare_value" in n for n in launched_tight) == num_blocks, launched_tight
         assert sum("piper_prepare_query" in n for n in launched_tight) == num_blocks, launched_tight
         assert sum("piper_attention_" in n for n in launched_tight) == num_blocks, launched_tight
 
@@ -1972,3 +1972,275 @@ def test_gpu_streaming_sparse_neg_view_quantized_biases_and_gqa_routes() -> None
             x, *ws, head_dim=head_dim, sinks=(-sinks).contiguous(), workspace_bytes=1
         )
         torch.testing.assert_close(got_dense_neg, exp_dense_mat, rtol=0, atol=0)
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+@pytest.mark.parametrize(
+    ("kind", "head_dim", "batch", "sparse_routing"),
+    [
+        pytest.param("int8", 64, 1, None, id="int8-d64-b1-dense"),
+        pytest.param("int8", 128, 2, None, id="int8-d128-b2-dense"),
+        pytest.param("int8", 128, 2, "minmax", id="int8-d128-b2-minmax"),
+        pytest.param("int8", 256, 1, "mean", id="int8-d256-b1-mean"),
+        pytest.param("trellis", 128, 2, "minmax", id="trellis-d128-b2-minmax"),
+        pytest.param("dense", 128, 2, None, id="bf16-d128-b2-dense"),
+        pytest.param("dense", 256, 1, "mean", id="bf16-d256-b1-mean"),
+    ],
+)
+def test_gpu_streaming_inplace_residual_and_out_aliasing_matrix(
+    kind: Literal["dense", "int8", "trellis"],
+    head_dim: int,
+    batch: int,
+    sparse_routing: Literal["minmax", "mean"] | None,
+) -> None:
+    """Verify in-place residual=x/out=x, residual=r/out=r, residual=r/out=x, out=x, and overlap."""
+    torch.manual_seed(1301 + head_dim + batch * 11 + (0 if sparse_routing is None else 31))
+    seq = 195 if sparse_routing is None else 192
+    q_heads, kv_heads = 4, 2
+    dim = q_heads * head_dim
+    x = _rand(batch, seq, dim, scale=0.25)
+    r = _rand(batch, seq, dim, scale=0.25)
+    ws, _, biases = _make_block(
+        head_dim, q_heads=q_heads, kv_heads=kv_heads, kind=kind, seed=1303 + head_dim
+    )
+    cos, sin = make_rope(seq, head_dim, device="cuda")
+    kw: dict[str, Any] = {
+        "head_dim": head_dim,
+        "q_norm": _qk_rms_offset(head_dim),
+        "k_norm": _qk_rms_offset(head_dim),
+        "cos": cos,
+        "sin": sin,
+        **biases,
+    }
+    if sparse_routing is None:
+        kw["is_causal"] = True
+    else:
+        kw["sparse"] = SparsePiperConfig((0.5, 0.5, 1.0, 0.5), routing=sparse_routing)
+        kw["sparse_key_blocks"] = 2
+
+    with torch.inference_mode():
+        # Reference outputs with fresh disjoint allocations (no aliasing).
+        ref_no_res = projected_attention(x, *ws, **kw)
+        ref_res_x = projected_attention(x, *ws, residual=x, **kw)
+        ref_res_r = projected_attention(x, *ws, residual=r, **kw)
+
+        # 1) residual=x, out=x (in-place on input) with chunking and untouched guard slabs.
+        arena = torch.full((3, batch, seq, dim), 7.5, device="cuda", dtype=torch.bfloat16)
+        x_rx = arena[1].copy_(x)
+        with capture_triton_launches() as launched_rx:
+            got_rx = projected_attention(
+                x_rx, *ws, residual=x_rx, out=x_rx, workspace_bytes=1, **kw
+            )
+            torch.cuda.synchronize()
+        assert got_rx is x_rx
+        assert torch.all(arena[[0, 2]] == 7.5)
+        torch.testing.assert_close(got_rx, ref_res_x, rtol=2e-2, atol=2e-2)
+        if kind == "int8":
+            assert not any(n == "residual_add_kernel" for n in launched_rx), launched_rx
+        else:
+            assert any(n == "residual_add_kernel" for n in launched_rx), launched_rx
+
+        # 2) residual=r, out=r (in-place on separate residual).
+        r_rr = r.clone()
+        got_rr = projected_attention(x, *ws, residual=r_rr, out=r_rr, workspace_bytes=1, **kw)
+        assert got_rr is r_rr
+        torch.testing.assert_close(got_rr, ref_res_r, rtol=2e-2, atol=2e-2)
+
+        # 3) residual=r, out=x (out aliases input while residual is distinct!).
+        x_ro = x.clone()
+        got_ro = projected_attention(x_ro, *ws, residual=r, out=x_ro, workspace_bytes=1, **kw)
+        assert got_ro is x_ro
+        torch.testing.assert_close(got_ro, ref_res_r, rtol=2e-2, atol=2e-2)
+
+        # 4) out=x (no residual, in-place on input).
+        x_ox = x.clone()
+        got_ox = projected_attention(x_ox, *ws, out=x_ox, workspace_bytes=1, **kw)
+        assert got_ox is x_ox
+        torch.testing.assert_close(got_ox, ref_no_res, rtol=2e-2, atol=2e-2)
+
+        # 5) Partial / offset slice overlap (input & out overlap non-identically -> safe fallback).
+        big = torch.randn(batch, seq + 1, dim, device="cuda", dtype=torch.bfloat16) * 0.25
+        in_slice = big[:, :seq]
+        out_slice = big[:, 1 : seq + 1]
+        exp_part = projected_attention(in_slice.clone(), *ws, **kw)
+        got_part = projected_attention(in_slice, *ws, out=out_slice, workspace_bytes=1, **kw)
+        assert got_part is out_slice
+        torch.testing.assert_close(got_part, exp_part, rtol=2e-2, atol=2e-2)
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+def test_gpu_streaming_inplace_out_wider_than_q_residual_gates_and_compile() -> None:
+    """Verify out=x with out_features > q_width, broadcast/indexed/mixed gates, and compile."""
+    torch.manual_seed(1351)
+    b, s, head_dim = 2, 192, 128
+    q_width, out_dim = 2 * head_dim, 4 * head_dim  # out_features > q_width (reuse_target_for_attn)
+    x = _rand(b, s, out_dim, scale=0.25)
+    r = _rand(b, s, out_dim, scale=0.25)
+    for kind in ("int8", "dense"):
+        gen = torch.Generator(device="cpu").manual_seed(1353)
+        raw = [
+            (torch.randn(m, n, generator=gen) * 0.04).to(device="cuda", dtype=torch.bfloat16)
+            for m, n in (
+                (q_width, out_dim),
+                (q_width, out_dim),
+                (q_width, out_dim),
+                (out_dim, q_width),
+            )
+        ]
+        ws = (
+            tuple(ConvRotInt8Tensor.from_hp(t, group_size=64) for t in raw)
+            if kind == "int8"
+            else tuple(raw)
+        )
+        with torch.inference_mode():
+            ref = projected_attention(x, *ws, head_dim=head_dim, is_causal=True)
+            x_ox = x.clone()
+            got = projected_attention(
+                x_ox, *ws, head_dim=head_dim, is_causal=True, out=x_ox, workspace_bytes=1
+            )
+            assert got is x_ox
+            torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
+
+            # Broadcast gates (D,), (B,1,D), (1,S,D), (B,S,D), indexed, and FP32 fallback.
+            gate_cases: list[tuple[torch.Tensor, torch.Tensor | None, bool]] = [
+                (_rand(out_dim, scale=0.5), None, False),
+                (_rand(b, 1, out_dim, scale=0.5), None, False),
+                (_rand(1, s, out_dim, scale=0.5), None, False),
+                (_rand(b, s, out_dim, scale=0.5), None, False),
+                (
+                    _rand(4, out_dim, scale=0.5),
+                    (torch.arange(b * s, device="cuda", dtype=torch.int32) % 4) - 4,
+                    True,
+                ),
+                (_rand(b, s, out_dim, dtype=torch.float32, scale=0.5), None, False),
+            ]
+            for g, gi, py_idx in gate_cases:
+                ref_g = projected_attention(
+                    x,
+                    *ws,
+                    head_dim=head_dim,
+                    is_causal=True,
+                    residual=r,
+                    residual_gate=g,
+                    residual_gate_indices=gi,
+                    python_indexing=py_idx,
+                )
+                x_in = x.clone()
+                got_g = projected_attention(
+                    x_in,
+                    *ws,
+                    head_dim=head_dim,
+                    is_causal=True,
+                    residual=r,
+                    residual_gate=g,
+                    residual_gate_indices=gi,
+                    python_indexing=py_idx,
+                    out=x_in,
+                    workspace_bytes=1,
+                )
+                assert got_g is x_in
+                torch.testing.assert_close(got_g, ref_g, rtol=2e-2, atol=2e-2)
+
+    # Fullgraph dynamic compile with residual=x, out=x.
+    ws_c, _, _ = _make_block(128, q_heads=4, kv_heads=2, kind="int8", seed=1361, with_bias=False)
+
+    def _compiled_fn(inp: torch.Tensor) -> torch.Tensor:
+        buf = inp.clone()
+        return projected_attention(buf, *ws_c, head_dim=128, is_causal=True, residual=buf, out=buf)
+
+    _assert_one_frame_compile(
+        _compiled_fn,
+        [(_rand(1, 128, 512, scale=0.2),), (_rand(1, 192, 512, scale=0.2),)],
+    )
+
+
+@_gpu
+@pytest.mark.gpu
+@_native_piper
+def test_gpu_streaming_long_context_residual_and_kv_vram_bounds() -> None:
+    """Lock peak extra VRAM bounds for 16K/65K residual=x/r in-place and ws=128MB KV chunking."""
+    torch.manual_seed(1381)
+    heads, head_dim, width = 32, 128, 4096
+    ws, _, _ = _make_block(
+        head_dim, q_heads=heads, kv_heads=heads, kind="int8", seed=1383, with_bias=False
+    )
+
+    def _measure_peak_mb(fn: Any) -> float:
+        with torch.inference_mode():
+            fn()
+            torch.cuda.synchronize()
+            gc.collect()
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+            base = torch.cuda.memory_allocated()
+            _ = fn()
+            torch.cuda.synchronize()
+            return (torch.cuda.max_memory_allocated() - base) / 1e6
+
+    # 1) 16K residual=x, out=x and residual=r, out=r must stay well below 400 MB (was 889 / 755 MB).
+    x16 = _rand(1, 16384, width, scale=0.2)
+    r16 = _rand(1, 16384, width, scale=0.2)
+    peak_16_xx = _measure_peak_mb(
+        lambda _x=x16: projected_attention(
+            _x, *ws, head_dim=head_dim, is_causal=True, residual=_x, out=_x
+        )
+    )
+    peak_16_rr = _measure_peak_mb(
+        lambda _x=x16, _r=r16: projected_attention(
+            _x, *ws, head_dim=head_dim, is_causal=True, residual=_r, out=_r
+        )
+    )
+    assert peak_16_xx < 400.0, f"16K residual=x,out=x peak {peak_16_xx:.1f} MB >= 400 MB"
+    assert peak_16_rr < 400.0, f"16K residual=r,out=r peak {peak_16_rr:.1f} MB >= 400 MB"
+    del x16, r16
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 2) 65K residual=x, out=x (default & ws=128MB) must stay well below 1,100 MB (was 1,947 MB).
+    total_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    if total_gb >= 12.0:
+        x65 = _rand(1, 65536, width, scale=0.2)
+        peak_65_xx = _measure_peak_mb(
+            lambda _x=x65: projected_attention(
+                _x, *ws, head_dim=head_dim, is_causal=True, residual=_x, out=_x
+            )
+        )
+        peak_65_ws = _measure_peak_mb(
+            lambda _x=x65: projected_attention(
+                _x,
+                *ws,
+                head_dim=head_dim,
+                is_causal=True,
+                residual=_x,
+                out=_x,
+                workspace_bytes=128 * 1024 * 1024,
+            )
+        )
+        assert peak_65_xx < 1100.0, f"65K residual=x,out=x peak {peak_65_xx:.1f} MB >= 1100 MB"
+        assert peak_65_ws < 1100.0, f"65K ws=128MB peak {peak_65_ws:.1f} MB >= 1100 MB"
+        del x65
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    # 3) Tight workspace_bytes caps BF16 KV scratch as well (multi-chunk KV prep on 16K BF16).
+    x16_b = _rand(1, 16384, width, scale=0.2)
+    out16_b = torch.empty_like(x16_b)
+    ws_bf16, _, _ = _make_block(
+        head_dim, q_heads=heads, kv_heads=heads, kind="dense", seed=1387, with_bias=False
+    )
+    peak_kv_tight = _measure_peak_mb(
+        lambda: projected_attention(
+            x16_b,
+            *ws_bf16,
+            head_dim=head_dim,
+            is_causal=True,
+            out=out16_b,
+            workspace_bytes=32 * 1024 * 1024,
+        )
+    )
+    # 16K prepared_k + prepared_v INT8 is ~142 MB; 32 MB budget bounds BF16 KV/Q chunk scratch.
+    assert peak_kv_tight < 260.0, f"16K BF16 ws=32MB peak {peak_kv_tight:.1f} MB >= 260 MB"

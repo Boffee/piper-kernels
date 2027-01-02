@@ -16,6 +16,7 @@ from piper_kernels.attention._validation import (
 
 from ._amd.tuning import resolve_arch_tuning as resolve_amd_tuning
 from ._budget import _resolve_route_layout, _ResolvedRouteLayout, _SparsePiperRatioProfile
+from ._launch import allocate_key_operands, allocate_value_operands
 from ._nvidia.tuning import resolve_arch_tuning as resolve_nvidia_tuning
 from ._routing import (
     _coarse_blocks_from_summaries,
@@ -800,6 +801,8 @@ def launch_quantized_sparse_piper_attention(
 
 __all__ = [
     "PreparedQuantizedSparsePiperContext",
+    "allocate_key_operands",
+    "allocate_value_operands",
     "build_dense_context",
     "build_force_block_bitmask",
     "launch_quantized_sparse_piper_attention",

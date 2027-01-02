@@ -132,6 +132,7 @@ def load_tile_vec(
     mask_heads: gl.constexpr,
     aligned_16b: gl.constexpr,
     half_idx=0,
+    block_length_offset=0,
 ):
     """Load one ``[64, 128]`` (D<=128) or ``[32, 256]`` (D=256 half) tile."""
     tile_rows: gl.constexpr = 32 if head_dim == 256 else 64
@@ -165,7 +166,7 @@ def load_tile_vec(
 
     if mask_rows:
         if mask_block_lengths:
-            block_length = gl.load(block_lengths_ptr + tile_index)
+            block_length = gl.load(block_lengths_ptr + tile_index + block_length_offset)
             row_valid = ((half_idx * 32 + rows_local) < block_length) & (
                 sequence_rows < logical_sequence_length
             )
@@ -290,6 +291,7 @@ def load_and_transform_tile_vec(
     has_rope: gl.constexpr,
     partial_rope: gl.constexpr,
     half_idx=0,
+    block_length_offset=0,
 ):
     """Load one RDNA4 tile and apply optional FP32 RMSNorm and split-half RoPE."""
     values, row_valid = load_tile_vec(
@@ -309,6 +311,7 @@ def load_and_transform_tile_vec(
         mask_heads,
         aligned_16b,
         half_idx,
+        block_length_offset,
     )
     if not has_norm and not has_rope:
         return values, row_valid

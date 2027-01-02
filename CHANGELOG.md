@@ -7,6 +7,16 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`, `piper_kernels._residual`, `piper_kernels.ops`: eliminated eager
+  VRAM regressions in streaming `projected_attention` by upgrading `apply_optional_residual` to
+  zero-scratch Triton updates on eager GPU, adding fused `residual_add=` epilogue dispatch to
+  `execute_validated_linear_prepared` (fusing `o_proj` + residual into one kernel for ConvRot
+  INT8 with zero `proj_chunk` allocation and zero FP32 scratch across ConvRot Trellis and
+  unquantized weights), permitting aligned in-place `out=x` / `residual=x, out=x` /
+  `residual=r, out=x` via shared `is_aligned_inplace_pair`, and streaming K and V in bounded
+  K64-aligned chunks via `out=` + `global_block_offset` across both NVIDIA Triton and AMD RDNA4
+  Gluon preparation kernels (cutting peak extra VRAM by 32%–65% across 16K–110K contexts while
+  speeding up in-place residual attention by 5%–13%).
 - `piper_kernels.attention`: retired and removed the superseded `convrot/int8_piper` fused
   projection stack and its four internal `piper_kernels::convrot_int8_piper_*` `custom_op`s,
   routing all `projected_attention` weight formats and head dimensions (`64`, `128`, `256`)
