@@ -449,7 +449,13 @@ def int8_gemm_kernel(
 int8_dynamic_m_gemm_kernel = triton.jit(do_not_specialize=["m"])(int8_gemm_kernel.fn)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "residual_row_offset",
+        "residual_gate_rows",
+        "residual_reusable_gate_rows",
+    ]
+)
 def int8_residual_gemm_kernel(
     input_ptr,
     weight_ptr,
@@ -480,6 +486,7 @@ def int8_residual_gemm_kernel(
     residual_reusable_gate_rows,
     residual_has_reusable_update: tl.constexpr,
     residual_python_indexing: tl.constexpr,
+    accumulator_seed: tl.constexpr = 0,
 ):
     """Project and add a validated residual without a materialized projection.
 
@@ -514,6 +521,7 @@ def int8_residual_gemm_kernel(
         group_m,
         explicit_bias_fma,
         per_tile_tail,
+        accumulator_seed,
     )
     # Preserve materialized-projection rounding. On SM120 this also lets the
     # compiler pack the tile before residual loads; retaining FP32 spills.
@@ -551,6 +559,16 @@ def int8_residual_gemm_kernel(
         tile_aligned,
         aligned_nk,
     )
+
+
+int8_dynamic_m_residual_gemm_kernel = triton.jit(
+    do_not_specialize=[
+        "m",
+        "residual_row_offset",
+        "residual_gate_rows",
+        "residual_reusable_gate_rows",
+    ]
+)(int8_residual_gemm_kernel.fn)
 
 
 @triton.jit(do_not_specialize=["m", "split_k"])

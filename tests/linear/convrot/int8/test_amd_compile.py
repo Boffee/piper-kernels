@@ -700,75 +700,110 @@ def test_gfx1201_partial_m_aligned_nk_avoids_weight_tail_masking(cfg: TileConfig
     assert all("," in line.split("tt.load ", 1)[1].split(" :", 1)[0] for line in tail_loads)
 
 
+_GFX1201_RESIDUAL_TILES = tuple(
+    dict.fromkeys(e.config for e in amd_tuning.ARCH_TUNINGS["gfx1201"].gemm.tiles)
+)
+
+
 @pytest.mark.parametrize(
-    ("arch", "tile", "n", "k", "full_rows", "reusable"),
+    ("arch", "cfg", "aligned_m", "aligned_nk", "n_div16", "reusable", "seed"),
     arch_covering_params(
         [
-            (tile, n, k, fr, reusable)
-            for tile, n, k in (
-                ((32, 32, 256, 0, 4, 3), 256, 4096),
-                ((32, 64, 256, 0, 4, 3), 512, 4096),
-                ((64, 32, 256, 8, 8, 3), 512, 4096),
-                ((64, 64, 256, 8, 8, 3), 4096, 4096),
-                ((64, 128, 128, 8, 8, 3), 4096, 4096),
-                ((128, 128, 128, 8, 8, 2), 6144, 16384),
-                ((128, 256, 64, 8, 8, 2), 5376, 14336),
-            )
-            for fr in (False, True)
+            # All 16-aligned N/K combinations (both tile-aligned and non-tile-multiple shapes
+            # such as 128x128x128 / 129x224x512) must compile with 0 spills for reusable=F/T.
+            (cfg, aligned_m, aligned_nk, True, reusable, 0x155555)
+            for cfg in _GFX1201_RESIDUAL_TILES
+            for aligned_m in (False, True)
+            for aligned_nk in (False, True)
             for reusable in (False, True)
+        ]
+        + [
+            # Non-16-aligned N (e.g. N=335, K div16) without reusable update must also be 0-spill.
+            (cfg, False, False, False, False, 0x155555)
+            for cfg in _GFX1201_RESIDUAL_TILES
+        ]
+        + [
+            # Small-K (accumulator_seed=0) canary on gfx1201 exercises the unseeded dot path.
+            (_GFX1201_RESIDUAL_TILES[0], False, False, True, True, 0),
+            (_GFX1201_RESIDUAL_TILES[-1], False, True, True, True, 0),
         ],
         primary="gfx1201",
         canaries=[
-            ("gfx1200", ((32, 32, 256, 0, 4, 3), 256, 4096, False, True)),
-            ("gfx1200", ((128, 128, 128, 8, 8, 2), 6144, 16384, False, True)),
-            ("gfx1200", ((128, 256, 64, 8, 8, 2), 5376, 14336, False, True)),
+            ("gfx1200", (_GFX1201_RESIDUAL_TILES[0], False, False, True, True, 0)),
+            ("gfx1200", (_GFX1201_RESIDUAL_TILES[-1], False, True, True, True, 0)),
         ],
     ),
 )
-def test_rdna4_residual_matmul_compiles_with_bounded_spills(
+def test_rdna4_residual_matmul_compiles_without_spills(
     arch: str,
-    tile: tuple[int, int, int, int, int, int],
-    n: int,
-    k: int,
-    full_rows: bool,
+    cfg: TileConfig,
+    aligned_m: bool,
+    aligned_nk: bool,
+    n_div16: bool,
     reusable: bool,
+    seed: int,
 ) -> None:
-    bm, bn, bk, gm, nw, ns = tile
     sig = {
         **_fill("input_ptr weight_ptr", "*i8"),
-        **_fill("output_ptr bias_ptr base_ptr gate_ptr reusable_gate_ptr", "*bf16"),
+        "output_ptr": "*bf16",
         **_fill("input_scale_ptr weight_scale_ptr", "*fp32"),
-        "indices_ptr": "*i64",
-        **_fill("row_offset gate_rows reusable_gate_rows m", "i32"),
+        "bias_ptr": "*bf16",
+        **_fill("m n k", "i32"),
+        **_fill("residual_base_ptr residual_gate_ptr residual_reusable_gate_ptr", "*bf16"),
+        "residual_indices_ptr": "*i64",
+        **_fill(
+            "residual_row_offset residual_gate_rows residual_reusable_gate_rows",
+            "i32",
+        ),
     }
+    div_names = {
+        "input_ptr",
+        "weight_ptr",
+        "output_ptr",
+        "residual_base_ptr",
+        "residual_gate_ptr",
+        "residual_reusable_gate_ptr",
+        "k",
+    }
+    if n_div16:
+        div_names.add("n")
+    if aligned_m:
+        div_names.add("m")
+    attrs = {
+        (idx,): [["tt.divisibility", 16]]
+        for idx, name in enumerate(kernels.int8_residual_gemm_kernel.arg_names)
+        if name in div_names
+    }
+    gate_stride = 4096 if n_div16 else 335
     ce: dict[str, object] = {
-        "n": n,
-        "k": k,
-        "block_m": bm,
-        "block_n": bn,
-        "block_k": bk,
-        "group_m": gm,
+        "block_m": cfg.block_m,
+        "block_n": cfg.block_n,
+        "block_k": cfg.block_k,
         "has_bias": True,
-        "full_rows": full_rows,
-        "gate_row_stride": n * 2,
-        "reusable_gate_row_stride": n * 2 if reusable else 0,
-        "has_reusable_update": reusable,
-        "python_indexing": True,
-        "accumulator_seed": 0x155555 if arch == "gfx1201" else 0,
+        "aligned_m": aligned_m,
+        "aligned_nk": aligned_nk,
+        "group_m": cfg.group_size_m,
+        "explicit_bias_fma": False,
+        "per_tile_tail": False,
+        "residual_gate_row_stride": gate_stride,
+        "residual_reusable_gate_row_stride": gate_stride if reusable else 0,
+        "residual_has_reusable_update": reusable,
+        "residual_python_indexing": True,
+        "accumulator_seed": seed,
     }
     compiled = triton.compile(
-        ASTSource(
-            amd_kernels.int8_residual_gemm_amd_kernel, sig, constexprs=ce, attrs=_ptr32_attrs(10)
-        ),
+        ASTSource(kernels.int8_residual_gemm_kernel, sig, constexprs=ce, attrs=attrs),
         target=hip_target(arch),
-        options=_gemm_opts(nw, ns, arch),
+        options=_gemm_opts(cfg.num_warps, cfg.num_stages, arch),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
     if rocm_fences_only_lds():
         assert_amdgcn_clean(
             compiled,
-            max_vgpr_spills=0 if (bn <= 128 or not reusable) else 16,
-            max_private_scratch_bytes=None,
+            max_vgpr_spills=0,
+            max_sgpr_spills=0,
+            max_private_scratch_bytes=0,
+            check_global_scratch=True,
             check_lds_only_fences=True,
         )
 

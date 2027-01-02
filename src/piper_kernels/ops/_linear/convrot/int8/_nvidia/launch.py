@@ -22,7 +22,6 @@ from ..contracts import (
     ResidualOperands,
     SwigluOperands,
 )
-from ..kernels import int8_residual_gemm_kernel
 from .kernels import (
     ASYNC_COPY_SWIGLU_BLOCK_N,
     ASYNC_COPY_SWIGLU_NUM_WARPS,
@@ -45,7 +44,6 @@ from .kernels import (
     int8_async_copy_swiglu_gemm_nvidia_kernel,
     int8_dp4a_gemv_nvidia_kernel,
     int8_dp4a_multi_gemv_nvidia_kernel,
-    int8_dynamic_m_residual_gemm_nvidia_kernel,
     int8_tma_gemm_nvidia_kernel,
     int8_tma_residual_gemm_nvidia_kernel,
     int8_tma_swiglu_gemm_nvidia_kernel,
@@ -62,8 +60,6 @@ class NvidiaGemmLaunch:
     num_warps: int
     num_stages: int
     group_m: int = 0
-    specialize_m: bool = True
-    explicit_bias_fma: bool = False
 
 
 def operands_aligned(*operands: torch.Tensor) -> bool:
@@ -99,61 +95,6 @@ def _compute_tma_k_schedule(k: int) -> tuple[int, int, int]:
 def launch_triton_gemm(operands: GemmOperands, plan: LinearExecutionPlan) -> None:
     """Launch the shared Triton INT8 GEMM kernel under NVIDIA execution options."""
     launch_int8_gemm(operands, plan, accelerator_backend="cuda")
-
-
-def launch_triton_residual_gemm(operands: ResidualOperands, spec: NvidiaGemmLaunch) -> None:
-    """Project into validated residual storage using the shared Triton residual kernel."""
-    m, k = operands.input_qdata.shape
-    n = operands.weight_qdata.shape[0]
-    num_n_tiles = triton.cdiv(n, spec.block_n)
-    row_block_count = triton.cdiv(m, spec.block_m)
-    group_m = spec.group_m
-    grid = (row_block_count * num_n_tiles,) if group_m else (row_block_count, num_n_tiles)
-    kernel = (
-        int8_residual_gemm_kernel
-        if spec.specialize_m
-        else int8_dynamic_m_residual_gemm_nvidia_kernel
-    )
-    residual_add = operands.residual_add
-    gate = residual_add.gate
-    reusable = residual_add.reusable
-    reusable_gate = None if reusable is None else reusable.gate
-    with device_context(operands.input_qdata.device):
-        kernel[grid](
-            operands.input_qdata,
-            operands.weight_qdata,
-            operands.output,
-            operands.input_scale,
-            operands.weight_scale,
-            operands.bias if operands.bias is not None else operands.output,
-            m,
-            n,
-            k,
-            block_m=spec.block_m,
-            block_n=spec.block_n,
-            block_k=spec.block_k,
-            has_bias=operands.bias is not None,
-            aligned_m=spec.specialize_m and m % spec.block_m == 0,
-            aligned_nk=n % spec.block_n == 0 and k % spec.block_k == 0,
-            group_m=group_m,
-            explicit_bias_fma=spec.explicit_bias_fma,
-            per_tile_tail=bool(group_m) or not spec.specialize_m,
-            residual_base_ptr=residual_add.base.view(-1, n)[operands.row_offset :],
-            residual_gate_ptr=gate,
-            residual_indices_ptr=residual_add.gate_indices,
-            residual_reusable_gate_ptr=reusable_gate,
-            residual_row_offset=operands.row_offset,
-            residual_gate_row_stride=gate.stride(0),
-            residual_gate_rows=gate.shape[0],
-            residual_reusable_gate_row_stride=0
-            if reusable_gate is None
-            else reusable_gate.stride(0),
-            residual_reusable_gate_rows=0 if reusable_gate is None else reusable_gate.shape[0],
-            residual_has_reusable_update=reusable is not None,
-            residual_python_indexing=residual_add.python_indexing,
-            num_stages=spec.num_stages,
-            num_warps=spec.num_warps,
-        )
 
 
 def launch_gluon_async_copy_gemm(operands: GemmOperands, spec: NvidiaGemmLaunch) -> None:
@@ -484,6 +425,5 @@ __all__ = [
     "launch_gluon_tma_residual_gemm",
     "launch_gluon_tma_swiglu_gemm",
     "launch_triton_gemm",
-    "launch_triton_residual_gemm",
     "operands_aligned",
 ]

@@ -16,7 +16,7 @@ from piper_kernels._triton._amd.accumulator_seed import gfx1201_int8_accumulator
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 
-from .._launch import launch_int8_gemm
+from .._launch import launch_int8_gemm, launch_int8_residual_gemm
 from ..contracts import (
     GemmOperands,
     LinearExecutionPlan,
@@ -26,7 +26,6 @@ from ..contracts import (
 from .kernels import (
     LOG2E_FLOAT,
     int8_paired_gemm_amd_kernel,
-    int8_residual_gemm_amd_kernel,
 )
 
 
@@ -42,19 +41,6 @@ class AmdPairedLaunch:
     num_stages: int
     accumulator_seed: int
     fuse_swiglu: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class AmdResidualLaunch:
-    """Resolved AMD RDNA4 fused residual GEMM launch parameters."""
-
-    block_m: int
-    block_n: int
-    block_k: int
-    group_m: int
-    num_warps: int
-    num_stages: int
-    accumulator_seed: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,49 +121,16 @@ def launch_paired_gemm(operands: GemmOperands | SwigluOperands, spec: AmdPairedL
         )
 
 
-def launch_residual_gemm(operands: ResidualOperands, spec: AmdResidualLaunch) -> None:
-    """Launch the RDNA4 fused residual INT8 GEMM kernel."""
-    m, k = operands.input_qdata.shape
-    n = operands.weight_qdata.shape[0]
-    residual_add = operands.residual_add
-    base = residual_add.base.view(-1, n)[operands.row_offset : operands.row_offset + m]
-    output_tiles = triton.cdiv(m, spec.block_m) * (n // spec.block_n)
-    gate = residual_add.gate
-    reusable = residual_add.reusable
-    reusable_gate = gate if reusable is None else reusable.gate
-    with device_context(operands.input_qdata.device):
-        int8_residual_gemm_amd_kernel[(output_tiles,)](
-            operands.input_qdata,
-            operands.weight_qdata,
-            operands.output,
-            operands.input_scale,
-            operands.weight_scale,
-            operands.bias if operands.bias is not None else operands.output,
-            base,
-            gate,
-            reusable_gate,
-            residual_add.gate_indices,
-            operands.row_offset,
-            gate.shape[0],
-            0 if reusable is None else reusable.gate.shape[0],
-            m,
-            n=n,
-            k=k,
-            block_m=spec.block_m,
-            block_n=spec.block_n,
-            block_k=spec.block_k,
-            group_m=spec.group_m,
-            has_bias=operands.bias is not None,
-            full_rows=m % spec.block_m == 0,
-            gate_row_stride=gate.stride(0),
-            reusable_gate_row_stride=0 if reusable is None else reusable.gate.stride(0),
-            has_reusable_update=reusable is not None,
-            python_indexing=residual_add.python_indexing,
-            accumulator_seed=spec.accumulator_seed,
-            **gemm_compiler_options(),
-            num_stages=spec.num_stages,
-            num_warps=spec.num_warps,
-        )
+def launch_shared_residual_gemm(operands: ResidualOperands, spec: AmdSharedLaunch) -> None:
+    """Launch the shared Triton INT8 fused residual GEMM kernel under AMD RDNA4 options."""
+    launch_int8_residual_gemm(
+        operands,
+        spec.plan,
+        aligned_m=spec.aligned_m,
+        per_tile_tail=spec.per_tile_tail,
+        compiler_options=gemm_compiler_options(),
+        accumulator_seed_fn=partial(gfx1201_int8_accumulator_seed, spec.target),
+    )
 
 
 def launch_shared_gemm(operands: GemmOperands, spec: AmdSharedLaunch) -> None:
@@ -195,12 +148,11 @@ def launch_shared_gemm(operands: GemmOperands, spec: AmdSharedLaunch) -> None:
 
 __all__ = [
     "AmdPairedLaunch",
-    "AmdResidualLaunch",
     "AmdSharedLaunch",
     "gemm_compiler_options",
     "gemm_llvm_fn_attrs",
     "gemv_llvm_fn_attrs",
     "launch_paired_gemm",
-    "launch_residual_gemm",
     "launch_shared_gemm",
+    "launch_shared_residual_gemm",
 ]

@@ -1,4 +1,4 @@
-"""Shared Triton INT8 GEMM and Split-K host launcher for ConvRot INT8 linear."""
+"""Shared Triton INT8 GEMM, residual GEMM, and Split-K launcher for ConvRot INT8 linear."""
 
 # Triton JITFunction grid launches pass constexprs and compiler kwargs dynamically.
 # pyright: reportArgumentType=false, reportCallIssue=false
@@ -20,6 +20,7 @@ from .contracts import (
     LinearExecutionPlan,
     MultiGemmOperands,
     MultiGemmPlan,
+    ResidualOperands,
 )
 
 
@@ -82,6 +83,35 @@ def _launch_splitk(
         )
 
 
+def _resolve_gemm_launch(
+    m: int,
+    n: int,
+    k: int,
+    plan: LinearExecutionPlan,
+    *,
+    paired: bool,
+    aligned_m: bool | None,
+    per_tile_tail: bool | None,
+    accumulator_seed_fn: Callable[[int, int], int] | None,
+) -> tuple[tuple[int, ...], int, bool, bool, bool]:
+    """Compute grid, accumulator seed, and alignment/tail flags for shared INT8 GEMM launches."""
+    group_m = plan.gemm_group_m
+    specialize_m = plan.gemm_specialize_m
+    num_n_tiles = triton.cdiv(n, plan.gemm_block_n) * (2 if paired else 1)
+    row_block_count = triton.cdiv(m, plan.gemm_block_m)
+    output_tiles = row_block_count * num_n_tiles
+    grid = (output_tiles,) if group_m else (row_block_count, num_n_tiles)
+    accumulator_seed = 0 if accumulator_seed_fn is None else accumulator_seed_fn(k, output_tiles)
+    resolved_aligned_m = (
+        (specialize_m and m % plan.gemm_block_m == 0) if aligned_m is None else aligned_m
+    )
+    aligned_nk = n % plan.gemm_block_n == 0 and k % plan.gemm_block_k == 0
+    resolved_per_tile_tail = (
+        (bool(group_m) or not specialize_m) if per_tile_tail is None else per_tile_tail
+    )
+    return grid, accumulator_seed, resolved_aligned_m, aligned_nk, resolved_per_tile_tail
+
+
 def launch_int8_gemm(
     operands: GemmOperands,
     plan: LinearExecutionPlan,
@@ -105,19 +135,20 @@ def launch_int8_gemm(
     m, k = operands.input_qdata.shape
     n = operands.weight_qdata.shape[0]
     paired = operands.paired
-    group_m = plan.gemm_group_m
-    specialize_m = plan.gemm_specialize_m
-    num_n_tiles = triton.cdiv(n, plan.gemm_block_n) * (2 if paired else 1)
-    row_block_count = triton.cdiv(m, plan.gemm_block_m)
-    output_tiles = row_block_count * num_n_tiles
-    grid = (output_tiles,) if group_m else (row_block_count, num_n_tiles)
-    kernel = kernels.int8_gemm_kernel if specialize_m else kernels.int8_dynamic_m_gemm_kernel
-    accumulator_seed = 0 if accumulator_seed_fn is None else accumulator_seed_fn(k, output_tiles)
-    resolved_aligned_m = (
-        (specialize_m and m % plan.gemm_block_m == 0) if aligned_m is None else aligned_m
+    grid, accumulator_seed, resolved_aligned_m, aligned_nk, resolved_per_tile_tail = (
+        _resolve_gemm_launch(
+            m,
+            n,
+            k,
+            plan,
+            paired=paired,
+            aligned_m=aligned_m,
+            per_tile_tail=per_tile_tail,
+            accumulator_seed_fn=accumulator_seed_fn,
+        )
     )
-    resolved_per_tile_tail = (
-        (bool(group_m) or not specialize_m) if per_tile_tail is None else per_tile_tail
+    kernel = (
+        kernels.int8_gemm_kernel if plan.gemm_specialize_m else kernels.int8_dynamic_m_gemm_kernel
     )
     extra_options = {} if compiler_options is None else dict(compiler_options)
     with device_context(operands.input_qdata.device):
@@ -142,10 +173,84 @@ def launch_int8_gemm(
             paired=paired,
             second_has_bias=operands.second_bias is not None,
             aligned_m=resolved_aligned_m,
-            aligned_nk=n % plan.gemm_block_n == 0 and k % plan.gemm_block_k == 0,
-            group_m=group_m,
+            aligned_nk=aligned_nk,
+            group_m=plan.gemm_group_m,
             explicit_bias_fma=plan.gemm_explicit_bias_fma,
             per_tile_tail=resolved_per_tile_tail,
+            accumulator_seed=accumulator_seed,
+            **extra_options,
+            num_stages=plan.gemm_num_stages,
+            num_warps=plan.gemm_num_warps,
+        )
+
+
+def launch_int8_residual_gemm(
+    operands: ResidualOperands,
+    plan: LinearExecutionPlan,
+    *,
+    aligned_m: bool | None = None,
+    per_tile_tail: bool | None = None,
+    compiler_options: Mapping[str, Any] | None = None,
+    accumulator_seed_fn: Callable[[int, int], int] | None = None,
+) -> None:
+    """Launch the shared Triton INT8 fused residual GEMM kernel."""
+    m, k = operands.input_qdata.shape
+    n = operands.weight_qdata.shape[0]
+    grid, accumulator_seed, resolved_aligned_m, aligned_nk, resolved_per_tile_tail = (
+        _resolve_gemm_launch(
+            m,
+            n,
+            k,
+            plan,
+            paired=False,
+            aligned_m=aligned_m,
+            per_tile_tail=per_tile_tail,
+            accumulator_seed_fn=accumulator_seed_fn,
+        )
+    )
+    kernel = (
+        kernels.int8_residual_gemm_kernel
+        if plan.gemm_specialize_m
+        else kernels.int8_dynamic_m_residual_gemm_kernel
+    )
+    extra_options = {} if compiler_options is None else dict(compiler_options)
+    residual_add = operands.residual_add
+    gate = residual_add.gate
+    reusable = residual_add.reusable
+    reusable_gate = None if reusable is None else reusable.gate
+    with device_context(operands.input_qdata.device):
+        kernel[grid](
+            operands.input_qdata,
+            operands.weight_qdata,
+            operands.output,
+            operands.input_scale,
+            operands.weight_scale,
+            operands.bias if operands.bias is not None else operands.output,
+            m,
+            n,
+            k,
+            block_m=plan.gemm_block_m,
+            block_n=plan.gemm_block_n,
+            block_k=plan.gemm_block_k,
+            has_bias=operands.bias is not None,
+            aligned_m=resolved_aligned_m,
+            aligned_nk=aligned_nk,
+            group_m=plan.gemm_group_m,
+            explicit_bias_fma=plan.gemm_explicit_bias_fma,
+            per_tile_tail=resolved_per_tile_tail,
+            residual_base_ptr=residual_add.base.view(-1, n)[operands.row_offset :],
+            residual_gate_ptr=gate,
+            residual_indices_ptr=residual_add.gate_indices,
+            residual_reusable_gate_ptr=reusable_gate,
+            residual_row_offset=operands.row_offset,
+            residual_gate_row_stride=gate.stride(0),
+            residual_gate_rows=gate.shape[0],
+            residual_reusable_gate_row_stride=0
+            if reusable_gate is None
+            else reusable_gate.stride(0),
+            residual_reusable_gate_rows=0 if reusable_gate is None else reusable_gate.shape[0],
+            residual_has_reusable_update=reusable is not None,
+            residual_python_indexing=residual_add.python_indexing,
             accumulator_seed=accumulator_seed,
             **extra_options,
             num_stages=plan.gemm_num_stages,
@@ -219,4 +324,4 @@ def try_launch_int8_multi(operands: MultiGemmOperands, plan: MultiGemmPlan) -> b
     return True
 
 
-__all__ = ["launch_int8_gemm", "try_launch_int8_multi"]
+__all__ = ["launch_int8_gemm", "launch_int8_residual_gemm", "try_launch_int8_multi"]

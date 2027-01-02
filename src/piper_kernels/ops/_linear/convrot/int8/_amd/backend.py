@@ -24,7 +24,7 @@ from ..contracts import (
     SwigluOperands,
 )
 from . import launch
-from .launch import AmdPairedLaunch, AmdResidualLaunch, AmdSharedLaunch
+from .launch import AmdPairedLaunch, AmdSharedLaunch
 from .tuning import (
     AmdArchTuning,
     is_full_vgpr_gemm_tile,
@@ -72,18 +72,19 @@ def _supports_rdna4_srd_bounds(
     return padded_rows * max(in_features, output_row_bytes) < _SRD_INT32_LIMIT
 
 
-def _supports_rdna4_specialized_tile(
+def _supports_paired_tile(
     target: AcceleratorTarget,
     plan: LinearExecutionPlan,
     *,
-    col_step: int,
-    half_n: int,
     in_features: int,
     out_features: int,
     rows: int | None,
     output_row_bytes: int,
 ) -> bool:
-    """Validate common RDNA4 WMMA tile-per-warp, alignment, and SRD bounds."""
+    """Validate RDNA4 WMMA tile-per-warp, alignment, and SRD bounds for paired GEMM."""
+    if plan.gemm_block_n < 32 or plan.gemm_block_n % 2 != 0:
+        return False
+    half_n = plan.gemm_block_n // 2
     if (
         plan.gemm_split_k != 1
         or plan.gemm_block_m < 16
@@ -100,7 +101,7 @@ def _supports_rdna4_specialized_tile(
     if (plan.gemm_block_m // 16) * (half_n // 16) < plan.gemm_num_warps:
         return False
     return (
-        out_features % col_step == 0
+        out_features % half_n == 0
         and in_features % plan.gemm_block_k == 0
         and _supports_rdna4_srd_bounds(
             target,
@@ -110,54 +111,6 @@ def _supports_rdna4_specialized_tile(
             out_features=out_features,
             output_row_bytes=output_row_bytes,
         )
-    )
-
-
-def _supports_paired_tile(
-    target: AcceleratorTarget,
-    plan: LinearExecutionPlan,
-    *,
-    in_features: int,
-    out_features: int,
-    rows: int | None,
-    output_row_bytes: int,
-) -> bool:
-    if plan.gemm_block_n < 32 or plan.gemm_block_n % 2 != 0:
-        return False
-    half_n = plan.gemm_block_n // 2
-    return _supports_rdna4_specialized_tile(
-        target,
-        plan,
-        col_step=half_n,
-        half_n=half_n,
-        in_features=in_features,
-        out_features=out_features,
-        rows=rows,
-        output_row_bytes=output_row_bytes,
-    )
-
-
-def _supports_residual_tile(
-    target: AcceleratorTarget,
-    plan: LinearExecutionPlan,
-    logical_dtype: torch.dtype,
-    *,
-    rows: int,
-    in_features: int,
-    out_features: int,
-) -> bool:
-    if not _is_fp16_or_bf16(logical_dtype) or not 16 <= plan.gemm_block_n <= 256:
-        return False
-    half_n = 128 if plan.gemm_block_n == 256 else plan.gemm_block_n
-    return _supports_rdna4_specialized_tile(
-        target,
-        plan,
-        col_step=plan.gemm_block_n,
-        half_n=half_n,
-        in_features=in_features,
-        out_features=out_features,
-        rows=rows,
-        output_row_bytes=logical_dtype.itemsize * out_features,
     )
 
 
@@ -394,32 +347,22 @@ class AmdBackend:
         execution_plan: LinearExecutionPlan,
         target: AcceleratorTarget,
     ) -> bool:
-        """Launch the RDNA4 fused residual GEMM when supported; return False for fallback."""
-        m, k = operands.input_qdata.shape
-        n = operands.weight_qdata.shape[0]
-        if self._resolve_arch(target) is None or not _supports_residual_tile(
-            target,
-            execution_plan,
-            operands.residual_add.base.dtype,
-            rows=m,
-            in_features=k,
-            out_features=n,
+        """Launch the shared Triton fused residual GEMM on RDNA4; return False for fallback."""
+        if (
+            self._resolve_arch(target) is None
+            or not _is_fp16_or_bf16(operands.residual_add.base.dtype)
+            or execution_plan.gemm_split_k != 1
+            or is_full_vgpr_gemm_tile(
+                execution_plan.gemm_block_m,
+                execution_plan.gemm_block_n,
+                execution_plan.gemm_num_warps,
+            )
         ):
             return False
-        output_tiles = ((m + execution_plan.gemm_block_m - 1) // execution_plan.gemm_block_m) * (
-            n // execution_plan.gemm_block_n
-        )
-        launch.launch_residual_gemm(
+        # per_tile_tail=True duplicates the K-loop epilogue and spills VGPRs on RDNA4 128x128/w8.
+        launch.launch_shared_residual_gemm(
             operands,
-            AmdResidualLaunch(
-                block_m=execution_plan.gemm_block_m,
-                block_n=execution_plan.gemm_block_n,
-                block_k=execution_plan.gemm_block_k,
-                group_m=execution_plan.gemm_group_m,
-                num_warps=execution_plan.gemm_num_warps,
-                num_stages=execution_plan.gemm_num_stages,
-                accumulator_seed=gfx1201_int8_accumulator_seed(target, k, output_tiles),
-            ),
+            AmdSharedLaunch(plan=execution_plan, target=target, per_tile_tail=False),
         )
         return True
 

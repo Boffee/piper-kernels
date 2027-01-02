@@ -42,6 +42,18 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.ops`: retired AMD's separate `int8_residual_gemm_amd_kernel` stack
+  (`_amd/kernels/residual.py`, `AmdResidualLaunch`, `_supports_residual_tile`, and the
+  `LDS_ONLY_FENCE_SCHEDULING_BARRIER_ALLOWLIST` entry) and NVIDIA's duplicate
+  `_nvidia/kernels/residual.py` / `launch_triton_residual_gemm` wrappers in favor of the
+  single shared Triton `int8_residual_gemm_kernel` / `int8_dynamic_m_residual_gemm_kernel`
+  (adding `accumulator_seed` support and `do_not_specialize` on residual row metadata) and
+  shared `launch_int8_residual_gemm` in `ops/_linear/convrot/int8/_launch.py` — fixing
+  fused residual GEMM dispatch on AMD for unaligned / small-`K` shapes (including
+  `projected_gated_delta_net`'s 2-D residual gate), delivering up to **1.14×** faster RDNA4
+  fused residual projections with zero VGPR/SGPR/scratch spills across all 16-aligned RDNA4
+  production tiles (and non-16-aligned `N` non-reusable updates), and refreshing unchanged
+  `convrot_int8_linear` / `moe` `gfx1201` and `sm120` autotune provenance hashes.
 - NVIDIA `sm120` tuning tables: refreshed all 66 stale NVIDIA Blackwell (`sm120`) autotune
   stages on RTX 5090 (Triton 3.9, PyTorch 2.15) to 72/72 `FRESH` with zero register/scratch
   spills across all 12 updated operator tables — eliminating a 4B register spill in
