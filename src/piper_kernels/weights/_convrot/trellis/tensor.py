@@ -322,6 +322,14 @@ class ConvRotTrellisTensor(QuantizedWeight):
             transposed=False,
         )
 
+    def _require_slot_indexing(self, operation: str) -> None:
+        if self.row_offsets is not None:
+            raise NotImplementedError(
+                f"ConvRot Trellis 3-D slot {operation} requires uniform storage "
+                "(row_offsets=None); use slot_slice_plans() with cpu_slots for "
+                "variable-row weights"
+            )
+
     @classmethod
     def from_quantized(
         cls,

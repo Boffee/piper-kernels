@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.weights`: added zero-copy 3-D `dim=0` slot indexing (`w[i]` / `select(0, i)`,
+  `w[a:b]` / `narrow(0, ...)` with `step=1`, and `torch.unbind(w, 0)` / iteration) across
+  untransposed `ConvRotInt8Tensor`, uniform `ConvRotTrellisTensor` (`row_offsets=None`),
+  `Fp8Tensor` (global scalar, per-slot scalar, per-row, and blockwise scales), `Mxfp4Tensor`,
+  and `Mxfp8Tensor` (including outer-strided 3-D slabs, `meta`/`FakeTensor`, and intermediate
+  views inside `torch.compile(fullgraph=True, dynamic=True)`); variable-row 3-D
+  `ConvRotTrellisTensor` (`row_offsets is not None`), non-`dim=0`, `step != 1`, transposed,
+  and 2-D/5-D indexing raise `NotImplementedError` (with zero host readbacks).
 - `piper_kernels.ops`: added the opt-in eager context manager `unfused_linear_inputs(enabled=True)`
   so linear-bearing operators (`prepare_input`, `linear`, `linear_projections`, `ffn`, `moe_ffn`,
   `projected_attention`, and all `prepare_for=` producers `moe_router`, `ring_kv_attention`,

@@ -352,10 +352,15 @@ class QuantizedWeight(torch.Tensor):
 
     Compatible untransposed 2-D/3-D weights support ``torch.cat`` / ``torch.stack`` along
     ``dim=0`` (owning copy; ``ConvRotTrellisTensor`` rejects ``cat``/``stack`` inside
-    ``torch.compile``) and zero-copy ``unsqueeze(0)`` (2-D -> 3-D rejects
-    ``act_per_tensor_scale``). Use ``load_state_dict(..., assign=True)`` to preserve wrapped
-    storage and register subclasses with ``torch.serialization.safe_globals`` for
-    ``weights_only=True``.
+    ``torch.compile``), zero-copy ``unsqueeze(0)`` (2-D -> 3-D rejects
+    ``act_per_tensor_scale``), and zero-copy 3-D ``dim=0`` slot indexing (``w[i]`` /
+    ``select(0, i)`` -> 2-D view, ``w[a:b]`` / ``narrow(0, ...)`` with ``step=1`` -> 3-D
+    view, and ``torch.unbind(w, 0)`` / iteration -> tuple of 2-D views; intermediate views
+    trace under ``torch.compile`` while bare compiled returns fail closed via ``as_strided``;
+    variable-row ``ConvRotTrellisTensor`` with ``row_offsets`` raises ``NotImplementedError``—
+    use :meth:`slot_slice_plans` with ``cpu_slots`` instead). Use
+    ``load_state_dict(..., assign=True)`` to preserve wrapped storage and register subclasses
+    with ``torch.serialization.safe_globals`` for ``weights_only=True``.
     """
 
     tensor_data_names: ClassVar[tuple[str, ...]]
@@ -430,7 +435,34 @@ class QuantizedWeight(torch.Tensor):
         if handler is not None:
             return handler(func, types, args, resolved_kwargs)
         with torch._C.DisableTorchFunctionSubclass():
-            return func(*args, **resolved_kwargs)
+            result = func(*args, **resolved_kwargs)
+            if torch.compiler.is_compiling():
+                return result
+            # Detach eager 3-D autograd view bases on non-differentiable weights: storage aliasing
+            # is preserved, and PyTorch 2.15 Dynamo otherwise emits invalid
+            # `<ephemeral: symint_visitor_fn>` guards when compiling (`dynamic=True`) on eager
+            # `w[i]` or `w[a:b]` views.
+            if (
+                isinstance(result, QuantizedWeight)
+                and result._base is not None
+                and result._base.ndim == 3
+            ):
+                return torch.ops.aten.detach.default(result)
+            if isinstance(result, tuple) and any(
+                isinstance(item, QuantizedWeight)
+                and item._base is not None
+                and item._base.ndim == 3
+                for item in result
+            ):
+                return tuple(
+                    torch.ops.aten.detach.default(item)
+                    if isinstance(item, QuantizedWeight)
+                    and item._base is not None
+                    and item._base.ndim == 3
+                    else item
+                    for item in result
+                )
+            return result
 
     @classmethod
     def __torch_dispatch__(
@@ -1209,6 +1241,24 @@ class QuantizedWeight(torch.Tensor):
                 f"{type(self).__name__} does not implement 2-D to 3-D slot promotion"
             )
         return self._apply_fn_to_data(lambda value: value.unsqueeze(0))
+
+    def _require_slot_indexing(self, operation: str) -> None:
+        if not type(self)._is_fixed_layout():
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement 3-D slot {operation}"
+            )
+
+    def _select_slot(self, index: int | torch.SymInt) -> Self:
+        self._require_slot_indexing("selection")
+        return self._apply_fn_to_data(lambda value: torch.ops.aten.select.int(value, 0, index))
+
+    def _slice_slots(
+        self, start: int | torch.SymInt | None, end: int | torch.SymInt | None
+    ) -> Self:
+        self._require_slot_indexing("slicing")
+        return self._apply_fn_to_data(
+            lambda value: torch.ops.aten.slice.Tensor(value, 0, start, end, 1)
+        )
 
     def _shard(self, dim: int, start: int, length: int) -> Self:
         grid = self._slot_grid()

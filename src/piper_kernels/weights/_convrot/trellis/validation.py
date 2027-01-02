@@ -181,8 +181,8 @@ def _validate_bitstreams_and_offsets(
         if stacked and is_slot_contiguous(bitstreams):
             validate_uniform_3d_slot_stride(
                 bitstreams,
-                num_slots=int(lead_shape[0]),
-                rows=int(rows),
+                num_slots=lead_shape[0],
+                rows=rows,
                 row_bytes=row_bytes,
                 block_size=resolved_block_size,
                 prefix=prefix,

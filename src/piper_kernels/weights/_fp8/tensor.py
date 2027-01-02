@@ -196,6 +196,34 @@ class Fp8Tensor(QuantizedWeight):
     def _unsqueeze_slot(self) -> Self:
         return self._apply_fn_to_data(lambda value: value.unsqueeze(0))
 
+    def _require_slot_indexing(self, operation: str) -> None:
+        del operation
+
+    def _is_global_scalar_scale(self) -> bool:
+        return self.block_shape is None and all(dim == 1 for dim in reversed(self.scale.shape))
+
+    def _select_slot(self, index: int | torch.SymInt) -> Self:
+        qdata = torch.ops.aten.select.int(self.qdata, 0, index)
+        scale = (
+            torch.ops.aten.alias.default(self.scale)
+            if self.scale.ndim == 0
+            else torch.ops.aten.select.int(
+                self.scale, 0, 0 if self._is_global_scalar_scale() else index
+            )
+        )
+        return type(self)(qdata, scale, self.dtype, block_shape=self.block_shape)
+
+    def _slice_slots(
+        self, start: int | torch.SymInt | None, end: int | torch.SymInt | None
+    ) -> Self:
+        qdata = torch.ops.aten.slice.Tensor(self.qdata, 0, start, end, 1)
+        scale = (
+            torch.ops.aten.alias.default(self.scale)
+            if self._is_global_scalar_scale()
+            else torch.ops.aten.slice.Tensor(self.scale, 0, start, end, 1)
+        )
+        return type(self)(qdata, scale, self.dtype, block_shape=self.block_shape)
+
     def _transcode_into(self, target: torch.Tensor) -> None:
         dequantize_fp8_into(self.qdata, self.scale, target, block_shape=self.block_shape)
 
