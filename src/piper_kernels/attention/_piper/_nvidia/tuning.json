@@ -37,8 +37,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "34ef2713",
-        "src_hash": "39f0cdf353c9",
+        "git": "63c51b3f",
+        "src_hash": "86437e747f6d",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -48,8 +48,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "b47dfa2b",
-        "src_hash": "39f0cdf353c9",
+        "git": "63c51b3f",
+        "src_hash": "86437e747f6d",
         "zero_spill": true
       },
       "prep": {
@@ -58,18 +58,18 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "3235f507",
-        "src_hash": "9bf4cac88a2a",
+        "git": "63c51b3f",
+        "src_hash": "86437e747f6d",
         "zero_spill": true
       }
     },
     "minmax_score": {
       "tiles": [
-        {"config": {"block_m": 32, "block_n": 32, "block_k": 16, "num_stages": 1}, "wave_cost": 1.0, "cta_cost": 2.57},
-        {"config": {"block_m": 32, "block_n": 64, "block_k": 16, "num_stages": 1}, "wave_cost": 1.83, "cta_cost": 3.8},
-        {"config": {"block_m": 64, "block_n": 32, "block_k": 16, "num_stages": 1}, "wave_cost": 1.61, "cta_cost": 3.94},
-        {"config": {"block_m": 64, "block_n": 64, "block_k": 16, "num_stages": 1}, "wave_cost": 3.15, "cta_cost": 6.63},
-        {"config": {"block_m": 128, "block_n": 32, "block_k": 16, "num_stages": 1}, "wave_cost": 3.13, "cta_cost": 6.62}
+        {"config": {"block_m": 32, "block_n": 32, "block_k": 16, "num_stages": 1}, "wave_cost": 1.0, "cta_cost": 3.54},
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 16, "num_stages": 1}, "wave_cost": 1.84, "cta_cost": 5.34},
+        {"config": {"block_m": 64, "block_n": 32, "block_k": 16, "num_stages": 1}, "wave_cost": 1.59, "cta_cost": 4.43},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 16, "num_stages": 1}, "wave_cost": 2.97, "cta_cost": 6.23},
+        {"config": {"block_m": 128, "block_n": 32, "block_k": 16, "num_stages": 1}, "wave_cost": 2.89, "cta_cost": 6.21}
       ]
     },
     "attention": {

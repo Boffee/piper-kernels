@@ -205,10 +205,10 @@ def test_nvidia_production_radix_and_pdl_plans_across_canonical_gpus() -> None:
             finalize_warps=8,
             single_tile_warps=16,
             hist_bits=11,
-            fused_score_hist_splits=64,
-            fused_score_hist_block_k=128,
+            fused_score_hist_splits=128 if arch == "sm120" else 64,
+            fused_score_hist_block_k=64 if is_sm12x else 128,
             fused_score_hist_warps=8 if is_sm12x else 4,
-            fused_score_hist_stages=1 if is_sm12x else 2,
+            fused_score_hist_stages=2,
             use_pdl=expect_pdl,
         )
         assert short_plan.use_parallel_hist is False
