@@ -10,7 +10,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from ...._layout import BLOCK_SCALE_MASK
+from ...._constants import BLOCK_SCALE_MASK
 from .._policy import MAX_MB_BINS
 
 _MAX_MB_BINS_TL = tl.constexpr(MAX_MB_BINS)

@@ -21,6 +21,7 @@ from piper_kernels.weights import (
     Mxfp8Tensor,
     QuantizedWeight,
 )
+from piper_kernels.weights.trellis._encoder.dispatch import supports_encoder_device
 
 _GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 
@@ -774,8 +775,9 @@ def test_gpu_slot_indexing_transfer_update_moe_and_from_hp() -> None:
     q_slot = ConvRotInt8Tensor.from_hp(fp8_3d[2], group_size=64)
     q_slot_ref = ConvRotInt8Tensor.from_hp(fp8_3d[2].dequantize(torch.float32), group_size=64)
     assert torch.equal(q_slot.qdata, q_slot_ref.qdata)
-    q_slice = ConvRotTrellisTensor.from_hp(fp8_3d[1:3], code_bits=3.0, group_size=64)
-    assert q_slice.shape == (2, 32, 64)
+    if supports_encoder_device(fp8_3d.device):
+        q_slice = ConvRotTrellisTensor.from_hp(fp8_3d[1:3], code_bits=3.0, group_size=64)
+        assert q_slice.shape == (2, 32, 64)
 
 
 @pytest.mark.gpu

@@ -1822,19 +1822,21 @@ def test_source_hash_files_tracks_real_shared_kernel_deps() -> None:
         "weights/trellis/_nvidia/gemm_w8a8.py",
         "weights/trellis/_nvidia/gemv_w8a8.py",
         "weights/trellis/_nvidia/isa.py",
-        "weights/trellis/_layout.py",
+        "weights/trellis/_constants.py",
         "_triton/compiler.py",
     } <= nv_trellis
+    assert "weights/trellis/_layout.py" not in nv_trellis
     assert not any("_encoder" in rel for rel in nv_trellis)
     assert not any("_amd" in rel for rel in nv_trellis)
 
     amd_trellis = _tracked(amd_trellis_linear_tuning)
     assert {
         "weights/trellis/_amd/gemm_w8a8.py",
-        "weights/trellis/_layout.py",
+        "weights/trellis/_constants.py",
         "_triton/compiler.py",
         "_triton/amd_compiler_workarounds.py",
     } <= amd_trellis
+    assert "weights/trellis/_layout.py" not in amd_trellis
     assert not any("_nvidia" in rel for rel in amd_trellis)
 
     assert {
@@ -1849,12 +1851,21 @@ def test_source_hash_files_tracks_real_shared_kernel_deps() -> None:
         "_triton/_amd/grid.py",
         "attention/_piper/kernels/__init__.py",
     } <= _tracked(amd_piper_tuning)
-    assert {"_triton/grid.py", "weights/trellis/_nvidia/gemm_w8a8.py"} <= _tracked(nv_moe_tuning)
+    nv_moe = _tracked(nv_moe_tuning)
+    assert {
+        "_triton/grid.py",
+        "weights/trellis/_nvidia/gemm_w8a8.py",
+        "weights/trellis/_constants.py",
+    } <= nv_moe
+    assert "weights/trellis/_layout.py" not in nv_moe
+    amd_moe = _tracked(amd_moe_tuning)
     assert {
         "_triton/grid.py",
         "_triton/_amd/grid.py",
         "weights/trellis/_amd/gemm_w8a8.py",
-    } <= _tracked(amd_moe_tuning)
+        "weights/trellis/_constants.py",
+    } <= amd_moe
+    assert "weights/trellis/_layout.py" not in amd_moe
 
     # Decoupled shared modules must stay isolated from unrelated autotuned stages.
     isolated_helpers = {

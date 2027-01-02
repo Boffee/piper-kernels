@@ -25,6 +25,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights.trellis`, `tests/weights`: split immutable Trellis v4 format constants
+  into `weights/trellis/_constants.py` so GPU kernel modules no longer pull host-side
+  `weights/trellis/_layout.py` validation edits into autotune source-hash closures (refreshing
+  the 16 unchanged-kernel `gfx1201` `moe` / `trellis_linear` provenance hashes to 70/70
+  `FRESH`), and gated the NVIDIA-only `ConvRotTrellisTensor.from_hp` assertion in
+  `tests/weights/test_slot_indexing.py` behind `supports_encoder_device` for ROCm parity.
 - `scripts/autotune`, AMD `gfx1201` tuning tables: refreshed all 65 stale AMD RDNA4 (`gfx1201`)
   autotune stages on RX 9070 XT to 70/70 `FRESH` with zero register/scratch spills across all
   12 updated operator tables (picking up speedups in `hyper_connections.mhc_proj` / `tc_down` /
