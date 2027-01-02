@@ -5,6 +5,8 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ## [Unreleased]
 
+## [0.15.0] - 2027-01-02
+
 ### Added
 
 - `piper_kernels.ops`: added `projected_gated_delta_net` to execute optional `input_norm`,
@@ -4390,7 +4392,8 @@ RDNA4.
 - Initial ConvRot INT8 tensor, reference implementation, Triton backend, and in-place
   low-rank update support.
 
-[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.14.2...HEAD
+[Unreleased]: https://github.com/Boffee/piper-kernels/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/Boffee/piper-kernels/compare/v0.14.2...v0.15.0
 [0.14.2]: https://github.com/Boffee/piper-kernels/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/Boffee/piper-kernels/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/Boffee/piper-kernels/compare/v0.13.0...v0.14.0
