@@ -16,7 +16,7 @@ from piper_kernels._validation import (
     SUPPORTED_LOGICAL_DTYPES,
     check_tensor_mutability,
     in_fake_mode,
-    is_fake_or_compiling,
+    is_aligned_inplace_pair,
     reject_autograd,
     tensors_may_overlap,
 )
@@ -168,21 +168,6 @@ def _to_copy_dispatch(
     )
 
 
-def _same_strided_view(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Return whether ``a`` and ``b`` address identical elements in identical order."""
-    if a is b:
-        return True
-    if is_fake_or_compiling((a, b)) or a.device.type == "meta" or b.device.type == "meta":
-        return False
-    if a.device != b.device or a.dtype is not b.dtype or tuple(a.shape) != tuple(b.shape):
-        return False
-    if a.numel() == 0:
-        return True
-    return a.data_ptr() == b.data_ptr() and all(
-        a.stride(d) == b.stride(d) for d, size in enumerate(a.shape) if size > 1
-    )
-
-
 def _validate_copy_overlap(
     cls_name: str,
     dst_items: Sequence[tuple[str, torch.Tensor]],
@@ -196,7 +181,7 @@ def _validate_copy_overlap(
                     f"in {cls_name} copy_"
                 )
         for name_b, src_b in src_items:
-            if name_a == name_b and _same_strided_view(dst_a, src_b):
+            if name_a == name_b and is_aligned_inplace_pair(dst_a, src_b, require_contiguous=False):
                 continue
             if tensors_may_overlap(dst_a, src_b):
                 raise RuntimeError(
@@ -261,7 +246,7 @@ def _copy_dispatch(
 
     for name, dst_val in dst_items:
         src_val = src_tensors[name]
-        if not _same_strided_view(dst_val, src_val):
+        if not is_aligned_inplace_pair(dst_val, src_val, require_contiguous=False):
             dst_val.copy_(src_val, non_blocking=non_blocking)
     return cast(torch.Tensor, dst_weight)
 
