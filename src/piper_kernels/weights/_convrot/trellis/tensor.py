@@ -17,6 +17,7 @@ from piper_kernels._validation import (
 from piper_kernels.weights._convrot._quantization import (
     dequantize_weight,
     dequantize_weight_into,
+    re_rotate_int8_chunk_fp32,
 )
 from piper_kernels.weights._convrot.dispatch import dequantize_convrot_int8_out
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
@@ -32,26 +33,27 @@ from piper_kernels.weights._dispatch import (
 )
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._storage import (
+    FULL_CHUNK,
+    WEIGHT_CHUNK_ELEMENTS,
+    RowChunk,
     StoragePlan,
     WeightCapabilities,
     canonicalize_slot_storage,
     is_plain_tensor,
+    iter_slot_row_chunks,
+    plan_slot_row_chunks,
     require_untransposed,
+    select_slot_rows,
     validate_transcode_target,
 )
 from piper_kernels.weights._views import register_view_ops
-from piper_kernels.weights.trellis._decode.dispatch import (
-    decode_slots_int8_out,
-    decode_variable_rows_int8_out,
-)
+from piper_kernels.weights.trellis._decode.dispatch import decode_variable_rows_int8_out
 from piper_kernels.weights.trellis._encode import encode_hp_trellis
 from piper_kernels.weights.trellis._hessian import TrellisHessian
-from piper_kernels.weights.trellis._layout import TrellisLayout, uniform_bpb
-from piper_kernels.weights.trellis._reference import (
-    decode_reference,
-    decode_variable_rows_reference,
-)
+from piper_kernels.weights.trellis._layout import uniform_bpb
+from piper_kernels.weights.trellis._reference import decode_variable_rows_reference
 
+from ._decode import decode_trellis_chunk_to_int8
 from ._plans import (
     align_trellis_storage_layout,
     materialize_uniform_slot_offsets,
@@ -74,8 +76,8 @@ from .validation import (
     validate_storage,
 )
 
-_TRELLIS_GPU_DEQUANT_SCRATCH_BYTES = 16 * 1024 * 1024
-_TRELLIS_CPU_DEQUANT_CHUNK_ELEMENTS = 2 * 1024 * 1024
+_TRELLIS_GPU_DEQUANT_SCRATCH_BYTES = 4 * WEIGHT_CHUNK_ELEMENTS  # 16 MiB INT8 (same 16 MiB budget)
+_TRELLIS_CPU_DEQUANT_CHUNK_ELEMENTS = WEIGHT_CHUNK_ELEMENTS // 2  # 2M elems (int32 CPU scratch)
 
 
 class ConvRotTrellisTensor(QuantizedWeight):
@@ -382,15 +384,17 @@ class ConvRotTrellisTensor(QuantizedWeight):
         act_per_tensor_scale: torch.Tensor | None = None,
         device: torch.device | str | None = None,
     ) -> ConvRotTrellisTensor:
-        """Rotate and Trellis v4 encode a 2-D or 3-D high-precision weight.
+        """Rotate and Trellis v4 encode a 2-D or 3-D dense float or ``QuantizedWeight``.
 
-        ``hp_tensor`` is a float16, bfloat16, or float32 tensor of shape ``[out, in]``
-        or ``[num_slots, out, in]``. Non-empty encoding requires a supported NVIDIA CUDA
-        target device (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``, ``>= 64 KiB`` opt-in
-        SMEM, Triton 3.9+) and finite rotated values; ``hp_tensor`` is detached first.
-        Pass ``device`` (defaulting to ``hp_tensor.device``) to stream chunks from a CPU
-        or mmap-backed weight directly onto CUDA without holding the full high-precision
-        weight in VRAM.
+        ``hp_tensor`` is a float16, bfloat16, or float32 tensor—or any untransposed 2-D or
+        3-D :class:`~piper_kernels.weights.QuantizedWeight`—of shape ``[out, in]`` or
+        ``[num_slots, out, in]``. Non-empty encoding requires a supported NVIDIA CUDA target
+        device (``sm80``/``sm86``/``sm89``/``sm120``/``sm121``, ``>= 64 KiB`` opt-in SMEM,
+        Triton 3.9+) and finite rotated values; ``hp_tensor`` is detached first. Pass
+        ``device`` (defaulting to ``hp_tensor.device``) to stream chunks from a CPU,
+        mmap-backed, or quantized weight directly onto CUDA without materializing a full
+        high-precision copy. ConvRot sources with matching ``group_size`` encode directly in
+        rotated space without inverse/forward Hadamard round-trips.
 
         ``group_size`` sets the ConvRot block-Hadamard rotation width (16, 64, or 256).
         ``block_size`` optionally sets the Trellis block width in
@@ -406,10 +410,11 @@ class ConvRotTrellisTensor(QuantizedWeight):
         :class:`~piper_kernels.weights.trellis.TrellisHessian`) and ``hessian_damping``
         (default ``0.1`` for raw tensors) to run Block-LDLQ error feedback with
         intra-block Schur-metric ``block_scales`` refitting and closed-form H-optimal
-        ``scale`` refitting. ``act_per_tensor_scale`` is accepted on 2-D weights only.
+        ``scale`` refitting. ``act_per_tensor_scale`` is accepted on 2-D weights only and
+        is never inherited from a source ConvRot weight.
         """
         source = hp_tensor.detach()
-        validate_hp_weight(source, group_size, ndims=(2, 3))
+        validate_hp_weight(source, group_size, ndims=(2, 3), prefix="ConvRot Trellis")
         target_device = resolve_target_device(
             source.device,
             device,
@@ -444,35 +449,17 @@ class ConvRotTrellisTensor(QuantizedWeight):
             slot_offsets=slot_offsets,
         )
 
-    def _decode_rows_to_int8(
+    def _rotated_chunk_fp32(
         self,
+        chunk: RowChunk = FULL_CHUNK,
         *,
-        n_rows: int | torch.SymInt,
-        in_features: int,
-        block_scales: torch.Tensor,
-        row_indices: torch.Tensor | None = None,
+        group_size: int,
+        device: torch.device,
     ) -> torch.Tensor:
-        """Decode all rows (``row_indices=None``) or only the indexed rows into INT8."""
-        use_triton = not is_fake_or_compiling((self.bitstreams,)) and runtime.supports_device(
-            self.device
-        )
-        if use_triton:
-            values = torch.empty((n_rows, in_features), device=self.device, dtype=torch.int8)
-            decode_variable_rows_int8_out(
-                self.bitstreams,
-                block_scales,
-                self.row_offsets,
-                self.block_size,
-                values,
-                row_indices=row_indices,
-            )
-            return values
-        return decode_variable_rows_reference(
-            self.bitstreams,
-            block_scales,
-            self.row_offsets,
-            self.block_size,
-            row_indices=row_indices,
+        q3 = decode_trellis_chunk_to_int8(self, chunk, device=device)
+        s3 = select_slot_rows(self.scale, chunk, is_stacked=self.ndim == 3, device=device)
+        return re_rotate_int8_chunk_fp32(
+            q3, s3, src_group_size=self.group_size, dst_group_size=group_size
         )
 
     def _validate_2d_storage(self) -> tuple[int, int]:
@@ -503,125 +490,61 @@ class ConvRotTrellisTensor(QuantizedWeight):
         )
 
     def _dequantize_into_gpu(self, target: torch.Tensor) -> None:
-        if self.ndim == 2:
-            rows, in_features = int(self.shape[0]), int(self.shape[1])
-            chunk_rows = min(rows, max(1, _TRELLIS_GPU_DEQUANT_SCRATCH_BYTES // in_features))
-            q_buf = torch.empty((chunk_rows, in_features), device=self.device, dtype=torch.int8)
-            for r0 in range(0, rows, chunk_rows):
-                n = min(chunk_rows, rows - r0)
-                decode_variable_rows_int8_out(
-                    self.bitstreams,
-                    self.block_scales[r0 : r0 + n],
-                    self.row_offsets,
-                    self.block_size,
-                    q_buf[:n],
-                    row_start=r0,
-                )
-                dequantize_convrot_int8_out(
-                    q_buf[:n], self.scale[r0 : r0 + n], self.group_size, target[r0 : r0 + n]
-                )
+        is_stacked = self.ndim == 3
+        num_slots = int(self.shape[0]) if is_stacked else 1
+        rows, in_features = int(self.shape[-2]), int(self.shape[-1])
+        chunk_slots, chunk_rows = plan_slot_row_chunks(
+            num_slots, rows, in_features, max_elements=_TRELLIS_GPU_DEQUANT_SCRATCH_BYTES
+        )
+        if chunk_slots == 0:
             return
-
-        num_slots, rows, in_features = int(self.shape[0]), int(self.shape[1]), int(self.shape[2])
-        slot_elems = rows * in_features
-        if slot_elems <= _TRELLIS_GPU_DEQUANT_SCRATCH_BYTES:
-            chunk_slots = min(num_slots, max(1, _TRELLIS_GPU_DEQUANT_SCRATCH_BYTES // slot_elems))
-            chunk_rows = rows
-        else:
-            chunk_slots = 1
-            chunk_rows = min(rows, max(1, _TRELLIS_GPU_DEQUANT_SCRATCH_BYTES // in_features))
         q_buf = torch.empty(
             (chunk_slots, chunk_rows, in_features), device=self.device, dtype=torch.int8
         )
-        for s0 in range(0, num_slots, chunk_slots):
-            ns = min(chunk_slots, num_slots - s0)
-            bs_arg = self.bitstreams[s0 : s0 + ns] if self.row_offsets is None else self.bitstreams
-            ro_arg = None if self.row_offsets is None else self.row_offsets[s0 : s0 + ns]
-            so_arg = None if self.slot_offsets is None else self.slot_offsets[s0 : s0 + ns]
-            for r0 in range(0, rows, chunk_rows):
-                n = min(chunk_rows, rows - r0)
-                q_slice = q_buf[:ns, :n, :]
-                decode_slots_int8_out(
-                    bs_arg,
-                    self.block_scales[s0 : s0 + ns, r0 : r0 + n],
-                    q_slice,
-                    block_size=self.block_size,
-                    row_offsets=ro_arg,
-                    slot_offsets=so_arg,
-                    row_start=r0,
-                )
-                dequantize_convrot_int8_out(
-                    q_slice,
-                    self.scale[s0 : s0 + ns, r0 : r0 + n],
-                    self.group_size,
-                    target[s0 : s0 + ns, r0 : r0 + n],
-                )
-
-    def _decode_reference_slice(
-        self,
-        r0: int | None = None,
-        r1: int | None = None,
-        *,
-        slot: int | None = None,
-    ) -> torch.Tensor:
-        if r0 is None:
-            bscales = self.block_scales if slot is None else self.block_scales[slot]
-            if self.row_offsets is None:
-                bs = self.bitstreams if slot is None else self.bitstreams[slot]
-                return decode_variable_rows_reference(bs, bscales, None, self.block_size)
-            row_indices = None
-        else:
-            assert r1 is not None
-            bscales = self.block_scales[r0:r1] if slot is None else self.block_scales[slot, r0:r1]
-            if self.row_offsets is None:
-                bs = self.bitstreams[r0:r1] if slot is None else self.bitstreams[slot, r0:r1]
-                return decode_variable_rows_reference(bs, bscales, None, self.block_size)
-            row_indices = torch.arange(r0, r1, dtype=torch.int64, device=self.device)
-        row_offsets = self.row_offsets if slot is None else self.row_offsets[slot]
-        base_offset = None if slot is None else cast(torch.Tensor, self.slot_offsets)[slot]
-        return decode_variable_rows_reference(
-            self.bitstreams,
-            bscales,
-            row_offsets,
-            self.block_size,
-            base_offset=base_offset,
-            row_indices=row_indices,
-        )
+        scale_3d = self.scale if is_stacked else self.scale.unsqueeze(0)
+        target_3d = target if is_stacked else target.unsqueeze(0)
+        for s0, s1, r0, r1 in iter_slot_row_chunks(
+            num_slots, rows, in_features, max_elements=_TRELLIS_GPU_DEQUANT_SCRATCH_BYTES
+        ):
+            q_slice = q_buf[: s1 - s0, : r1 - r0, :]
+            chunk = RowChunk(
+                slot_slice=slice(s0, s1) if is_stacked else None,
+                row_slice=None if (r0 == 0 and r1 == rows) else slice(r0, r1),
+            )
+            decode_trellis_chunk_to_int8(self, chunk, device=self.device, out=q_slice)
+            dequantize_convrot_int8_out(
+                q_slice,
+                scale_3d[s0:s1, r0:r1],
+                self.group_size,
+                target_3d[s0:s1, r0:r1],
+            )
 
     def _dequantize_into_reference(self, target: torch.Tensor) -> None:
         if is_fake_or_compiling((self.bitstreams, target)):
-            if self.ndim == 3 and self.row_offsets is None:
-                bpb = self._uniform_bpb
-                assert bpb is not None
-                values = decode_reference(
-                    self.bitstreams.unflatten(-1, (int(self.block_scales.shape[2]), bpb)),
-                    self.block_scales,
-                    TrellisLayout.from_storage(self.block_size, bpb),
-                ).flatten(-2)
-            elif self.ndim == 3:
-                values = torch.stack(
-                    [self._decode_reference_slice(slot=s) for s in range(int(self.shape[0]))],
-                    dim=0,
-                )
-            else:
-                values = self._decode_reference_slice()
+            q3 = decode_trellis_chunk_to_int8(self, device=target.device)
+            values = q3 if self.ndim == 3 else q3.squeeze(0)
             dequantize_weight_into(values, self.scale, self.group_size, target)
             return
 
+        is_stacked = self.ndim == 3
+        num_slots = int(self.shape[0]) if is_stacked else 1
         rows, in_features = int(self.shape[-2]), int(self.shape[-1])
-        chunk_rows = min(rows, max(1, _TRELLIS_CPU_DEQUANT_CHUNK_ELEMENTS // in_features))
-        slots: Sequence[int | None] = (None,) if self.ndim == 2 else range(int(self.shape[0]))
-        for slot in slots:
-            scale_s = self.scale if slot is None else self.scale[slot]
-            target_s = target if slot is None else target[slot]
-            for r0 in range(0, rows, chunk_rows):
-                r1 = min(rows, r0 + chunk_rows)
-                q_chunk = (
-                    self._decode_reference_slice(slot=slot)
-                    if (r0 == 0 and r1 == rows)
-                    else self._decode_reference_slice(r0, r1, slot=slot)
-                )
-                dequantize_weight_into(q_chunk, scale_s[r0:r1], self.group_size, target_s[r0:r1])
+        scale_3d = self.scale if is_stacked else self.scale.unsqueeze(0)
+        target_3d = target if is_stacked else target.unsqueeze(0)
+        for s0, s1, r0, r1 in iter_slot_row_chunks(
+            num_slots, rows, in_features, max_elements=_TRELLIS_CPU_DEQUANT_CHUNK_ELEMENTS
+        ):
+            chunk = RowChunk(
+                slot_slice=slice(s0, s1) if is_stacked else None,
+                row_slice=None if (r0 == 0 and r1 == rows) else slice(r0, r1),
+            )
+            q_chunk = decode_trellis_chunk_to_int8(self, chunk, device=self.device)
+            dequantize_weight_into(
+                q_chunk,
+                scale_3d[s0:s1, r0:r1],
+                self.group_size,
+                target_3d[s0:s1, r0:r1],
+            )
 
     def _transcode_into_dense(self, target: torch.Tensor) -> None:
         if is_fake_or_compiling((self.bitstreams, target)):
@@ -880,13 +803,9 @@ def _embedding_dispatch(
     n_rows = rows.shape[0]
     if weight.device.type == "meta" or n_rows == 0 or in_features == 0:
         return weight.bitstreams.new_empty((*indices.shape, in_features), dtype=weight.dtype)
-    selected_block_scales = weight.block_scales.index_select(0, rows)
-    values = weight._decode_rows_to_int8(
-        n_rows=n_rows,
-        in_features=in_features,
-        block_scales=selected_block_scales,
-        row_indices=rows,
-    )
+    values = decode_trellis_chunk_to_int8(
+        weight, RowChunk(row_indices=rows), device=weight.device
+    ).squeeze(0)
     with autocast_disabled(values.device):
         result = dequantize_weight(values, selected_scale, weight.group_size, weight.dtype)
     return result.view(*indices.shape, in_features)

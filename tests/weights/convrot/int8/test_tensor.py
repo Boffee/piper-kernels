@@ -472,6 +472,40 @@ def test_from_hp_noncontiguous_3d_matches_contiguous() -> None:
         assert torch.equal(empty_q.scale, torch.full_like(empty_q.scale, 1e-30))
 
 
+def test_from_hp_rejects_nonfinite_all_ranks() -> None:
+    """2-D, 3-D, and 5-D plain tensors fail closed on NaN, Inf, and rotation overflow."""
+    devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    for dev in devices:
+        for shape in ((4, 64), (2, 4, 64), (2, 64, 3, 3, 3)):
+            for bad_val in (float("nan"), float("inf"), float("-inf")):
+                bad = torch.zeros(shape, dtype=torch.bfloat16, device=dev)
+                bad.view(-1)[-1] = bad_val
+                with pytest.raises(ValueError, match="non-finite"):
+                    ConvRotInt8Tensor.from_hp(bad, group_size=64)
+            # Finite FP32 inputs matching H4's amplifying [+,+,+,-] row overflow during rotation.
+            h4_amp = torch.tensor([3e38, 3e38, 3e38, -3e38], dtype=torch.float32, device=dev)
+            if len(shape) == 5:
+                ovf = h4_amp.repeat(shape[1] // 4).view(1, shape[1], 1, 1, 1).expand(shape).clone()
+            else:
+                ovf = h4_amp.repeat(shape[-1] // 4).expand(shape).clone()
+            with pytest.raises(ValueError, match="non-finite"):
+                ConvRotInt8Tensor.from_hp(ovf, group_size=64)
+    if torch.cuda.is_available():
+        for shape in ((4, 64), (2, 64, 3, 3, 3)):
+            bad_cpu = torch.zeros(shape, dtype=torch.bfloat16)
+            bad_cpu.view(-1)[0] = float("nan")
+            with pytest.raises(ValueError, match="non-finite"):
+                ConvRotInt8Tensor.from_hp(bad_cpu, group_size=64, device="cuda")
+
+    # Symbolic tracing remains sync-free for all ranks.
+    with FakeTensorMode():
+        for shape in ((4, 64), (2, 4, 64), (2, 64, 3, 3, 3)):
+            fake_q = ConvRotInt8Tensor.from_hp(
+                torch.empty(shape, dtype=torch.bfloat16), group_size=64
+            )
+            assert fake_q.shape == shape
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm GPU is not available")
 def test_from_hp_multichunk_noncontiguous_3d_matches_contiguous() -> None:

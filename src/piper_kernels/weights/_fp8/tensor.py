@@ -9,10 +9,13 @@ import torch
 
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._storage import (
+    FULL_CHUNK,
+    RowChunk,
     StoragePlan,
     WeightCapabilities,
     canonicalize_slot_storage,
     require_untransposed,
+    select_slot_rows,
 )
 from piper_kernels.weights._views import register_view_ops
 
@@ -28,11 +31,60 @@ from ._plans import (
 )
 from .dispatch import dequantize_fp8_into
 from .validation import (
+    Fp8Layout,
+    cdiv,
     resolve_fp8_layout,
     scale_uses_slot_contiguity,
     validate_fp8_dequantized,
     validate_fp8_storage,
 )
+
+
+def _slice_fp8_scale(
+    scale: torch.Tensor,
+    layout: Fp8Layout,
+    chunk: RowChunk,
+    *,
+    is_stacked: bool,
+    block_shape: tuple[int, int] | None,
+    out_rows: int,
+) -> tuple[torch.Tensor, tuple[int, int] | None]:
+    if layout.is_global_scalar:
+        return scale.reshape(1, 1, 1), None
+    if scale.ndim == 3:
+        s_all = scale
+    elif is_stacked and scale.ndim == 2:
+        s_all = scale.unsqueeze(2)
+    else:
+        s_all = scale.reshape(layout.scale_slots, layout.scale_m, layout.scale_k)
+    s_s = s_all[chunk.slot_slice] if (is_stacked and chunk.slot_slice is not None) else s_all
+    if layout.scale_m == 1:
+        if layout.scale_k == 1:
+            return s_s, None
+        chunk_bs = (
+            (max(layout.block_m, out_rows), layout.block_k) if block_shape is not None else None
+        )
+        return s_s, chunk_bs
+    bm = layout.block_m
+    if chunk.row_indices is not None:
+        idx = (
+            chunk.row_indices
+            if chunk.row_indices.device == s_s.device
+            else chunk.row_indices.to(device=s_s.device)
+        )
+        tile_idx = idx if bm == 1 else (idx // bm)
+    elif chunk.row_slice is None:
+        return s_s, block_shape
+    else:
+        r0, r1, step = chunk.row_slice.indices(layout.rows)
+        if step != 1:
+            raise ValueError(f"FP8 chunk slicing requires step == 1, got {step}")
+        r1 = max(r0, r1)
+        if r0 % bm == 0:
+            chunk_bs = None if (layout.scale_k == 1 and bm == 1) else (bm, layout.block_k)
+            return s_s[:, r0 // bm : cdiv(r1, bm), :], chunk_bs
+        tile_idx = torch.arange(r0, r1, dtype=torch.int64, device=s_s.device) // bm
+    return s_s.index_select(1, tile_idx), (None if layout.scale_k == 1 else (1, layout.block_k))
 
 
 class Fp8Tensor(QuantizedWeight):
@@ -146,6 +198,30 @@ class Fp8Tensor(QuantizedWeight):
 
     def _transcode_into(self, target: torch.Tensor) -> None:
         dequantize_fp8_into(self.qdata, self.scale, target, block_shape=self.block_shape)
+
+    def _dequantize_chunk_fp32(
+        self, chunk: RowChunk = FULL_CHUNK, *, device: torch.device
+    ) -> torch.Tensor:
+        is_stacked = self.qdata.ndim == 3
+        layout = resolve_fp8_layout(
+            tuple(self.qdata.shape), tuple(self.scale.shape), block_shape=self.block_shape
+        )
+        q3 = select_slot_rows(self.qdata, chunk, is_stacked=is_stacked, device=device)
+        out = q3.new_empty(q3.shape, dtype=torch.float32, device=device)
+        if q3.numel() == 0:
+            return out
+        s_chunk, chunk_block_shape = _slice_fp8_scale(
+            self.scale,
+            layout,
+            chunk,
+            is_stacked=is_stacked,
+            block_shape=self.block_shape,
+            out_rows=q3.shape[1],
+        )
+        if s_chunk.device != device:
+            s_chunk = s_chunk.to(device=device)
+        dequantize_fp8_into(q3, s_chunk, out, block_shape=chunk_block_shape)
+        return out
 
     def _validate_dequantized(self, out: torch.Tensor) -> None:
         validate_fp8_dequantized(self.scale, out)

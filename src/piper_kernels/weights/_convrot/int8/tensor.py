@@ -5,11 +5,13 @@ from typing import Any, ClassVar, Self, cast
 
 import torch
 
-from piper_kernels._validation import is_fake_or_compiling, reject_autograd
+from piper_kernels._validation import autocast_disabled, is_fake_or_compiling, reject_autograd
 from piper_kernels.weights._convrot._quantization import (
     dequantize_weight,
     dequantize_weight_into,
+    re_rotate_int8_chunk_fp32,
 )
+from piper_kernels.weights._convrot._rotation import rotate_groups
 from piper_kernels.weights._convrot.int8._quantization import quantize_weight
 from piper_kernels.weights._convrot.int8.validation import validate_storage
 from piper_kernels.weights._convrot.validation import (
@@ -22,6 +24,8 @@ from piper_kernels.weights._convrot.validation import (
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._storage import (
+    FULL_CHUNK,
+    RowChunk,
     SlotGrid,
     StoragePlan,
     WeightCapabilities,
@@ -29,6 +33,7 @@ from piper_kernels.weights._storage import (
     merge_dense_slots_dim0,
     plan_dense_merge_dim0,
     require_untransposed,
+    select_slot_rows,
 )
 from piper_kernels.weights._update import UpdatableWeightMixin, register_update_ops
 from piper_kernels.weights._views import register_view_ops
@@ -41,7 +46,8 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
 
     Use :meth:`from_quantized` for existing quantized storage, :meth:`from_storage`
     to wrap caller-owned buffers (including outer-strided 3-D byte-slab views)
-    zero-copy, or :meth:`from_hp` to rotate and quantize a floating-point weight.
+    zero-copy, or :meth:`from_hp` to rotate and quantize a floating-point weight
+    or any untransposed :class:`~piper_kernels.weights.QuantizedWeight`.
     Linear weights are 2-D
     ``[out, in]``; stacked slot weights are 3-D ``[num_slots, out, in]`` (accepting
     arbitrary non-overlapping outer ``stride(0)``); causal 3x3x3 convolution
@@ -172,11 +178,17 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
         act_per_tensor_scale: torch.Tensor | None = None,
         device: torch.device | str | None = None,
     ) -> ConvRotInt8Tensor:
-        """Rotate and quantize a high-precision weight into ConvRot INT8 storage.
+        """Rotate and quantize a dense float or ``QuantizedWeight`` into ConvRot INT8 storage.
 
-        Pass ``device`` to stream chunks directly onto a target device (for example,
-        quantizing a CPU or mmap-backed tensor onto CUDA without holding the full
-        high-precision weight in VRAM). Defaults to ``hp_tensor.device``.
+        Accepts a floating-point tensor or any untransposed ``QuantizedWeight`` (2-D, 3-D,
+        or 5-D ConvRot INT8). Pass ``device`` to stream chunks directly onto a target device
+        (for example, quantizing a CPU or mmap-backed weight onto CUDA without materializing
+        a full high-precision copy). Defaults to ``hp_tensor.device``.
+
+        ConvRot sources with matching ``group_size`` re-quantize directly in rotated space
+        without inverse/forward Hadamard round-trips. ``act_per_tensor_scale`` is never
+        inherited from a source ConvRot weight; pass it explicitly if needed. Non-finite
+        values or scales raise ``ValueError`` (skipped under ``torch.compile`` / ``FakeTensor``).
         """
         source = hp_tensor.detach()
         validate_hp_weight(source, group_size, ndims=(2, 3, 5))
@@ -194,6 +206,36 @@ class ConvRotInt8Tensor(UpdatableWeightMixin, QuantizedWeight):  # pyright: igno
 
     def _transcode_into(self, target: torch.Tensor) -> None:
         dequantize_weight_into(self.qdata, self.scale, self.group_size, target)
+
+    def _rotated_chunk_fp32(
+        self,
+        chunk: RowChunk = FULL_CHUNK,
+        *,
+        group_size: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if self.ndim == 5:
+            q_c = self.qdata if chunk.row_slice is None else self.qdata[chunk.row_slice]
+            s_c = self.scale if chunk.row_slice is None else self.scale[chunk.row_slice]
+            if q_c.device != device:
+                q_c = q_c.to(device=device)
+            if s_c.device != device:
+                s_c = s_c.to(device=device)
+            with autocast_disabled(device):
+                rot = q_c.to(torch.float32) * s_c.view(-1, 1, 1, 1, 1)
+                if self.group_size == group_size:
+                    return rot
+                return rotate_groups(
+                    rotate_groups(rot, self.group_size, dtype=torch.float32),
+                    group_size,
+                    dtype=torch.float32,
+                )
+        is_stacked = self.ndim == 3
+        q3 = select_slot_rows(self.qdata, chunk, is_stacked=is_stacked, device=device)
+        s3 = select_slot_rows(self.scale, chunk, is_stacked=is_stacked, device=device)
+        return re_rotate_int8_chunk_fp32(
+            q3, s3, src_group_size=self.group_size, dst_group_size=group_size
+        )
 
     def _validate_storage_for_export(self) -> None:
         require_untransposed(self, "storage export")

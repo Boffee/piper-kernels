@@ -889,6 +889,22 @@ def test_fp8_multichunk_cpu_dequantization() -> None:
         assert float(out_st[r, 0]) == 2.0 * float(s_st[t, 0])
         assert float(out_st[r, 20_000]) == 2.0 * float(s_st[t, 1])
 
+    # 3. 3-D slot-batched CPU dequant (global scalar + per-slot partial-tail tiled scales).
+    q_3d = torch.randn((5, 10, 32), dtype=_FP32).to(_E4M3)
+    s_global = torch.tensor(0.5, dtype=_FP32)
+    torch.testing.assert_close(
+        Fp8Tensor(q_3d, s_global, _BF16).dequantize(),
+        (q_3d.float() * s_global).to(_BF16),
+        rtol=0,
+        atol=0,
+    )
+    s_tiled = torch.linspace(0.25, 1.5, 5 * 3 * 2, dtype=_FP32).view(5, 3, 2)
+    out_3d = Fp8Tensor(q_3d, s_tiled, _BF16, block_shape=(4, 16)).dequantize()
+    ref_3d = (
+        q_3d.float() * s_tiled.repeat_interleave(4, dim=1)[:, :10, :].repeat_interleave(16, dim=2)
+    ).to(_BF16)
+    torch.testing.assert_close(out_3d, ref_3d, rtol=0, atol=0)
+
 
 # ---------------------------------------------------------------------------
 # GPU parity, kernel verification, CUDA Graph, 0 B scratch, exhaustive, compile
@@ -1342,10 +1358,12 @@ def test_fp8_gpu_unsupported_arch_and_driver_fail_closed(
     w_chk, _ = _pack_blockwise((96, 96), (128, 128), device="cuda", seed=98)
     if getattr(torch.version, "hip", None) is not None:
         monkeypatch.setattr(
-            torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(gcnArchName="gfx1100")
+            torch.cuda,
+            "get_device_properties",
+            lambda _dev=None: SimpleNamespace(gcnArchName="gfx1100"),
         )
     else:
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 0))
     sentinel = torch.full(w_chk.shape, 7.5, dtype=w_chk.dtype, device="cuda")
     _err("supported CUDA/ROCm GPU", partial(w_chk.transcode, out=sentinel))
     assert (sentinel == 7.5).all()
