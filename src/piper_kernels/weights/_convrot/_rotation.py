@@ -10,6 +10,8 @@ from piper_kernels._triton import runtime
 from piper_kernels._validation import is_fake_or_compiling
 from piper_kernels.weights._convrot.dispatch import rotate_input
 from piper_kernels.weights._convrot.validation import validate_group_size
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._storage import FULL_CHUNK, RowChunk, select_slot_rows
 
 
 def _rotate_groups_butterfly(
@@ -73,4 +75,22 @@ def rotate_groups(
     return _rotate_groups_butterfly(value, group_size, out_dtype=out_dtype)
 
 
-__all__ = ["rotate_groups"]
+def rotated_chunk_fp32(
+    source: torch.Tensor,
+    group_size: int,
+    chunk: RowChunk = FULL_CHUNK,
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    """Materialize a 3-D ``[slots, rows, in]`` ConvRot-rotated FP32 chunk on ``device``."""
+    if isinstance(source, QuantizedWeight):
+        rotated = source._rotated_chunk_fp32(chunk, group_size=group_size, device=device)
+        if rotated is not None:
+            return rotated
+        dense = source._dequantize_chunk_fp32(chunk, device=device)
+        return rotate_groups(dense, group_size, dtype=torch.float32)
+    selected = select_slot_rows(source, chunk, is_stacked=source.ndim == 3, device=device)
+    return rotate_groups(selected, group_size, dtype=torch.float32)
+
+
+__all__ = ["rotate_groups", "rotated_chunk_fp32"]

@@ -986,9 +986,9 @@ def test_dense_transcode_rejects_unsupported_gpu_without_mutating_out(
                 return getattr(real_props, name)
 
         fake_props = _ExcludedHipProps()
-        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: fake_props)
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev=None: fake_props)
     else:
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 0))
     for w in weights:
         sentinel = torch.full(w.shape, 7.5, dtype=w.dtype, device="cuda")
         _err("supported CUDA/ROCm GPU", partial(w.transcode, out=sentinel))

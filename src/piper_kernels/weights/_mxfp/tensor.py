@@ -8,10 +8,13 @@ import torch
 
 from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._storage import (
+    FULL_CHUNK,
+    RowChunk,
     SlotGrid,
     WeightCapabilities,
     canonicalize_slot_storage,
     require_untransposed,
+    select_slot_rows,
 )
 from piper_kernels.weights._views import register_view_ops
 
@@ -50,6 +53,24 @@ def _from_mxfp_quantized[T: (Mxfp4Tensor, Mxfp8Tensor)](
         canonicalize_slot_storage(scale, stacked=stacked),
         logical_dtype,
     )
+
+
+def _dequantize_mxfp_chunk_fp32(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    chunk: RowChunk,
+    *,
+    is_mxfp4: bool,
+    device: torch.device,
+) -> torch.Tensor:
+    is_stacked = qdata.ndim == 3
+    q3 = select_slot_rows(qdata, chunk, is_stacked=is_stacked, device=device)
+    s3 = select_slot_rows(scale, chunk, is_stacked=is_stacked, device=device)
+    cols = q3.shape[2] * 2 if is_mxfp4 else q3.shape[2]
+    out = q3.new_empty((q3.shape[0], q3.shape[1], cols), dtype=torch.float32, device=device)
+    if out.numel() > 0:
+        dequantize_mxfp_into(q3, s3, out, is_mxfp4=is_mxfp4)
+    return out
 
 
 class Mxfp4Tensor(QuantizedWeight):
@@ -129,6 +150,13 @@ class Mxfp4Tensor(QuantizedWeight):
 
     def _transcode_into(self, target: torch.Tensor) -> None:
         dequantize_mxfp_into(self.qdata, self.scale, target, is_mxfp4=True)
+
+    def _dequantize_chunk_fp32(
+        self, chunk: RowChunk = FULL_CHUNK, *, device: torch.device
+    ) -> torch.Tensor:
+        return _dequantize_mxfp_chunk_fp32(
+            self.qdata, self.scale, chunk, is_mxfp4=True, device=device
+        )
 
     def _validate_dequantized(self, out: torch.Tensor) -> None:
         validate_mxfp_dequantized(self.scale, out, format_name=self._format_name)
@@ -214,6 +242,13 @@ class Mxfp8Tensor(QuantizedWeight):
 
     def _transcode_into(self, target: torch.Tensor) -> None:
         dequantize_mxfp_into(self.qdata, self.scale, target, is_mxfp4=False)
+
+    def _dequantize_chunk_fp32(
+        self, chunk: RowChunk = FULL_CHUNK, *, device: torch.device
+    ) -> torch.Tensor:
+        return _dequantize_mxfp_chunk_fp32(
+            self.qdata, self.scale, chunk, is_mxfp4=False, device=device
+        )
 
     def _validate_dequantized(self, out: torch.Tensor) -> None:
         validate_mxfp_dequantized(self.scale, out, format_name=self._format_name)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Protocol, TypeGuard
 
@@ -157,6 +157,100 @@ def require_untransposed(weight: WeightStorageLike, operation: str) -> None:
         raise NotImplementedError(
             f"{type(weight).__name__} {operation} does not support a transposed weight"
         )
+
+
+# Default bounded-scratch budget for chunked FP32 weight quantization and CPU dequantization
+# (4M elements = 16 MiB in FP32, keeping scratch bounded and L2-hot on GPU).
+WEIGHT_CHUNK_ELEMENTS = 4 * 1024 * 1024
+
+
+def plan_slot_row_chunks(
+    num_slots: int,
+    rows: int,
+    cols: int,
+    *,
+    max_elements: int = WEIGHT_CHUNK_ELEMENTS,
+) -> tuple[int, int]:
+    """Return ``(slot_chunk, row_chunk)`` bounding chunk size to ``max_elements``."""
+    if num_slots <= 0 or rows <= 0 or cols <= 0:
+        return (0, 0)
+    max_rows = max(1, max_elements // cols)
+    row_chunk = min(rows, max_rows)
+    slot_chunk = min(num_slots, max(1, max_rows // rows))
+    return (slot_chunk, row_chunk)
+
+
+def iter_slot_row_chunks(
+    num_slots: int,
+    rows: int,
+    cols: int,
+    *,
+    max_elements: int = WEIGHT_CHUNK_ELEMENTS,
+    row_align: int = 1,
+) -> Iterator[tuple[int, int, int, int]]:
+    """Yield ``(s0, s1, r0, r1)`` chunks bounded to ``max_elements`` total elements.
+
+    Whole slots are batched when ``rows * cols <= max_elements``; otherwise slots are
+    visited one at a time in row slices. When ``row_align > 1`` and rows are split, each
+    row slice either spans whole ``row_align``-aligned blocks (plus any trailing partial
+    block) or stays within a single ``row_align`` block when ``max_elements // cols < row_align``.
+    """
+    slot_chunk, row_chunk = plan_slot_row_chunks(num_slots, rows, cols, max_elements=max_elements)
+    if slot_chunk == 0:
+        return
+    align = max(1, row_align)
+    for s0 in range(0, num_slots, slot_chunk):
+        s1 = min(num_slots, s0 + slot_chunk)
+        if row_chunk == rows or align == 1:
+            for r0 in range(0, rows, row_chunk):
+                yield s0, s1, r0, min(rows, r0 + row_chunk)
+            continue
+        step = (row_chunk // align) * align
+        r0 = 0
+        while r0 < rows:
+            if step > 0:
+                r1 = min(rows, r0 + step)
+            else:
+                r1 = min(rows, r0 + row_chunk, ((r0 // align) + 1) * align)
+            yield s0, s1, r0, r1
+            r0 = r1
+
+
+class RowChunk(NamedTuple):
+    """Optional slot slice and row slice/gather describing a 2-D/3-D weight chunk."""
+
+    slot_slice: slice | None = None
+    row_slice: slice | None = None
+    row_indices: torch.Tensor | None = None
+
+
+FULL_CHUNK = RowChunk()
+
+
+def select_slot_rows(
+    tensor: torch.Tensor,
+    chunk: RowChunk = FULL_CHUNK,
+    *,
+    is_stacked: bool,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Slice or gather 2-D/3-D rows into a 3-D ``[slots, rows, ...]`` view/chunk on ``device``."""
+    out = tensor[chunk.slot_slice] if (is_stacked and chunk.slot_slice is not None) else tensor
+    row_dim = 1 if is_stacked else 0
+    if chunk.row_indices is not None:
+        idx = (
+            chunk.row_indices
+            if chunk.row_indices.device == out.device
+            else chunk.row_indices.to(device=out.device)
+        )
+        out = out.index_select(row_dim, idx)
+    elif chunk.row_slice is not None:
+        out = out[:, chunk.row_slice] if is_stacked else out[chunk.row_slice]
+    if not is_stacked:
+        out = out.unsqueeze(0)
+    if device is not None and out.device != device:
+        out = out.to(device=device)
+    return out
 
 
 def canonicalize_slot_storage(tensor: torch.Tensor, *, stacked: bool) -> torch.Tensor:
@@ -759,8 +853,11 @@ def validate_plan_inputs(
 
 
 __all__ = [
+    "FULL_CHUNK",
+    "WEIGHT_CHUNK_ELEMENTS",
     "ConcatSlotSpan",
     "GatherSlotSpan",
+    "RowChunk",
     "SliceSpan",
     "SlotGrid",
     "SlotSpan",
@@ -773,6 +870,7 @@ __all__ = [
     "fixed_slot_slice_plans",
     "is_plain_tensor",
     "is_slot_contiguous",
+    "iter_slot_row_chunks",
     "merge_dense_slots_dim0",
     "merge_kind",
     "merge_slot_spec",
@@ -781,7 +879,9 @@ __all__ = [
     "parse_storage_tensors",
     "plan_dense_merge_dim0",
     "plan_grid_slice",
+    "plan_slot_row_chunks",
     "require_untransposed",
+    "select_slot_rows",
     "shard_grid_slots",
     "strided_2d_slot_span",
     "validate_col_slice_bounds",

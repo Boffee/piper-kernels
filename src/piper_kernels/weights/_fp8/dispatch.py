@@ -15,11 +15,10 @@ from piper_kernels._triton.grid import select_row_tile_config
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import autocast_disabled, is_fake_or_compiling
+from piper_kernels.weights._storage import iter_slot_row_chunks
 
 from .kernels import fp8_dequantize_kernel
 from .validation import Fp8Layout, resolve_fp8_layout
-
-_CPU_DEQUANT_CHUNK_ELEMENTS = 4 * 1024 * 1024
 
 
 def _decode_fp8_slice(
@@ -123,38 +122,29 @@ def dequantize_fp8_into(
         _launch_fp8_gpu(qdata, scale, out, layout)
         return
 
+    if out.numel() == 0:
+        return
     q3 = qdata.unsqueeze(0) if qdata.ndim == 2 else qdata
     s3 = scale.reshape(layout.scale_slots, layout.scale_m, layout.scale_k)
     o3 = out.unsqueeze(0) if out.ndim == 2 else out
     num_slots, rows, cols = int(o3.shape[0]), int(o3.shape[1]), int(o3.shape[2])
     bm = rows if layout.scale_m == 1 else int(layout.block_m)
     bk = cols if layout.scale_k == 1 else int(layout.block_k)
-    raw_chunk_rows = max(1, _CPU_DEQUANT_CHUNK_ELEMENTS // cols)
-    full_end = (rows // bm) * bm
-    step = (raw_chunk_rows // bm) * bm
     repeat_k = layout.scale_k > 1 and bk > 1
 
-    for s in range(num_slots):
-        s_slot = 0 if layout.scale_slots == 1 else s
-        r0 = 0
-        while r0 < rows:
-            if step > 0:
-                r1 = min(r0 + step, full_end) if r0 < full_end else rows
-            else:
-                r1 = min(r0 + raw_chunk_rows, ((r0 // bm) + 1) * bm, rows)
-            t0, t1 = r0 // bm, math.ceil(r1 / bm)
-            s_chunk = s3[s_slot : s_slot + 1, t0:t1, :]
-            decoded = _decode_fp8_slice(
-                q3[s : s + 1, r0:r1, :],
-                s_chunk,
-                block_m=bm,
-                block_k=bk,
-                repeat_m=(t1 - t0 > 1 and bm > 1),
-                repeat_k=repeat_k,
-                output_dtype=out.dtype,
-            )
-            o3[s, r0:r1, :].copy_(decoded.squeeze(0))
-            r0 = r1
+    for s0, s1, r0, r1 in iter_slot_row_chunks(num_slots, rows, cols, row_align=bm):
+        t0, t1 = r0 // bm, math.ceil(r1 / bm)
+        s_chunk = s3[:, t0:t1, :] if layout.scale_slots == 1 else s3[s0:s1, t0:t1, :]
+        decoded = _decode_fp8_slice(
+            q3[s0:s1, r0:r1, :],
+            s_chunk,
+            block_m=bm,
+            block_k=bk,
+            repeat_m=(t1 - t0 > 1 and bm > 1),
+            repeat_k=repeat_k,
+            output_dtype=out.dtype,
+        )
+        o3[s0:s1, r0:r1, :].copy_(decoded)
 
 
 __all__ = ["dequantize_fp8_into"]

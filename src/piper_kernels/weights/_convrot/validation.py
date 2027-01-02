@@ -9,9 +9,12 @@ import torch
 from piper_kernels._validation import (
     SUPPORTED_LOGICAL_DTYPES,
     in_fake_mode,
+    is_fake_or_compiling,
     require_strided,
     unwrap_functional,
 )
+from piper_kernels.weights._dispatch import QuantizedWeight
+from piper_kernels.weights._storage import is_plain_tensor, require_untransposed
 
 SUPPORTED_GROUP_SIZES = (16, 64, 256)
 
@@ -33,12 +36,19 @@ def validate_hp_weight(
     ndims: tuple[int, ...],
     prefix: str = "ConvRot INT8",
 ) -> None:
-    """Validate a high-precision weight for ConvRot quantization or encoding.
+    """Validate a dense or ``QuantizedWeight`` source for ConvRot quantization or encoding.
 
     ``ndims`` lists the accepted ranks: 2 for a linear weight, 3 for a stacked
     slot weight ``[num_slots, out, in]``, and 5 for an OI-DHW convolution weight.
     """
     validate_group_size(group_size)
+    if not is_plain_tensor(weight) and not isinstance(weight, QuantizedWeight):
+        raise TypeError(
+            f"{prefix} source weight must be a plain torch.Tensor or QuantizedWeight, "
+            f"got {type(weight).__name__}"
+        )
+    if isinstance(weight, QuantizedWeight):
+        require_untransposed(weight, "from_hp")
     if weight.ndim not in ndims:
         rank_labels = [f"{ndim}-D" for ndim in ndims]
         if len(rank_labels) <= 2:
@@ -57,6 +67,20 @@ def validate_hp_weight(
         raise ValueError(f"{prefix} high-precision weight must use strided layout")
     if weight.device.type == "meta":
         raise ValueError(f"{prefix} cannot quantize a meta tensor without values")
+    if isinstance(weight, QuantizedWeight):
+        if (
+            weight.cpu_validated_slots
+            and weight.device.type == "cpu"
+            and not is_fake_or_compiling((weight,))
+        ):
+            cpu_slots = {
+                name: val
+                for name in weight.cpu_validated_slots
+                if (val := getattr(weight, name)) is not None
+            }
+            weight.validate_cpu_slots(cpu_slots)
+        else:
+            weight._validate_storage_for_export()
     in_features = weight.shape[2] if weight.ndim == 3 else weight.shape[1]
     if in_features % group_size:
         raise ValueError(
@@ -89,7 +113,10 @@ def resolve_target_device(
     if target.type != "cuda":
         raise ValueError(f"{prefix} target device must be cpu or cuda, got {target}")
     if is_symbolic:
-        return torch.empty((0,), device=target).device if target.index is None else target
+        if target.index is not None:
+            return target
+        index = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        return torch.device("cuda", index)
     if not torch.cuda.is_available():
         raise ValueError(f"{prefix} target CUDA device is not available")
     index = torch.cuda.current_device() if target.index is None else target.index

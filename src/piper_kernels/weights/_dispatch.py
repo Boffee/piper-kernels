@@ -18,6 +18,8 @@ from piper_kernels._validation import (
     reject_autograd,
 )
 from piper_kernels.weights._storage import (
+    FULL_CHUNK,
+    RowChunk,
     SlotGrid,
     StoragePlan,
     WeightCapabilities,
@@ -867,6 +869,29 @@ class QuantizedWeight(torch.Tensor):
         raise NotImplementedError(
             f"{type(self).__name__} does not support transcoding into {type(target).__name__}"
         )
+
+    def _dequantize_chunk_fp32(
+        self,
+        chunk: RowChunk = FULL_CHUNK,
+        *,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Dequantize a 2-D/3-D chunk into 3-D FP32 ``[slots, rows, in]`` on ``device``."""
+        del chunk, device
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support chunked high-precision quantization"
+        )
+
+    def _rotated_chunk_fp32(
+        self,
+        chunk: RowChunk = FULL_CHUNK,
+        *,
+        group_size: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Optionally return a chunk already in ConvRot ``group_size`` FP32 basis."""
+        del chunk, group_size, device
+        return None
 
     def _empty_active_target(
         self,

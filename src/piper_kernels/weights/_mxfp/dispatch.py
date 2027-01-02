@@ -13,6 +13,7 @@ from piper_kernels._triton.grid import select_row_tile_config
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import autocast_disabled, is_fake_or_compiling
+from piper_kernels.weights._storage import iter_slot_row_chunks
 
 from .kernels import (
     MXFP_FORMAT_E2M1,
@@ -21,8 +22,6 @@ from .kernels import (
     mxfp_dequantize_kernel,
 )
 from .validation import MXFP_BLOCK_SIZE, UE8M0_NAN_CODE
-
-_CPU_DEQUANT_CHUNK_ELEMENTS = 4 * 1024 * 1024
 
 
 def _decode_ue8m0_torch(scale: torch.Tensor) -> torch.Tensor:
@@ -139,13 +138,10 @@ def dequantize_mxfp_into(
     s3 = scale.unsqueeze(0) if scale.ndim == 2 else scale
     o3 = out.unsqueeze(0) if out.ndim == 2 else out
     num_slots, rows, cols = int(o3.shape[0]), int(o3.shape[1]), int(o3.shape[2])
-    chunk_rows = max(1, _CPU_DEQUANT_CHUNK_ELEMENTS // cols)
-    for s in range(num_slots):
-        for r0 in range(0, rows, chunk_rows):
-            r1 = min(rows, r0 + chunk_rows)
-            o3[s, r0:r1].copy_(
-                _decode_mxfp_chunk(q3[s, r0:r1], s3[s, r0:r1], out.dtype, is_mxfp4=is_mxfp4)
-            )
+    for s0, s1, r0, r1 in iter_slot_row_chunks(num_slots, rows, cols):
+        o3[s0:s1, r0:r1].copy_(
+            _decode_mxfp_chunk(q3[s0:s1, r0:r1], s3[s0:s1, r0:r1], out.dtype, is_mxfp4=is_mxfp4)
+        )
 
 
 __all__ = ["dequantize_mxfp_into"]

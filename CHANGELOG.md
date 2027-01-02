@@ -7,6 +7,13 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.weights`: accepted any untransposed `QuantizedWeight` (`ConvRotInt8Tensor`,
+  `Fp8Tensor`, `Mxfp4Tensor`, `Mxfp8Tensor`, and `ConvRotTrellisTensor`) directly in
+  `ConvRotTrellisTensor.from_hp` and `ConvRotInt8Tensor.from_hp` via bounded-VRAM chunked FP32
+  streaming (including a zero-rotation rotated-space fast path when ConvRot sources match
+  `group_size`), avoiding full BF16/FP32 weight materialization in VRAM and host RAM; aligned
+  `ConvRotInt8Tensor.from_hp` finiteness checks to fail closed on 2-D, 3-D, and 5-D materialized
+  inputs alike.
 - `piper_kernels.attention`, `piper_kernels._residual`, `piper_kernels.ops`: eliminated eager
   VRAM regressions in streaming `projected_attention` by upgrading `apply_optional_residual` to
   zero-scratch Triton updates on eager GPU, adding fused `residual_add=` epilogue dispatch to
