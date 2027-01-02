@@ -24,6 +24,7 @@ from piper_kernels._norm.validation import (
 )
 from piper_kernels._validation import (
     check_tensor_mutability,
+    is_unfused_linear_inputs,
     require_strided,
     spans_overlap,
     strided_byte_span,
@@ -581,16 +582,20 @@ def _validate_prepared_int8_snapshot(
     _reject_autograd(prepared.scale, operator="ConvRot linear")
 
 
-def _validate_prepared_unquantized_snapshot(prepared: PreparedActivation) -> None:
+def _validate_prepared_unquantized_snapshot(
+    prepared: PreparedActivation, *, weight_label: str = "unquantized weight"
+) -> None:
     if (
         prepared.format != "unquantized"
+        or prepared.scale is not None
+        or prepared.group_size != 0
+        or prepared.input_scale_source is not None
         or prepared.data.dtype is not prepared.logical_dtype
         or prepared.data.layout is not torch.strided
         or tuple(prepared.data.shape) != (*prepared.leading_shape, prepared.in_features)
     ):
         raise ValueError(
-            f"Prepared activation format {prepared.format!r} is incompatible with "
-            "unquantized weight"
+            f"Prepared activation format {prepared.format!r} is incompatible with {weight_label}"
         )
 
 
@@ -599,6 +604,14 @@ def validate_prepared_compatibility(
     weight: torch.Tensor,
 ) -> None:
     """Verify ``prepared`` matches the format, group size, and input scale of ``weight``."""
+    if is_unfused_linear_inputs() and prepared.format == "unquantized":
+        weight_label = (
+            f"{type(weight).__name__} weight"
+            if isinstance(weight, QuantizedWeight)
+            else "unquantized weight"
+        )
+        _validate_prepared_unquantized_snapshot(prepared, weight_label=weight_label)
+        return
     if is_convrot_int8(weight):
         _validate_prepared_int8_snapshot(
             prepared,

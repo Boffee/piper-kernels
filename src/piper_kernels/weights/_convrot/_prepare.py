@@ -10,7 +10,7 @@ from __future__ import annotations
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._validation import reject_autograd, require_strided
+from piper_kernels._validation import is_unfused_linear_inputs, reject_autograd, require_strided
 from piper_kernels.weights._convrot.validation import (
     validate_activation_scale,
     validate_group_size,
@@ -150,8 +150,10 @@ def validate_prepare_for_weight(
         in_features_label=in_features_label,
         expected_in_features_label=expected_in_features_label,
     )
+    unfused = is_unfused_linear_inputs()
     if isinstance(prepare_for, QuantizedWeight):
-        return prepare_for._convrot_prepare_spec(operator=operator)
+        spec = prepare_for._convrot_prepare_spec(operator=operator)
+        return (0, None) if unfused else spec
     require_strided(prepare_for, name=f"{operator} prepare_for weight")
     if prepare_for.ndim == 3 and not is_slot_contiguous(prepare_for):
         raise ValueError(f"{operator} 3-D prepare_for weight must be contiguous per expert slot")

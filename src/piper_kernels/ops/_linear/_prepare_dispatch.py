@@ -21,6 +21,8 @@ from piper_kernels._validation import (
     autocast_disabled,
     in_fake_mode,
     is_fake_or_compiling,
+    is_unfused_linear_inputs,
+    tensors_may_overlap,
 )
 from piper_kernels.collectives import all_reduce
 from piper_kernels.weights._convrot.int8._norm import (
@@ -484,38 +486,32 @@ def prepare_validated_input(
     activation: Activation | None,
     norm_spec: NormSpec | None = None,
     collective_spec: CollectiveSpec | None = None,
+    *,
+    isolate_snapshot: bool = False,
 ) -> PreparedActivation:
     """Prepare a validated input tensor for unquantized, stacked, INT8, or Trellis weights."""
-    if is_convrot_int8(converted_weight):
-        return _prepare_convrot_int8(
-            converted_input,
-            logical_dtype=converted_weight.dtype,
-            leading_shape=leading_shape,
-            in_features=in_features,
-            group_size=converted_weight.group_size,
-            activation=activation,
-            input_scale_source=converted_weight.act_per_tensor_scale,
-            norm_spec=norm_spec,
-            collective_spec=collective_spec,
-        )
-
-    if is_convrot_trellis(converted_weight):
-        if converted_input.device.type not in ("cuda", "meta"):
-            raise ValueError(
-                "ConvRot Trellis input preparation requires a supported CUDA or ROCm GPU, "
-                f"got {converted_input.device}"
+    is_quantized = False
+    if is_convrot_int8(converted_weight) or is_convrot_trellis(converted_weight):
+        if not is_unfused_linear_inputs():
+            return _prepare_convrot_int8(
+                converted_input,
+                logical_dtype=converted_weight.dtype,
+                leading_shape=leading_shape,
+                in_features=in_features,
+                group_size=converted_weight.group_size,
+                activation=activation,
+                input_scale_source=(
+                    converted_weight.act_per_tensor_scale
+                    if is_convrot_int8(converted_weight)
+                    else None
+                ),
+                norm_spec=norm_spec,
+                collective_spec=collective_spec,
             )
-        return _prepare_convrot_int8(
-            converted_input,
-            logical_dtype=converted_weight.dtype,
-            leading_shape=leading_shape,
-            in_features=in_features,
-            group_size=converted_weight.group_size,
-            activation=activation,
-            input_scale_source=None,
-            norm_spec=norm_spec,
-            collective_spec=collective_spec,
+        require_quantized_linear_device(
+            converted_input, subject="ConvRot input preparation requires"
         )
+        is_quantized = True
 
     if converted_weight.ndim == 3:
         return _prepare_stacked_unquantized_input(
@@ -527,6 +523,11 @@ def prepare_validated_input(
             collective_spec,
         )
 
+    caller_tensors = (
+        converted_input,
+        None if norm_spec is None else norm_spec.residual,
+        None if norm_spec is None else norm_spec.norm_out,
+    )
     converted_input = apply_collective_norm_or_residual(converted_input, collective_spec, norm_spec)
     if collective_spec is not None and collective_spec.mailbox._is_warmup_only():
         return _empty_unquantized_prepared(
@@ -536,13 +537,30 @@ def prepare_validated_input(
             in_features=in_features,
         )
 
-    return _prepare_unquantized_activation(
+    prepared = _prepare_unquantized_activation(
         converted_input,
         converted_weight.dtype,
         leading_shape,
         in_features,
         activation,
     )
+    if (
+        isolate_snapshot
+        and is_quantized
+        and any(
+            t is not None
+            and (
+                prepared.data is t
+                or tensors_may_overlap(prepared.data, t, conservative_under_compile=True)
+            )
+            for t in caller_tensors
+        )
+    ):
+        prepared = replace(
+            prepared,
+            data=prepared.data.clone(memory_format=torch.contiguous_format),
+        )
+    return prepared
 
 
 def require_quantized_linear_device(
@@ -557,16 +575,17 @@ def require_quantized_linear_device(
         int8_backend.require_linear_target(device_tensor)
 
 
-def _weight_prep_descriptor(weight: torch.Tensor) -> PrepDescriptor:
-    if is_convrot_int8(weight):
-        return (
-            "convrot_int8",
-            weight.dtype,
-            weight.group_size,
-            weight.act_per_tensor_scale,
-        )
-    if is_convrot_trellis(weight):
-        return ("convrot_int8", weight.dtype, weight.group_size, None)
+def _weight_prep_descriptor(weight: torch.Tensor, *, unfused: bool = False) -> PrepDescriptor:
+    if not unfused:
+        if is_convrot_int8(weight):
+            return (
+                "convrot_int8",
+                weight.dtype,
+                weight.group_size,
+                weight.act_per_tensor_scale,
+            )
+        if is_convrot_trellis(weight):
+            return ("convrot_int8", weight.dtype, weight.group_size, None)
     return ("unquantized", weight.dtype, 0, None)
 
 
@@ -599,6 +618,7 @@ def convert_projection_specs(
     """Cast validated sibling weights/biases and count distinct input-preparation formats."""
     prepared_specs: list[PreparedSpec] = []
     unique_descriptors: list[PrepDescriptor] = []
+    unfused = is_unfused_linear_inputs()
     for weight, weight_dtype, bias, bias_dtype, in_features in validated_specs:
         converted_weight = cast_for_autocast(weight, weight_dtype)
         converted_bias = (
@@ -615,7 +635,7 @@ def convert_projection_specs(
             )
             else converted_bias.contiguous()
         )
-        descriptor = _weight_prep_descriptor(converted_weight)
+        descriptor = _weight_prep_descriptor(converted_weight, unfused=unfused)
         if not any(_descriptors_match(existing, descriptor) for existing in unique_descriptors):
             unique_descriptors.append(descriptor)
         prepared_specs.append((converted_weight, canonical_bias, in_features, descriptor))

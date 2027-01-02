@@ -30,6 +30,7 @@ from piper_kernels._residual import (
 from piper_kernels._validation import (
     is_aligned_inplace_pair,
     is_fake_or_compiling,
+    is_unfused_linear_inputs,
     tensors_may_overlap,
 )
 from piper_kernels.ops._linear._norm_dispatch import as_2d_view, can_view_2d
@@ -170,7 +171,8 @@ def can_use_convrot_int8_fast_path(
 ) -> bool:
     """Return whether both FFN weights can execute via the bounded ConvRot INT8 fast path."""
     return (
-        device_tensor.device.type == "cuda"
+        not is_unfused_linear_inputs()
+        and device_tensor.device.type == "cuda"
         and is_convrot_int8(gate_up_weight)
         and is_convrot_int8(down_weight)
     )
@@ -770,7 +772,8 @@ def _plan_generic_chunk_rows(
         return 0
     unfused_norm_bytes = (
         in_features * spec.input_dtype.itemsize
-        if norm is not None and not isinstance(gate_up_weight, QuantizedWeight)
+        if norm is not None
+        and (is_unfused_linear_inputs() or not isinstance(gate_up_weight, QuantizedWeight))
         else 0
     )
     resolved_chunk = resolve_generic_chunk_rows(

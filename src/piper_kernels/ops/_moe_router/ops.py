@@ -9,6 +9,7 @@ import torch
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._validation import PrevalidationSlot, reject_autograd
 from piper_kernels.weights._convrot._prepare import wrap_prepared_activation
+from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import dispatch
 from .validation import (
@@ -343,7 +344,7 @@ def moe_router(  # noqa: PLR0913
         group_size=convrot_group_size,
         scale=prep_scale,
         input_scale_source=convrot_input_scale,
-        clone_unquantized=prepare_for.ndim == 3,
+        clone_unquantized=(prepare_for.ndim == 3 or isinstance(prepare_for, QuantizedWeight)),
     )
     return topk_ids, topk_weights, prepared
 

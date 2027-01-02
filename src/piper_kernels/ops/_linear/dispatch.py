@@ -15,7 +15,11 @@ from piper_kernels._triton import runtime
 from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_options
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget
-from piper_kernels._validation import autocast_disabled, reject_autograd
+from piper_kernels._validation import (
+    autocast_disabled,
+    is_unfused_linear_inputs,
+    reject_autograd,
+)
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 from piper_kernels.weights._convrot.trellis.tensor import ConvRotTrellisTensor
 from piper_kernels.weights._dispatch import QuantizedWeight
@@ -258,7 +262,10 @@ def _execute_prepared_with_residual(
     if prepared.data.device.type == "meta":
         out_2d = residual_add.output.view(math.prod(residual_add.output.shape[:-1]), out_features)
         return out_2d[row_offset : row_offset + rows].view(*prepared.leading_shape, out_features)
-    if is_convrot_int8(weight):
+    if prepared.format == "unquantized":
+        proj = F.linear(prepared.data, weight, canonical_bias)
+        result = apply_residual_add(proj, residual_add, row_offset)
+    elif is_convrot_int8(weight):
         assert prepared.scale is not None
         result = int8_dispatch.require_linear_backend(prepared.data).linear_prepared_residual(
             prepared.data,
@@ -270,13 +277,11 @@ def _execute_prepared_with_residual(
             row_offset=row_offset,
         )
     else:
-        if is_convrot_trellis(weight):
-            assert prepared.scale is not None
-            proj = trellis_ops.run_prepared_linear(
-                prepared.data, prepared.scale, weight, canonical_bias
-            )
-        else:
-            proj = F.linear(prepared.data, weight, canonical_bias)
+        assert is_convrot_trellis(weight)
+        assert prepared.scale is not None
+        proj = trellis_ops.run_prepared_linear(
+            prepared.data, prepared.scale, weight, canonical_bias
+        )
         result = apply_residual_add(proj, residual_add, row_offset)
     torch.autograd.graph.increment_version(residual_add.output)
     return result
@@ -301,6 +306,11 @@ def _execute_prepared_into_out(
             f"Linear output buffer must be contiguous {expected_shape} "
             f"({prepared.logical_dtype}) on {prepared.data.device}"
         )
+    if prepared.format == "unquantized" and (
+        isinstance(weight, QuantizedWeight) or is_unfused_linear_inputs()
+    ):
+        out.copy_(F.linear(prepared.data, weight, canonical_bias))
+        return out
     if is_convrot_int8(weight):
         assert prepared.scale is not None
         int8_dispatch.require_linear_backend(prepared.data).linear_prepared(
@@ -377,14 +387,13 @@ def execute_validated_linear_prepared(
         )
     if out is not None:
         return _execute_prepared_into_out(prepared, weight, canonical_bias, out)
+    if prepared.format == "unquantized":
+        return F.linear(prepared.data, weight, canonical_bias)
     if is_convrot_int8(weight):
         return _execute_convrot_int8_prepared(prepared, weight, canonical_bias)
-    if is_convrot_trellis(weight):
-        assert prepared.scale is not None
-        return trellis_ops.run_prepared_linear(
-            prepared.data, prepared.scale, weight, canonical_bias
-        )
-    return F.linear(prepared.data, weight, canonical_bias)
+    assert is_convrot_trellis(weight)
+    assert prepared.scale is not None
+    return trellis_ops.run_prepared_linear(prepared.data, prepared.scale, weight, canonical_bias)
 
 
 def _group_batched_projections(
@@ -442,6 +451,13 @@ def execute_batched_projections(
     run_unquantized_projections: UnquantizedProjectionsOp,
 ) -> tuple[torch.Tensor, ...]:
     """Batch compatible sibling INT8, Trellis, and float projections into fused launches."""
+    if is_unfused_linear_inputs():
+        return tuple(
+            execute_validated_linear_prepared(prepared, weight, bias)
+            for (weight, bias, _in_f, _desc), (_prep_idx, prepared) in zip(
+                prepared_specs, prepared_per_spec, strict=True
+            )
+        )
     outputs: list[torch.Tensor | None] = [None] * len(prepared_specs)
     int8_groups, trellis_groups, float_groups = _group_batched_projections(
         prepared_specs, prepared_per_spec

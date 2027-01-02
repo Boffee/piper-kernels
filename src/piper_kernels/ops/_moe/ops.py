@@ -19,6 +19,7 @@ from piper_kernels._input_activations import (
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     is_fake_or_compiling,
+    is_unfused_linear_inputs,
     tensors_may_overlap,
     validate_workspace_bytes,
 )
@@ -375,6 +376,7 @@ def moe_ffn(  # noqa: PLR0913 - public MoE FFN API
     if accumulate and out is None:
         raise ValueError("accumulate=True requires a caller-owned out tensor")
     validate_workspace_bytes(workspace_bytes, operator="MoE")
+    is_unfused_linear_inputs()
 
     storage, logical_dtype, hidden_size, device, weight_format = validation.extract_weight_storage(
         gate_up_weight,
