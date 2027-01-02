@@ -309,7 +309,7 @@ def test_per_operand_dense_preparation_chunked_launch_matches_full(
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
-def test_prepare_query_slices_block_lengths_and_dense_context_rejects_block_lengths(head_dim):
+def test_prepare_query_slices_block_lengths_and_dense_context_validates_block_lengths(head_dim):
     if not sparse_piper_native_available():
         pytest.skip("requires native Piper attention")
     torch.manual_seed(750 + head_dim)
@@ -341,8 +341,11 @@ def test_prepare_query_slices_block_lengths_and_dense_context_rejects_block_leng
 
     prep_k = backend.prepare_key(k, block_lengths=lengths)
     prep_v = backend.prepare_value(v, block_lengths=lengths)
-    with pytest.raises(ValueError, match="does not support block_lengths"):
-        dispatch.build_dense_context(prep_k, prep_v, num_query_heads=2, backend=backend)
+    dense_bl_ctx = dispatch.build_dense_context(prep_k, prep_v, num_query_heads=2, backend=backend)
+    assert dense_bl_ctx.kernel_context.block_lengths is lengths
+    prep_v_no_bl = backend.prepare_value(v)
+    with pytest.raises(ValueError, match="block_lengths must match"):
+        dispatch.build_dense_context(prep_k, prep_v_no_bl, num_query_heads=2, backend=backend)
 
 
 @pytest.mark.gpu

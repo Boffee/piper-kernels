@@ -163,13 +163,16 @@ def _compile_nvidia_sparse(  # noqa: PLR0913
     [
         pytest.param(64, False, False, False, False, False, 1, id="d64-k64-base"),
         pytest.param(64, True, False, False, False, True, 4, id="d64-k128-skip-gqa4"),
+        pytest.param(64, True, True, False, False, True, 4, id="d64-k128-skip-bl-gqa4"),
         pytest.param(64, False, True, True, True, False, 1, id="d64-k64-all"),
         pytest.param(128, False, False, False, False, False, 1, id="d128-k64-base"),
         pytest.param(128, True, False, False, False, False, 1, id="d128-k128-base"),
         pytest.param(128, True, False, False, False, True, 4, id="d128-k128-skip-gqa4"),
+        pytest.param(128, True, True, False, False, True, 4, id="d128-k128-skip-bl-gqa4"),
         pytest.param(128, True, True, True, True, False, 1, id="d128-k128-all"),
         pytest.param(256, False, False, False, False, False, 1, id="d256-k64-base"),
         pytest.param(256, False, False, False, False, True, 4, id="d256-k64-skip-gqa4"),
+        pytest.param(256, False, True, False, False, True, 4, id="d256-k64-skip-bl-gqa4"),
         pytest.param(256, False, True, True, True, False, 1, id="d256-k64-all"),
     ],
 )

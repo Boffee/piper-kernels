@@ -1,9 +1,10 @@
-"""Unified GPU dispatch and streaming INT8 K/V execution for ``projected_attention``."""
+"""Unified GPU dispatch and streaming INT8 K/V execution for projected attention."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, replace
+from typing import cast
 
 import torch
 
@@ -53,12 +54,13 @@ from piper_kernels.weights._dispatch import QuantizedWeight
 
 from ._specs import (
     QUANTIZED_PARAM_DTYPES,
+    ProjectedAttentionPlan,
+    StreamPlan,
     is_static_int,
     optional_contiguous,
     resolve_coarse_key_blocks,
     resolve_neg_conj,
 )
-from .validation import ProjectedAttentionPlan
 
 _DEFAULT_QUERY_CHUNK_ROWS = 8192
 # Keep tiny decode/short-batch calls on unchunked linear_projections so sibling Q/K/V
@@ -70,6 +72,24 @@ def _contiguous_for_convrot_norm(tensor: torch.Tensor) -> torch.Tensor:
     """Resolve lazy views and ensure 2-D row-collapsible layout so ConvRot norm stays fused."""
     resolved = resolve_neg_conj(tensor)
     return resolved if collapse_2d_row_stride(resolved) is not None else resolved.contiguous()
+
+
+def _build_dense_stream_block_lengths(
+    active_streams: Sequence[StreamPlan], device: torch.device
+) -> torch.Tensor:
+    """Build per-K64-tile active lengths across unaligned dense streams in one allocation."""
+    total_tiles = sum(
+        (cast(int, s.seq_kv) + _PIPER_TILE_ROWS - 1) // _PIPER_TILE_ROWS for s in active_streams
+    )
+    lengths = torch.full((total_tiles,), _PIPER_TILE_ROWS, device=device, dtype=torch.int32)
+    tile_cursor = 0
+    for s in active_streams:
+        seq_kv = cast(int, s.seq_kv)
+        tile_cursor += (seq_kv + _PIPER_TILE_ROWS - 1) // _PIPER_TILE_ROWS
+        rem = seq_kv % _PIPER_TILE_ROWS
+        if rem != 0:
+            lengths[tile_cursor - 1].fill_(rem)
+    return lengths
 
 
 def _apply_qk_norm_rope(
@@ -209,9 +229,9 @@ def _prepare_single_qk(
 def _prepare_joint_qk(
     q_raw: torch.Tensor,
     k_raw: torch.Tensor,
-    plan: ProjectedAttentionPlan,
+    s_plan: StreamPlan,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    t = plan.transform
+    t = s_plan.transform
     q_needs = t.q_norm is not None or t.cos is not None
     k_needs = t.k_norm is not None or t.k_cos is not None
     if not q_needs and not k_needs:
@@ -220,7 +240,8 @@ def _prepare_joint_qk(
         q_needs
         and k_needs
         and (
-            plan.kv_is_primary or (not torch.compiler.is_compiling() and plan.seq_q == plan.seq_kv)
+            s_plan.kv_is_primary
+            or (not torch.compiler.is_compiling() and s_plan.seq_q == s_plan.seq_kv)
         )
         and t.k_cos is t.cos
         and t.k_sin is t.sin
@@ -419,9 +440,9 @@ def _slice_prepared_seq(prepared: PreparedActivation, start: int, stop: int) -> 
 
 
 def _slice_seq_residual(
-    plan: ProjectedAttentionPlan, *, batch: int, seq_q: int, start: int, stop: int
+    s_plan: StreamPlan, *, batch: int, seq_q: int, start: int, stop: int
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    res = plan.residual
+    res = s_plan.residual
     if res.residual is None:
         return None, None, None
     chunk_res = res.residual[:, start:stop]
@@ -437,14 +458,21 @@ def _can_use_streaming(plan: ProjectedAttentionPlan) -> bool:
         plan.is_meta_or_fake
         or torch.compiler.is_compiling()
         or not is_static_int(plan.batch)
-        or not is_static_int(plan.seq_q)
-        or not is_static_int(plan.seq_kv)
-        or not is_static_int(plan.in_features)
+        or not is_static_int(plan.total_seq_q)
+        or not is_static_int(plan.total_seq_kv)
         or (plan.workspace_bytes is not None and not is_static_int(plan.workspace_bytes))
         or (plan.window_left is not None and not is_static_int(plan.window_left))
         or (plan.window_right is not None and not is_static_int(plan.window_right))
     ):
         return False
+    for s in plan.streams:
+        if not s.is_empty and (
+            not is_static_int(s.seq_q)
+            or not is_static_int(s.seq_kv)
+            or not is_static_int(s.in_features)
+            or not is_static_int(s.block_offset)
+        ):
+            return False
     sp = plan.sparse
     if sp.config is not None:
         if (
@@ -456,8 +484,8 @@ def _can_use_streaming(plan: ProjectedAttentionPlan) -> bool:
         coarse_blocks = resolve_coarse_key_blocks(plan)
         if coarse_blocks is not None and coarse_blocks < sp.key_blocks:
             return False
-        return plan.seq_q >= _PIPER_TILE_ROWS
-    return plan.batch * plan.seq_q > _SMALL_BATCH_UNCHUNKED_ROWS and plan.seq_kv > 0
+        return plan.total_seq_q >= _PIPER_TILE_ROWS
+    return plan.batch * plan.total_seq_q > _SMALL_BATCH_UNCHUNKED_ROWS and plan.total_seq_kv > 0
 
 
 def _resolve_chunk_rows(
@@ -488,6 +516,7 @@ def _source_row_bytes(
 
 
 def _plan_streaming_q_chunk_rows(
+    s_plan: StreamPlan,
     plan: ProjectedAttentionPlan,
     *,
     pre_prepared_primary: bool,
@@ -495,29 +524,29 @@ def _plan_streaming_q_chunk_rows(
 ) -> int:
     """Choose an aligned Q chunk length capped at ``_DEFAULT_QUERY_CHUNK_ROWS`` and budget."""
     assert isinstance(plan.batch, int)
-    assert isinstance(plan.seq_q, int)
-    assert isinstance(plan.in_features, int)
+    assert isinstance(s_plan.seq_q, int)
+    assert isinstance(s_plan.in_features, int)
     unfused = is_unfused_linear_inputs()
-    batch, seq_q = plan.batch, plan.seq_q
+    batch, seq_q = plan.batch, s_plan.seq_q
     q_width, elem_bytes = plan.q_heads * plan.head_dim, plan.dtype.itemsize
-    w, t, sp = plan.weights, plan.transform, plan.sparse
-    is_sparse = sp.config is not None
+    w, t, res = s_plan.weights, s_plan.transform, s_plan.residual
+    is_sparse = plan.sparse.config is not None
     needs_unfused_q_copy = (t.q_norm is not None or t.cos is not None) and not (
         _can_fuse_qk_transform(t.q_norm, t.cos, t.sin)
     )
 
     attn_buf_bytes = 0 if reuse_target_for_attention else batch * q_width * elem_bytes
     attn_gate_bytes = 0 if w.attn_gate is None else batch * w.attn_gate.shape[0] * elem_bytes
-    coarse_gate_bytes = 0 if sp.coarse_gate_weight is None else batch * q_width * elem_bytes
+    coarse_gate_bytes = 0 if s_plan.coarse_gate_weight is None else batch * q_width * elem_bytes
     primary_chunk_bytes = (
         0
         if pre_prepared_primary
         else _source_row_bytes(
             batch,
-            plan.in_features,
+            s_plan.in_features,
             elem_bytes,
             isinstance(w.q, QuantizedWeight),
-            plan.norm is not None,
+            s_plan.norm is not None,
         )
     )
     q_prep_bytes = (
@@ -529,19 +558,19 @@ def _plan_streaming_q_chunk_rows(
     attn_peak = attn_gate_bytes + coarse_gate_bytes + attn_buf_bytes + batch * q_width
     fuses_o_residual = (
         not unfused
-        and plan.residual.residual is not None
+        and res.residual is not None
         and is_convrot_int8(w.o)
         and can_use_fused_residual(
             leading_shape=(batch, seq_q),
-            out_features=plan.out_features,
-            residual=plan.residual.residual,
-            residual_gate=plan.residual.gate,
-            residual_gate_indices=plan.residual.gate_indices,
+            out_features=s_plan.out_features,
+            residual=res.residual,
+            residual_gate=res.gate,
+            residual_gate_indices=res.gate_indices,
         )
     )
     o_prep_bytes = (
         batch * q_width * elem_bytes
-        if unfused and (w.attn_gate is not None or plan.attn_gate is not None)
+        if unfused and (w.attn_gate is not None or s_plan.attn_gate is not None)
         else 0
     ) + (batch * q_width if isinstance(w.o, QuantizedWeight) else 0)
     o_peak = (
@@ -549,8 +578,8 @@ def _plan_streaming_q_chunk_rows(
         + attn_gate_bytes
         + o_prep_bytes
         + (
-            batch * plan.out_features * elem_bytes
-            if unfused or (plan.residual.residual is not None and not fuses_o_residual)
+            batch * s_plan.out_features * elem_bytes
+            if unfused or (res.residual is not None and not fuses_o_residual)
             else 0
         )
     )
@@ -563,6 +592,7 @@ def _plan_streaming_q_chunk_rows(
 
 
 def _plan_streaming_kv_chunk_rows(
+    s_plan: StreamPlan,
     plan: ProjectedAttentionPlan,
     *,
     kv_source: torch.Tensor | PreparedActivation,
@@ -570,10 +600,10 @@ def _plan_streaming_kv_chunk_rows(
 ) -> int:
     """Choose a K64-aligned KV chunk length capped at ``_DEFAULT_QUERY_CHUNK_ROWS`` and budget."""
     assert isinstance(plan.batch, int)
-    assert isinstance(plan.seq_kv, int)
-    batch, seq_kv = plan.batch, plan.seq_kv
+    assert isinstance(s_plan.seq_kv, int)
+    batch, seq_kv = plan.batch, s_plan.seq_kv
     kv_width, elem_bytes = plan.kv_heads * plan.head_dim, plan.dtype.itemsize
-    w, t = plan.weights, plan.transform
+    w, t = s_plan.weights, s_plan.transform
     kv_in = int(
         kv_source.in_features if isinstance(kv_source, PreparedActivation) else kv_source.shape[-1]
     )
@@ -596,38 +626,40 @@ def _plan_streaming_kv_chunk_rows(
 
 
 def _prepare_streaming_primary(
-    input: torch.Tensor | PreparedActivation,  # noqa: A002
+    s_plan: StreamPlan,
     plan: ProjectedAttentionPlan,
     *,
     reuse_target_for_attention: bool,
 ) -> tuple[int, torch.Tensor | PreparedActivation, Norm | None]:
-    """Plan Q chunk size and prepare shared primary input (ConvRot INT8 or single-chunk norm)."""
-    assert isinstance(plan.seq_q, int)
+    """Plan Q chunk size and prepare one stream's primary input (ConvRot INT8 or full-seq norm)."""
+    assert isinstance(s_plan.seq_q, int)
+    source = s_plan.source
     unfused = is_unfused_linear_inputs()
-    w, sp = plan.weights, plan.sparse
+    w = s_plan.weights
     shared_self_weights: list[torch.Tensor] = [w.q, w.k, w.v]
     if w.attn_gate is not None:
         shared_self_weights.append(w.attn_gate)
-    if sp.coarse_gate_weight is not None:
-        shared_self_weights.append(sp.coarse_gate_weight)
+    if s_plan.coarse_gate_weight is not None:
+        shared_self_weights.append(s_plan.coarse_gate_weight)
     can_pre_prepare_primary = (
         not unfused
-        and plan.kv_is_primary
-        and not isinstance(input, PreparedActivation)
+        and s_plan.kv_is_primary
+        and not isinstance(source, PreparedActivation)
         and _all_share_convrot_prep(shared_self_weights)
     )
     chunk_q = _plan_streaming_q_chunk_rows(
+        s_plan,
         plan,
-        pre_prepared_primary=(isinstance(input, PreparedActivation) or can_pre_prepare_primary),
+        pre_prepared_primary=(isinstance(source, PreparedActivation) or can_pre_prepare_primary),
         reuse_target_for_attention=reuse_target_for_attention,
     )
 
-    if isinstance(input, PreparedActivation):
-        return chunk_q, input, None
+    if isinstance(source, PreparedActivation):
+        return chunk_q, source, None
     if can_pre_prepare_primary:
-        prep_in = _contiguous_for_convrot_norm(input) if plan.norm is not None else input
-        return chunk_q, prepare_input(prep_in, w.q, norm=plan.norm), None
-    if plan.kv_is_primary and plan.norm is not None and chunk_q == plan.seq_q:
+        prep_in = _contiguous_for_convrot_norm(source) if s_plan.norm is not None else source
+        return chunk_q, prepare_input(prep_in, w.q, norm=s_plan.norm), None
+    if s_plan.kv_is_primary and s_plan.norm is not None and chunk_q == s_plan.seq_q:
         norm_weight = (
             w.q
             if unfused
@@ -637,10 +669,10 @@ def _prepare_streaming_primary(
         )
         if norm_weight is not None:
             normed = prepare_input(
-                _contiguous_for_convrot_norm(input), norm_weight, norm=plan.norm
+                _contiguous_for_convrot_norm(source), norm_weight, norm=s_plan.norm
             ).data
             return chunk_q, normed, None
-    return chunk_q, input, plan.norm
+    return chunk_q, source, s_plan.norm
 
 
 def _apply_or_slice_qk_transform(
@@ -676,19 +708,20 @@ def _apply_or_slice_qk_transform(
 
 
 def _prepare_streaming_kv_context(
-    kv_source: torch.Tensor | PreparedActivation,
-    kv_norm: Norm | None,
+    active_streams: Sequence[StreamPlan],
+    kv_sources: Sequence[torch.Tensor | PreparedActivation],
+    kv_norms: Sequence[Norm | None],
     plan: ProjectedAttentionPlan,
     *,
     backend: SparsePiperBackend,
     coarse_key_blocks: int | None,
     need_summaries: bool,
 ) -> piper_dispatch.PreparedQuantizedSparsePiperContext:
-    """Stream K in chunks -> Piper INT8 (+ optional summaries), then V in chunks -> Piper INT8."""
+    """Stream all active streams' K -> Piper INT8 (+ summaries), then V -> Piper INT8 in-place."""
     assert isinstance(plan.batch, int)
-    assert isinstance(plan.seq_kv, int)
-    batch, seq_kv = plan.batch, plan.seq_kv
-    w, t, sp = plan.weights, plan.transform, plan.sparse
+    assert isinstance(plan.total_seq_kv, int)
+    batch = plan.batch
+    sp = plan.sparse
     is_sparse = sp.config is not None
     mean_pool = sp.config is not None and sp.config._routing_mode == MEAN_ROUTING
     summary_key_blocks = 0
@@ -696,68 +729,105 @@ def _prepare_streaming_kv_context(
         assert isinstance(sp.key_blocks, int)
         summary_key_blocks = sp.key_blocks if coarse_key_blocks is None else coarse_key_blocks
 
-    def _project_kv_chunk(
-        start: int, stop: int, weight: torch.Tensor, bias: torch.Tensor | None
-    ) -> torch.Tensor:
-        chunk_in, chunk_norm = _slice_streaming_source(
-            kv_source, kv_norm, batch=batch, seq_len=seq_kv, start=start, stop=stop
-        )
-        (proj,) = _project_siblings(chunk_in, [(weight, bias)], norm=chunk_norm)
-        return proj.view(batch, stop - start, plan.kv_heads, plan.head_dim)
+    if is_sparse:
+        kv_block_lengths = sp.block_lengths
+        kv_logical_seq = plan.total_seq_kv
+    elif len(active_streams) > 1 and any(
+        cast(int, s.seq_kv) % _PIPER_TILE_ROWS != 0 for s in active_streams[:-1]
+    ):
+        kv_block_lengths = _build_dense_stream_block_lengths(active_streams, plan.device)
+        kv_logical_seq = kv_block_lengths.numel() * _PIPER_TILE_ROWS
+    else:
+        kv_block_lengths = None
+        kv_logical_seq = plan.total_seq_kv
 
-    chunk_kv = _plan_streaming_kv_chunk_rows(plan, kv_source=kv_source, kv_norm=kv_norm)
-    k_transform = _resolve_fused_qk_transform(t.k_norm, t.k_cos, t.k_sin)
+    def _iter_kv_chunks(
+        kind: str,
+    ) -> Iterator[tuple[int, StreamPlan, int, int, int, torch.Tensor]]:
+        for stream_idx, (s_plan, kv_source, kv_norm, chunk_kv) in enumerate(
+            zip(active_streams, kv_sources, kv_norms, chunk_kvs, strict=True)
+        ):
+            assert isinstance(s_plan.seq_kv, int)
+            assert isinstance(s_plan.block_offset, int)
+            seq_kv, base_block = s_plan.seq_kv, s_plan.block_offset
+            weight, bias = (
+                (s_plan.weights.k, s_plan.weights.k_bias)
+                if kind == "k"
+                else (s_plan.weights.v, s_plan.weights.v_bias)
+            )
+            for kv_start in range(0, seq_kv, chunk_kv):
+                kv_end = min(kv_start + chunk_kv, seq_kv)
+                chunk_in, chunk_norm = _slice_streaming_source(
+                    kv_source, kv_norm, batch=batch, seq_len=seq_kv, start=kv_start, stop=kv_end
+                )
+                (proj,) = _project_siblings(chunk_in, [(weight, bias)], norm=chunk_norm)
+                yield (
+                    stream_idx,
+                    s_plan,
+                    base_block + kv_start // _PIPER_TILE_ROWS,
+                    kv_start,
+                    kv_end,
+                    proj.view(batch, kv_end - kv_start, plan.kv_heads, plan.head_dim),
+                )
+
+    chunk_kvs = [
+        _plan_streaming_kv_chunk_rows(s, plan, kv_source=src, kv_norm=nrm)
+        for s, src, nrm in zip(active_streams, kv_sources, kv_norms, strict=True)
+    ]
+    k_transforms = [
+        _resolve_fused_qk_transform(s.transform.k_norm, s.transform.k_cos, s.transform.k_sin)
+        for s in active_streams
+    ]
     prepared_k = piper_dispatch.allocate_key_operands(
         batch=batch,
         kv_heads=plan.kv_heads,
-        logical_sequence_length=seq_kv,
+        logical_sequence_length=kv_logical_seq,
         head_dim=plan.head_dim,
         device=plan.device,
         sparse_key_blocks=summary_key_blocks,
-        block_lengths=sp.block_lengths,
+        block_lengths=kv_block_lengths,
         emit_summaries=need_summaries,
         mean_pool_summary=mean_pool,
     )
-    for kv_start in range(0, seq_kv, chunk_kv):
-        kv_end = min(kv_start + chunk_kv, seq_kv)
+    for stream_idx, s_plan, block_off, kv_start, kv_end, raw_k in _iter_kv_chunks("k"):
+        assert isinstance(s_plan.seq_kv, int)
+        t = s_plan.transform
         k_chunk, chunk_k_transform = _apply_or_slice_qk_transform(
-            _project_kv_chunk(kv_start, kv_end, w.k, w.k_bias),
-            k_transform,
+            raw_k,
+            k_transforms[stream_idx],
             norm=t.k_norm,
             cos=t.k_cos,
             sin=t.k_sin,
             start=kv_start,
             stop=kv_end,
-            seq_len=seq_kv,
+            seq_len=s_plan.seq_kv,
         )
         backend.prepare_key(
             k_chunk.transpose(1, 2),
             sparse_key_blocks=summary_key_blocks,
-            block_lengths=sp.block_lengths,
+            block_lengths=kv_block_lengths,
             emit_summaries=need_summaries,
             mean_pool_summary=mean_pool,
             out=prepared_k,
-            global_block_offset=kv_start // _PIPER_TILE_ROWS,
+            global_block_offset=block_off,
             transform=chunk_k_transform,
         )
-        del k_chunk
+        del raw_k, k_chunk
 
     prepared_v = piper_dispatch.allocate_value_operands(
         batch=batch,
         kv_heads=plan.kv_heads,
-        logical_sequence_length=seq_kv,
+        logical_sequence_length=kv_logical_seq,
         head_dim=plan.head_dim,
         device=plan.device,
-        block_lengths=sp.block_lengths,
+        block_lengths=kv_block_lengths,
     )
-    for kv_start in range(0, seq_kv, chunk_kv):
-        kv_end = min(kv_start + chunk_kv, seq_kv)
-        v_chunk = _project_kv_chunk(kv_start, kv_end, w.v, w.v_bias)
+    for _, _, block_off, _, _, v_chunk in _iter_kv_chunks("v"):
         backend.prepare_value(
             v_chunk.transpose(1, 2),
-            block_lengths=sp.block_lengths,
+            block_lengths=kv_block_lengths,
             out=prepared_v,
-            global_block_offset=kv_start // _PIPER_TILE_ROWS,
+            global_block_offset=block_off,
         )
         del v_chunk
 
@@ -783,10 +853,10 @@ def _prepare_streaming_kv_context(
         prepared_v.value_mean,
         sp.config._ratio_profile,
         sp.key_blocks,
-        seq_kv,
+        kv_logical_seq,
         sp.config._routing_mode,
-        sp.block_lengths,
-        sp.coarse_scale,
+        kv_block_lengths,
+        None if coarse_key_blocks is None else sp.coarse_scale,
         coarse_key_blocks,
         sp.query_blocks,
         num_query_heads=plan.q_heads,
@@ -800,6 +870,7 @@ def _prepare_streaming_kv_context(
 def _project_streaming_q_chunk(
     q_source: torch.Tensor | PreparedActivation,
     q_norm: Norm | None,
+    s_plan: StreamPlan,
     plan: ProjectedAttentionPlan,
     *,
     q_start: int,
@@ -808,24 +879,23 @@ def _project_streaming_q_chunk(
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Project one query chunk (and optional projected attn/coarse gates) from ``q_source``."""
     assert isinstance(plan.batch, int)
-    assert isinstance(plan.seq_q, int)
+    assert isinstance(s_plan.seq_q, int)
     chunk_rows = q_end - q_start
     q_in_chunk, chunk_norm = _slice_streaming_source(
-        q_source, q_norm, batch=plan.batch, seq_len=plan.seq_q, start=q_start, stop=q_end
+        q_source, q_norm, batch=plan.batch, seq_len=s_plan.seq_q, start=q_start, stop=q_end
     )
     projs = iter(_project_siblings(q_in_chunk, q_specs, norm=chunk_norm))
     q_proj_chunk = next(projs)
-    if plan.weights.attn_gate is not None:
+    if s_plan.weights.attn_gate is not None:
         chunk_attn_gate: torch.Tensor | None = next(projs)
     else:
-        chunk_attn_gate = None if plan.attn_gate is None else plan.attn_gate[:, q_start:q_end]
-    sp = plan.sparse
-    if sp.coarse_gate_weight is not None:
+        chunk_attn_gate = None if s_plan.attn_gate is None else s_plan.attn_gate[:, q_start:q_end]
+    if s_plan.coarse_gate_weight is not None:
         chunk_coarse_gate: torch.Tensor | None = next(projs).view(
             plan.batch, chunk_rows, plan.q_heads, plan.head_dim
         )
-    elif sp.coarse_gate is not None:
-        raw_cg = resolve_neg_conj(sp.coarse_gate[:, q_start:q_end])
+    elif s_plan.coarse_gate is not None:
+        raw_cg = resolve_neg_conj(s_plan.coarse_gate[:, q_start:q_end])
         chunk_coarse_gate = raw_cg if raw_cg.stride(-1) == 1 else raw_cg.contiguous()
     else:
         chunk_coarse_gate = None
@@ -834,6 +904,7 @@ def _project_streaming_q_chunk(
 
 def _build_chunk_fused_residuals(
     slices: Sequence[tuple[int | None, torch.Tensor, torch.Tensor]],
+    s_plan: StreamPlan,
     plan: ProjectedAttentionPlan,
     chunk_rows: int,
     gate: torch.Tensor | None,
@@ -857,10 +928,10 @@ def _build_chunk_fused_residuals(
             target=target_view,
             leading_shape=tuple(target_view.shape[:-1]),
             rows=merged_2d.shape[0],
-            out_features=plan.out_features,
+            out_features=s_plan.out_features,
             residual_gate=s_gate,
             residual_gate_indices=s_idx,
-            python_indexing=plan.residual.python_indexing,
+            python_indexing=s_plan.residual.python_indexing,
         )
         if fused is None:
             return None
@@ -871,6 +942,7 @@ def _build_chunk_fused_residuals(
 def _finalize_streaming_chunk(
     attended_chunk: torch.Tensor,
     target_slice: torch.Tensor,
+    s_plan: StreamPlan,
     plan: ProjectedAttentionPlan,
     *,
     q_start: int,
@@ -879,12 +951,12 @@ def _finalize_streaming_chunk(
 ) -> None:
     """Project one attention chunk directly into ``target_slice`` (with optional fused residual)."""
     assert isinstance(plan.batch, int)
-    assert isinstance(plan.seq_q, int)
+    assert isinstance(s_plan.seq_q, int)
     batch, chunk_rows, q_heads, head_dim = attended_chunk.shape
     q_width, out_features = q_heads * head_dim, target_slice.shape[-1]
-    w, res = plan.weights, plan.residual
+    w, res = s_plan.weights, s_plan.residual
     chunk_res, chunk_res_gate, chunk_res_idx = _slice_seq_residual(
-        plan, batch=plan.batch, seq_q=plan.seq_q, start=q_start, stop=q_end
+        s_plan, batch=plan.batch, seq_q=s_plan.seq_q, start=q_start, stop=q_end
     )
 
     def _finalize_unfused() -> None:
@@ -931,7 +1003,7 @@ def _finalize_streaming_chunk(
         fused_adds = (None,) * len(slices)
     else:
         fused_adds = _build_chunk_fused_residuals(
-            slices, plan, chunk_rows, chunk_res_gate, chunk_res_idx
+            slices, s_plan, plan, chunk_rows, chunk_res_gate, chunk_res_idx
         )
         if fused_adds is None:
             _finalize_unfused()
@@ -963,6 +1035,7 @@ def _finalize_streaming_chunk(
 
 def _prepare_streaming_query_chunk(
     q_proj_chunk: torch.Tensor,
+    s_plan: StreamPlan,
     plan: ProjectedAttentionPlan,
     *,
     q_start: int,
@@ -973,10 +1046,16 @@ def _prepare_streaming_query_chunk(
 ) -> piper_dispatch.PreparedQueryOperands:
     """Apply optional Q-norm/RoPE (fused or fallback), summarize if sparse, and quantize Q."""
     assert isinstance(plan.batch, int)
-    assert isinstance(plan.seq_q, int)
-    t, sp = plan.transform, plan.sparse
+    assert isinstance(s_plan.seq_q, int)
+    assert isinstance(s_plan.block_offset, int)
+    t, sp = s_plan.transform, plan.sparse
+    is_sparse = sp.config is not None
     chunk_rows = q_end - q_start
-    block_offset = q_start // _PIPER_TILE_ROWS
+    block_offset = (
+        s_plan.block_offset + q_start // _PIPER_TILE_ROWS
+        if is_sparse
+        else q_start // _PIPER_TILE_ROWS
+    )
     q_bshd = q_proj_chunk.view(plan.batch, chunk_rows, plan.q_heads, plan.head_dim)
     q_bshd, chunk_transform = _apply_or_slice_qk_transform(
         q_bshd,
@@ -986,14 +1065,14 @@ def _prepare_streaming_query_chunk(
         sin=t.sin,
         start=q_start,
         stop=q_end,
-        seq_len=plan.seq_q,
+        seq_len=s_plan.seq_q,
     )
     mean_pool = sp.config is not None and sp.config._routing_mode == MEAN_ROUTING
     return backend.prepare_query(
         q_bshd.transpose(1, 2),
         plan.eff_scale,
         global_block_offset=block_offset,
-        block_lengths=sp.block_lengths,
+        block_lengths=sp.block_lengths if is_sparse else None,
         emit_summaries=need_summaries,
         mean_pool_summary=mean_pool,
         transform=chunk_transform,
@@ -1004,6 +1083,7 @@ def _launch_streaming_attention_chunk(
     context: piper_dispatch.PreparedQuantizedSparsePiperContext,
     prepared_q: piper_dispatch.PreparedQueryOperands,
     attended_chunk: torch.Tensor,
+    s_plan: StreamPlan,
     plan: ProjectedAttentionPlan,
     *,
     backend: SparsePiperBackend,
@@ -1013,12 +1093,14 @@ def _launch_streaming_attention_chunk(
 ) -> None:
     """Route (if sparse) and launch Piper attention for one streaming query chunk."""
     if plan.sparse.config is not None:
+        assert isinstance(s_plan.block_offset, int)
         local_attention, coarse_output = piper_dispatch.prepare_quantized_sparse_piper_query(
             context,
             prepared_q.data,
             prepared_q.scale,
             prepared_q.query_summary,
-            global_block_offset=q_start // _PIPER_TILE_ROWS,
+            global_block_offset=s_plan.block_offset + q_start // _PIPER_TILE_ROWS,
+            compute_coarse=chunk_coarse_gate is not None,
             validate=False,
         )
         piper_dispatch.launch_quantized_sparse_piper_attention(
@@ -1038,94 +1120,123 @@ def _launch_streaming_attention_chunk(
     )
 
 
-def _run_streaming(
-    input: torch.Tensor | PreparedActivation,  # noqa: A002
+def _empty_stream_output(s_plan: StreamPlan, plan: ProjectedAttentionPlan) -> torch.Tensor:
+    if s_plan.residual.out is not None:
+        return s_plan.residual.out
+    return torch.empty((plan.batch, 0, s_plan.out_features), device=plan.device, dtype=plan.dtype)
+
+
+def _finalize_stream_outputs(
+    computed_outputs: Sequence[torch.Tensor | None],
+    plan: ProjectedAttentionPlan,
+) -> tuple[torch.Tensor, ...]:
+    """Materialize empty streams and copy deferred aliased ``out`` buffers after all reads."""
+    final_outputs: list[torch.Tensor] = []
+    for idx, s_plan in enumerate(plan.streams):
+        if s_plan.is_empty:
+            final_outputs.append(_empty_stream_output(s_plan, plan))
+            continue
+        computed = computed_outputs[idx]
+        assert computed is not None
+        if s_plan.residual.out is not None and computed is not s_plan.residual.out:
+            s_plan.residual.out.copy_(computed)
+            final_outputs.append(s_plan.residual.out)
+        else:
+            final_outputs.append(computed)
+    return tuple(final_outputs)
+
+
+@dataclass(slots=True)
+class _StreamingStreamState:
+    """Mutable per-stream Stage 1 -> Stage 2 streaming state."""
+
+    chunk_q: int
+    q_source: torch.Tensor | PreparedActivation | None
+    q_norm: Norm | None
+    direct_out: bool
+    reuse_target: bool
+
+
+def _build_primary_proj_specs(
+    s_plan: StreamPlan, *, include_kv: bool
+) -> list[tuple[torch.Tensor, torch.Tensor | None]]:
+    """Assemble sibling linear specs for one stream's primary input."""
+    w = s_plan.weights
+    specs: list[tuple[torch.Tensor, torch.Tensor | None]] = [(w.q, w.q_bias)]
+    if include_kv:
+        specs.extend(((w.k, w.k_bias), (w.v, w.v_bias)))
+    if w.attn_gate is not None:
+        specs.append((w.attn_gate, w.attn_gate_bias))
+    if s_plan.coarse_gate_weight is not None:
+        specs.append((s_plan.coarse_gate_weight, s_plan.coarse_gate_bias))
+    return specs
+
+
+def _cat_streams(parts: list[torch.Tensor] | tuple[torch.Tensor, ...]) -> torch.Tensor:
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+
+
+def _split_streams(tensor: torch.Tensor, sizes: Sequence[int]) -> Sequence[torch.Tensor]:
+    return (tensor,) if len(sizes) == 1 else torch.split(tensor, list(sizes), dim=1)
+
+
+def _run_streaming_stream_queries(
+    s_plan: StreamPlan,
+    state: _StreamingStreamState,
     plan: ProjectedAttentionPlan,
     *,
+    context: piper_dispatch.PreparedQuantizedSparsePiperContext,
     backend: SparsePiperBackend,
+    dense_launch: piper_dispatch.DenseLaunchInputs | None,
 ) -> torch.Tensor:
-    """Stream K -> Piper INT8, V -> Piper INT8, then chunked Q -> attention -> O into target."""
+    """Execute Stage 2 (chunked Q -> attention -> O/residual) for one active stream."""
     assert isinstance(plan.batch, int)
-    assert isinstance(plan.seq_q, int)
-    assert isinstance(plan.seq_kv, int)
-    batch, seq_q, seq_kv = plan.batch, plan.seq_q, plan.seq_kv
+    assert isinstance(s_plan.seq_q, int)
+    batch, seq_q = plan.batch, s_plan.seq_q
     q_width = plan.q_heads * plan.head_dim
-    w, t, sp, res = plan.weights, plan.transform, plan.sparse, plan.residual
-    is_sparse = sp.config is not None
-    coarse_key_blocks = resolve_coarse_key_blocks(plan) if is_sparse else None
-    need_summaries = sp.config is not None and (
-        coarse_key_blocks is not None or not sp.config._ratio_profile.is_zero
-    )
+    t, res, sp = s_plan.transform, s_plan.residual, plan.sparse
+    target: torch.Tensor | None = res.out if state.direct_out else None
 
-    direct_out = res.out is not None and res.out.is_contiguous() and not res.out_aliases_operand
-    reuse_target_for_attention = (
-        not is_unfused_linear_inputs()
-        and res.residual is None
-        and plan.out_features >= q_width
-        and isinstance(w.o, QuantizedWeight)
-    )
-    chunk_q, q_source, q_norm = _prepare_streaming_primary(
-        input,
-        plan,
-        reuse_target_for_attention=reuse_target_for_attention,
-    )
-    kv_source = q_source if plan.kv_is_primary else plan.kv_source
-    kv_norm = q_norm if plan.kv_is_primary else None
-    context = _prepare_streaming_kv_context(
-        kv_source,
-        kv_norm,
-        plan,
-        backend=backend,
-        coarse_key_blocks=coarse_key_blocks,
-        need_summaries=need_summaries,
-    )
-    del kv_source
-
-    target: torch.Tensor | None = res.out if direct_out else None
-    q_specs: list[tuple[torch.Tensor, torch.Tensor | None]] = [(w.q, w.q_bias)]
-    if w.attn_gate is not None:
-        q_specs.append((w.attn_gate, w.attn_gate_bias))
-    if sp.coarse_gate_weight is not None:
-        q_specs.append((sp.coarse_gate_weight, sp.coarse_gate_bias))
-    dense_launch = (
-        None
-        if is_sparse
-        else piper_dispatch.resolve_dense_launch_inputs(
-            query_end=seq_q,
-            key_length=seq_kv,
-            is_causal=plan.is_causal,
-            window_left=plan.window_left,
-            window_right=plan.window_right,
-        )
-    )
+    q_specs = _build_primary_proj_specs(s_plan, include_kv=False)
     q_transform = _resolve_fused_qk_transform(t.q_norm, t.cos, t.sin)
+    need_q_summaries = sp.config is not None and (
+        s_plan.has_coarse_gate or not sp.config._ratio_profile.is_zero
+    )
 
-    for q_start in range(0, seq_q, chunk_q):
-        q_end = min(q_start + chunk_q, seq_q)
+    for q_start in range(0, seq_q, state.chunk_q):
+        q_end = min(q_start + state.chunk_q, seq_q)
         chunk_rows = q_end - q_start
+        assert state.q_source is not None
         q_proj_chunk, chunk_gate, chunk_coarse_gate = _project_streaming_q_chunk(
-            q_source, q_norm, plan, q_start=q_start, q_end=q_end, q_specs=q_specs
+            state.q_source,
+            state.q_norm,
+            s_plan,
+            plan,
+            q_start=q_start,
+            q_end=q_end,
+            q_specs=q_specs,
         )
-        if q_end == seq_q and q_source is not input:
-            q_source = input
+        if q_end == seq_q:
+            state.q_source = None
         prepared_q = _prepare_streaming_query_chunk(
             q_proj_chunk,
+            s_plan,
             plan,
             q_start=q_start,
             q_end=q_end,
             q_transform=q_transform,
             backend=backend,
-            need_summaries=need_summaries,
+            need_summaries=need_q_summaries,
         )
         del q_proj_chunk
 
         if target is None:
             target = torch.empty(
-                (batch, seq_q, plan.out_features), device=plan.device, dtype=plan.dtype
+                (batch, seq_q, s_plan.out_features), device=plan.device, dtype=plan.dtype
             )
         target_slice = target[:, q_start:q_end]
-        if reuse_target_for_attention:
-            storage = target_slice.view(batch, chunk_rows * plan.out_features)
+        if state.reuse_target:
+            storage = target_slice.view(batch, chunk_rows * s_plan.out_features)
             attended_chunk = storage[:, : chunk_rows * q_width].view(
                 batch, chunk_rows, plan.q_heads, plan.head_dim
             )
@@ -1139,6 +1250,7 @@ def _run_streaming(
             context,
             prepared_q,
             attended_chunk,
+            s_plan,
             plan,
             backend=backend,
             q_start=q_start,
@@ -1149,6 +1261,7 @@ def _run_streaming(
         _finalize_streaming_chunk(
             attended_chunk,
             target_slice,
+            s_plan,
             plan,
             q_start=q_start,
             q_end=q_end,
@@ -1157,115 +1270,252 @@ def _run_streaming(
         del attended_chunk, chunk_gate
 
     assert target is not None
-    if res.out is not None and target is not res.out:
-        res.out.copy_(target)
-        return res.out
     return target
 
 
-def _run_unchunked(
-    input: torch.Tensor | PreparedActivation,  # noqa: A002
+def _run_streaming(
     plan: ProjectedAttentionPlan,
-) -> torch.Tensor:
-    w, sp = plan.weights, plan.sparse
-    primary_specs: list[tuple[torch.Tensor, torch.Tensor | None]] = [(w.q, w.q_bias)]
-    if plan.kv_is_primary:
-        primary_specs.extend(((w.k, w.k_bias), (w.v, w.v_bias)))
-    if w.attn_gate is not None:
-        primary_specs.append((w.attn_gate, w.attn_gate_bias))
-    if sp.coarse_gate_weight is not None:
-        primary_specs.append((sp.coarse_gate_weight, sp.coarse_gate_bias))
+    *,
+    backend: SparsePiperBackend,
+) -> tuple[torch.Tensor, ...]:
+    """Stream K -> Piper INT8, V -> Piper INT8, then chunked Q -> attention -> O per stream."""
+    assert isinstance(plan.batch, int)
+    assert isinstance(plan.total_seq_q, int)
+    assert isinstance(plan.total_seq_kv, int)
+    q_width = plan.q_heads * plan.head_dim
+    sp = plan.sparse
+    is_sparse = sp.config is not None
+    coarse_key_blocks = resolve_coarse_key_blocks(plan) if is_sparse else None
+    need_k_summaries = sp.config is not None and (
+        coarse_key_blocks is not None or not sp.config._ratio_profile.is_zero
+    )
+    unfused = is_unfused_linear_inputs()
 
-    projs = iter(_project_siblings(input, primary_specs, norm=plan.norm))
+    active_indices = [i for i, s in enumerate(plan.streams) if not s.is_empty]
+    active_streams = [plan.streams[i] for i in active_indices]
+
+    states: list[_StreamingStreamState] = []
+    kv_sources: list[torch.Tensor | PreparedActivation] = []
+    kv_norms: list[Norm | None] = []
+    for s_plan in active_streams:
+        res = s_plan.residual
+        direct_out = res.out is not None and res.out.is_contiguous() and not res.out_aliases_operand
+        reuse_target = (
+            not unfused
+            and res.residual is None
+            and s_plan.out_features >= q_width
+            and isinstance(s_plan.weights.o, QuantizedWeight)
+        )
+        chunk_q, q_source, q_norm = _prepare_streaming_primary(
+            s_plan, plan, reuse_target_for_attention=reuse_target
+        )
+        states.append(
+            _StreamingStreamState(
+                chunk_q=chunk_q,
+                q_source=q_source,
+                q_norm=q_norm,
+                direct_out=direct_out,
+                reuse_target=reuse_target,
+            )
+        )
+        kv_sources.append(q_source if s_plan.kv_is_primary else s_plan.kv_source)
+        kv_norms.append(q_norm if s_plan.kv_is_primary else None)
+
+    context = _prepare_streaming_kv_context(
+        active_streams,
+        kv_sources,
+        kv_norms,
+        plan,
+        backend=backend,
+        coarse_key_blocks=coarse_key_blocks,
+        need_summaries=need_k_summaries,
+    )
+    del kv_sources, kv_norms
+
+    dense_launch = (
+        None
+        if is_sparse
+        else piper_dispatch.resolve_dense_launch_inputs(
+            query_end=plan.total_seq_q,
+            key_length=plan.total_seq_kv,
+            is_causal=plan.is_causal,
+            window_left=plan.window_left,
+            window_right=plan.window_right,
+        )
+    )
+
+    outputs: list[torch.Tensor | None] = [None] * len(plan.streams)
+    for idx, state in zip(active_indices, states, strict=True):
+        outputs[idx] = _run_streaming_stream_queries(
+            plan.streams[idx],
+            state,
+            plan,
+            context=context,
+            backend=backend,
+            dense_launch=dense_launch,
+        )
+
+    del context
+    return _finalize_stream_outputs(outputs, plan)
+
+
+def _project_unchunked_stream(
+    s_plan: StreamPlan, plan: ProjectedAttentionPlan
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Project Q/K/V (and optional attn/coarse gates) + apply QK-norm/RoPE for one stream."""
+    w = s_plan.weights
+    primary_specs = _build_primary_proj_specs(s_plan, include_kv=s_plan.kv_is_primary)
+    projs = iter(_project_siblings(s_plan.source, primary_specs, norm=s_plan.norm))
     q_proj = next(projs)
     k_proj, v_proj = (
         (next(projs), next(projs))
-        if plan.kv_is_primary
-        else _project_siblings(plan.kv_source, [(w.k, w.k_bias), (w.v, w.v_bias)], norm=None)
+        if s_plan.kv_is_primary
+        else _project_siblings(s_plan.kv_source, [(w.k, w.k_bias), (w.v, w.v_bias)], norm=None)
     )
-    resolved_attn_gate = next(projs) if w.attn_gate is not None else plan.attn_gate
-    coarse_gate_proj = next(projs) if sp.coarse_gate_weight is not None else None
+    attn_gate = next(projs) if w.attn_gate is not None else s_plan.attn_gate
+    coarse_gate = (
+        next(projs).view(plan.batch, s_plan.seq_q, plan.q_heads, plan.head_dim)
+        if s_plan.coarse_gate_weight is not None
+        else s_plan.coarse_gate
+    )
+    q_raw = q_proj.view(plan.batch, s_plan.seq_q, plan.q_heads, plan.head_dim)
+    k_raw = k_proj.view(plan.batch, s_plan.seq_kv, plan.kv_heads, plan.head_dim)
+    v = v_proj.view(plan.batch, s_plan.seq_kv, plan.kv_heads, plan.head_dim)
+    q, k = _prepare_joint_qk(q_raw, k_raw, s_plan)
+    return q, k, v, attn_gate, coarse_gate
 
-    q_raw = q_proj.view(plan.batch, plan.seq_q, plan.q_heads, plan.head_dim)
-    k_raw = k_proj.view(plan.batch, plan.seq_kv, plan.kv_heads, plan.head_dim)
-    v = v_proj.view(plan.batch, plan.seq_kv, plan.kv_heads, plan.head_dim)
-    q, k = _prepare_joint_qk(q_raw, k_raw, plan)
-    if sp.config is not None:
-        assert sp.key_blocks is not None
-        attended = sparse_piper_attention(
-            q,
-            k,
-            v,
-            sp.config,
-            sparse_key_blocks=sp.key_blocks,
-            sparse_query_blocks=sp.query_blocks,
-            scale=plan.eff_scale,
-            block_lengths=sp.block_lengths,
-            force_block_indices=sp.force_block_indices,
-            force_block_counts=sp.force_block_counts,
-            sinks=plan.sinks,
-        )
-        if sp.coarse_gate is not None or coarse_gate_proj is not None:
-            assert sp.coarse_scale is not None
-            if sp.coarse_gate is not None:
-                gate_tensor = sp.coarse_gate
-            else:
-                assert coarse_gate_proj is not None
-                gate_tensor = coarse_gate_proj.view(
-                    plan.batch, plan.seq_q, plan.q_heads, plan.head_dim
-                )
-            coarse = sparse_piper_coarse_residual(
-                q,
-                k,
-                v,
-                gate_tensor,
-                routing=sp.config.routing,
-                coarse_scale=sp.coarse_scale,
-                coarse_key_blocks=sp.coarse_key_blocks,
-                block_lengths=sp.block_lengths,
-            )
-            attended = (attended.float() + coarse.float()).to(dtype=attended.dtype)
-    else:
-        attended = piper_attention(
-            q,
-            k,
-            v,
+
+def _run_unchunked_attention(
+    q_all: torch.Tensor,
+    k_all: torch.Tensor,
+    v_all: torch.Tensor,
+    active_streams: Sequence[StreamPlan],
+    resolved_coarse_gates: Sequence[torch.Tensor | None],
+    plan: ProjectedAttentionPlan,
+) -> Sequence[torch.Tensor]:
+    """Run dense or sparse Piper attention (+ optional coarse residual) and split per stream."""
+    sp = plan.sparse
+    split_sizes = [cast(int, s.seq_q) for s in active_streams]
+    if sp.config is None:
+        attended_all = piper_attention(
+            q_all,
+            k_all,
+            v_all,
             scale=plan.eff_scale,
             is_causal=plan.is_causal,
             window_left=plan.window_left,
             window_right=plan.window_right,
             sinks=plan.sinks,
         )
-    proj = _project_output(attended, w.o, w.o_bias, attn_gate=resolved_attn_gate)
-    return apply_optional_residual(
-        proj,
-        residual=plan.residual.residual,
-        residual_gate=plan.residual.gate,
-        residual_gate_indices=plan.residual.gate_indices,
-        python_indexing=plan.residual.python_indexing,
-        out=plan.residual.out,
+        return _split_streams(attended_all, split_sizes)
+
+    assert sp.key_blocks is not None
+    attended_all = sparse_piper_attention(
+        q_all,
+        k_all,
+        v_all,
+        sp.config,
+        sparse_key_blocks=sp.key_blocks,
+        sparse_query_blocks=sp.query_blocks,
+        scale=plan.eff_scale,
+        block_lengths=sp.block_lengths,
+        force_block_indices=sp.force_block_indices,
+        force_block_counts=sp.force_block_counts,
+        sinks=plan.sinks,
+    )
+    if not any(g is not None for g in resolved_coarse_gates):
+        return _split_streams(attended_all, split_sizes)
+
+    assert sp.coarse_scale is not None
+    gate_all = _cat_streams(
+        [
+            g
+            if g is not None
+            else torch.zeros(
+                (plan.batch, s.seq_q, plan.q_heads, plan.head_dim),
+                device=plan.device,
+                dtype=plan.dtype,
+            )
+            for s, g in zip(active_streams, resolved_coarse_gates, strict=True)
+        ]
+    )
+    coarse_all = sparse_piper_coarse_residual(
+        q_all,
+        k_all,
+        v_all,
+        gate_all,
+        routing=sp.config.routing,
+        coarse_scale=sp.coarse_scale,
+        coarse_key_blocks=sp.coarse_key_blocks,
+        block_lengths=sp.block_lengths,
+    )
+    return tuple(
+        (att.float() + crs.float()).to(dtype=att.dtype) if g is not None else att
+        for att, crs, g in zip(
+            _split_streams(attended_all, split_sizes),
+            _split_streams(coarse_all, split_sizes),
+            resolved_coarse_gates,
+            strict=True,
+        )
     )
 
 
-def dispatch_projected_attention(
-    input: torch.Tensor | PreparedActivation,  # noqa: A002
+def _run_unchunked(plan: ProjectedAttentionPlan) -> tuple[torch.Tensor, ...]:
+    active_indices = [i for i, s in enumerate(plan.streams) if not s.is_empty]
+    active_streams = [plan.streams[i] for i in active_indices]
+    projected = [_project_unchunked_stream(s, plan) for s in active_streams]
+    qs, ks, vs, resolved_attn_gates, resolved_coarse_gates = zip(*projected, strict=True)
+    attended_parts = _run_unchunked_attention(
+        _cat_streams(qs),
+        _cat_streams(ks),
+        _cat_streams(vs),
+        active_streams,
+        resolved_coarse_gates,
+        plan,
+    )
+    computed_outputs: list[torch.Tensor | None] = [None] * len(plan.streams)
+    for k, idx in enumerate(active_indices):
+        s_plan = plan.streams[idx]
+        w, res = s_plan.weights, s_plan.residual
+        proj = _project_output(attended_parts[k], w.o, w.o_bias, attn_gate=resolved_attn_gates[k])
+        direct_out = res.out if (res.out is not None and not res.out_aliases_operand) else None
+        computed_outputs[idx] = apply_optional_residual(
+            proj,
+            residual=res.residual,
+            residual_gate=res.gate,
+            residual_gate_indices=res.gate_indices,
+            python_indexing=res.python_indexing,
+            out=direct_out,
+        )
+    return _finalize_stream_outputs(computed_outputs, plan)
+
+
+def dispatch_joint_projected_attention(
     plan: ProjectedAttentionPlan,
-) -> torch.Tensor:
-    """Execute a validated plan across unquantized and quantized weights on supported GPUs."""
-    ref_tensor = input.data if isinstance(input, PreparedActivation) else input
+    *,
+    operator: str = "joint_projected_attention",
+) -> tuple[torch.Tensor, ...]:
+    """Execute a validated single- or multi-stream plan across all weight formats on GPU."""
+    first_source = next(s.source for s in plan.streams if not s.is_empty)
+    ref_tensor = first_source.data if isinstance(first_source, PreparedActivation) else first_source
     if not plan.is_meta_or_fake:
         target = AcceleratorTarget.from_device(ref_tensor.device)
         if not piper_dispatch.supports_target(target):
             raise ValueError(
-                "projected_attention requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
+                f"{operator} requires a supported NVIDIA SM8x/SM12x or AMD RDNA4 GPU, "
                 f"got {ref_tensor.device}"
             )
     with autocast_disabled(plan.device):
         if _can_use_streaming(plan):
             backend = piper_dispatch.select_attention_backend(ref_tensor)
             if backend is not None:
-                return _run_streaming(input, plan, backend=backend)
-        return _run_unchunked(input, plan)
+                return _run_streaming(plan, backend=backend)
+        return _run_unchunked(plan)
 
 
-__all__ = ["dispatch_projected_attention"]
+def dispatch_projected_attention(plan: ProjectedAttentionPlan) -> torch.Tensor:
+    """Execute a validated single-stream plan across unquantized and quantized weights on GPU."""
+    return dispatch_joint_projected_attention(plan, operator="projected_attention")[0]
+
+
+__all__ = ["dispatch_joint_projected_attention", "dispatch_projected_attention"]

@@ -1,4 +1,31 @@
 [piper_kernels.attention]
+class AttentionStream:
+  def __init__(self, input: torch.Tensor | PreparedActivation, q_weight: torch.Tensor, k_weight: torch.Tensor, v_weight: torch.Tensor, o_weight: torch.Tensor, *, q_bias: torch.Tensor | None = None, k_bias: torch.Tensor | None = None, v_bias: torch.Tensor | None = None, o_bias: torch.Tensor | None = None, norm: Norm | None = None, q_norm: Norm | None = None, k_norm: Norm | None = None, cos: torch.Tensor | None = None, sin: torch.Tensor | None = None, attn_gate: torch.Tensor | None = None, attn_gate_weight: torch.Tensor | None = None, attn_gate_bias: torch.Tensor | None = None, coarse_gate: torch.Tensor | None = None, coarse_gate_weight: torch.Tensor | None = None, coarse_gate_bias: torch.Tensor | None = None, residual: torch.Tensor | None = None, residual_gate: torch.Tensor | None = None, residual_gate_indices: torch.Tensor | None = None, python_indexing: bool = True, out: torch.Tensor | None = None) -> None
+  field attn_gate: torch.Tensor | None
+  field attn_gate_bias: torch.Tensor | None
+  field attn_gate_weight: torch.Tensor | None
+  field coarse_gate: torch.Tensor | None
+  field coarse_gate_bias: torch.Tensor | None
+  field coarse_gate_weight: torch.Tensor | None
+  field cos: torch.Tensor | None
+  field input: torch.Tensor | PreparedActivation
+  field k_bias: torch.Tensor | None
+  field k_norm: Norm | None
+  field k_weight: torch.Tensor
+  field norm: Norm | None
+  field o_bias: torch.Tensor | None
+  field o_weight: torch.Tensor
+  field out: torch.Tensor | None
+  field python_indexing: bool
+  field q_bias: torch.Tensor | None
+  field q_norm: Norm | None
+  field q_weight: torch.Tensor
+  field residual: torch.Tensor | None
+  field residual_gate: torch.Tensor | None
+  field residual_gate_indices: torch.Tensor | None
+  field sin: torch.Tensor | None
+  field v_bias: torch.Tensor | None
+  field v_weight: torch.Tensor
 class SparseIndexerKeyCache:
   classmethod empty(cls, batch_size: int, max_blocks: int, head_dim: int, *, block_tokens: int = 4, tail_ring_size: int | None = None, rope_dim: int | None = None, dtype: torch.dtype = torch.bfloat16, tail_dtype: torch.dtype | None = None, rope_dtype: torch.dtype | None = None, device: torch.device | str | None = None) -> SparseIndexerKeyCache
   classmethod from_tensors(cls, pooled_keys: torch.Tensor, *, block_tokens: int = 4, tail_keys: torch.Tensor | None = None, tail_cos: torch.Tensor | None = None, tail_sin: torch.Tensor | None = None, key_scales: torch.Tensor | None = None) -> SparseIndexerKeyCache
@@ -43,6 +70,7 @@ class TrellisKVPagePool:
   property page_tokens -> int | torch.SymInt
   property value_bpw -> int | torch.SymInt
 def freeze_trellis_kv_pages_(key: torch.Tensor, value: torch.Tensor, pool: TrellisKVPagePool, page_ids: torch.Tensor) -> None
+def joint_projected_attention(streams: Sequence[AttentionStream], *, head_dim: int, scale: float | None = None, sparse: SparsePiperConfig | None = None, sparse_key_blocks: int | None = None, sparse_query_blocks: int | None = None, block_lengths: torch.Tensor | None = None, force_block_indices: torch.Tensor | None = None, force_block_counts: torch.Tensor | None = None, coarse_scale: float | None = None, coarse_key_blocks: int | None = None, workspace_bytes: int | None = None, sinks: torch.Tensor | None = None) -> tuple[torch.Tensor, ...]
 def merge_attention_lse(outputs: Sequence[torch.Tensor], lses: Sequence[torch.Tensor], *, sinks: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]
 def piper_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, scale: float | None = None, is_causal: bool = False, window_left: int | None = None, window_right: int | None = None, sinks: torch.Tensor | None = None, return_lse: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 def prepare_attention_qkv(query: torch.Tensor | None, key: torch.Tensor | None = None, *, cos: torch.Tensor | None = None, sin: torch.Tensor | None = None, value: torch.Tensor | None = None, q_norm: Norm | None = None, k_norm: Norm | None = None, positions: torch.Tensor | None = None, k_cache: torch.Tensor | None = None, v_cache: torch.Tensor | None = None, slot_indices: torch.Tensor | None = None, paged: bool = False, return_k: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None

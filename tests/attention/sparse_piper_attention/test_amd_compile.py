@@ -125,12 +125,15 @@ def _compile_attention(  # noqa: PLR0913
     [
         pytest.param(64, False, False, False, False, id="d64-base"),
         pytest.param(64, False, False, False, True, id="d64-skip"),
+        pytest.param(64, True, False, False, True, id="d64-skip-bl"),
         pytest.param(64, True, True, True, False, id="d64-all"),
         pytest.param(128, False, False, False, False, id="d128-base"),
         pytest.param(128, False, False, False, True, id="d128-skip"),
+        pytest.param(128, True, False, False, True, id="d128-skip-bl"),
         pytest.param(128, True, True, True, False, id="d128-all"),
         pytest.param(256, False, False, False, False, id="d256-base"),
         pytest.param(256, False, False, False, True, id="d256-skip"),
+        pytest.param(256, True, False, False, True, id="d256-skip-bl"),
         pytest.param(256, True, True, True, False, id="d256-all"),
     ],
 )

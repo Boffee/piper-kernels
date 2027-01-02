@@ -93,13 +93,13 @@ def validate_attention_launch(  # noqa: PLR0912, PLR0915
             query_block_count,
         )
     )
-    if has_block_lengths:
-        output_sequence_length = resolved_query_block_count * TILE_ROWS
-    elif query_state.logical_sequence_length is not None:
+    if query_state.logical_sequence_length is not None:
         output_sequence_length = min(
             resolved_query_block_count * TILE_ROWS,
             query_state.logical_sequence_length - query_block_offset * TILE_ROWS,
         )
+    elif has_block_lengths:
+        output_sequence_length = resolved_query_block_count * TILE_ROWS
     else:
         output_sequence_length = min(
             resolved_query_block_count * TILE_ROWS,

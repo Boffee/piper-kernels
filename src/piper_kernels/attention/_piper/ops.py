@@ -228,11 +228,12 @@ def piper_attention(
 class SparsePiperConfig:
     """Immutable per-head keep-ratio and routing configuration for sparse Piper Attention.
 
-    Construct once outside compiled regions and pass to :func:`sparse_piper_attention`
-    or :func:`projected_attention` so layers with different per-head keep ratios reuse
-    a single ``torch.compile`` graph (guarded only on head count, scalar/zero mode,
-    and routing policy). Runtime sparse profiles mark the op ``cudagraph_unsafe``;
-    use explicit CUDA graphs when fixed and recapture if the profile changes.
+    Construct once outside compiled regions and pass to :func:`sparse_piper_attention`,
+    :func:`projected_attention`, or :func:`joint_projected_attention` so layers with
+    different per-head keep ratios reuse a single ``torch.compile`` graph (guarded only
+    on head count, scalar/zero mode, and routing policy). Runtime sparse profiles mark
+    the op ``cudagraph_unsafe``; use explicit CUDA graphs when fixed and recapture if
+    the profile changes.
     """
 
     _ratio_profile: _SparsePiperRatioProfile
