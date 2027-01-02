@@ -356,13 +356,15 @@ def unfused_linear_inputs(enabled: bool = True) -> Generator[None]:
     - Composite 2-D projection ops (:func:`~piper_kernels.ops.linear`,
       :func:`~piper_kernels.ops.linear_projections`,
       :func:`~piper_kernels.attention.projected_attention`,
-      :func:`~piper_kernels.ops.ffn`, :func:`~piper_kernels.ops.moe_router`,
-      :func:`~piper_kernels.ops.hc_prepare`, :func:`~piper_kernels.ops.mhc_prepare`)
-      materialize pre-linear transforms (``norm``, ``input_gate``, ``activation``,
-      ``residual`` / ``mailbox``) in floating point and invoke
-      :func:`torch.nn.functional.linear` with the transformed tensor and weight
-      object (sharing one FP tensor across siblings in a call), while preserving
-      bounded streaming and row chunking.
+      :func:`~piper_kernels.ops.ffn`) materialize pre-linear transforms
+      (``norm``, ``input_gate``, ``activation``, ``residual`` / ``mailbox``) in
+      floating point and invoke :func:`torch.nn.functional.linear` with the
+      transformed tensor and weight object (sharing one FP tensor across siblings
+      in a call), while preserving bounded streaming and row chunking.
+      FP32-output routing/gate micro-ops (:func:`~piper_kernels.ops.moe_router`
+      logits, :func:`~piper_kernels.ops.hc_prepare`,
+      :func:`~piper_kernels.ops.mhc_prepare`) remain fused to preserve FP32
+      projection precision.
 
     Pass ``enabled=False`` to temporarily re-enable fused execution inside an outer
     ``unfused_linear_inputs()`` block. Eager-only: inside ``torch.compile``,

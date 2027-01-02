@@ -5,21 +5,13 @@ from __future__ import annotations
 from typing import overload
 
 import torch
-import torch.nn.functional as F  # noqa: N812
 
 from piper_kernels._input_activations import PreparedActivation
-from piper_kernels._validation import (
-    PrevalidationSlot,
-    autocast_disabled,
-    in_fake_mode,
-    is_unfused_linear_inputs,
-    reject_autograd,
-)
+from piper_kernels._validation import PrevalidationSlot, reject_autograd
 from piper_kernels.weights._convrot._prepare import wrap_prepared_activation
 from piper_kernels.weights._dispatch import QuantizedWeight
 
 from . import dispatch
-from .reference import moe_router_topk_reference
 from .validation import (
     MoERouterScoring,
     require_supported_moe_router_device,
@@ -297,7 +289,6 @@ def moe_router(  # noqa: PLR0913
         ``topk_ids`` (``int32``) and ``topk_weights`` (``float32``) have shape
         ``(*input.shape[:-1], top_k + S)``.
     """
-    unfused = is_unfused_linear_inputs()
     reject_autograd(
         input,
         weight,
@@ -326,59 +317,23 @@ def moe_router(  # noqa: PLR0913
         )
     tensors = (input, weight, bias, correction_bias, shared_gate_weight, convrot_input_scale)
     require_supported_moe_router_device(input.device)
-    if unfused:
-        if input.device.type == "cuda" and not in_fake_mode(tensors):
-            require_supported_moe_router_target(input.device)
-        if input.numel() == 0 or input.device.type == "meta":
-            topk_ids, topk_weights, prep_qdata, prep_scale = _alloc_router_outputs(
-                input, total_k=top_k + resolved_shared, convrot_group_size=0
-            )
-        else:
-            with autocast_disabled(input.device):
-                x_w = input.to(weight.dtype)
-                logits = F.linear(x_w, weight)
-                shared_logits = (
-                    None
-                    if shared_gate_weight is None
-                    else F.linear(
-                        x_w
-                        if shared_gate_weight.dtype is x_w.dtype
-                        else input.to(shared_gate_weight.dtype),
-                        shared_gate_weight,
-                    )
-                )
-                topk_ids, topk_weights = moe_router_topk_reference(
-                    logits,
-                    top_k=top_k,
-                    bias=bias,
-                    scoring=resolved_scoring,
-                    renormalize=renormalize,
-                    correction_bias=correction_bias,
-                    scaling_factor=resolved_scale,
-                    num_shared_experts=resolved_shared,
-                    shared_logits=shared_logits,
-                )
-            prep_qdata, prep_scale = input, None
-    else:
-        with _PREVALIDATED_MOE_ROUTER.bind(
-            tensors, (resolved_scoring, resolved_scale, resolved_shared, convrot_group_size)
-        ):
-            topk_ids, topk_weights, prep_qdata, prep_scale = (
-                torch.ops.piper_kernels.moe_router.default(
-                    input,
-                    weight,
-                    top_k,
-                    bias,
-                    resolved_scoring,
-                    renormalize,
-                    correction_bias,
-                    resolved_scale,
-                    resolved_shared,
-                    shared_gate_weight,
-                    convrot_group_size,
-                    convrot_input_scale,
-                )
-            )
+    with _PREVALIDATED_MOE_ROUTER.bind(
+        tensors, (resolved_scoring, resolved_scale, resolved_shared, convrot_group_size)
+    ):
+        topk_ids, topk_weights, prep_qdata, prep_scale = torch.ops.piper_kernels.moe_router.default(
+            input,
+            weight,
+            top_k,
+            bias,
+            resolved_scoring,
+            renormalize,
+            correction_bias,
+            resolved_scale,
+            resolved_shared,
+            shared_gate_weight,
+            convrot_group_size,
+            convrot_input_scale,
+        )
     if prepare_for is None:
         return topk_ids, topk_weights
     prepared = wrap_prepared_activation(
@@ -389,9 +344,7 @@ def moe_router(  # noqa: PLR0913
         group_size=convrot_group_size,
         scale=prep_scale,
         input_scale_source=convrot_input_scale,
-        clone_unquantized=(
-            prepare_for.ndim == 3 or (unfused and isinstance(prepare_for, QuantizedWeight))
-        ),
+        clone_unquantized=(prepare_for.ndim == 3 or isinstance(prepare_for, QuantizedWeight)),
     )
     return topk_ids, topk_weights, prepared
 

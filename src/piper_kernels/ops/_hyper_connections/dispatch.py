@@ -12,7 +12,6 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F  # noqa: N812
 import triton
-from torch.autograd import forward_ad
 
 from piper_kernels._norm import (
     collapse_1d_elem_stride,
@@ -31,11 +30,7 @@ from piper_kernels._tuning import row_reduction_num_warps
 from piper_kernels._validation import autocast_disabled, in_fake_mode
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
-from ._hc_int8_dispatch import (
-    hc_prepare_linear_fallback,
-    linear_for_hc_weight,
-    run_hc_prepare_int8,
-)
+from ._hc_int8_dispatch import run_hc_prepare_int8
 from ._stream_dispatch import (
     can_launch_stream_combine,
     can_launch_stream_step,
@@ -213,9 +208,7 @@ def apply_hc_prologue_standalone(x: torch.Tensor, prologue: HcPrologue) -> torch
     out_shape = residual.shape if residual is not None else x.shape
 
     all_tensors = (x, *prologue.tensors())
-    needs_grad = (torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)) or any(
-        forward_ad.unpack_dual(t).tangent is not None for t in all_tensors
-    )
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in all_tensors)
     is_empty = x.numel() == 0 or (residual is not None and residual.numel() == 0)
     if (x.device.type == "meta" or is_empty) and not needs_grad:
         if not apply_norm and residual is not None:
@@ -928,9 +921,7 @@ __all__ = [
     "can_launch_stream_step",
     "hc_gate_mix_triton",
     "hc_prepare_int8_triton",
-    "hc_prepare_linear_fallback",
     "hc_prepare_triton",
-    "linear_for_hc_weight",
     "mhc_prepare_triton",
     "resolve_backend",
     "stream_combine_triton",

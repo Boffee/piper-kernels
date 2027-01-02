@@ -20,7 +20,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.grid import warp32_launch_config
 from piper_kernels._triton.runtime import device_context
 from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
-from piper_kernels._validation import autocast_disabled, is_unfused_linear_inputs
+from piper_kernels._validation import autocast_disabled
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from .contracts import (
@@ -62,36 +62,39 @@ def _resolve_inject_mode(
     return 0, True
 
 
-def linear_for_hc_weight(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None,
-) -> torch.Tensor:
-    """Apply ``F.linear`` preserving weight identity across INT8 and mixed-dtype weights."""
-    if isinstance(weight, ConvRotInt8Tensor):
-        return F.linear(x, weight, bias)
-    x_in = x.to(weight.dtype)
-    if bias is None or bias.dtype is weight.dtype:
-        return F.linear(x_in, weight, bias)
-    if weight.dtype is torch.float32:
-        return F.linear(x_in, weight, bias.to(torch.float32))
-    return F.linear(x_in, weight, None).to(torch.float32) + bias.to(torch.float32)
-
-
 def _compute_external_inject(
     x_flat: torch.Tensor,
     inject_weight: torch.Tensor,
     inject_bias: torch.Tensor | None,
+    *,
+    leading_shape: tuple[int | torch.SymInt, ...],
+    num_streams: int | torch.SymInt,
 ) -> torch.Tensor:
     """Single shared fallback for unfused ``inject_weight`` (quantized, FP32, or strided)."""
     with autocast_disabled(x_flat.device):
-        return linear_for_hc_weight(x_flat, inject_weight, inject_bias).to(x_flat.dtype)
+        if isinstance(inject_weight, ConvRotInt8Tensor):
+            out = F.linear(x_flat, inject_weight, inject_bias)
+        elif inject_weight.dtype is torch.float32 and x_flat.dtype is not torch.float32:
+            out = torch.matmul(x_flat.to(torch.float32), inject_weight.transpose(0, 1))
+            if inject_bias is not None:
+                out = out + inject_bias.to(torch.float32)
+        elif inject_bias is not None and inject_bias.dtype is torch.float32:
+            flat_dim = x_flat.shape[-1]
+            out_2d = torch.mm(
+                x_flat.reshape(-1, flat_dim),
+                inject_weight.transpose(0, 1),
+                out_dtype=torch.float32,
+            )
+            out = (out_2d + inject_bias).reshape(*leading_shape, num_streams)
+        else:
+            out = F.linear(x_flat, inject_weight, inject_bias)
+        return out if out.dtype is x_flat.dtype else out.to(x_flat.dtype)
 
 
-def hc_prepare_linear_fallback(
+def _hc_prepare_int8_linear_fallback(
     x: torch.Tensor,
-    down_weight: torch.Tensor,
-    up_weight: torch.Tensor,
+    down_weight: ConvRotInt8Tensor,
+    up_weight: ConvRotInt8Tensor,
     *,
     down_bias: torch.Tensor | None,
     up_bias: torch.Tensor | None,
@@ -101,61 +104,62 @@ def hc_prepare_linear_fallback(
     down_scale: float | None,
     gate_mix_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Prefill / unfused fallback executing ``down``, ``up``, and ``inject`` via ``F.linear``."""
+    """Prefill / general fallback using ``F.linear`` and ``hc_gate_mix``."""
     leading_shape = x.shape[:-2]
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
     flat_dim = num_streams * hidden_dim
     x_flat = x.reshape(*leading_shape, flat_dim)
-    use_fp32_int8_wrap = (
-        not is_unfused_linear_inputs()
-        and x.dtype is torch.float16
-        and isinstance(down_weight, ConvRotInt8Tensor)
-        and isinstance(up_weight, ConvRotInt8Tensor)
-    )
-    if use_fp32_int8_wrap:
-        assert isinstance(down_weight, ConvRotInt8Tensor)
-        assert isinstance(up_weight, ConvRotInt8Tensor)
-        eff_down: torch.Tensor = ConvRotInt8Tensor.from_quantized(
-            down_weight.qdata,
-            down_weight.scale,
-            group_size=down_weight.group_size,
-            logical_dtype=torch.float32,
-            act_per_tensor_scale=down_weight.act_per_tensor_scale,
-        )
-        eff_up: torch.Tensor = ConvRotInt8Tensor.from_quantized(
-            up_weight.qdata,
-            up_weight.scale,
-            group_size=up_weight.group_size,
-            logical_dtype=torch.float32,
-            act_per_tensor_scale=up_weight.act_per_tensor_scale,
-        )
-        eff_x = x.to(torch.float32)
-        eff_x_flat = eff_x.reshape(*leading_shape, flat_dim)
-        eff_down_bias = None if down_bias is None else down_bias.to(torch.float32)
-        eff_up_bias = None if up_bias is None else up_bias.to(torch.float32)
-    else:
-        eff_down, eff_up = down_weight, up_weight
-        eff_x, eff_x_flat = x, x_flat
-        eff_down_bias, eff_up_bias = down_bias, up_bias
-
     with autocast_disabled(x.device):
-        x_down = (
-            eff_x_flat if isinstance(eff_down, ConvRotInt8Tensor) else eff_x_flat.to(eff_down.dtype)
-        )
-        if down_scale is None:
-            h_low = linear_for_hc_weight(x_down, eff_down, eff_down_bias)
+        if x.dtype is torch.float16:
+            down_f32 = ConvRotInt8Tensor.from_quantized(
+                down_weight.qdata,
+                down_weight.scale,
+                group_size=down_weight.group_size,
+                logical_dtype=torch.float32,
+                act_per_tensor_scale=down_weight.act_per_tensor_scale,
+            )
+            up_f32 = ConvRotInt8Tensor.from_quantized(
+                up_weight.qdata,
+                up_weight.scale,
+                group_size=up_weight.group_size,
+                logical_dtype=torch.float32,
+                act_per_tensor_scale=up_weight.act_per_tensor_scale,
+            )
+            x_f32 = x.to(torch.float32)
+            x_f32_flat = x_f32.reshape(*leading_shape, flat_dim)
+            if down_scale is None:
+                h_low = F.linear(
+                    x_f32_flat,
+                    down_f32,
+                    None if down_bias is None else down_bias.to(torch.float32),
+                )
+            else:
+                h_low = F.linear(x_f32_flat, down_f32, None) * down_scale
+                if down_bias is not None:
+                    h_low = h_low + down_bias.to(torch.float32)
+            if use_silu:
+                h_low = F.silu(h_low)
+            gate = F.linear(h_low, up_f32, None if up_bias is None else up_bias.to(torch.float32))
+            branch_in = gate_mix_fn(gate, x_f32).to(torch.float16)
         else:
-            h_low = linear_for_hc_weight(x_down, eff_down, None).to(torch.float32) * down_scale
-            if eff_down_bias is not None:
-                h_low = h_low + eff_down_bias.to(torch.float32)
-        if use_silu:
-            h_low = F.silu(h_low)
-        gate = linear_for_hc_weight(h_low.to(eff_up.dtype), eff_up, eff_up_bias)
-        branch_in = gate_mix_fn(gate, eff_x).to(x.dtype)
-        if inject_weight is None:
-            return branch_in
-        x_inj = x_down if not use_fp32_int8_wrap and x_down.dtype is inject_weight.dtype else x_flat
-        return branch_in, linear_for_hc_weight(x_inj, inject_weight, inject_bias).to(x.dtype)
+            if down_scale is None:
+                h_low = F.linear(x_flat, down_weight, down_bias)
+            else:
+                h_low = F.linear(x_flat, down_weight, None).to(torch.float32) * down_scale
+                if down_bias is not None:
+                    h_low = h_low + down_bias.to(torch.float32)
+            if use_silu:
+                h_low = F.silu(h_low)
+            if h_low.dtype is not x.dtype:
+                h_low = h_low.to(x.dtype)
+            gate = F.linear(h_low, up_weight, up_bias)
+            branch_in = gate_mix_fn(gate, x)
+    if inject_weight is None:
+        return branch_in
+    inject_logits = _compute_external_inject(
+        x_flat, inject_weight, inject_bias, leading_shape=leading_shape, num_streams=num_streams
+    )
+    return branch_in, inject_logits
 
 
 def _layout_supports_fused_int8(
@@ -194,6 +198,7 @@ def _finalize_inject_output(
     *,
     external_inj: bool,
     leading_shape: tuple[int | torch.SymInt, ...],
+    num_streams: int,
     flat_dim: int,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     if inject_weight is None:
@@ -203,6 +208,8 @@ def _finalize_inject_output(
             x.reshape(*leading_shape, flat_dim),
             inject_weight,
             inject_bias,
+            leading_shape=leading_shape,
+            num_streams=num_streams,
         )
     return branch_in, inj_out
 
@@ -381,6 +388,7 @@ def _launch_int8_m1(  # noqa: PLR0913
         inject_bias,
         external_inj=external_inj,
         leading_shape=leading_shape,
+        num_streams=num_streams,
         flat_dim=flat_dim,
     )
 
@@ -631,6 +639,7 @@ def _launch_int8_tc(  # noqa: PLR0913
         inject_bias,
         external_inj=external_inj,
         leading_shape=leading_shape,
+        num_streams=num_streams,
         flat_dim=flat_dim,
     )
 
@@ -666,7 +675,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
     if not _layout_supports_fused_int8(
         stream_source, down_weight, down_bias=down_bias, up_bias=up_bias, inject_bias=inject_bias
     ):
-        return hc_prepare_linear_fallback(
+        return _hc_prepare_int8_linear_fallback(
             _materialize_streams(),
             down_weight,
             up_weight,
@@ -742,7 +751,7 @@ def run_hc_prepare_int8(  # noqa: PLR0913
     if stream_strides is None or (
         concrete_rows is not None and not plan.allows_rows(concrete_rows)
     ):
-        return hc_prepare_linear_fallback(
+        return _hc_prepare_int8_linear_fallback(
             _materialize_streams(),
             down_weight,
             up_weight,
@@ -781,7 +790,5 @@ def run_hc_prepare_int8(  # noqa: PLR0913
 
 
 __all__ = [
-    "hc_prepare_linear_fallback",
-    "linear_for_hc_weight",
     "run_hc_prepare_int8",
 ]

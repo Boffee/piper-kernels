@@ -7,7 +7,6 @@ one exact mathematical contract.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Literal, overload
 
 import torch
@@ -238,8 +237,6 @@ def mhc_prepare_reference(
     sinkhorn_eps: float = 1e-6,
     sinkhorn_mode: SinkhornMode = "softmax_row_col",
     post_scale: float = 2.0,
-    project_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor]
-    | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Portable FP32 reference for Manifold-Constrained Hyper-Connections preparation."""
     with autocast_disabled(x.device):
@@ -250,13 +247,9 @@ def mhc_prepare_reference(
         x_f32 = x.to(torch.float32)
         x_flat = x_f32.reshape(*leading, flat_dim)
         rms = torch.rsqrt(x_flat.square().mean(dim=-1, keepdim=True) + norm_eps)
-        x_norm = x_flat * rms
-        if project_fn is not None:
-            phi = project_fn(x_norm, weight, bias).to(torch.float32)
-        else:
-            phi = torch.matmul(x_norm, weight.to(torch.float32).transpose(-1, -2))
-            if bias is not None:
-                phi = phi + bias.to(torch.float32)
+        phi = torch.matmul(x_flat * rms, weight.to(torch.float32).transpose(-1, -2))
+        if bias is not None:
+            phi = phi + bias.to(torch.float32)
 
         h_pre = torch.sigmoid(phi[..., :num_streams])
         h_post = post_scale * torch.sigmoid(phi[..., num_streams : 2 * num_streams])

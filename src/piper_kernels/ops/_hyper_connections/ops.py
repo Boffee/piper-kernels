@@ -8,12 +8,7 @@ import torch
 from torch.autograd import forward_ad
 
 from piper_kernels._norm.validation import Norm
-from piper_kernels._validation import (
-    PrevalidationSlot,
-    in_fake_mode,
-    is_unfused_linear_inputs,
-    reject_autograd,
-)
+from piper_kernels._validation import PrevalidationSlot, in_fake_mode, reject_autograd
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
 from . import dispatch
@@ -25,6 +20,7 @@ from .reference import (
     stream_step_reference,
 )
 from .validation import (
+    HcPrepareSpec,
     HcPrologue,
     ResidualScaleMode,
     SinkhornMode,
@@ -390,6 +386,76 @@ def _hc_gate_mix_safe(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     return hc_gate_mix_reference(gate, x)
 
 
+def _hc_prepare_convrot_int8(
+    x: torch.Tensor,
+    down_weight: ConvRotInt8Tensor,
+    up_weight: ConvRotInt8Tensor,
+    *,
+    down_bias: torch.Tensor | None,
+    up_bias: torch.Tensor | None,
+    inject_weight: torch.Tensor | None,
+    inject_bias: torch.Tensor | None,
+    spec: HcPrepareSpec,
+    activation: Literal["silu"] | None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    prologue = spec.prologue
+    stream_source = x if prologue is None else prologue.stream_source(x)
+    all_tensors = _collect_quant_check_tensors(
+        x,
+        down_weight,
+        up_weight,
+        down_bias=down_bias,
+        up_bias=up_bias,
+        inject_weight=inject_weight,
+        inject_bias=inject_bias,
+        prologue=prologue,
+    )
+    return_empty, is_compiling, can_triton = _check_runtime_mode(
+        x.device,
+        all_tensors,
+        op_name="hc_prepare",
+        needs_grad=False,
+        is_empty=stream_source.numel() == 0,
+    )
+    if return_empty:
+        return _empty_hc_prepare_output(x, stream_source, inject_weight=inject_weight)
+    if can_triton:
+        if is_compiling:
+            x = _resolve_neg_conj(x)
+            down_bias = _resolve_neg_conj(down_bias)
+            up_bias = _resolve_neg_conj(up_bias)
+            inject_bias = _resolve_neg_conj(inject_bias)
+            if prologue is not None:
+                prologue = prologue.resolve_neg_conj()
+            if not isinstance(inject_weight, ConvRotInt8Tensor):
+                inject_weight = _resolve_neg_conj(inject_weight)
+        return dispatch.hc_prepare_int8_triton(
+            x,
+            down_weight,
+            up_weight,
+            down_bias=down_bias,
+            up_bias=up_bias,
+            inject_weight=inject_weight,
+            inject_bias=inject_bias,
+            use_silu=spec.use_silu,
+            down_scale=spec.down_scale,
+            gate_mix_fn=_hc_gate_mix_safe,
+            prologue=prologue,
+        )
+    return _call_hc_prepare_reference(
+        x,
+        down_weight,
+        up_weight,
+        down_bias=down_bias,
+        up_bias=up_bias,
+        inject_weight=inject_weight,
+        inject_bias=inject_bias,
+        activation=activation,
+        down_scale=spec.down_scale,
+        prologue=prologue,
+    )
+
+
 @overload
 def hc_prepare(
     input: torch.Tensor,
@@ -535,15 +601,8 @@ def hc_prepare(  # noqa: PLR0913
         residual_scale_mode=residual_scale_mode,
         norm=norm,
     )
-    prologue = spec.prologue
-    stream_source = x if prologue is None else prologue.stream_source(x)
-    is_int8 = isinstance(down_weight, ConvRotInt8Tensor) and isinstance(
-        up_weight, ConvRotInt8Tensor
-    )
-    if is_int8:
-        assert isinstance(down_weight, ConvRotInt8Tensor)
-        assert isinstance(up_weight, ConvRotInt8Tensor)
-        all_tensors = _collect_quant_check_tensors(
+    if isinstance(down_weight, ConvRotInt8Tensor) and isinstance(up_weight, ConvRotInt8Tensor):
+        return _hc_prepare_convrot_int8(
             x,
             down_weight,
             up_weight,
@@ -551,17 +610,19 @@ def hc_prepare(  # noqa: PLR0913
             up_bias=up_bias,
             inject_weight=inject_weight,
             inject_bias=inject_bias,
-            prologue=prologue,
+            spec=spec,
+            activation=activation,
         )
-        needs_grad = False
-    else:
-        all_tensors = tuple(
-            t
-            for t in (x, down_weight, up_weight, down_bias, up_bias, inject_weight, inject_bias)
-            if t is not None
-        ) + (() if prologue is None else prologue.tensors())
-        needs_grad = _needs_autograd(all_tensors)
-    unfused = is_unfused_linear_inputs()
+
+    prologue = spec.prologue
+    stream_source = x if prologue is None else prologue.stream_source(x)
+
+    all_tensors = tuple(
+        t
+        for t in (x, down_weight, up_weight, down_bias, up_bias, inject_weight, inject_bias)
+        if t is not None
+    ) + (() if prologue is None else prologue.tensors())
+    needs_grad = _needs_autograd(all_tensors)
     return_empty, is_compiling, can_triton = _check_runtime_mode(
         x.device,
         all_tensors,
@@ -571,46 +632,7 @@ def hc_prepare(  # noqa: PLR0913
     )
     if return_empty:
         return _empty_hc_prepare_output(x, stream_source, inject_weight=inject_weight)
-    if unfused:
-        x_mat = x if prologue is None else dispatch.apply_hc_prologue_standalone(x, prologue)
-        return dispatch.hc_prepare_linear_fallback(
-            x_mat,
-            down_weight,
-            up_weight,
-            down_bias=down_bias,
-            up_bias=up_bias,
-            inject_weight=inject_weight,
-            inject_bias=inject_bias,
-            use_silu=spec.use_silu,
-            down_scale=spec.down_scale,
-            gate_mix_fn=_hc_gate_mix_safe if can_triton else hc_gate_mix_reference,
-        )
-    if is_int8 and can_triton:
-        assert isinstance(down_weight, ConvRotInt8Tensor)
-        assert isinstance(up_weight, ConvRotInt8Tensor)
-        if is_compiling:
-            x = _resolve_neg_conj(x)
-            down_bias = _resolve_neg_conj(down_bias)
-            up_bias = _resolve_neg_conj(up_bias)
-            inject_bias = _resolve_neg_conj(inject_bias)
-            if prologue is not None:
-                prologue = prologue.resolve_neg_conj()
-            if not isinstance(inject_weight, ConvRotInt8Tensor):
-                inject_weight = _resolve_neg_conj(inject_weight)
-        return dispatch.hc_prepare_int8_triton(
-            x,
-            down_weight,
-            up_weight,
-            down_bias=down_bias,
-            up_bias=up_bias,
-            inject_weight=inject_weight,
-            inject_bias=inject_bias,
-            use_silu=spec.use_silu,
-            down_scale=spec.down_scale,
-            gate_mix_fn=_hc_gate_mix_safe,
-            prologue=prologue,
-        )
-    if not is_int8 and prologue is not None and can_triton:
+    if prologue is not None and can_triton:
         x_streams = dispatch.apply_hc_prologue_standalone(x, prologue)
         ref_prologue: HcPrologue | None = None
     else:
@@ -748,7 +770,6 @@ def mhc_prepare(
     num_streams, hidden_dim = x.shape[-2], x.shape[-1]
     all_tensors = (x, weight) if bias is None else (x, weight, bias)
     needs_grad = _needs_autograd(all_tensors)
-    unfused = is_unfused_linear_inputs()
     return_empty, is_compiling, can_triton = _check_runtime_mode(
         x.device,
         all_tensors,
@@ -762,7 +783,7 @@ def mhc_prepare(
             torch.empty((*leading, num_streams, num_streams), dtype=torch.float32, device=x.device),
             torch.empty((*leading, num_streams), dtype=torch.float32, device=x.device),
         )
-    if not unfused and can_triton and dispatch.can_launch_mhc_prepare(x, weight, bias=bias):
+    if can_triton and dispatch.can_launch_mhc_prepare(x, weight, bias=bias):
         if is_compiling:
             x = _resolve_neg_conj(x)
             weight = _resolve_neg_conj(weight)
@@ -786,7 +807,6 @@ def mhc_prepare(
         sinkhorn_eps=resolved_sinkhorn_eps,
         sinkhorn_mode=resolved_sinkhorn_mode,
         post_scale=resolved_post_scale,
-        project_fn=dispatch.linear_for_hc_weight if unfused else None,
     )
 
 

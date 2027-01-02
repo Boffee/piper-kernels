@@ -28,10 +28,8 @@ from piper_kernels.ops import (
     PreparedActivation,
     ffn,
     grouped_dynamic_conv1d,
-    hc_prepare,
     linear,
     linear_projections,
-    mhc_prepare,
     moe_ffn,
     moe_router,
     norm,
@@ -198,16 +196,10 @@ def test_unfused_linear_inputs_rejects_torch_compile() -> None:
         return ffn(inp, w.repeat(2, 1), w)
 
     @torch.compile(backend="eager", fullgraph=True)
-    def run_router_compiled(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return moe_router(inp, w[:4], top_k=2)
-
-    @torch.compile(backend="eager", fullgraph=True)
-    def run_hc_compiled(inp: torch.Tensor) -> torch.Tensor:
-        return hc_prepare(inp, w[:32], w[:32].T)
-
-    @torch.compile(backend="eager", fullgraph=True)
-    def run_mhc_compiled(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return mhc_prepare(inp, torch.randn((8, 64), dtype=torch.float32))
+    def run_router_compiled(
+        inp: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, PreparedActivation]:
+        return moe_router(inp, w[:4], top_k=2, prepare_for=w)
 
     @torch.compile(backend="eager", fullgraph=True)
     def run_moe_ffn_compiled(inp: torch.Tensor) -> torch.Tensor:
@@ -246,7 +238,6 @@ def test_unfused_linear_inputs_rejects_torch_compile() -> None:
     # Pre-compile linear in fused mode, then invoke inside unfused_linear_inputs().
     torch.testing.assert_close(run_linear_compiled(x), F.linear(x, w))
 
-    x_hc = torch.randn((2, 2, 32), dtype=torch.bfloat16)
     x_3d = torch.randn((1, 2, 64), dtype=torch.bfloat16)
     q_meta_64 = torch.empty((1, 1, 1, 64), device="meta", dtype=torch.bfloat16)
     q_meta_128 = torch.empty((1, 1, 1, 128), device="meta", dtype=torch.bfloat16)
@@ -262,8 +253,6 @@ def test_unfused_linear_inputs_rejects_torch_compile() -> None:
             (run_dyn_conv_compiled, x_3d),
             (run_ring_kv_compiled, q_meta_64),
             (run_trellis_kv_compiled, q_meta_128),
-            (run_hc_compiled, x_hc),
-            (run_mhc_compiled, x_hc),
         ):
             with pytest.raises(RuntimeError, match="eager-only"):
                 compiled_fn(arg)
@@ -857,13 +846,24 @@ def test_unfused_moe_router_prepare_for_feeds_native_int8_moe_ffn() -> None:
             torch.testing.assert_close(prep_u.data, x, rtol=0, atol=0)
             out_u = moe_ffn(prep_u, w_gu, w_dn, ids_u, w_u)
 
-    assert len(obs.inputs_for(router_w)) == 1
-    assert len(obs.inputs_for(shared_gate_w)) == 1
-    assert obs.inputs_for(router_w)[0] is x
-    assert obs.inputs_for(shared_gate_w)[0] is x
-    assert "moe_router" not in obs.native_op_names
+    # Router stays fused in FP32 so top-k routing is bit-exact while prepare_for= emits FP.
+    assert "moe_router" in obs.native_op_names
     assert "moe_ffn" in obs.native_op_names
-    torch.testing.assert_close(out_u, out_ref, rtol=2e-2, atol=2e-2)
+    assert torch.equal(ids_u, ids_ref)
+    torch.testing.assert_close(w_u, w_ref, rtol=0, atol=0)
+    torch.testing.assert_close(out_u, out_ref, rtol=1e-2, atol=1e-2)
+
+    # Regression: BF16 router logits differing below 1 BF16 ULP still preserve FP32 expert choice.
+    x_prec = torch.zeros((1, hidden), device="cuda", dtype=torch.bfloat16)
+    x_prec[0, :2] = 1.0
+    rw_prec = torch.zeros((2, hidden), device="cuda", dtype=torch.bfloat16)
+    rw_prec[0, 0] = 1.0
+    rw_prec[1, 0] = 1.0
+    rw_prec[1, 1] = 1.0 / 256.0
+    with torch.inference_mode(), unfused_linear_inputs():
+        ids_prec, _, prep_prec = moe_router(x_prec, rw_prec, top_k=1, prepare_for=w_gu)
+    assert int(ids_prec.item()) == 1
+    assert prep_prec.format == "unquantized"
 
     # Mixed router_w (fp32) + shared_gate_w (bf16) + bias + Trellis 3-D prepare_for.
     router_w_f32 = router_w.float()
@@ -898,8 +898,7 @@ def test_unfused_moe_router_prepare_for_feeds_native_int8_moe_ffn() -> None:
             prepare_for=w_gu_t,
         )
         out_ref2 = moe_ffn(prep_ref2, w_gu_t, w_dn_t, ids_ref2, w_ref2)
-        obs2 = _LinearObserver()
-        with unfused_linear_inputs(), obs2:
+        with unfused_linear_inputs():
             ids_u2, w_u2, prep_u2 = moe_router(
                 x,
                 router_w_f32,
@@ -910,9 +909,9 @@ def test_unfused_moe_router_prepare_for_feeds_native_int8_moe_ffn() -> None:
             )
             out_u2 = moe_ffn(prep_u2, w_gu_t, w_dn_t, ids_u2, w_u2)
     assert prep_u2.format == "unquantized"
-    assert obs2.inputs_for(router_w_f32)[0].dtype is torch.float32
-    assert obs2.inputs_for(shared_gate_w)[0] is x
-    torch.testing.assert_close(out_u2, out_ref2, rtol=2e-2, atol=2e-2)
+    assert torch.equal(ids_u2, ids_ref2)
+    torch.testing.assert_close(w_u2, w_ref2, rtol=0, atol=0)
+    torch.testing.assert_close(out_u2, out_ref2, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.gpu
@@ -986,107 +985,3 @@ def test_unfused_ring_kv_trellis_kv_and_dynamic_conv_prepare_for() -> None:
         assert obs_conv.inputs_for(w_o)[0] is conv_prep.data
         torch.testing.assert_close(res_u, res_ref, rtol=0, atol=0)
         torch.testing.assert_close(conv_u, conv_ref, rtol=2e-2, atol=2e-2)
-
-
-# ---------------------------------------------------------------------------
-# Hyper-Connections (hc_prepare INT8 + BF16, mhc_prepare)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.gpu
-@_GPU_SKIP
-@pytest.mark.parametrize("weight_kind", ["int8", "int8_fp16", "bf16", "fp32"])
-@pytest.mark.parametrize("rows", [1, 4])
-def test_unfused_hc_prepare_exposes_down_up_and_inject_inputs(
-    weight_kind: str,
-    rows: int,
-) -> None:
-    torch.manual_seed(7)
-    num_streams, hidden, rank = 2, 64, 64
-    flat_dim = num_streams * hidden
-    act_dtype = torch.float16 if weight_kind == "int8_fp16" else torch.bfloat16
-    x = torch.randn((rows, num_streams, hidden), device="cuda", dtype=act_dtype)
-    res_ref = torch.randn_like(x)
-    res_u = res_ref.clone()
-    nw = torch.randn((hidden,), device="cuda", dtype=act_dtype)
-
-    def _w(out_f: int, in_f: int) -> torch.Tensor:
-        if weight_kind in ("int8", "int8_fp16"):
-            return _make_int8(out_f, in_f, dtype=act_dtype)
-        w_dtype = torch.float32 if weight_kind == "fp32" else act_dtype
-        return torch.randn((out_f, in_f), device="cuda", dtype=w_dtype) * 0.05
-
-    w_down = _w(rank, flat_dim)
-    w_up = _w(flat_dim, rank)
-    w_inj = _w(num_streams, flat_dim)
-    n_spec = Norm.rms(nw, eps=1e-6)
-
-    with torch.inference_mode():
-        branch_ref, inj_ref = hc_prepare(
-            x,
-            w_down,
-            w_up,
-            inject_weight=w_inj,
-            down_scale=0.5,
-            residual=res_ref,
-            norm=n_spec,
-        )
-        obs = _LinearObserver()
-        with unfused_linear_inputs(), obs:
-            branch_u, inj_u = hc_prepare(
-                x,
-                w_down,
-                w_up,
-                inject_weight=w_inj,
-                down_scale=0.5,
-                residual=res_u,
-                norm=n_spec,
-            )
-
-    expected_w_dtype = torch.float32 if weight_kind == "fp32" else act_dtype
-    for w in (w_down, w_up, w_inj):
-        seen = obs.inputs_for(w)
-        assert len(seen) == 1
-        assert seen[0].dtype is expected_w_dtype
-    assert obs.inputs_for(w_down)[0] is obs.inputs_for(w_inj)[0]
-    if weight_kind in ("int8", "int8_fp16"):
-        assert "convrot_int8_linear" in obs.native_op_names
-    assert "hc_prepare" not in obs.native_op_names
-    torch.testing.assert_close(res_u, res_ref, rtol=1e-2, atol=1e-2)
-    torch.testing.assert_close(branch_u, branch_ref, rtol=3e-2, atol=3e-2)
-    torch.testing.assert_close(inj_u, inj_ref, rtol=3e-2, atol=3e-2)
-
-
-@pytest.mark.gpu
-@_GPU_SKIP
-@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
-def test_unfused_mhc_prepare_exposes_normed_input(weight_dtype: torch.dtype) -> None:
-    torch.manual_seed(8)
-    num_streams, hidden = 4, 64
-    flat_dim = num_streams * hidden
-    x = torch.randn((3, num_streams, hidden), device="cuda", dtype=torch.bfloat16)
-    weight = (
-        torch.randn((num_streams * (num_streams + 2), flat_dim), device="cuda", dtype=weight_dtype)
-        * 0.05
-    )
-    bias = (
-        torch.randn((num_streams * (num_streams + 2),), device="cuda", dtype=torch.float32) * 0.01
-    )
-
-    with torch.inference_mode():
-        ref = mhc_prepare(x, weight, bias)
-        obs = _LinearObserver()
-        with unfused_linear_inputs(), obs:
-            actual = mhc_prepare(x, weight, bias)
-
-    seen = obs.inputs_for(weight)
-    assert len(seen) == 1
-    assert seen[0].shape == (3, flat_dim)
-    assert seen[0].dtype is weight_dtype
-    x_flat = x.float().reshape(3, flat_dim)
-    expected_normed = (x_flat * torch.rsqrt(x_flat.square().mean(dim=-1, keepdim=True) + 1e-6)).to(
-        weight_dtype
-    )
-    torch.testing.assert_close(seen[0], expected_normed, rtol=1e-2, atol=1e-2)
-    for a, r in zip(actual, ref, strict=True):
-        torch.testing.assert_close(a, r, rtol=1e-2, atol=1e-2)

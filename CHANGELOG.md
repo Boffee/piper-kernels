@@ -9,11 +9,11 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 - `piper_kernels.ops`: added the opt-in eager context manager `unfused_linear_inputs(enabled=True)`
   so linear-bearing operators (`prepare_input`, `linear`, `linear_projections`, `ffn`, `moe_ffn`,
-  `projected_attention`, `hc_prepare`, `mhc_prepare`, and all `prepare_for=` producers
-  `moe_router`, `ring_kv_attention`, `trellis_attention`, and `grouped_dynamic_conv1d`) materialize
-  pre-linear transforms (`norm`, `input_gate`, `activation`) in floating point and route 2-D
-  projections through `torch.nn.functional.linear` while executing natively on unquantized,
-  `ConvRotInt8Tensor`, and `ConvRotTrellisTensor` weights without dequantizing weights.
+  `projected_attention`, and all `prepare_for=` producers `moe_router`, `ring_kv_attention`,
+  `trellis_attention`, and `grouped_dynamic_conv1d`) materialize pre-linear transforms (`norm`,
+  `input_gate`, `activation`) in floating point and route 2-D projections through
+  `torch.nn.functional.linear` while executing natively on unquantized, `ConvRotInt8Tensor`, and
+  `ConvRotTrellisTensor` weights without dequantizing weights.
 
 ### Changed
 
