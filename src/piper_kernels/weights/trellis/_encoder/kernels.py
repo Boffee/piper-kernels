@@ -23,8 +23,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from .._decode.kernels import _decode_code_numerator_pair_i32
-from .._layout import (
+from .._constants import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
     BLOCK_SCALE_SHIFT,
@@ -32,6 +31,7 @@ from .._layout import (
     CODE_RECIPROCAL,
     STATE_BITS,
 )
+from .._decode.kernels import _decode_code_numerator_pair_i32
 
 _MIN_SCALE_TL = tl.constexpr(1e-8)
 _BLOCK_SCALE_MASK_TL = tl.constexpr(BLOCK_SCALE_MASK)

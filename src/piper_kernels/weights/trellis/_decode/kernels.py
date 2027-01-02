@@ -21,7 +21,7 @@ import triton
 import triton.language as tl
 
 from .._amd.backend import packed32_u24_dot4_2states_4w_int8
-from .._layout import (
+from .._constants import (
     BLOCK_SCALE_MASK,
     BLOCK_SCALE_ROUND,
     BLOCK_SCALE_SHIFT,

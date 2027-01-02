@@ -11,7 +11,7 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from .._layout import BLOCK_SCALE_MASK
+from .._constants import BLOCK_SCALE_MASK
 from .isa import (
     gluon_bpermute1_1src,
     gluon_bpermute2_1src,
