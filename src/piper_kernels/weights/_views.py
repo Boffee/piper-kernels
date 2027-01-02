@@ -9,10 +9,7 @@ import torch
 from torch._prims_common import infer_size
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
-from piper_kernels.weights._dispatch import (
-    QuantizedWeight,
-    unsupported_operation_dispatch,
-)
+from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._storage import require_untransposed
 
 
@@ -43,6 +40,29 @@ def _transpose_dispatch(
     return cast(torch.Tensor, return_and_correct_aliasing(func, args, kwargs, viewed))
 
 
+def _validate_slot_dim(
+    weight: QuantizedWeight,
+    dim: object,
+    operation: str,
+    *,
+    expected_ndim: int,
+    role: str,
+) -> None:
+    if type(dim) is not int:
+        raise TypeError(f"quantized weight {operation} dim must be a concrete integer")
+    require_untransposed(weight, operation)
+    if weight.ndim != expected_ndim:
+        raise NotImplementedError(
+            f"{type(weight).__name__} {operation} requires a {expected_ndim}-D weight"
+        )
+    if dim not in (-3, -2, -1, 0, 1, 2):
+        raise IndexError(f"dimension out of range for a {expected_ndim}-D quantized weight")
+    if dim % 3 != 0:
+        raise NotImplementedError(
+            f"{type(weight).__name__} {operation} only supports dim=0 ({role}), got dim={dim}"
+        )
+
+
 def _unsqueeze_dispatch(
     func: Callable[..., torch.Tensor],
     _types: tuple[type, ...],
@@ -51,20 +71,63 @@ def _unsqueeze_dispatch(
 ) -> torch.Tensor:
     weight = cast("QuantizedWeight", args[0])
     dim = args[1]
-    if type(dim) is not int:
-        raise TypeError("quantized weight unsqueeze dim must be a concrete integer")
-    require_untransposed(weight, "unsqueeze")
-    if weight.ndim != 2:
-        raise NotImplementedError(f"{type(weight).__name__} unsqueeze requires a 2-D weight")
-    if dim not in (-3, -2, -1, 0, 1, 2):
-        raise IndexError("dimension out of range for a 2-D quantized weight")
-    if dim % 3 != 0:
-        raise NotImplementedError(
-            f"{type(weight).__name__} unsqueeze only supports dim=0 (slot promotion), got dim={dim}"
-        )
+    _validate_slot_dim(weight, dim, "unsqueeze", expected_ndim=2, role="slot promotion")
     weight._validate_storage_for_export()
     viewed = weight._unsqueeze_slot()
     return cast(torch.Tensor, return_and_correct_aliasing(func, args, kwargs, viewed))
+
+
+def _select_dispatch(
+    func: Callable[..., torch.Tensor],
+    _types: tuple[type, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> torch.Tensor:
+    weight = cast("QuantizedWeight", args[0])
+    dim = args[1] if len(args) > 1 else kwargs["dim"]
+    index = args[2] if len(args) > 2 else kwargs["index"]
+    _validate_slot_dim(weight, dim, "select", expected_ndim=3, role="slot indexing")
+    weight._validate_storage_for_export()
+    viewed = weight._select_slot(index)
+    return cast(torch.Tensor, return_and_correct_aliasing(func, args, kwargs, viewed))
+
+
+def _slice_dispatch(
+    func: Callable[..., torch.Tensor],
+    _types: tuple[type, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> torch.Tensor:
+    weight = cast("QuantizedWeight", args[0])
+    dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
+    start = args[2] if len(args) > 2 else kwargs.get("start")
+    end = args[3] if len(args) > 3 else kwargs.get("end")
+    step = args[4] if len(args) > 4 else kwargs.get("step", 1)
+    _validate_slot_dim(weight, dim, "slice", expected_ndim=3, role="slot indexing")
+    if type(step) is int and step <= 0:
+        raise ValueError("slice step must be greater than zero")
+    if type(step) is not int or step != 1:
+        raise NotImplementedError(
+            f"{type(weight).__name__} slice only supports step=1, got step={step}"
+        )
+    weight._validate_storage_for_export()
+    viewed = weight._slice_slots(start, end)
+    return cast(torch.Tensor, return_and_correct_aliasing(func, args, kwargs, viewed))
+
+
+def _unbind_dispatch(
+    func: Callable[..., tuple[torch.Tensor, ...]],
+    _types: tuple[type, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[torch.Tensor, ...]:
+    weight = cast("QuantizedWeight", args[0])
+    dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
+    _validate_slot_dim(weight, dim, "unbind", expected_ndim=3, role="slot indexing")
+    weight._validate_storage_for_export()
+    weight._require_slot_indexing("unbind")
+    viewed = [weight._select_slot(i) for i in range(int(weight.shape[0]))]
+    return tuple(cast(list[torch.Tensor], return_and_correct_aliasing(func, args, kwargs, viewed)))
 
 
 def _same_shape_view_dispatch(
@@ -91,7 +154,14 @@ def _as_strided_dispatch(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> torch.Tensor:
-    """Support AOTAutograd replay of an alias, matrix transpose, or 2-D slot promotion."""
+    """Support AOTAutograd replay of aliases, transposes, and 2-D to 3-D slot promotions.
+
+    3-D ``dim=0`` slot views are intentionally not replayed via ``as_strided``: wrapper
+    subclasses hold a zero outer ``storage_offset`` (PyTorch 2.15's ``gen_alias_from_base``
+    double-adds non-zero outer offsets across ``__tensor_unflatten__``), so failing closed
+    prevents silent wrong-slot aliasing when returning a bare view from ``torch.compile``
+    while intermediate slot views inside compiled compute graphs trace directly.
+    """
     tensor = cast(QuantizedWeight, args[0])
     shape, strides = args[1:3]
     offset = args[3] if len(args) > 3 else kwargs.get("storage_offset")
@@ -166,7 +236,9 @@ def register_view_ops(cls: type[QuantizedWeight]) -> None:
     cls.implements(aten.clone.default)(_clone_dispatch)
     cls.implements(aten.contiguous.default)(_contiguous_dispatch)
     cls.implements_torch_function(torch.Tensor.contiguous)(_contiguous_dispatch)
-    cls.implements([aten.slice.Tensor, aten.select.int])(unsupported_operation_dispatch)
+    cls.implements(aten.select.int)(_select_dispatch)
+    cls.implements(aten.slice.Tensor)(_slice_dispatch)
+    cls.implements(aten.unbind.int)(_unbind_dispatch)
 
 
 __all__ = ["register_view_ops"]

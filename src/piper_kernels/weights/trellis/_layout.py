@@ -392,7 +392,7 @@ def validate_uniform_3d_slot_stride(
     slot_bytes = rows * row_bytes
     if num_slots <= 1 or slot_bytes <= 0:
         return
-    slot_stride = int(bitstreams.stride(0))
+    slot_stride = bitstreams.stride(0)
     if slot_stride < slot_bytes:
         raise ValueError(
             f"{prefix} uniform slot byte stride ({slot_stride}) must be at least "

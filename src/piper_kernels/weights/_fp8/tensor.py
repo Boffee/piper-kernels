@@ -196,6 +196,14 @@ class Fp8Tensor(QuantizedWeight):
     def _unsqueeze_slot(self) -> Self:
         return self._apply_fn_to_data(lambda value: value.unsqueeze(0))
 
+    def _require_slot_indexing(self, operation: str) -> None:
+        if self.scale.ndim == 0 or self.scale.shape[0] != self.qdata.shape[0]:
+            raise NotImplementedError(
+                f"Fp8Tensor 3-D slot {operation} requires per-slot scales "
+                "(scale.shape[0] == qdata.shape[0]); use slot_slice_plans() for "
+                "shared global-scalar weights"
+            )
+
     def _transcode_into(self, target: torch.Tensor) -> None:
         dequantize_fp8_into(self.qdata, self.scale, target, block_shape=self.block_shape)
 
