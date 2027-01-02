@@ -27,10 +27,7 @@ from piper_kernels.weights._convrot.validation import (
     validate_group_size,
     validate_hp_weight,
 )
-from piper_kernels.weights._dispatch import (
-    QuantizedWeight,
-    unsupported_operation_dispatch,
-)
+from piper_kernels.weights._dispatch import QuantizedWeight
 from piper_kernels.weights._matmul import register_matrix_ops
 from piper_kernels.weights._storage import (
     FULL_CHUNK,
@@ -779,14 +776,6 @@ class ConvRotTrellisTensor(QuantizedWeight):
 
 register_view_ops(ConvRotTrellisTensor)
 register_matrix_ops(ConvRotTrellisTensor)
-ConvRotTrellisTensor.implements(
-    [
-        torch.ops.aten.add_.Tensor,
-        torch.ops.aten.addmm_.default,
-        torch.ops.aten.new_zeros.default,
-        torch.ops.aten.split.Tensor,
-    ]
-)(unsupported_operation_dispatch)
 
 
 @ConvRotTrellisTensor.implements(torch.ops.aten.embedding.default)

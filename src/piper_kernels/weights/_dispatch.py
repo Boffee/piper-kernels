@@ -14,8 +14,11 @@ from piper_kernels._source_hash import package_source_digest
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels._validation import (
     SUPPORTED_LOGICAL_DTYPES,
+    check_tensor_mutability,
     in_fake_mode,
+    is_fake_or_compiling,
     reject_autograd,
+    tensors_may_overlap,
 )
 from piper_kernels.weights._storage import (
     FULL_CHUNK,
@@ -165,6 +168,43 @@ def _to_copy_dispatch(
     )
 
 
+def _same_strided_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return whether ``a`` and ``b`` address identical elements in identical order."""
+    if a is b:
+        return True
+    if is_fake_or_compiling((a, b)) or a.device.type == "meta" or b.device.type == "meta":
+        return False
+    if a.device != b.device or a.dtype is not b.dtype or tuple(a.shape) != tuple(b.shape):
+        return False
+    if a.numel() == 0:
+        return True
+    return a.data_ptr() == b.data_ptr() and all(
+        a.stride(d) == b.stride(d) for d, size in enumerate(a.shape) if size > 1
+    )
+
+
+def _validate_copy_overlap(
+    cls_name: str,
+    dst_items: Sequence[tuple[str, torch.Tensor]],
+    src_items: Sequence[tuple[str, torch.Tensor]],
+) -> None:
+    for idx, (name_a, dst_a) in enumerate(dst_items):
+        for name_b, dst_b in dst_items[idx + 1 :]:
+            if tensors_may_overlap(dst_a, dst_b):
+                raise RuntimeError(
+                    f"overlapping destination storage tensors {name_a!r} and {name_b!r} "
+                    f"in {cls_name} copy_"
+                )
+        for name_b, src_b in src_items:
+            if name_a == name_b and _same_strided_view(dst_a, src_b):
+                continue
+            if tensors_may_overlap(dst_a, src_b):
+                raise RuntimeError(
+                    f"overlapping storage tensors ({name_a!r} and {name_b!r}) in "
+                    f"{cls_name} copy_; clone() the source before copying"
+                )
+
+
 def _copy_dispatch(
     _func: Callable[..., torch.Tensor],
     _types: tuple[type, ...],
@@ -202,7 +242,9 @@ def _copy_dispatch(
             f"quantized weight storage tensors do not match: {sorted(dst_tensors)} "
             f"vs {sorted(src_tensors)}"
         )
-    for name, dst_val in dst_tensors.items():
+    dst_items = tuple(dst_tensors.items())
+    src_items = tuple(src_tensors.items())
+    for name, dst_val in dst_items:
         src_val = src_tensors[name]
         if dst_val.dtype is not src_val.dtype or tuple(dst_val.shape) != tuple(src_val.shape):
             raise ValueError(
@@ -210,10 +252,16 @@ def _copy_dispatch(
                 f"{type(dst_weight).__name__} copy_: "
                 f"{dst_val.dtype} {tuple(dst_val.shape)} vs {src_val.dtype} {tuple(src_val.shape)}"
             )
+        check_tensor_mutability(
+            dst_val,
+            name=f"{type(dst_weight).__name__} copy_ {name}",
+            allow_non_inference_view=True,
+        )
+    _validate_copy_overlap(type(dst_weight).__name__, dst_items, src_items)
 
-    for name, dst_val in dst_tensors.items():
+    for name, dst_val in dst_items:
         src_val = src_tensors[name]
-        if dst_val is not src_val:
+        if not _same_strided_view(dst_val, src_val):
             dst_val.copy_(src_val, non_blocking=non_blocking)
     return cast(torch.Tensor, dst_weight)
 

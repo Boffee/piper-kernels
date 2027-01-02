@@ -509,6 +509,68 @@ def test_inplace_copy_clone_contiguous_and_serialization_on_views(
         assert torch.equal(loaded.dequantize(torch.float32), view.dequantize(torch.float32))
 
 
+def test_copy_validates_overlap_and_mutability_before_mutating() -> None:
+    # 1. Overlapping scale while qdata is disjoint fails without partially mutating dst.qdata.
+    q_dst = torch.zeros((2, 4, 64), dtype=torch.int8)
+    q_src = torch.full((2, 4, 64), 7, dtype=torch.int8)
+    s_slab = torch.arange(3 * 4, dtype=torch.float32).reshape(3, 4, 1) + 1.0
+    s_before = s_slab.clone()
+    dst = ConvRotInt8Tensor(q_dst, s_slab[1:3], 64)
+    src = ConvRotInt8Tensor(q_src, s_slab[0:2], 64)
+    with pytest.raises(RuntimeError, match="overlapping storage tensors"):
+        dst.copy_(src)
+    assert torch.equal(q_dst, torch.zeros_like(q_dst))
+    assert torch.equal(s_slab, s_before)
+
+    # 2. Cross-tensor overlap (dst.qdata overlaps src.scale) fails before mutating dst.
+    slab = torch.zeros(1024, dtype=torch.uint8)
+    q_dst_c = slab[:256].view(torch.int8).view(4, 64)
+    s_src_c = slab[:16].view(torch.float32).view(4, 1)
+    s_src_c.fill_(3.25)
+    q_dst_before = q_dst_c.clone()
+    s_dst_c = torch.ones((4, 1), dtype=torch.float32)
+    dst_c = ConvRotInt8Tensor(q_dst_c, s_dst_c, 64)
+    src_c = ConvRotInt8Tensor(torch.full((4, 64), 11, dtype=torch.int8), s_src_c, 64)
+    with pytest.raises(RuntimeError, match="overlapping storage tensors"):
+        dst_c.copy_(src_c)
+    assert torch.equal(q_dst_c, q_dst_before)
+    assert torch.equal(s_dst_c, torch.ones_like(s_dst_c))
+
+    # 3. Overlapping destination storage tensors (dst.qdata overlaps dst.scale) fail closed.
+    dst_alias = ConvRotInt8Tensor(q_dst_c, s_src_c, 64)
+    src_clean = ConvRotInt8Tensor(torch.full((4, 64), 5, dtype=torch.int8), torch.ones(4, 1), 64)
+    with pytest.raises(RuntimeError, match="overlapping destination storage tensors"):
+        dst_alias.copy_(src_clean)
+    assert torch.equal(q_dst_c, q_dst_before)
+
+    # 4. Mixed inference-mode destination rejects outside inference_mode before mutating qdata.
+    q_dst_m = torch.zeros((4, 64), dtype=torch.int8)
+    with torch.inference_mode():
+        s_inf = torch.ones((4, 1), dtype=torch.float32)
+    dst_m = ConvRotInt8Tensor(q_dst_m, s_inf, 64)
+    src_m = ConvRotInt8Tensor(torch.full((4, 64), 9, dtype=torch.int8), torch.full((4, 1), 2.0), 64)
+    with pytest.raises(RuntimeError, match="Cannot mutate inference"):
+        dst_m.copy_(src_m)
+    assert torch.equal(q_dst_m, torch.zeros_like(q_dst_m))
+    assert torch.equal(s_inf, torch.ones_like(s_inf))
+
+    # 5. Valid disjoint same-slab copies, identical self-copies, and inference_mode view copies.
+    w_slab = _make_int8_3d(num_slots=4, padded=True, seed=303)
+    ref = w_slab.dequantize(torch.float32).clone()
+    with pytest.raises(RuntimeError, match="overlapping storage tensors"):
+        w_slab[1:3].copy_(w_slab[0:2])
+    assert torch.equal(w_slab.dequantize(torch.float32), ref)
+    w_slab.copy_(w_slab)
+    w_slab.detach().copy_(w_slab)
+    w_slab[1].copy_(w_slab[1])
+    assert torch.equal(w_slab.dequantize(torch.float32), ref)
+    w_slab[2:4].copy_(w_slab[0:2])
+    assert torch.equal(w_slab.dequantize(torch.float32)[2:4], ref[0:2])
+    with torch.inference_mode():
+        w_slab[0].copy_(w_slab[2])
+    assert torch.equal(w_slab.dequantize(torch.float32)[0], ref[0])
+
+
 def test_inference_mode_views_preserve_aliasing_and_inference_flag() -> None:
     w_outer = _make_int8_3d(num_slots=4, padded=True)
     with torch.inference_mode():

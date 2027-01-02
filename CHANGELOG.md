@@ -108,6 +108,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
   ~2.1× `M=96..128` SwiGLU FFN cliff (1.57–1.67× faster at `M=96..128`, 1.15–1.20× at
   `M=192..256`, and 1.04–1.05× at `M=1024..2048` with fused SwiGLU down to `M=1..32`).
 
+### Fixed
+
+- `piper_kernels.weights`: hardened `QuantizedWeight.copy_` to validate destination mutability
+  (including mixed inference-mode buffers) and multi-buffer storage overlap before mutating any
+  storage tensor, preventing partial or cross-tensor corruption on overlapping byte-slab copies
+  while skipping redundant identical self-copies; removed redundant `unsupported_operation_dispatch`
+  registrations on `ConvRotTrellisTensor`.
+
 ## [0.14.2] - 2027-01-01
 
 ### Changed
