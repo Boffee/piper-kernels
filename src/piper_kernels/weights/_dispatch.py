@@ -357,8 +357,9 @@ class QuantizedWeight(torch.Tensor):
     ``select(0, i)`` -> 2-D view, ``w[a:b]`` / ``narrow(0, ...)`` with ``step=1`` -> 3-D
     view, and ``torch.unbind(w, 0)`` / iteration -> tuple of 2-D views; intermediate views
     trace under ``torch.compile`` while bare compiled returns fail closed via ``as_strided``;
-    variable-row ``ConvRotTrellisTensor`` with ``row_offsets`` raises ``NotImplementedError``—
-    use :meth:`slot_slice_plans` with ``cpu_slots`` instead). Use
+    variable-row ``ConvRotTrellisTensor`` with ``row_offsets`` and shared global-scalar 3-D
+    ``Fp8Tensor`` raise ``NotImplementedError``—use :meth:`slot_slice_plans` with
+    ``cpu_slots`` instead). Use
     ``load_state_dict(..., assign=True)`` to preserve wrapped storage and register subclasses
     with ``torch.serialization.safe_globals`` for ``weights_only=True``.
     """

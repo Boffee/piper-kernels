@@ -266,8 +266,6 @@ def _make_mxfp_3d(
 _FORMAT_FACTORIES: list[tuple[str, Callable[..., QuantizedWeight]]] = [
     ("int8", _make_int8_3d),
     ("trellis_uniform", _make_uniform_trellis_3d),
-    ("fp8_global_0d", lambda **kw: _make_fp8_3d(scale_kind="global_0d", **kw)),
-    ("fp8_global_3d", lambda **kw: _make_fp8_3d(scale_kind="global_3d", **kw)),
     ("fp8_per_slot_1d", lambda **kw: _make_fp8_3d(scale_kind="per_slot_1d", **kw)),
     ("fp8_per_row_3d", lambda **kw: _make_fp8_3d(scale_kind="per_row_3d", **kw)),
     ("fp8_block_explicit", lambda **kw: _make_fp8_3d(scale_kind="block_explicit", **kw)),
@@ -360,10 +358,6 @@ def test_slot_select_slice_and_unbind_parity_across_formats(
 @pytest.mark.parametrize(
     "scale_kind",
     [
-        "global_0d",
-        "global_1d",
-        "global_2d",
-        "global_3d",
         "per_slot_1d",
         "per_slot_2d",
         "per_slot_3d",
@@ -374,7 +368,7 @@ def test_slot_select_slice_and_unbind_parity_across_formats(
         "block_explicit_single",
     ],
 )
-def test_fp8_all_scale_layouts_and_single_slot_indexing(scale_kind: str) -> None:
+def test_fp8_per_slot_scale_layouts_and_single_slot_indexing(scale_kind: str) -> None:
     for num_slots in (1, 4):
         w = _make_fp8_3d(num_slots=num_slots, scale_kind=scale_kind)
         full = w.dequantize(torch.float32)
@@ -386,6 +380,7 @@ def test_fp8_all_scale_layouts_and_single_slot_indexing(scale_kind: str) -> None
         empty = w[num_slots:num_slots]
         _assert_zero_copy_alias(empty, w)
         assert empty.shape == (0, 16, 64)
+        assert empty.scale.shape[0] == 0
         assert torch.equal(empty.dequantize(torch.float32), full[num_slots:num_slots])
         if num_slots == 4:
             one = w[2:3]
@@ -393,13 +388,58 @@ def test_fp8_all_scale_layouts_and_single_slot_indexing(scale_kind: str) -> None
             chained = one[0]
             assert chained.scale.shape == w[2].scale.shape
             assert torch.equal(chained.dequantize(torch.float32), full[2])
-            assert one[0:0].shape == (0, 16, 64)
-            if not scale_kind.startswith("global_"):
-                dst = _make_fp8_3d(num_slots=4, scale_kind=scale_kind, seed=41)
-                dst[2:3][0].copy_(w[1])
-                assert torch.equal(dst[2].dequantize(torch.float32), full[1])
-        if scale_kind in ("global_1d", "global_2d", "global_3d"):
-            assert w[0].unsqueeze(0).scale.shape == w.scale.shape
+            # Chained empty slice from 1-slot view must slice scale to 0 (never mutate slot 2).
+            dst = _make_fp8_3d(num_slots=4, scale_kind=scale_kind, seed=41)
+            dst_before = dst.dequantize(torch.float32).clone()
+            dst_empty = dst[2:3][0:0]
+            assert dst_empty.shape == (0, 16, 64)
+            assert dst_empty.scale.shape[0] == 0
+            dst_empty.copy_(w[1:2][0:0])
+            assert torch.equal(dst.dequantize(torch.float32), dst_before)
+            dst[2:3][0].copy_(w[1])
+            assert torch.equal(dst[2].dequantize(torch.float32), full[1])
+            for untouched in (0, 1, 3):
+                assert torch.equal(dst[untouched].dequantize(torch.float32), dst_before[untouched])
+
+    # 2-D global-scalar Fp8Tensor promoted via unsqueeze(0) has per-slot dim=0 and round-trips.
+    q2 = torch.randn((16, 64)).to(torch.float8_e4m3fn)
+    for scale_shape in ((), (1,), (1, 1)):
+        w2 = Fp8Tensor(q2, torch.full(scale_shape, 0.5, dtype=torch.float32), dtype=torch.bfloat16)
+        promoted = w2.unsqueeze(0)
+        assert promoted.scale.shape == (1, *scale_shape)
+        assert promoted[0].scale.shape == scale_shape
+        assert torch.equal(promoted[0].dequantize(torch.float32), w2.dequantize(torch.float32))
+        assert promoted[0:0].scale.shape == (0, *scale_shape)
+
+
+@pytest.mark.parametrize(
+    ("scale_kind", "num_slots"),
+    [
+        ("global_0d", 4),
+        ("global_0d", 1),
+        ("global_0d", 0),
+        ("global_1d", 4),
+        ("global_1d", 0),
+        ("global_2d", 4),
+        ("global_2d", 0),
+        ("global_3d", 4),
+        ("global_3d", 0),
+    ],
+)
+def test_fp8_shared_global_scalar_rejects_slot_indexing(scale_kind: str, num_slots: int) -> None:
+    for device in ("cpu", "meta"):
+        w = _make_fp8_3d(num_slots=num_slots, scale_kind=scale_kind, device=device)
+        ops = [
+            lambda x=w: x.select(0, 0),
+            lambda x=w: x[:],
+            lambda x=w: x[0:0],
+            lambda x=w: x.unbind(0),
+        ]
+        if num_slots > 0:
+            ops.insert(0, lambda x=w: x[0])
+        for op in ops:
+            with pytest.raises(NotImplementedError, match="per-slot scales"):
+                op()
 
 
 @pytest.mark.parametrize(
@@ -615,8 +655,11 @@ def test_gpu_slot_indexing_zero_sync_linear_and_cuda_graph() -> None:
         num_slots=4, rows=32, bpr=2, block_size=64, bpb=28, device="cuda", padded=True
     )
     v_tr_gpu = _make_varrow_trellis_3d(num_slots=4, rows=32, device="cuda")
+    fp8_global_gpu = _make_fp8_3d(
+        num_slots=4, rows=32, cols=128, scale_kind="global_0d", device="cuda"
+    )
 
-    # Zero host syncs on GPU slot indexing & variable-row Trellis rejections.
+    # Zero host syncs on GPU slot indexing & unsupported-layout rejections.
     prev_sync = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
@@ -630,6 +673,12 @@ def test_gpu_slot_indexing_zero_sync_linear_and_cuda_graph() -> None:
             _ = v_tr_gpu[:]
         with pytest.raises(NotImplementedError, match="uniform storage"):
             _ = v_tr_gpu.unbind(0)
+        with pytest.raises(NotImplementedError, match="per-slot scales"):
+            _ = fp8_global_gpu[0]
+        with pytest.raises(NotImplementedError, match="per-slot scales"):
+            _ = fp8_global_gpu[:]
+        with pytest.raises(NotImplementedError, match="per-slot scales"):
+            _ = fp8_global_gpu.unbind(0)
     finally:
         torch.cuda.set_sync_debug_mode(prev_sync)
 
