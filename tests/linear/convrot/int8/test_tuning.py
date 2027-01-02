@@ -611,12 +611,11 @@ def test_amd_validate_gemm_config_accepts_non_hardcoded_k_and_stages() -> None:
 
 
 @pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
-def test_amd_validate_tuning_requires_rdna4_residual_tile(arch: str) -> None:
+def test_amd_validate_tuning_accepts_small_tile_only_schedule(arch: str) -> None:
     tuning = amd_tuning.ARCH_TUNINGS[arch]
     small_only = tuple(e for e in tuning.gemm.tiles if e.config.block_m < 128)
     assert small_only
-    with pytest.raises(ValueError, match="128m RDNA4 residual tile"):
-        amd_tuning.validate_tuning(replace(tuning, gemm=WaveSchedule(tiles=small_only)), arch=arch)
+    amd_tuning.validate_tuning(replace(tuning, gemm=WaveSchedule(tiles=small_only)), arch=arch)
 
 
 def test_allow_dp4a_gemv_decoupled_from_entry_gemm_tile() -> None:

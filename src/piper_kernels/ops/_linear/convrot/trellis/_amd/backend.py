@@ -11,7 +11,7 @@ from piper_kernels._triton.targets import (
     resolve_multiprocessor_count,
 )
 from piper_kernels._tuning import WarpTileConfig, plan_split_k, select_splitk_tile
-from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES, stored_bytes_bounds
+from piper_kernels.weights.trellis._layout import VALID_BLOCK_SIZES
 
 from ..contracts import (
     TRELLIS_GEMV_MAX_PART_BYTES,
@@ -23,6 +23,7 @@ from ..contracts import (
     MultiLaunchFn,
     PreparedLaunchFn,
     gemm_max_split_k,
+    resolve_stream_bytes,
 )
 from .launch import (
     AmdGemmLaunch,
@@ -55,10 +56,6 @@ from .tuning import (
 
 # Fixed AMD kernel ABI and mechanical occupancy bounds (shared across gfx1200/gfx1201).
 _WAVE_GEMV_SPLITK_MAX = 8
-# Legacy 1-term Split-K safety guards for uncalibrated schedules (e.g. manual gfx1200).
-_LEGACY_GEMM_MIN_K_PER_SPLIT = 512
-_LEGACY_GEMM_SPLITK_MIN_WEIGHT_BYTES = 128 * 1024
-_LEGACY_GEMM_SPLITK_MAX_BLOCK_M = 32
 
 
 def _multiwarp_base_aligned(inp: LinearPlanInputs) -> bool:
@@ -108,14 +105,9 @@ def _gemv_common_valid(
         else arch.gemv_max_rows.allows(inp.rows)
     ):
         return None
-    if inp.stream_bytes is not None:
-        if inp.stream_bytes < 4 or inp.stream_bytes % 4 != 0 or (inp.stream_bytes >> 2) >= 2**31:
-            return None
-        weight_bytes = inp.stream_bytes
-    else:
-        weight_bytes = inp.out_features * blocks_per_row * (inp.block_size // 2)
-        if weight_bytes < 4 or (weight_bytes >> 2) >= 2**31:
-            return None
+    weight_bytes = resolve_stream_bytes(inp, blocks_per_row, check_min=False)
+    if weight_bytes is None:
+        return None
     return blocks_per_row, weight_bytes
 
 
@@ -281,15 +273,8 @@ def _select_gemm_launch(
     ):
         return None
     blocks_per_row = inp.in_features // inp.block_size
-    min_stored, _ = stored_bytes_bounds(inp.block_size)
-    min_bytes = inp.out_features * blocks_per_row * min_stored
-    if inp.stream_bytes is not None:
-        if inp.stream_bytes < min_bytes or inp.stream_bytes % 4 != 0 or inp.stream_bytes >= 2**31:
-            return None
-        weight_bytes = inp.stream_bytes
-    else:
-        weight_bytes = inp.out_features * blocks_per_row * (inp.block_size // 2)
-    if weight_bytes >= 2**31:
+    weight_bytes = resolve_stream_bytes(inp, blocks_per_row, check_min=True)
+    if weight_bytes is None:
         return None
 
     def _tile_fits_i32(tile: WarpTileConfig) -> bool:
@@ -300,14 +285,11 @@ def _select_gemm_launch(
         return None
 
     sms = resolve_multiprocessor_count(inp.target, inp.num_sms)
-    calibrated = arch.gemm.k_ref is not None
     max_sk = gemm_max_split_k(
         inp,
         blocks_per_row=blocks_per_row,
         weight_bytes=weight_bytes,
-        calibrated=calibrated,
-        min_weight_bytes=_LEGACY_GEMM_SPLITK_MIN_WEIGHT_BYTES,
-        min_k_per_split=_LEGACY_GEMM_MIN_K_PER_SPLIT,
+        calibrated=arch.gemm.k_ref is not None,
     )
     chosen, split_k = select_splitk_tile(
         arch.gemm,
@@ -316,11 +298,7 @@ def _select_gemm_launch(
         k=inp.in_features,
         num_multiprocessors=sms,
         target_warps_per_mp=resolve_max_warps_per_mp(inp.target) // 4,
-        max_splits=(
-            max_sk
-            if calibrated
-            else (lambda t: max_sk if t.block_m <= _LEGACY_GEMM_SPLITK_MAX_BLOCK_M else 1)
-        ),
+        max_splits=max_sk,
         pow2=True,
         predicate=_tile_fits_i32,
     )
@@ -348,12 +326,13 @@ def _select_gemm_launch(
     )
 
 
-def _gemm_aligned(inp: LinearPlanInputs) -> bool:
+def _gemm_aligned(inp: LinearPlanInputs, spec: AmdGemmLaunch) -> bool:
+    align = 8 if spec.block_k == 128 else 4
     return (
         inp.x_ptr_align >= 16
-        and inp.bs_ptr_align >= 4
-        and inp.bs_len_align >= 4
-        and (inp.min_stream_bytes is None or inp.min_stream_bytes >= 4)
+        and inp.bs_ptr_align >= align
+        and inp.bs_len_align >= align
+        and (inp.min_stream_bytes is None or inp.min_stream_bytes >= align)
     )
 
 
@@ -382,7 +361,7 @@ class AmdBackend:
             return KernelPlan("gemv", partial(launch_gemv, spec=spec), spec)
 
         gemm = _select_gemm_launch(arch, inp)
-        if gemm is not None and _gemm_aligned(inp):
+        if gemm is not None and _gemm_aligned(inp, gemm):
             return KernelPlan("gemm", partial(launch_gemm, spec=gemm), gemm)
 
         return None
@@ -398,7 +377,7 @@ class AmdBackend:
         if isinstance(spec, AmdGemvLaunch):
             return KernelPlan("gemv_multi", partial(launch_gemv_multi, spec=spec), spec)
         gemm = _select_gemm_launch(arch, inp)
-        if gemm is not None and _gemm_aligned(inp):
+        if gemm is not None and _gemm_aligned(inp, gemm):
             return KernelPlan("gemm_multi", partial(launch_gemm_multi, spec=gemm), gemm)
         return None
 

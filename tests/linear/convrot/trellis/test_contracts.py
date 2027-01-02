@@ -720,9 +720,10 @@ def test_rdna4_gluon_w8a8_policy_is_bounded() -> None:
             (16, 4096, 4096, 32, None),
             (129, 8, 16_777_216, 256, None),
             (16, 64, 512, 256, 4),
-            (16, 4096, 4096, 256, 2**31),
+            (16, 4096, 4096, 256, 2**33),
         ):
             assert _gm(accel, 32, r, n, k, bs, sb) is None
+        assert _gm(accel, 32, 16, 4096, 4096, 256, 2**31) is not None
 
     for unsup in ("gfx942", "gfx1100"):
         assert _gm(AcceleratorTarget("hip", unsup), 32, 16, 4096, 4096, 256) is None
@@ -755,8 +756,39 @@ def test_rdna4_gluon_w8a8_policy_is_bounded() -> None:
     assert sk_8.split_k == 1
 
 
+def test_rdna4_gemm_stream_bounds_and_pair8w_alignment() -> None:
+    """Verify AMD GEMM enforces 32-bit row offsets and 8B alignment when block_k == 128."""
+    for arch_name in ("gfx1200", "gfx1201"):
+        accel = AcceleratorTarget("hip", arch_name)
+        assert (
+            amd_backend.BACKEND.plan_prepared(
+                _plan_inp(accel, 16, 12_000_000, 256, block_size=256, num_sms=32, stream_bytes=None)
+            )
+            is None
+        )
+        # Both bs=256 and bs=128 select block_k=128 (use_pair_8w) and require 8B alignment.
+        for bs in (128, 256):
+            for bad_kw in (
+                {"bs_ptr_align": 4, "bs_len_align": 4},
+                {"min_stream_bytes": 4},
+            ):
+                assert (
+                    amd_backend.BACKEND.plan_prepared(
+                        _plan_inp(accel, 16, 4096, 4096, block_size=bs, num_sms=32, **bad_kw)
+                    )
+                    is None
+                )
+        bk64_plan = amd_backend.BACKEND.plan_prepared(
+            _plan_inp(
+                accel, 16, 4096, 4096, block_size=64, num_sms=32, bs_ptr_align=4, bs_len_align=4
+            )
+        )
+        assert bk64_plan is not None
+        assert bk64_plan.name == "gemm"
+
+
 def test_rdna4_gemm_two_term_k_scaling() -> None:
-    """2-term K-scaling suppresses shallow Split-K; uncalibrated gfx1200 keeps legacy guards."""
+    """2-term K-scaling suppresses shallow Split-K on calibrated gfx1201 and inherited gfx1200."""
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     gfx1200 = AcceleratorTarget("hip", "gfx1200")
     shallow_k = plan_amd_gemm(gfx1201, 32, 16, out_features=256, in_features=512, block_size=256)
@@ -764,21 +796,23 @@ def test_rdna4_gemm_two_term_k_scaling() -> None:
     narrow_64_deep = plan_amd_gemm(
         gfx1201, 32, 64, out_features=1024, in_features=8192, block_size=256
     )
-    uncal_small = plan_amd_gemm(gfx1200, 32, 64, out_features=128, in_features=512, block_size=128)
-    uncal_big_m = plan_amd_gemm(
+    gfx1200_shallow = plan_amd_gemm(
+        gfx1200, 32, 64, out_features=128, in_features=512, block_size=128
+    )
+    gfx1200_big_m = plan_amd_gemm(
         gfx1200, 32, 512, out_features=128, in_features=1024, block_size=256
     )
     assert shallow_k is not None
     assert deep_k is not None
     assert narrow_64_deep is not None
-    assert uncal_small is not None
-    assert uncal_big_m is not None
+    assert gfx1200_shallow is not None
+    assert gfx1200_big_m is not None
     assert shallow_k.split_k == 1
     assert deep_k.split_k > 1
     assert narrow_64_deep.block_m == 64
     assert narrow_64_deep.split_k > 1
-    assert uncal_small.split_k == 1
-    assert uncal_big_m.split_k == 1
+    assert gfx1200_shallow.split_k == 1
+    assert gfx1200_big_m.split_k == 1
 
 
 def test_rdna4_multi_gemv_stays_fused_and_prefers_lds() -> None:
@@ -812,22 +846,23 @@ def test_rdna4_multi_gemv_stays_fused_and_prefers_lds() -> None:
         assert fully_disabled_be.plan_multi(multi_inp) is None
 
     # On gfx1201 (gemv_max_rows=7), 8B-aligned bs=256 multi-proj M=8 stays on LDS multi-GEMV,
-    # while single-proj M=8 uses single GEMM and non-LDS / 4B-aligned bs=256 multi-proj M=8
-    # (plus all M > 8 up to gemm_max_rows) fuse via WMMA multi-GEMM.
+    # while single-proj M=8 and non-LDS 8B-aligned multi-proj M=8 (bs=128 or bpr > 16) fuse via
+    # WMMA multi-GEMM; 4B-aligned bs=256 (block_k=128 needs 8B) yields safely to scratch fallback.
     gfx1201 = AcceleratorTarget("hip", "gfx1201")
     single_m8 = amd_backend.BACKEND.plan_prepared(_plan_inp(gfx1201, 8, 4096, 4096, num_sms=32))
     assert single_m8 is not None
     assert single_m8.name == "gemm"
-    non_lds_multi_m8 = _plan_inp(gfx1201, 8, 4096, 4096, block_size=128, num_sms=32, num_projs=2)
-    non_lds_plan = amd_backend.BACKEND.plan_multi(non_lds_multi_m8)
-    assert non_lds_plan is not None
-    assert non_lds_plan.name == "gemm_multi"
+    for multi_inp_case in (
+        _plan_inp(gfx1201, 8, 4096, 4096, block_size=128, num_sms=32, num_projs=2),
+        _plan_inp(gfx1201, 8, 4096, 8192, block_size=256, num_sms=32, num_projs=2),
+    ):
+        plan = amd_backend.BACKEND.plan_multi(multi_inp_case)
+        assert plan is not None
+        assert plan.name == "gemm_multi"
     unaligned_lds_multi_m8 = _plan_inp(
         gfx1201, 8, 4096, 4096, block_size=256, num_sms=32, num_projs=2, bs_len_align=4
     )
-    unaligned_lds_plan = amd_backend.BACKEND.plan_multi(unaligned_lds_multi_m8)
-    assert unaligned_lds_plan is not None
-    assert unaligned_lds_plan.name == "gemm_multi"
+    assert amd_backend.BACKEND.plan_multi(unaligned_lds_multi_m8) is None
     m8_multi_cands = amd_backend.BACKEND.plan_compile_candidates(
         _plan_inp(gfx1201, 8, 4096, 4096, block_size=256, num_sms=32, num_projs=2)
     )

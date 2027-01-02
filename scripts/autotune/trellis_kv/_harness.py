@@ -147,7 +147,7 @@ _FROZEN_I64_M1_VARIANTS: tuple[tuple[dict[str, str], dict[str, object]], ...] = 
 
 
 def _strip_pdl(plan: AttentionPlan) -> AttentionPlan:
-    """Return a copy of ``plan`` with PDL waits/launches and pre-reduce hooks disabled."""
+    """Return a copy of ``plan`` with PDL waits/launches and 2-stage pre-reduce disabled."""
     updates: dict[str, object] = {
         "prep_kwargs": {},
         "tail_kwargs": {k: v for k, v in plan.tail_kwargs.items() if k != "launch_pdl"},
@@ -155,7 +155,8 @@ def _strip_pdl(plan: AttentionPlan) -> AttentionPlan:
             k: v for k, v in plan.reduce_kwargs.items() if k not in ("pdl_wait", "launch_pdl")
         },
         "pdl_epilogue_max_tokens": 0,
-        "run_pre_reduce": None,
+        "stage1_chunks": 0,
+        "stage1_kwargs": {},
     }
     if plan.frozen_pass is not None:
         updates["frozen_pass"] = replace(

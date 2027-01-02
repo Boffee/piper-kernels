@@ -23,16 +23,7 @@ from piper_kernels._tuning import (
     WaveScheduleSpec,
 )
 
-# Maximum union capacities dispatched to 4096-slot (32 KB) and 8192-slot (64 KB) LDS hash tables.
-AMD_SPARSE_UNION_HASH_CAP_32K = 4096
-AMD_SPARSE_UNION_HASH_MAX_UCAP_32K = 2560
-AMD_SPARSE_UNION_HASH_CAP_64K = 8192
-AMD_SPARSE_UNION_HASH_MAX_UCAP_64K = 5120
-AMD_SPARSE_UNION_HASH_MAX_DUPS = 32
-AMD_SPARSE_UNION_HASH_WARPS = 16
 AMD_LAST_CTA_MIN_WARPS = 4
-AMD_DECODE_MAX_SPLITS = 512
-AMD_PREFILL_MAX_SPLITS = 64
 
 _MIN_ENCODER_L2_BUDGET_BYTES = 16 * 1024 * 1024
 _MAX_ENCODER_L2_BUDGET_BYTES = 32 * 1024 * 1024
@@ -63,8 +54,8 @@ def _check_frozen_tile(head_dim: int, cfg: TileConfig, _arch: str | None) -> Non
 
 
 def _check_reduce_cfg(cfg: BlockConfig, _arch: str | None) -> None:
-    if cfg.block_size != 4 * cfg.num_warps:
-        raise ValueError(f"AMD reduce requires block_size == 4 * num_warps, got {cfg}")
+    if cfg.num_warps > cfg.block_size // 4:
+        raise ValueError(f"AMD reduce requires num_warps <= block_size // 4, got {cfg}")
 
 
 def _frozen_spec(head_dim: int) -> WaveScheduleSpec:
@@ -143,15 +134,7 @@ def target_encoder_l2_budget_bytes(target: AcceleratorTarget, llc_bytes: int = 0
 
 
 __all__ = [
-    "AMD_DECODE_MAX_SPLITS",
     "AMD_LAST_CTA_MIN_WARPS",
-    "AMD_PREFILL_MAX_SPLITS",
-    "AMD_SPARSE_UNION_HASH_CAP_32K",
-    "AMD_SPARSE_UNION_HASH_CAP_64K",
-    "AMD_SPARSE_UNION_HASH_MAX_DUPS",
-    "AMD_SPARSE_UNION_HASH_MAX_UCAP_32K",
-    "AMD_SPARSE_UNION_HASH_MAX_UCAP_64K",
-    "AMD_SPARSE_UNION_HASH_WARPS",
     "ARCH_TUNINGS",
     "SCHEMA",
     "TUNING_DATA_PATH",

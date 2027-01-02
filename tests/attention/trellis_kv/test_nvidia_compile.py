@@ -18,6 +18,7 @@ from piper_kernels.attention._trellis_kv._nvidia import backend as _nv_be
 from piper_kernels.attention._trellis_kv._nvidia import kernels as _nv_k
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _nv_t
 from piper_kernels.attention._trellis_kv.contracts import (
+    SPARSE_UNION_HASH_WARPS,
     TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
     TRELLIS_KV_STATE_BITS,
     AttentionInputs,
@@ -346,7 +347,7 @@ def _compile_hash_union(
     expect_ptx: tuple[str, ...] = (),
     **overrides: Any,
 ):
-    warps = _nv_t.NVIDIA_SPARSE_UNION_HASH_WARPS
+    warps = SPARSE_UNION_HASH_WARPS
     consts = _union_consts(g_q, has_win, hash_cap=hash_cap, n_warps=warps, **overrides)
     k = _nv_k.trellis_kv_sparse_union_hash_nvidia_kernel
     src = GluonASTSource(k, _cs.UNION_SIG, constexprs=consts, attrs=_cs.UNION_ATTRS)
@@ -1165,7 +1166,7 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     cr = {"needs_rot_buf": True}
     p = _plan_nv(120, 170, max_pages=32, tail_cap=16, has_tail=True, **cr)
     assert (p.accel_backend, p.use_fused_small_tail) == ("cuda", True)
-    assert (p.use_last_cta_quant, p.run_pre_reduce) == (False, None)
+    assert (p.use_last_cta_quant, p.stage1_chunks, p.stage1_kwargs) == (False, 0, {})
     assert p.eff_split_k >= 16
     assert p.tail_kwargs == {}
     assert p.prep_kwargs == {
@@ -1183,14 +1184,15 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     s1 = _plan_nv(120, 170, max_pages=256, tail_cap=32, has_tail=True)
     assert s1.eff_split_k > 64
     assert s1.use_fused_small_tail is False
-    assert s1.run_pre_reduce is not None
+    assert s1.stage1_chunks > 0
+    assert s1.stage1_kwargs == {"pdl_launch_dependents": True}
     assert s1.tail_kwargs == {"launch_pdl": True}
     assert s1.frozen_pass is not None
     assert s1.frozen_pass.kwargs["pdl_launch_dependents"] is True
     assert s1.reduce_kwargs == {"pdl_wait": True, "launch_pdl": True}
 
     sep1 = _plan_nv(120, 170, max_pages=32, tail_cap=32, has_tail=True)
-    assert (sep1.use_fused_small_tail, sep1.run_pre_reduce) == (False, None)
+    assert (sep1.use_fused_small_tail, sep1.stage1_chunks, sep1.stage1_kwargs) == (False, 0, {})
     assert sep1.tail_kwargs == {"launch_pdl": True}
     assert sep1.frozen_pass is not None
     assert sep1.frozen_pass.kwargs["pdl_launch_dependents"] is True
@@ -1198,7 +1200,8 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
 
     sm8 = _plan_nv(89, 80, max_pages=256, **cr)
     assert sm8.eff_split_k > 64
-    assert sm8.run_pre_reduce is not None
+    assert sm8.stage1_chunks > 0
+    assert sm8.stage1_kwargs == {}
     assert sm8.frozen_pass is not None
     assert "pdl_wait" not in sm8.frozen_pass.kwargs
     assert (sm8.prep_kwargs, sm8.tail_kwargs, sm8.reduce_kwargs, sm8.pdl_epilogue_max_tokens) == (
@@ -1209,11 +1212,12 @@ def test_trellis_kv_nvidia_stage_config_pdl_and_stage1() -> None:
     )
 
     to = _plan_nv(120, 170, tail_cap=16, has_frozen=False, has_tail=True, **cr)
-    assert (to.frozen_pass, to.prep_kwargs, to.tail_kwargs, to.run_pre_reduce) == (
+    assert (to.frozen_pass, to.prep_kwargs, to.tail_kwargs, to.stage1_chunks, to.stage1_kwargs) == (
         None,
         {},
         {},
-        None,
+        0,
+        {},
     )
     assert to.reduce_kwargs == {}
     assert to.pdl_epilogue_max_tokens == (4 * 170) // 16

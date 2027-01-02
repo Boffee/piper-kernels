@@ -48,8 +48,10 @@ class AmdPairedLaunch:
 class AmdResidualLaunch:
     """Resolved AMD RDNA4 fused residual GEMM launch parameters."""
 
+    block_m: int
     block_n: int
     block_k: int
+    group_m: int
     num_warps: int
     num_stages: int
     accumulator_seed: int
@@ -139,7 +141,7 @@ def launch_residual_gemm(operands: ResidualOperands, spec: AmdResidualLaunch) ->
     n = operands.weight_qdata.shape[0]
     residual_add = operands.residual_add
     base = residual_add.base.view(-1, n)[operands.row_offset : operands.row_offset + m]
-    output_tiles = triton.cdiv(m, 128) * (n // spec.block_n)
+    output_tiles = triton.cdiv(m, spec.block_m) * (n // spec.block_n)
     gate = residual_add.gate
     reusable = residual_add.reusable
     reusable_gate = gate if reusable is None else reusable.gate
@@ -161,10 +163,12 @@ def launch_residual_gemm(operands: ResidualOperands, spec: AmdResidualLaunch) ->
             m,
             n=n,
             k=k,
+            block_m=spec.block_m,
             block_n=spec.block_n,
             block_k=spec.block_k,
+            group_m=spec.group_m,
             has_bias=operands.bias is not None,
-            full_rows=m % 128 == 0,
+            full_rows=m % spec.block_m == 0,
             gate_row_stride=gate.stride(0),
             reusable_gate_row_stride=0 if reusable is None else reusable.gate.stride(0),
             has_reusable_update=reusable is not None,

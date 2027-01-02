@@ -17,6 +17,8 @@ from piper_kernels._triton.runtime import device_context
 from piper_kernels.weights._convrot.int8._head_epilogue import ConvRotHeadEpilogue
 
 from .contracts import (
+    STAGE1_CHUNK_S,
+    STAGE1_WARPS,
     TRELLIS_KV_CODE_HASH_MULTIPLIER,
     TRELLIS_KV_CODE_OFFSET,
     TRELLIS_KV_CSCALE,
@@ -34,6 +36,7 @@ from .kernels import (
     trellis_kv_prep_query_int8_kernel,
     trellis_kv_rht_uncentered_pack_kernel,
     trellis_kv_sparse_block_union_kernel,
+    trellis_kv_split_reduce_stage1_kernel,
     trellis_kv_split_reduce_unrotate_kernel,
 )
 
@@ -763,10 +766,6 @@ def launch_reduce_and_epilogue_stage(
     reduce_m_out = plan.m_out
     reduce_split_k = plan.eff_split_k
     reduce_frozen_flat = False
-    if plan.run_pre_reduce is not None:
-        reduce_out_rot, reduce_lse, reduce_split_k = plan.run_pre_reduce(out_rot, lse)
-        reduce_m_out = 1
-        reduce_frozen_flat = True
 
     fused_tail_kwargs = _build_fused_tail_kwargs(ctx, tail) if plan.use_fused_small_tail else {}
     epilogue = (
@@ -788,6 +787,38 @@ def launch_reduce_and_epilogue_stage(
         else {**plan.reduce_kwargs, "accelerator_backend": plan.accel_backend}
     )
     with device_context(dev):
+        if plan.stage1_chunks > 0:
+            mid_out = torch.empty(
+                (plan.total_rows, plan.stage1_chunks, inp.head_dim), dtype=torch.float32, device=dev
+            )
+            mid_lse = torch.empty(
+                (plan.total_rows, plan.stage1_chunks), dtype=torch.float32, device=dev
+            )
+            trellis_kv_split_reduce_stage1_kernel[(plan.total_rows, plan.stage1_chunks)](
+                out_rot,
+                lse,
+                mid_out,
+                mid_lse,
+                inp.q_heads,
+                inp.kv_heads,
+                inp.seq_q,
+                plan.m_out,
+                plan.eff_split_k,
+                plan.stage1_chunks,
+                gqa=plan.gqa,
+                pack_gqa=plan.pack_gqa_tail,
+                head_dim=inp.head_dim,
+                chunk_s=STAGE1_CHUNK_S,
+                frozen_per_query=plan.use_per_query_frozen,
+                m_pad_per_q=plan.m_out_per_q,
+                frozen_group_q=plan.frozen_group_q,
+                num_warps=STAGE1_WARPS,
+                **plan.stage1_kwargs,
+            )
+            reduce_out_rot, reduce_lse = mid_out, mid_lse
+            reduce_m_out = 1
+            reduce_split_k = plan.stage1_chunks
+            reduce_frozen_flat = True
         trellis_kv_split_reduce_unrotate_kernel[(plan.total_rows,)](
             reduce_out_rot,
             reduce_lse,

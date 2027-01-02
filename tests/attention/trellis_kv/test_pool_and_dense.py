@@ -1424,7 +1424,11 @@ def test_trellis_long_context_high_split_k_parity_and_compile(head_dim: int) -> 
     assert plan.frozen_pass is not None
     if plan.accel_backend == "hip":
         assert plan.eff_split_k >= 128
-        assert (plan.reduce_block_s, plan.reduce_num_warps, plan.run_pre_reduce) == (64, 16, None)
+        if device_multiprocessor_count(dev) >= 32:
+            assert plan.stage1_chunks > 0
+            assert plan.reduce_block_s <= 16
+        else:
+            assert (plan.reduce_block_s, plan.reduce_num_warps, plan.stage1_chunks) == (64, 16, 0)
         assert plan.frozen_pass.kernel.__name__ == "trellis_kv_decode_m0_amd_kernel"
 
     out, lse = _assert_parity(
@@ -1478,9 +1482,7 @@ def test_trellis_long_context_high_split_k_parity_and_compile(head_dim: int) -> 
     (out_c, lse_c), launches = record_triton_launches(lambda: _compiled_attn(q, pt, npages, gate))
     assert plan.frozen_pass.kernel.__name__ in launches
     assert "trellis_kv_split_reduce_unrotate_kernel" in launches
-    assert ("trellis_kv_split_reduce_stage1_kernel" in launches) == (
-        plan.run_pre_reduce is not None
-    )
+    assert ("trellis_kv_split_reduce_stage1_kernel" in launches) == (plan.stage1_chunks > 0)
     assert torch.equal(out_c, out)
     assert torch.equal(lse_c, lse)
 
@@ -1582,7 +1584,7 @@ def test_trellis_decode_pdl_separate_tail_no_temp_aliasing() -> None:
         )
         assert plan.frozen_pass is not None
         assert not plan.use_fused_small_tail
-        seen_two_stage.add(plan.run_pre_reduce is not None)
+        seen_two_stage.add(plan.stage1_chunks > 0)
         if target.supports_pdl:
             assert plan.tail_kwargs == {"launch_pdl": True}
             assert plan.frozen_pass.kwargs["pdl_launch_dependents"] is True
@@ -1597,9 +1599,7 @@ def test_trellis_decode_pdl_separate_tail_no_temp_aliasing() -> None:
             "trellis_kv_live_tail_attn_kernel",
             "trellis_kv_split_reduce_unrotate_kernel",
         } <= set(launches)
-        assert ("trellis_kv_split_reduce_stage1_kernel" in launches) == (
-            plan.run_pre_reduce is not None
-        )
+        assert ("trellis_kv_split_reduce_stage1_kernel" in launches) == (plan.stage1_chunks > 0)
         out1, lse1 = _assert_parity(
             queries[1], pool, pt, npages, min_head_cos=0.999, check_lse_finite=True, **tail_kw
         )

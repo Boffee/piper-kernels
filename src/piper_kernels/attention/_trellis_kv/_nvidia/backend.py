@@ -21,7 +21,6 @@ from piper_kernels._triton.targets import (
 from piper_kernels._tuning import TileConfig
 
 from .._planning import (
-    AttentionVendorPolicy,
     build_attention_plan,
     cdiv,
     prepare_attention_stages,
@@ -29,6 +28,10 @@ from .._planning import (
 )
 from ..contracts import (
     EMPTY_KWARGS,
+    SPARSE_UNION_HASH_CAP_32K,
+    SPARSE_UNION_HASH_CAP_64K,
+    SPARSE_UNION_HASH_MAX_UCAP_32K,
+    SPARSE_UNION_HASH_WARPS,
     TRELLIS_KV_STATE_BITS,
     AttentionInputs,
     AttentionPlan,
@@ -44,20 +47,10 @@ from .kernels import (
 )
 from .launch import (
     NvidiaEncoderLaunch,
-    NvidiaStage1ReduceLaunch,
-    launch_split_kv_reduce_stage1,
     launch_viterbi_encode,
 )
 from .tuning import (
-    NVIDIA_DECODE_MAX_SPLITS,
     NVIDIA_ENCODER_RHT_WARPS,
-    NVIDIA_PREFILL_MAX_SPLITS,
-    NVIDIA_SPARSE_UNION_HASH_CAP_32K,
-    NVIDIA_SPARSE_UNION_HASH_CAP_64K,
-    NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
-    NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K,
-    NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
-    NVIDIA_SPARSE_UNION_HASH_WARPS,
     NvidiaArchTuning,
     bp_step_u32_for_encoder,
     encoder_maxnreg,
@@ -70,29 +63,18 @@ from .tuning import (
 if TYPE_CHECKING:
     import torch
 
-# NVIDIA two-stage Split-KV reduction geometry (hardware-invariant across SM80-SM121).
-_STAGE1_MIN_SPLIT_K = 64
-_STAGE1_CHUNK_S = 32
-_STAGE1_WARPS = 4
-_STAGE1_MAX_ROWS_DIV = 2
 # Blackwell PDL epilogue wave ceiling: enable PDL while reduce grid stays <= 4 SM waves.
 _PDL_EPILOGUE_WAVE_MULT = 4
 # Persistent Viterbi 4-pair floor: use 1-pair only when 4-pair leaves SMs idle (<1 CTA/SM).
 _ENCODER_4PAIR_MIN_WAVES = 1
-_NVIDIA_ATTN_POLICY = AttentionVendorPolicy(
-    hash_max_ucap=NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K,
-    hash_max_dups=NVIDIA_SPARSE_UNION_HASH_MAX_DUPS,
-    decode_max_splits=NVIDIA_DECODE_MAX_SPLITS,
-    prefill_max_splits=NVIDIA_PREFILL_MAX_SPLITS,
-)
 
 _HASH_UNION_32K = HashUnionPlan(
     kernel=trellis_kv_sparse_union_hash_nvidia_kernel,
     kwargs=MappingProxyType(
         {
-            "hash_cap": NVIDIA_SPARSE_UNION_HASH_CAP_32K,
-            "n_warps": NVIDIA_SPARSE_UNION_HASH_WARPS,
-            "num_warps": NVIDIA_SPARSE_UNION_HASH_WARPS,
+            "hash_cap": SPARSE_UNION_HASH_CAP_32K,
+            "n_warps": SPARSE_UNION_HASH_WARPS,
+            "num_warps": SPARSE_UNION_HASH_WARPS,
         }
     ),
 )
@@ -100,9 +82,9 @@ _HASH_UNION_64K = HashUnionPlan(
     kernel=trellis_kv_sparse_union_hash_nvidia_kernel,
     kwargs=MappingProxyType(
         {
-            "hash_cap": NVIDIA_SPARSE_UNION_HASH_CAP_64K,
-            "n_warps": NVIDIA_SPARSE_UNION_HASH_WARPS,
-            "num_warps": NVIDIA_SPARSE_UNION_HASH_WARPS,
+            "hash_cap": SPARSE_UNION_HASH_CAP_64K,
+            "n_warps": SPARSE_UNION_HASH_WARPS,
+            "num_warps": SPARSE_UNION_HASH_WARPS,
         }
     ),
 )
@@ -138,11 +120,13 @@ def _build_pdl_kwargs(
     Mapping[str, object],
     Mapping[str, object],
     Mapping[str, object],
+    Mapping[str, object],
 ]:
     """Build Programmatic Dependent Launch edge kwargs (empty mappings when disabled)."""
     decode_pdl_to_tail = use_decode_pdl and launch_separate_tail
     decode_pdl_to_reduce = use_decode_pdl and (not launch_separate_tail) and (not needs_stage1)
-    reduce_pdl_wait = (needs_stage1 and pdl_supported) or decode_pdl_to_reduce
+    stage1_pdl = needs_stage1 and pdl_supported
+    reduce_pdl_wait = stage1_pdl or decode_pdl_to_reduce
 
     prep_kw: Mapping[str, object] = (
         {
@@ -165,10 +149,13 @@ def _build_pdl_kwargs(
         else EMPTY_KWARGS
     )
     tail_kw: Mapping[str, object] = {"launch_pdl": True} if decode_pdl_to_tail else EMPTY_KWARGS
+    stage1_kw: Mapping[str, object] = (
+        {"pdl_launch_dependents": True} if stage1_pdl else EMPTY_KWARGS
+    )
     reduce_kw: Mapping[str, object] = (
         {"pdl_wait": True, "launch_pdl": True} if reduce_pdl_wait else EMPTY_KWARGS
     )
-    return prep_kw, frozen_kw, tail_kw, reduce_kw
+    return prep_kw, frozen_kw, tail_kw, stage1_kw, reduce_kw
 
 
 class NvidiaBackend:
@@ -357,19 +344,13 @@ class NvidiaBackend:
             tail_schedule=tail_schedule,
             sparse_union=arch.sparse_union,
             fused_tail_max_cap=arch.fused_tail_max_cap,
-            policy=_NVIDIA_ATTN_POLICY,
             num_mps=sms,
             frozen_target_warps_per_mp=fallback_warps_per_sm,
             tail_target_warps_per_mp=fallback_warps_per_sm,
         )
         fg = prep.frozen
-        eff_split_k = prep.eff_split_k
         hash_union = (
-            (
-                _HASH_UNION_32K
-                if fg.u_cap <= NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K
-                else _HASH_UNION_64K
-            )
+            (_HASH_UNION_32K if fg.u_cap <= SPARSE_UNION_HASH_MAX_UCAP_32K else _HASH_UNION_64K)
             if fg.use_hash_union
             else None
         )
@@ -382,19 +363,14 @@ class NvidiaBackend:
             and (not fg.use_sparse_union)
             and (not fg.needs_fallback)
         )
-        needs_stage1 = (
-            inp.has_frozen
-            and (eff_split_k > _STAGE1_MIN_SPLIT_K)
-            and (prep.base.total_rows <= sms // _STAGE1_MAX_ROWS_DIV)
-        )
-        reduce_split_k = cdiv(eff_split_k, _STAGE1_CHUNK_S) if needs_stage1 else eff_split_k
+        needs_stage1 = prep.stage1_chunks > 0
         reduce_block_s, reduce_num_warps = resolve_reduce_config(
             arch.reduce,
             has_frozen=inp.has_frozen,
-            split_k=reduce_split_k,
+            split_k=prep.stage1_chunks or prep.eff_split_k,
         )
 
-        prep_kw, frozen_pdl_kw, tail_kw, reduce_kw = _build_pdl_kwargs(
+        prep_kw, frozen_pdl_kw, tail_kw, stage1_kw, reduce_kw = _build_pdl_kwargs(
             use_decode_pdl=use_decode_pdl,
             launch_separate_tail=inp.has_tail and (not prep.use_fused_small_tail),
             needs_stage1=needs_stage1,
@@ -402,31 +378,6 @@ class NvidiaBackend:
         )
         pdl_epilogue_max_tokens = (
             max(1, (_PDL_EPILOGUE_WAVE_MULT * sms) // max(1, inp.q_heads)) if pdl_supported else 0
-        )
-        run_pre_reduce = (
-            partial(
-                launch_split_kv_reduce_stage1,
-                spec=NvidiaStage1ReduceLaunch(
-                    q_heads=inp.q_heads,
-                    kv_heads=inp.kv_heads,
-                    seq_q=inp.seq_q,
-                    m_out=fg.m_out,
-                    eff_split_k=eff_split_k,
-                    num_chunks=reduce_split_k,
-                    total_rows=prep.base.total_rows,
-                    head_dim=inp.head_dim,
-                    gqa=prep.base.gqa,
-                    pack_gqa=prep.base.pack_gqa_tail,
-                    frozen_per_query=prep.base.use_per_query_frozen,
-                    m_pad_per_q=fg.m_out_per_q,
-                    frozen_group_q=fg.frozen_group_q,
-                    stage1_chunk_s=_STAGE1_CHUNK_S,
-                    stage1_warps=_STAGE1_WARPS,
-                    pdl_launch_dependents=pdl_supported,
-                ),
-            )
-            if needs_stage1
-            else None
         )
         return build_attention_plan(
             prep,
@@ -445,8 +396,8 @@ class NvidiaBackend:
             pdl_epilogue_max_tokens=pdl_epilogue_max_tokens,
             prep_kwargs=prep_kw,
             tail_kwargs=tail_kw,
+            stage1_kwargs=stage1_kw,
             reduce_kwargs=reduce_kw,
-            run_pre_reduce=run_pre_reduce,
         )
 
 

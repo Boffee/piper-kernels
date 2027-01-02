@@ -21,7 +21,6 @@ from ..contracts import (
     TRELLIS_KV_STATE_BITS,
     EncoderOperands,
 )
-from ..kernels import trellis_kv_split_reduce_stage1_kernel
 from .kernels import trellis_kv_viterbi_encode_paged_nvidia_kernel
 
 _ENCODER_MAX_CTAS_PER_SM_CACHE: dict[tuple[object, ...], int] = {}
@@ -211,69 +210,7 @@ def launch_viterbi_encode(
         )
 
 
-@dataclass(frozen=True, slots=True)
-class NvidiaStage1ReduceLaunch:
-    """Resolved NVIDIA CUDA two-stage Split-KV reduction stage-1 launch spec."""
-
-    q_heads: int
-    kv_heads: int
-    seq_q: int
-    m_out: int
-    eff_split_k: int
-    num_chunks: int
-    total_rows: int
-    head_dim: int
-    gqa: int
-    pack_gqa: bool
-    frozen_per_query: bool
-    m_pad_per_q: int
-    frozen_group_q: int
-    stage1_chunk_s: int
-    stage1_warps: int
-    pdl_launch_dependents: bool
-
-
-def launch_split_kv_reduce_stage1(
-    out_rot: torch.Tensor,
-    lse: torch.Tensor,
-    *,
-    spec: NvidiaStage1ReduceLaunch,
-) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Allocate chunk buffers and launch two-stage Split-KV reduction stage 1."""
-    num_chunks = spec.num_chunks
-    dev = out_rot.device
-    mid_out = torch.empty(
-        (spec.total_rows, num_chunks, spec.head_dim), dtype=torch.float32, device=dev
-    )
-    mid_lse = torch.empty((spec.total_rows, num_chunks), dtype=torch.float32, device=dev)
-    with device_context(dev):
-        trellis_kv_split_reduce_stage1_kernel[(spec.total_rows, num_chunks)](
-            out_rot,
-            lse,
-            mid_out,
-            mid_lse,
-            spec.q_heads,
-            spec.kv_heads,
-            spec.seq_q,
-            spec.m_out,
-            spec.eff_split_k,
-            num_chunks,
-            gqa=spec.gqa,
-            pack_gqa=spec.pack_gqa,
-            head_dim=spec.head_dim,
-            chunk_s=spec.stage1_chunk_s,
-            frozen_per_query=spec.frozen_per_query,
-            m_pad_per_q=spec.m_pad_per_q,
-            frozen_group_q=spec.frozen_group_q,
-            pdl_launch_dependents=spec.pdl_launch_dependents,
-            num_warps=spec.stage1_warps,
-        )
-    return mid_out, mid_lse, num_chunks
-
-
 __all__ = [
     "NvidiaEncoderLaunch",
-    "NvidiaStage1ReduceLaunch",
-    "launch_split_kv_reduce_stage1",
     "launch_viterbi_encode",
 ]

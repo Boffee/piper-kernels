@@ -41,6 +41,23 @@ SPLIT_K_WORKSPACE_BYTES = 64 * 1024 * 1024
 FUSED_TAIL_MAX_SEQ_Q = 8
 SPARSE_UNION_HASH_MAX_RATIO = 5
 SPARSE_UNION_SHARED_MIN_ROWS = 17
+# Lock-free SMEM/LDS hash-table sparse union constants (~62.5% max load):
+# - 32 KB (4096 slots): u_cap <= 2560
+# - 64 KB (8192 slots): 2560 < u_cap <= 5120
+SPARSE_UNION_HASH_CAP_32K = 4096
+SPARSE_UNION_HASH_MAX_UCAP_32K = 2560
+SPARSE_UNION_HASH_CAP_64K = 8192
+SPARSE_UNION_HASH_MAX_UCAP_64K = 5120
+# 31 guarantees (blk << 5) | dup_idx can never collide with EMPTY=0xffffffff even at blk=2^27-1.
+SPARSE_UNION_HASH_MAX_DUPS = 31
+SPARSE_UNION_HASH_WARPS = 16
+DECODE_MAX_SPLITS = 512
+PREFILL_MAX_SPLITS = 256
+# Shared two-stage Split-KV reduction geometry (triggers on wide Split-K with low row occupancy).
+STAGE1_MIN_SPLIT_K = 64
+STAGE1_CHUNK_S = 32
+STAGE1_WARPS = 4
+STAGE1_MAX_ROWS_DIV = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,18 +177,17 @@ class AttentionPlan:
     tail_num_stages: int
     m_blocks_tail: int
     tail_split_k: int
-    # Reduce + ConvRot quant stage
+    # Reduce + ConvRot quant stage (stage1_chunks > 0 runs 2-stage Split-KV pre-reduction)
+    stage1_chunks: int
     reduce_block_s: int
     reduce_num_warps: int
     use_last_cta_quant: bool
     pdl_epilogue_max_tokens: int = 0
-    # Optional vendor-only compiler/PDL extras and optional 2-stage pre-reduce
+    # Optional vendor-only compiler/PDL extras
     prep_kwargs: Mapping[str, object] = EMPTY_KWARGS
     tail_kwargs: Mapping[str, object] = EMPTY_KWARGS
+    stage1_kwargs: Mapping[str, object] = EMPTY_KWARGS
     reduce_kwargs: Mapping[str, object] = EMPTY_KWARGS
-    run_pre_reduce: (
-        Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, int]] | None
-    ) = None
 
 
 class TrellisKVBackend(Protocol):
@@ -195,12 +211,24 @@ class TrellisKVBackend(Protocol):
 
 
 __all__ = [
+    "DECODE_MAX_SPLITS",
     "EMPTY_KWARGS",
     "FUSED_TAIL_MAX_SEQ_Q",
+    "PREFILL_MAX_SPLITS",
     "SHARED_STAGES",
+    "SPARSE_UNION_HASH_CAP_32K",
+    "SPARSE_UNION_HASH_CAP_64K",
+    "SPARSE_UNION_HASH_MAX_DUPS",
     "SPARSE_UNION_HASH_MAX_RATIO",
+    "SPARSE_UNION_HASH_MAX_UCAP_32K",
+    "SPARSE_UNION_HASH_MAX_UCAP_64K",
+    "SPARSE_UNION_HASH_WARPS",
     "SPARSE_UNION_SHARED_MIN_ROWS",
     "SPLIT_K_WORKSPACE_BYTES",
+    "STAGE1_CHUNK_S",
+    "STAGE1_MAX_ROWS_DIV",
+    "STAGE1_MIN_SPLIT_K",
+    "STAGE1_WARPS",
     "TRELLIS_KV_CIRCULAR_OVERLAP_SPANS",
     "TRELLIS_KV_CODE_DIVISOR",
     "TRELLIS_KV_CODE_HASH_MULTIPLIER",

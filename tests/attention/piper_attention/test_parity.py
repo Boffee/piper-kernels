@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from _accelerators import piper_attention_native_available, rdna4_available
+from _accelerators import piper_attention_native_available
 from _compile_capture import TargetCapturePass
 
 from piper_kernels.attention import piper_attention
@@ -20,9 +20,8 @@ pytestmark = [
 ]
 
 
-def _bf16_constant_v_rtol() -> float:
-    # NVIDIA's 1-term BF16 value_mean MMA trades <= 1 BF16 ULP on non-power-of-two denoms for speed.
-    return 0.0 if rdna4_available() else 2.0**-7
+# 1-term BF16 value_mean MMA trades <= 1 BF16 ULP on non-power-of-two denoms for speed.
+_BF16_CONSTANT_V_RTOL = 2.0**-7
 
 
 @pytest.mark.parametrize(
@@ -199,7 +198,7 @@ def test_value_semantics_and_strides(head_dim: int, causal: bool, kind: str) -> 
     if kind == "zero":
         assert torch.count_nonzero(actual) == 0
     if kind == "constant":
-        torch.testing.assert_close(actual, value, rtol=_bf16_constant_v_rtol(), atol=0.0)
+        torch.testing.assert_close(actual, value, rtol=_BF16_CONSTANT_V_RTOL, atol=0.0)
 
 
 @pytest.mark.parametrize(
@@ -224,7 +223,7 @@ def test_restores_large_constant_value(
     with torch.no_grad():
         actual = piper_attention(query, key, value, is_causal=causal)
     assert torch.isfinite(actual).all()
-    torch.testing.assert_close(actual, value, rtol=_bf16_constant_v_rtol(), atol=0.0)
+    torch.testing.assert_close(actual, value, rtol=_BF16_CONSTANT_V_RTOL, atol=0.0)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])

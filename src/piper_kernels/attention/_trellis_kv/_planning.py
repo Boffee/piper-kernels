@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from piper_kernels._tuning import (
     WAVE_COST_SCALE,
@@ -18,19 +18,23 @@ from piper_kernels._tuning import (
 )
 
 from .contracts import (
+    DECODE_MAX_SPLITS,
     EMPTY_KWARGS,
     FUSED_TAIL_MAX_SEQ_Q,
+    PREFILL_MAX_SPLITS,
+    SPARSE_UNION_HASH_MAX_DUPS,
     SPARSE_UNION_HASH_MAX_RATIO,
+    SPARSE_UNION_HASH_MAX_UCAP_64K,
     SPARSE_UNION_SHARED_MIN_ROWS,
     SPLIT_K_WORKSPACE_BYTES,
+    STAGE1_CHUNK_S,
+    STAGE1_MAX_ROWS_DIV,
+    STAGE1_MIN_SPLIT_K,
     AttentionInputs,
     AttentionPlan,
     FrozenPassPlan,
     HashUnionPlan,
 )
-
-if TYPE_CHECKING:
-    import torch
 
 _DECODE_M0_BM = 16
 _MIN_MODE1_BM = 64
@@ -112,17 +116,6 @@ class FrozenGeometry:
 
 
 @dataclass(frozen=True, slots=True)
-class AttentionVendorPolicy:
-    """Fixed vendor hardware limits governing sparse-union hashing and Split-KV caps."""
-
-    hash_max_ucap: int
-    hash_max_dups: int
-    decode_max_splits: int
-    prefill_max_splits: int
-    uncalibrated_prefill_min_k_per_split: int = 1
-
-
-@dataclass(frozen=True, slots=True)
 class PreparedStages:
     """Shared geometry and V2 schedule selections prepared before vendor launch assembly."""
 
@@ -131,6 +124,7 @@ class PreparedStages:
     frozen_cfg: TileConfig | None
     fallback_cfg: TileConfig | None
     eff_split_k: int
+    stage1_chunks: int
     tail_cfg: TileConfig
     use_fused_small_tail: bool
     m_blocks_tail: int
@@ -237,15 +231,13 @@ def _estimate_frozen_k_tokens(
 def _resolve_union_caps(
     inp: AttentionInputs,
     union: tuple[int, int, int, bool],
-    *,
-    hash_max_dups: int,
 ) -> tuple[int, bool, bool]:
     """Return ``(u_cap, use_hash_union, needs_fallback)`` for one sparse-union candidate."""
-    group_q, _ubm, max_ratio, wants_hash = union
+    group_q, _ubm, max_ratio, use_hash = union
     u_cap = min(group_q * inp.max_blocks, max_ratio * inp.max_blocks)
-    use_hash = bool(wants_hash and hash_max_dups > 0)
     needs_fb = inp.sparse_per_query and (
-        (u_cap < (group_q * inp.max_blocks)) or (use_hash and inp.max_blocks > hash_max_dups)
+        (u_cap < (group_q * inp.max_blocks))
+        or (use_hash and inp.max_blocks > SPARSE_UNION_HASH_MAX_DUPS)
     )
     return u_cap, use_hash, needs_fb
 
@@ -256,12 +248,11 @@ def _m_out_for_tile(
     *,
     bm: int,
     union: tuple[int, int, int, bool] | None,
-    hash_max_dups: int,
 ) -> int:
     """Compute exact output rows per ``(B, H_eff)`` for workspace Split-K bounding."""
     if union is not None:
         group_q = union[0]
-        _, _, needs_fb = _resolve_union_caps(inp, union, hash_max_dups=hash_max_dups)
+        _, _, needs_fb = _resolve_union_caps(inp, union)
         return cdiv(inp.seq_q, group_q) * bm + (_DECODE_M0_BM if needs_fb else 0)
     use_compact = bm == _DECODE_M0_BM
     if base.use_per_query_frozen:
@@ -281,7 +272,6 @@ def _select_from_schedule(
     num_mps: int,
     max_splits: int | Callable[[TileConfig], int],
     target_warps_per_mp: int,
-    uncalibrated_prefill_min_k_per_split: int = 1,
     predicate: Callable[[TileConfig], bool] | None = None,
 ) -> tuple[TileConfig, int]:
     """Select ``(tile, split_k)`` using 2-term calibrated costs or analytical roofline fallback."""
@@ -309,11 +299,6 @@ def _select_from_schedule(
     )
     tile_limit = max_splits if isinstance(max_splits, int) else max_splits(chosen)
     target_waves = max(1, target_warps_per_mp // max(1, chosen.num_warps))
-    min_k = (
-        uncalibrated_prefill_min_k_per_split
-        if chosen.variant == "prefill_m1" and uncalibrated_prefill_min_k_per_split > 1
-        else 1
-    )
     eff_sk = plan_split_k(
         chosen,
         rows=rows,
@@ -322,7 +307,7 @@ def _select_from_schedule(
         batch=grid_batch,
         num_multiprocessors=num_mps,
         target_waves=target_waves,
-        min_k_per_split=min_k,
+        min_k_per_split=1,
         max_splits=tile_limit,
     )
     return chosen, eff_sk
@@ -336,7 +321,6 @@ def _candidate_union_spec(
     max_blocks: int,
     per_query: bool,
     block_tokens: int,
-    hash_max_ucap: int,
     bitonic_max_pad: int,
 ) -> tuple[int, int, int, bool] | None:
     """Return ``(group_q, block_m, max_ratio, use_hash)`` if hardware capacity permits ``bm``."""
@@ -348,9 +332,11 @@ def _candidate_union_spec(
             group_q = min(_UNION_MAX_GROUP_Q_HASH, bm // gqa, seq_q)
             if group_q >= 2:
                 spec = (group_q, bm, 1, False)
-    elif max_blocks * 2 <= hash_max_ucap:
+    elif max_blocks * 2 <= SPARSE_UNION_HASH_MAX_UCAP_64K:
         group_q = min(_UNION_MAX_GROUP_Q_HASH, bm // gqa, seq_q)
-        ratio = min(group_q, SPARSE_UNION_HASH_MAX_RATIO, hash_max_ucap // max_blocks)
+        ratio = min(
+            group_q, SPARSE_UNION_HASH_MAX_RATIO, SPARSE_UNION_HASH_MAX_UCAP_64K // max_blocks
+        )
         if group_q >= 2 and ratio >= 2:
             spec = (group_q, bm, ratio, True)
     elif (
@@ -393,7 +379,6 @@ def _select_frozen_with_optional_union(
     *,
     frozen_schedule: WaveSchedule[TileConfig],
     sparse_union: BlockConfig,
-    policy: AttentionVendorPolicy,
     num_mps: int,
     target_warps_per_mp: int,
 ) -> tuple[tuple[int, int, int, bool] | None, TileConfig, int, TileConfig | None]:
@@ -401,16 +386,10 @@ def _select_frozen_with_optional_union(
 
     def _max_splits_for(union: tuple[int, int, int, bool] | None) -> Callable[[TileConfig], int]:
         def _fn(cfg: TileConfig) -> int:
-            m_out = _m_out_for_tile(
-                inp, base, bm=cfg.block_m, union=union, hash_max_dups=policy.hash_max_dups
-            )
+            m_out = _m_out_for_tile(inp, base, bm=cfg.block_m, union=union)
             bps = inp.batch * base.h_eff_frozen * m_out * inp.head_dim * 4
             mem_cap = max(1, SPLIT_K_WORKSPACE_BYTES // max(1, bps))
-            cfg_cap = (
-                policy.decode_max_splits
-                if cfg.variant == "decode_m0"
-                else policy.prefill_max_splits
-            )
+            cfg_cap = DECODE_MAX_SPLITS if cfg.variant == "decode_m0" else PREFILL_MAX_SPLITS
             return min(cfg_cap, mem_cap)
 
         return _fn
@@ -435,7 +414,6 @@ def _select_frozen_with_optional_union(
         num_mps=num_mps,
         max_splits=_max_splits_for(None),
         target_warps_per_mp=target_warps_per_mp,
-        uncalibrated_prefill_min_k_per_split=policy.uncalibrated_prefill_min_k_per_split,
         predicate=nu_pred,
     )
     if not base.wants_union:
@@ -469,7 +447,6 @@ def _select_frozen_with_optional_union(
             max_blocks=inp.max_blocks,
             per_query=inp.sparse_per_query,
             block_tokens=inp.block_tokens,
-            hash_max_ucap=policy.hash_max_ucap,
             bitonic_max_pad=sparse_union.block_size,
         )
         if cand_union is None:
@@ -478,9 +455,7 @@ def _select_frozen_with_optional_union(
         # Avoid padding an oversized MODE 1 tile when a smaller legal tile fits the same group.
         if any(smaller < bm and group_q * base.gqa <= smaller for smaller in candidate_bms):
             continue
-        u_cap, use_hash, needs_fb = _resolve_union_caps(
-            inp, cand_union, hash_max_dups=policy.hash_max_dups
-        )
+        u_cap, use_hash, needs_fb = _resolve_union_caps(inp, cand_union)
         if needs_fb and fallback_m0 is None:
             continue
 
@@ -497,7 +472,6 @@ def _select_frozen_with_optional_union(
             num_mps=num_mps,
             max_splits=_max_splits_for(cand_union),
             target_warps_per_mp=target_warps_per_mp,
-            uncalibrated_prefill_min_k_per_split=policy.uncalibrated_prefill_min_k_per_split,
             predicate=lambda c, target_bm=bm: c.block_m == target_bm,
         )
         overflow_tok = (
@@ -542,7 +516,6 @@ def compute_frozen_geometry(
     *,
     union: tuple[int, int, int, bool] | None,
     frozen_bm: int,
-    hash_max_dups: int,
     sparse_union_max_warps: int,
 ) -> FrozenGeometry:
     """Compute frozen-stage M-padding, sparse-union capacity, fallback, and tile counts."""
@@ -565,9 +538,7 @@ def compute_frozen_geometry(
                 f"exceeds frozen MODE 1 tile block_m={frozen_bm}"
             )
         n_union_groups = cdiv(inp.seq_q, frozen_group_q)
-        u_cap, use_hash_union, needs_fallback = _resolve_union_caps(
-            inp, union, hash_max_dups=hash_max_dups
-        )
+        u_cap, use_hash_union, needs_fallback = _resolve_union_caps(inp, union)
         if not use_hash_union:
             raw_items = (
                 (frozen_group_q * inp.max_blocks) if inp.sparse_per_query else inp.max_blocks
@@ -618,12 +589,11 @@ def prepare_attention_stages(
     tail_schedule: WaveSchedule[TileConfig],
     sparse_union: BlockConfig,
     fused_tail_max_cap: DispatchThreshold,
-    policy: AttentionVendorPolicy,
     num_mps: int,
     frozen_target_warps_per_mp: int,
     tail_target_warps_per_mp: int,
 ) -> PreparedStages:
-    """Resolve shared sparse-union, frozen, fallback, and live-tail plans from V2 schedules."""
+    """Resolve shared sparse-union, frozen, fallback, stage-1, and live-tail plans."""
     base = compute_base_geometry(inp)
     eff_mps = max(1, num_mps)
 
@@ -636,7 +606,6 @@ def prepare_attention_stages(
             base,
             frozen_schedule=frozen_schedule,
             sparse_union=sparse_union,
-            policy=policy,
             num_mps=eff_mps,
             target_warps_per_mp=frozen_target_warps_per_mp,
         )
@@ -645,11 +614,17 @@ def prepare_attention_stages(
             base,
             union=union,
             frozen_bm=frozen_cfg.block_m,
-            hash_max_dups=policy.hash_max_dups,
             sparse_union_max_warps=sparse_union.num_warps,
         )
     else:
         fg = _empty_frozen_geometry(inp)
+
+    needs_stage1 = (
+        inp.has_frozen
+        and (eff_split_k > STAGE1_MIN_SPLIT_K)
+        and (base.total_rows <= eff_mps // STAGE1_MAX_ROWS_DIV)
+    )
+    stage1_chunks = cdiv(eff_split_k, STAGE1_CHUNK_S) if needs_stage1 else 0
 
     # 1-D SIMT fused tail saves a kernel launch on low-occupancy grids, but once batched MTP
     # (batch > 1, seq_q > 1, tail_cap >= 16) fills >= 0.5 SM waves of packed 2-D tiles, separate
@@ -689,6 +664,7 @@ def prepare_attention_stages(
         frozen_cfg=frozen_cfg,
         fallback_cfg=fallback_cfg,
         eff_split_k=eff_split_k,
+        stage1_chunks=stage1_chunks,
         tail_cfg=tail_cfg,
         use_fused_small_tail=use_fused_small_tail,
         m_blocks_tail=m_blocks_tail,
@@ -709,10 +685,8 @@ def build_attention_plan(  # noqa: PLR0913 - final plan assembly
     pdl_epilogue_max_tokens: int = 0,
     prep_kwargs: Mapping[str, object] = EMPTY_KWARGS,
     tail_kwargs: Mapping[str, object] = EMPTY_KWARGS,
+    stage1_kwargs: Mapping[str, object] = EMPTY_KWARGS,
     reduce_kwargs: Mapping[str, object] = EMPTY_KWARGS,
-    run_pre_reduce: (
-        Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, int]] | None
-    ) = None,
 ) -> AttentionPlan:
     """Assemble a flat 1-shot ``AttentionPlan`` from prepared stages and vendor choices."""
     base = prep.base
@@ -752,19 +726,19 @@ def build_attention_plan(  # noqa: PLR0913 - final plan assembly
         tail_num_stages=tail.num_stages,
         m_blocks_tail=prep.m_blocks_tail,
         tail_split_k=prep.tail_split_k,
+        stage1_chunks=prep.stage1_chunks,
         reduce_block_s=reduce_block_s,
         reduce_num_warps=reduce_num_warps,
         use_last_cta_quant=use_last_cta_quant,
         pdl_epilogue_max_tokens=pdl_epilogue_max_tokens,
         prep_kwargs=prep_kwargs,
         tail_kwargs=tail_kwargs,
+        stage1_kwargs=stage1_kwargs,
         reduce_kwargs=reduce_kwargs,
-        run_pre_reduce=run_pre_reduce,
     )
 
 
 __all__ = [
-    "AttentionVendorPolicy",
     "BaseGeometry",
     "FrozenGeometry",
     "PreparedStages",
