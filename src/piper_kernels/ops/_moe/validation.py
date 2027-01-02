@@ -14,6 +14,7 @@ from piper_kernels._input_activations import (
 from piper_kernels._triton.targets import INT8_MAX_REDUCTION_WIDTH
 from piper_kernels._validation import (
     SUPPORTED_LOGICAL_DTYPES,
+    is_unfused_linear_inputs,
     require_strided,
     tensors_may_overlap,
     validate_workspace_bytes,
@@ -253,7 +254,9 @@ def unwrap_prepared_activation(
         raise ValueError("MoE PreparedActivation data must be contiguous and match shape")
     rows = math.prod(expected_leading)
 
-    if weight_format != "unquantized":
+    if weight_format != "unquantized" and not (
+        is_unfused_linear_inputs() and prepared.format == "unquantized"
+    ):
         if prepared.format != "convrot_int8" or prepared.group_size != group_size:
             raise ValueError("MoE PreparedActivation does not match weights")
         prep_scale = _unwrap_int8_prepared_activation(

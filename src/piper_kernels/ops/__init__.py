@@ -9,6 +9,7 @@ from piper_kernels._input_activations import (
 )
 from piper_kernels._norm import Norm, NormGateType, norm
 from piper_kernels._triton.runtime import GraphWorkspace
+from piper_kernels._validation import unfused_linear_inputs
 
 from ._candidate_selector import candidate_selector
 from ._conv3d import SpatialPaddingMode, conv3d
@@ -66,5 +67,6 @@ __all__ = [
     "stream_combine",
     "stream_step",
     "top_k_top_p_sample",
+    "unfused_linear_inputs",
     "vocab_topk",
 ]

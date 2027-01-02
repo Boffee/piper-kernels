@@ -256,6 +256,7 @@ def speculative_verify(target_logits: torch.Tensor, draft_tokens: torch.Tensor, 
 def stream_combine(streams: torch.Tensor, h_pre: torch.Tensor, *, norm: Norm | None = None) -> torch.Tensor
 def stream_step(streams: torch.Tensor, branch_out: torch.Tensor, h_res: torch.Tensor | None, h_post: torch.Tensor, h_pre: torch.Tensor | None = None, *, norm: Norm | None = None, h_pre_aux: torch.Tensor | None = None, norm_aux: Norm | None = None, out: torch.Tensor | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 def top_k_top_p_sample(logits: torch.Tensor, *, temperature: float | torch.Tensor = 1.0, top_k: int | torch.Tensor | None = None, top_p: float | torch.Tensor | None = None, min_p: float | torch.Tensor | None = None, presence_penalty: float | torch.Tensor = 0.0, frequency_penalty: float | torch.Tensor = 0.0, repetition_penalty: float | torch.Tensor = 1.0, seen_mask: torch.Tensor | None = None, token_counts: torch.Tensor | None = None, state_indices: torch.Tensor | None = None, token_bitmask: torch.Tensor | None = None, seed: int | torch.Tensor = 0, pos: int | torch.Tensor = 0, return_probs: bool = False, logit_scale: float | None = None, logit_softcap: float | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+def unfused_linear_inputs(enabled: bool = True) -> Generator[None]
 def vocab_topk(logits: torch.Tensor, k: int, *, logit_scale: float | None = None, logit_softcap: float | None = None) -> tuple[torch.Tensor, torch.Tensor]
 
 [piper_kernels.weights]

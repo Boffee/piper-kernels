@@ -21,6 +21,7 @@ from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.autograd import forward_ad
 
 _CONCRETE_ADDRESS_SPACE = object()
+_UNFUSED_LINEAR_INPUTS: ContextVar[bool] = ContextVar("piper_unfused_linear_inputs", default=False)
 _MAX_FINITE_FLOAT_INT = (1 << 1024) - (1 << 970) - 1
 _INT64_MIN = -(1 << 63)
 INT64_MAX = (1 << 63) - 1
@@ -319,6 +320,71 @@ def unwrap_functional(tensor: torch.Tensor) -> torch.Tensor:
     while torch._is_functional_tensor(tensor):
         tensor = torch._from_functional_tensor(tensor)
     return tensor
+
+
+def is_unfused_linear_inputs() -> bool:
+    """Return whether eager unfused linear-input execution is active."""
+    if not _UNFUSED_LINEAR_INPUTS.get():
+        return False
+    if torch.compiler.is_compiling():
+        raise RuntimeError(
+            "unfused_linear_inputs() is an eager-only execution mode and does not support "
+            "torch.compile"
+        )
+    return True
+
+
+@contextlib.contextmanager
+def unfused_linear_inputs(enabled: bool = True) -> Generator[None]:
+    """Run linear-bearing ops with materialized FP inputs routed through ``F.linear``.
+
+    When ``enabled=True`` during eager execution, disables cross-op and pre-linear
+    ConvRot INT8 input-preparation fusion while keeping native weight execution
+    (unquantized, ``ConvRotInt8Tensor``, and ``ConvRotTrellisTensor`` without
+    dequantizing weights):
+
+    - :func:`~piper_kernels.ops.prepare_input` and ``prepare_for=`` producers
+      (:func:`~piper_kernels.ops.moe_router`,
+      :func:`~piper_kernels.attention.ring_kv_attention`,
+      :func:`~piper_kernels.attention.trellis_attention`,
+      :func:`~piper_kernels.ops.grouped_dynamic_conv1d`) emit unquantized
+      floating-point :class:`~piper_kernels.ops.PreparedActivation` snapshots, and
+      consumers (:func:`~piper_kernels.ops.linear`,
+      :func:`~piper_kernels.ops.linear_projections`,
+      :func:`~piper_kernels.ops.ffn`, :func:`~piper_kernels.ops.moe_ffn`,
+      :func:`~piper_kernels.attention.projected_attention`) accept them natively.
+    - Composite 2-D projection ops (:func:`~piper_kernels.ops.linear`,
+      :func:`~piper_kernels.ops.linear_projections`,
+      :func:`~piper_kernels.attention.projected_attention`,
+      :func:`~piper_kernels.ops.ffn`, :func:`~piper_kernels.ops.moe_router`,
+      :func:`~piper_kernels.ops.hc_prepare`, :func:`~piper_kernels.ops.mhc_prepare`)
+      materialize pre-linear transforms (``norm``, ``input_gate``, ``activation``,
+      ``residual`` / ``mailbox``) in floating point and invoke
+      :func:`torch.nn.functional.linear` with the transformed tensor and weight
+      object (sharing one FP tensor across siblings in a call), while preserving
+      bounded streaming and row chunking.
+
+    Pass ``enabled=False`` to temporarily re-enable fused execution inside an outer
+    ``unfused_linear_inputs()`` block. Eager-only: inside ``torch.compile``,
+    entering with ``enabled=True``, toggling an active outer block with
+    ``enabled=False``, or executing ops while active raises ``RuntimeError``
+    (entering with ``enabled=False`` when already disabled is a compile-safe no-op).
+    """
+    if type(enabled) is not bool:
+        raise TypeError(f"unfused_linear_inputs enabled must be bool, got {type(enabled).__name__}")
+    if not enabled and not _UNFUSED_LINEAR_INPUTS.get():
+        yield
+        return
+    if torch.compiler.is_compiling():
+        raise RuntimeError(
+            "unfused_linear_inputs() is an eager-only execution mode and does not support "
+            "torch.compile"
+        )
+    token = _UNFUSED_LINEAR_INPUTS.set(enabled)
+    try:
+        yield
+    finally:
+        _UNFUSED_LINEAR_INPUTS.reset(token)
 
 
 def is_fake_or_compiling(tensors: Sequence[torch.Tensor | None] = ()) -> bool:
@@ -638,6 +704,7 @@ __all__ = [
     "is_aligned_inplace_pair",
     "is_fake_or_compiling",
     "is_fake_tensor",
+    "is_unfused_linear_inputs",
     "reject_autograd",
     "require_int_in_range",
     "require_strided",
@@ -646,6 +713,7 @@ __all__ = [
     "strided_byte_span",
     "tensor_storage_key",
     "tensors_may_overlap",
+    "unfused_linear_inputs",
     "unwrap_functional",
     "validate_finite_float",
     "validate_nonnegative_finite_float",

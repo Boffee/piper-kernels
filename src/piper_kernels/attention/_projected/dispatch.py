@@ -23,6 +23,7 @@ from piper_kernels._validation import (
     autocast_disabled,
     balance_chunk_size,
     is_aligned_inplace_pair,
+    is_unfused_linear_inputs,
 )
 from piper_kernels.attention._piper import (
     dispatch as piper_dispatch,
@@ -479,7 +480,11 @@ def _resolve_chunk_rows(
 def _source_row_bytes(
     batch: int, width: int, elem_bytes: int, quantized: bool, normed: bool
 ) -> int:
-    return batch * width if quantized else (batch * width * elem_bytes if normed else 0)
+    return (batch * width if quantized else 0) + (
+        batch * width * elem_bytes
+        if normed and (is_unfused_linear_inputs() or not quantized)
+        else 0
+    )
 
 
 def _plan_streaming_q_chunk_rows(
@@ -492,6 +497,7 @@ def _plan_streaming_q_chunk_rows(
     assert isinstance(plan.batch, int)
     assert isinstance(plan.seq_q, int)
     assert isinstance(plan.in_features, int)
+    unfused = is_unfused_linear_inputs()
     batch, seq_q = plan.batch, plan.seq_q
     q_width, elem_bytes = plan.q_heads * plan.head_dim, plan.dtype.itemsize
     w, t, sp = plan.weights, plan.transform, plan.sparse
@@ -522,7 +528,8 @@ def _plan_streaming_q_chunk_rows(
     prep_peak = attn_gate_bytes + coarse_gate_bytes + primary_chunk_bytes + q_prep_bytes
     attn_peak = attn_gate_bytes + coarse_gate_bytes + attn_buf_bytes + batch * q_width
     fuses_o_residual = (
-        plan.residual.residual is not None
+        not unfused
+        and plan.residual.residual is not None
         and is_convrot_int8(w.o)
         and can_use_fused_residual(
             leading_shape=(batch, seq_q),
@@ -532,13 +539,18 @@ def _plan_streaming_q_chunk_rows(
             residual_gate_indices=plan.residual.gate_indices,
         )
     )
+    o_prep_bytes = (
+        batch * q_width * elem_bytes
+        if unfused and (w.attn_gate is not None or plan.attn_gate is not None)
+        else 0
+    ) + (batch * q_width if isinstance(w.o, QuantizedWeight) else 0)
     o_peak = (
         attn_buf_bytes
         + attn_gate_bytes
-        + (batch * q_width if isinstance(w.o, QuantizedWeight) else 0)
+        + o_prep_bytes
         + (
             batch * plan.out_features * elem_bytes
-            if plan.residual.residual is not None and not fuses_o_residual
+            if unfused or (plan.residual.residual is not None and not fuses_o_residual)
             else 0
         )
     )
@@ -591,6 +603,7 @@ def _prepare_streaming_primary(
 ) -> tuple[int, torch.Tensor | PreparedActivation, Norm | None]:
     """Plan Q chunk size and prepare shared primary input (ConvRot INT8 or single-chunk norm)."""
     assert isinstance(plan.seq_q, int)
+    unfused = is_unfused_linear_inputs()
     w, sp = plan.weights, plan.sparse
     shared_self_weights: list[torch.Tensor] = [w.q, w.k, w.v]
     if w.attn_gate is not None:
@@ -598,7 +611,8 @@ def _prepare_streaming_primary(
     if sp.coarse_gate_weight is not None:
         shared_self_weights.append(sp.coarse_gate_weight)
     can_pre_prepare_primary = (
-        plan.kv_is_primary
+        not unfused
+        and plan.kv_is_primary
         and not isinstance(input, PreparedActivation)
         and _all_share_convrot_prep(shared_self_weights)
     )
@@ -614,12 +628,16 @@ def _prepare_streaming_primary(
         prep_in = _contiguous_for_convrot_norm(input) if plan.norm is not None else input
         return chunk_q, prepare_input(prep_in, w.q, norm=plan.norm), None
     if plan.kv_is_primary and plan.norm is not None and chunk_q == plan.seq_q:
-        unq_weight = next(
-            (wt for wt in shared_self_weights if not isinstance(wt, QuantizedWeight)), None
+        norm_weight = (
+            w.q
+            if unfused
+            else next(
+                (wt for wt in shared_self_weights if not isinstance(wt, QuantizedWeight)), None
+            )
         )
-        if unq_weight is not None:
+        if norm_weight is not None:
             normed = prepare_input(
-                _contiguous_for_convrot_norm(input), unq_weight, norm=plan.norm
+                _contiguous_for_convrot_norm(input), norm_weight, norm=plan.norm
             ).data
             return chunk_q, normed, None
     return chunk_q, input, plan.norm
@@ -865,6 +883,25 @@ def _finalize_streaming_chunk(
     batch, chunk_rows, q_heads, head_dim = attended_chunk.shape
     q_width, out_features = q_heads * head_dim, target_slice.shape[-1]
     w, res = plan.weights, plan.residual
+    chunk_res, chunk_res_gate, chunk_res_idx = _slice_seq_residual(
+        plan, batch=plan.batch, seq_q=plan.seq_q, start=q_start, stop=q_end
+    )
+
+    def _finalize_unfused() -> None:
+        proj_chunk = _project_output(attended_chunk, w.o, w.o_bias, attn_gate=chunk_gate)
+        apply_optional_residual(
+            proj_chunk,
+            residual=chunk_res,
+            residual_gate=chunk_res_gate,
+            residual_gate_indices=chunk_res_idx,
+            python_indexing=res.python_indexing,
+            out=target_slice,
+        )
+
+    if is_unfused_linear_inputs():
+        _finalize_unfused()
+        return
+
     canonical_bias = _canonical_bias(w.o, w.o_bias)
 
     # Split per-batch when target_slice is non-contiguous (batch > 1, chunk_rows < seq_q) or when
@@ -890,27 +927,14 @@ def _finalize_streaming_chunk(
     )
 
     fused_adds: Sequence[ResidualAdd | None] | None
-    chunk_res: torch.Tensor | None = None
-    if res.residual is None:
+    if chunk_res is None:
         fused_adds = (None,) * len(slices)
     else:
-        chunk_res, chunk_res_gate, chunk_res_idx = _slice_seq_residual(
-            plan, batch=plan.batch, seq_q=plan.seq_q, start=q_start, stop=q_end
-        )
-        assert chunk_res is not None
         fused_adds = _build_chunk_fused_residuals(
             slices, plan, chunk_rows, chunk_res_gate, chunk_res_idx
         )
         if fused_adds is None:
-            proj_chunk = _project_output(attended_chunk, w.o, w.o_bias, attn_gate=chunk_gate)
-            apply_optional_residual(
-                proj_chunk,
-                residual=chunk_res,
-                residual_gate=chunk_res_gate,
-                residual_gate_indices=chunk_res_idx,
-                python_indexing=res.python_indexing,
-                out=target_slice,
-            )
+            _finalize_unfused()
             return
 
     for (batch_idx, merged_2d, target_view), fused in zip(slices, fused_adds, strict=True):
@@ -1035,7 +1059,10 @@ def _run_streaming(
 
     direct_out = res.out is not None and res.out.is_contiguous() and not res.out_aliases_operand
     reuse_target_for_attention = (
-        res.residual is None and plan.out_features >= q_width and isinstance(w.o, QuantizedWeight)
+        not is_unfused_linear_inputs()
+        and res.residual is None
+        and plan.out_features >= q_width
+        and isinstance(w.o, QuantizedWeight)
     )
     chunk_q, q_source, q_norm = _prepare_streaming_primary(
         input,

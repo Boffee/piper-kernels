@@ -20,6 +20,7 @@ from piper_kernels._residual import (
     prepare_residual_target,
     validate_residual_add,
 )
+from piper_kernels._validation import is_unfused_linear_inputs
 from piper_kernels.ops._linear.ops import prepare_input
 from piper_kernels.weights._convrot.int8.tensor import ConvRotInt8Tensor
 
@@ -492,6 +493,7 @@ def ffn(  # noqa: PLR0913
         requires_grad=spec.requires_grad,
     )
 
+    is_unfused_linear_inputs()
     is_empty = (isinstance(spec.rows, int) and spec.rows == 0) or (
         isinstance(spec.out_features, int) and spec.out_features == 0
     )

@@ -13,6 +13,7 @@ import torch
 
 from piper_kernels._input_activations import PreparedActivation
 from piper_kernels._norm.validation import Norm
+from piper_kernels._validation import is_unfused_linear_inputs
 from piper_kernels.attention._piper import SparsePiperConfig
 
 from .dispatch import dispatch_projected_attention
@@ -102,6 +103,7 @@ def projected_attention(  # noqa: PLR0913
     optional ``attn_gate_bias``) applies ``attn_out * sigmoid(gate)`` in FP32 before
     ``o_proj``.
     """
+    is_unfused_linear_inputs()
     plan = validate_projected_attention(
         input,
         WeightsSpec(

@@ -13,7 +13,7 @@ from piper_kernels._input_activations import (
     parse_activation,
 )
 from piper_kernels._norm.validation import Norm, NormGateType
-from piper_kernels._validation import reject_autograd
+from piper_kernels._validation import is_unfused_linear_inputs, reject_autograd
 from piper_kernels.collectives import CollectiveMailbox
 from piper_kernels.weights._dispatch import QuantizedWeight
 
@@ -122,6 +122,7 @@ def prepare_input(  # noqa: PLR0913 - public input-preparation signature
     and ``hidden_dim <= 8192``, ``all_reduce (+ input_norm + residual_add) (+ norm)
     (+ norm_out) + ConvRot + INT8 quantize`` runs as a single fused Triton kernel.
     """
+    is_unfused_linear_inputs()
     validated_input = validate_input_metadata(input, "prepare_input")
     validated_activation = parse_activation(activation, name="prepare_input")
     has_norm_or_residual, resolved_norm, resolved_input_norm = check_norm_options(
@@ -209,6 +210,7 @@ def prepare_input(  # noqa: PLR0913 - public input-preparation signature
         validated_activation,
         norm_spec,
         collective_spec,
+        isolate_snapshot=True,
     )
 
 
@@ -218,6 +220,7 @@ def linear(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply ``weight`` (and optional ``bias``) to a tensor or :class:`PreparedActivation`."""
+    is_unfused_linear_inputs()
     if isinstance(input, PreparedActivation):
         weight, weight_dtype, bias, bias_dtype = validate_prepared_linear_operands(
             input, weight, bias
@@ -307,6 +310,7 @@ def linear_projections(
     ``ConvRot`` preparation pass whenever ``norm`` is active) so neither ``mailbox``
     nor ``residual`` is ever applied twice.
     """
+    is_unfused_linear_inputs()
     if isinstance(input, PreparedActivation):
         if any(
             opt is not None
