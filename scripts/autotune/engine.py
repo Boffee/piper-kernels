@@ -849,12 +849,11 @@ def _select_finalists[ShapeT, CfgT](
 ) -> tuple[list[CfgT], float]:
     """Select top-k finalists within ``coarse_margin``, checking spills lazily in rank order."""
     opts = ctx.opts
-    check_spills = opts.require_zero_spill and ctx.harness.spills is not None
     spill_pre_s = 0.0
 
     def _accept(cand: CfgT) -> bool:
         nonlocal spill_pre_s
-        if not check_spills:
+        if ctx.harness.spills is None:
             return True
         try:
             sp, dt = _eval_spills(ctx, shape, cand, pool=pool, seen_hashes=seen_hashes)
@@ -863,7 +862,7 @@ def _select_finalists[ShapeT, CfgT](
             return False
         spill_pre_s += dt
         state.spills[cand] = sp
-        if sp is not None and sp > 0:
+        if opts.require_zero_spill and sp is not None and sp > 0:
             _reject(state, cand, "spill")
             return False
         return True
@@ -924,45 +923,6 @@ def _calibrate_winner[ShapeT, CfgT](
     return ctx.harness.calibrate(shape, winner, _measure), time.perf_counter() - t_cal
 
 
-def _pick_winner[ShapeT, CfgT](
-    ctx: _TuneContext[ShapeT, CfgT],
-    shape: ShapeT,
-    fine: Mapping[CfgT, float],
-    *,
-    prod: CfgT | None,
-    state: _ScreenState[CfgT],
-    pool: PrecompilePool | None,
-    seen_hashes: set[str] | None,
-) -> tuple[CfgT, float, float | None, float]:
-    """Select the fastest valid finalist (preferring ``prod`` within ``stability_pct``)."""
-    ordered = sorted(fine.items(), key=lambda item: item[1])
-    prod_ms = fine.get(prod) if prod is not None else None
-    if (
-        prod is not None
-        and prod_ms is not None
-        and prod_ms <= ordered[0][1] * (1.0 + ctx.opts.stability_pct)
-    ):
-        ordered = [(prod, prod_ms), *(item for item in ordered if item[0] != prod)]
-
-    spill_pre_s = 0.0
-    for cand, ms in ordered:
-        if ctx.harness.spills is not None and cand not in state.spills:
-            try:
-                sp, dt = _eval_spills(ctx, shape, cand, pool=pool, seen_hashes=seen_hashes)
-            except OutOfResources:
-                _reject(state, cand, "oom")
-                if cand == prod:
-                    prod_ms = None
-                continue
-            spill_pre_s += dt
-            state.spills[cand] = sp
-        return cand, ms, prod_ms, spill_pre_s
-    raise RuntimeError(
-        f"No valid candidate passed for {ctx.report_name} shape={shape} "
-        f"(rejected={dict(state.rejected)})"
-    )
-
-
 def _tune_one_shape[ShapeT, CfgT](
     ctx: _TuneContext[ShapeT, CfgT],
     shape: ShapeT,
@@ -1017,11 +977,11 @@ def _tune_one_shape[ShapeT, CfgT](
         )
         for c in finalists
     }
-    best_cfg, best_ms, prod_ms, win_pre_s = _pick_winner(
-        ctx, shape, fine, prod=prod, state=state, pool=pool, seen_hashes=seen_hashes
-    )
-    spill_pre_s += win_pre_s
-    fine_s = max(0.0, time.perf_counter() - t2 - win_pre_s)
+    best_cfg, best_ms = min(fine.items(), key=lambda kv: kv[1])
+    prod_ms = fine.get(prod) if prod is not None else None
+    if prod is not None and prod_ms is not None and prod_ms <= best_ms * (1.0 + opts.stability_pct):
+        best_cfg, best_ms = prod, prod_ms
+    fine_s = time.perf_counter() - t2
 
     calibration, cal_s = _calibrate_winner(ctx, shape, best_cfg)
     fine_s += cal_s

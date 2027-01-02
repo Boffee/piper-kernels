@@ -994,7 +994,9 @@ def test_lazy_spill_edges_and_pool_capture(monkeypatch: pytest.MonkeyPatch) -> N
     """Verify slow-prod rejection, spill OOM fallback, and shared-hash pool precompile."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     c_oom, c_clean, c_prod_slow = _SampleCfg(8, 1), _SampleCfg(16, 2), _SampleCfg(128, 8)
-    lat = {c_oom: 0.5, c_clean: 0.55, c_prod_slow: 50.0}
+    # c_clean (2.0 ms) sits outside coarse_margin of c_oom (0.5 ms) so spill-OOM rejection must
+    # refill finalists under both require_zero_spill=True and False (with or without prod).
+    lat = {c_oom: 0.5, c_clean: 2.0, c_prod_slow: 50.0}
     last: list[_SampleCfg] = []
 
     def _run(cfg: _SampleCfg) -> torch.Tensor:
@@ -1023,11 +1025,29 @@ def test_lazy_spill_edges_and_pool_capture(monkeypatch: pytest.MonkeyPatch) -> N
             engine.TournamentConfig(require_zero_spill=req_zs),
             bench_fn=lambda fn, _w, _r: (fn(), lat[last[-1]])[1],
         ).results[0]
-        assert (res.winner, dict(res.rejected), res.prod_rejected) == (
+        assert (res.winner, res.winner_spills, dict(res.rejected), res.prod_rejected) == (
             c_clean,
+            0,
             exp_rej,
             exp_prod_rej,
         )
+
+    no_prod_defn = _make_stage(
+        "synthetic.lazy_spill_refill_no_prod",
+        candidates=_sample_cands(((8, 1), (16, 2))),
+    )
+    no_prod_res = engine.tune_stage(
+        no_prod_defn,
+        h,
+        _SM120,
+        engine.TournamentConfig(require_zero_spill=False),
+        bench_fn=lambda fn, _w, _r: (fn(), lat[last[-1]])[1],
+    ).results[0]
+    assert (no_prod_res.winner, no_prod_res.winner_spills, dict(no_prod_res.rejected)) == (
+        c_clean,
+        0,
+        {"oom": 1},
+    )
 
     # Non-None PrecompilePool defers spill capture until finalist selection and shares seen_hashes.
     cap_hashes: list[set[str] | None] = []
