@@ -163,7 +163,6 @@ class RadixVendorPolicy:
 
     single_tile_max_warps: int
     cand_topk_mult: int
-    fused_score_hist_max_h: int
     fuse_hist_in_score: bool
 
 
@@ -248,7 +247,6 @@ def build_radix_plan(
         single_tile_warps=single_tile_warps,
         hist_bits=PARALLEL_HIST_BITS,
         fused_score_hist_splits=fused_splits,
-        fused_score_hist_max_h=policy.fused_score_hist_max_h if fused_splits > 0 else 0,
         fused_score_hist_block_k=fused_bk,
         fused_score_hist_warps=score_hist_cfg.num_warps,
         fused_score_hist_stages=score_hist_cfg.num_stages,

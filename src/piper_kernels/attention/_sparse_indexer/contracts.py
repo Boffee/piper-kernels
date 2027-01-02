@@ -13,6 +13,7 @@ type ScoreDtypeKey = Literal["int8", "bfloat16", "float32"]
 
 SCORE_DTYPES: tuple[ScoreDtypeKey, ...] = ("int8", "bfloat16", "float32")
 SCORE_HIST_HEAD_DIMS: tuple[int, ...] = (128, 256)
+FUSED_SCORE_HIST_MAX_H = 64
 RADIX_FINALIZE_REG_CAPS: tuple[int, ...] = (2048, 4096)
 
 # Maximum top_k handled by Stage 3 in-register tl.sort on compacted candidates.
@@ -101,7 +102,6 @@ class SparseIndexerRadixPlan:
     single_tile_warps: int
     hist_bits: int = 11
     fused_score_hist_splits: int = 0
-    fused_score_hist_max_h: int = 0
     fused_score_hist_block_k: int = 128
     fused_score_hist_warps: int = 4
     fused_score_hist_stages: int = 2
@@ -135,6 +135,7 @@ class SparseIndexerBackend(Protocol):
 
 
 __all__ = [
+    "FUSED_SCORE_HIST_MAX_H",
     "PARALLEL_HIST_MAX_TOP_K",
     "RADIX_FINALIZE_REG_CAPS",
     "SCORE_DTYPES",

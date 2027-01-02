@@ -25,6 +25,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- `piper_kernels.attention`: unified INT8 `sparse_indexer_topk` decode `score_hist` head cap at
+  `FUSED_SCORE_HIST_MAX_H = 64` across AMD RDNA4 and NVIDIA (removing the per-vendor
+  `fused_score_hist_max_h` field from `RadixVendorPolicy` and `SparseIndexerRadixPlan`, lifting
+  AMD from `H <= 16` to `H <= 64` with zero spills for **1.04×–1.44×** faster `H=32/64` decode
+  on RX 9070 XT, expanding offline `gfx1200`/`gfx1201` compile and autotune harness coverage to
+  `H=64`, and refreshing `sparse_indexer` `gfx1201` tuning).
 - `piper_kernels.weights.trellis`, `tests/weights`: split immutable Trellis v4 format constants
   into `weights/trellis/_constants.py` so GPU kernel modules no longer pull host-side
   `weights/trellis/_layout.py` validation edits into autotune source-hash closures (refreshing

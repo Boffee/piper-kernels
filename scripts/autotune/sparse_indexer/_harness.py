@@ -115,6 +115,9 @@ SCORE_HIST_WORKLOADS_BY_HEAD_DIM: dict[int, tuple[SparseIndexerWorkloadSpec, ...
             batch=1, seq_q=1, k_blocks=131072, h_idx=16, d_idx=64, top_k=2048, is_int8=True
         ),
         SparseIndexerWorkloadSpec(
+            batch=1, seq_q=1, k_blocks=32768, h_idx=64, d_idx=128, top_k=512, is_int8=True
+        ),
+        SparseIndexerWorkloadSpec(
             batch=64, seq_q=1, k_blocks=4096, h_idx=4, d_idx=128, top_k=512, is_int8=True
         ),
     ),
@@ -124,6 +127,9 @@ SCORE_HIST_WORKLOADS_BY_HEAD_DIM: dict[int, tuple[SparseIndexerWorkloadSpec, ...
         ),
         SparseIndexerWorkloadSpec(
             batch=1, seq_q=1, k_blocks=131072, h_idx=16, d_idx=256, top_k=2048, is_int8=True
+        ),
+        SparseIndexerWorkloadSpec(
+            batch=1, seq_q=1, k_blocks=32768, h_idx=64, d_idx=256, top_k=512, is_int8=True
         ),
         SparseIndexerWorkloadSpec(
             batch=16, seq_q=1, k_blocks=32768, h_idx=4, d_idx=256, top_k=512, is_int8=True

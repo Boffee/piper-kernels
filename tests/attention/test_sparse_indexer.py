@@ -2594,11 +2594,12 @@ def test_sparse_indexer_non_current_gpu_device() -> None:
 
 @pytest.mark.gpu
 @_REQUIRE_GPU
-def test_sparse_indexer_topk_large_topk_2048_fused_and_bf16_parity() -> None:
-    """Verify exact parity and kernel launch paths for H=4, D=128, top_k=2048 DSA decode."""
+@pytest.mark.parametrize("h_idx", [4, 64], ids=["h4", "h64"])
+def test_sparse_indexer_topk_large_topk_2048_fused_and_bf16_parity(h_idx: int) -> None:
+    """Verify exact parity and kernel launch paths for H=4/64, D=128, top_k=2048 DSA decode."""
     dev = torch.device("cuda:0")
-    gen = torch.Generator(device=dev).manual_seed(9701)
-    k_blocks, h_idx, d_idx, top_k = 32768, 4, 128, 2048
+    gen = torch.Generator(device=dev).manual_seed(9701 + h_idx)
+    k_blocks, d_idx, top_k = 32768, 128, 2048
 
     # 1. Exact integer INT8 parity on fused score_hist -> filter -> finalize.
     q_int = torch.randint(-64, 65, (1, 1, h_idx, d_idx), device=dev, generator=gen)
