@@ -746,9 +746,17 @@ def test_zero_spill_benchmarking_context_and_provenance_status(
 ) -> None:
     """Verify zero-spill enforcement, is_benchmarking() contextvar, and provenance status."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    c_clean, c_spill = _SampleCfg(16, 2), _SampleCfg(32, 4)
-    spills_map, lat_map = {c_clean: 0, c_spill: 8}, {c_clean: 5.0, c_spill: 1.0}
-    seen_bench, last_cfg = [], []
+    c_clean, c_clean2, c_spill, c_slow = (
+        _SampleCfg(16, 2),
+        _SampleCfg(24, 2),
+        _SampleCfg(32, 4),
+        _SampleCfg(64, 8),
+    )
+    spills_map = {c_clean: 0, c_clean2: 0, c_spill: 8, c_slow: 0}
+    # c_spill is fastest but spills; coarse_margin anchors to c_clean (5.0), admitting c_clean2
+    # (5.5 <= 5.0 * 1.15) while skipping spill checks on c_slow (100.0).
+    lat_map = {c_clean: 5.0, c_clean2: 5.5, c_spill: 1.0, c_slow: 100.0}
+    seen_bench, last_cfg, spill_checked = [], [], []
 
     def _runner(cfg: _SampleCfg) -> torch.Tensor:
         seen_bench.append(engine.is_benchmarking())
@@ -761,14 +769,20 @@ def test_zero_spill_benchmarking_context_and_provenance_status(
         fn()
         return lat_map[last_cfg[-1]]
 
-    defn = _make_stage("synthetic.zero_spill", candidates=_sample_cands(((16, 2), (32, 4))))
+    defn = _make_stage(
+        "synthetic.zero_spill", candidates=_sample_cands(((16, 2), (24, 2), (32, 4), (64, 8)))
+    )
     assert engine.is_benchmarking() is False
-    h = engine.StageHarness(runners=lambda _s: _runner, spills=lambda _s, c: spills_map[c])
+    h = engine.StageHarness(
+        runners=lambda _s: _runner,
+        spills=lambda _s, c: (spill_checked.append(c), spills_map[c])[1],
+    )
     rep = engine.tune_stage(
         defn, h, _SM120, engine.TournamentConfig(require_zero_spill=True), bench_fn=_ctx_bench
     )
     assert engine.is_benchmarking() is False
     assert (rep.results[0].winner, dict(rep.results[0].rejected)) == (c_clean, {"spill": 1})
+    assert spill_checked == [c_spill, c_clean, c_clean2]
     assert set(seen_bench) == {False, True}
 
     src_hash = engine.compute_source_hash(nv_stages.nv_tuning)
@@ -974,6 +988,101 @@ def test_tune_stage_materializes_runners_before_precompile_capture(
         "wait:1",
         "tune:128",
     ]
+
+
+def test_lazy_spill_edges_and_pool_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify slow-prod rejection, spill OOM fallback, and shared-hash pool precompile."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    c_oom, c_clean, c_prod_slow = _SampleCfg(8, 1), _SampleCfg(16, 2), _SampleCfg(128, 8)
+    lat = {c_oom: 0.5, c_clean: 0.55, c_prod_slow: 50.0}
+    last: list[_SampleCfg] = []
+
+    def _run(cfg: _SampleCfg) -> torch.Tensor:
+        last.append(cfg)
+        return torch.ones(2, dtype=torch.float32)
+
+    def _spills(_s: object, c: _SampleCfg) -> int:
+        if c == c_oom:
+            raise engine.OutOfResources(65536, 49152, "shared memory")
+        return 12 if c == c_prod_slow else 0
+
+    defn = _make_stage(
+        "synthetic.lazy_spill_edges",
+        prod_cfg=lambda _a, _s: c_prod_slow,
+        candidates=_sample_cands(((8, 1), (16, 2), (128, 8))),
+    )
+    h = engine.StageHarness(runners=lambda _s: _run, spills=_spills)
+    for req_zs, exp_rej, exp_prod_rej in (
+        (True, {"oom": 1, "spill": 1}, "spill(12B>0B)"),
+        (False, {"oom": 1}, None),
+    ):
+        res = engine.tune_stage(
+            defn,
+            h,
+            _SM120,
+            engine.TournamentConfig(require_zero_spill=req_zs),
+            bench_fn=lambda fn, _w, _r: (fn(), lat[last[-1]])[1],
+        ).results[0]
+        assert (res.winner, dict(res.rejected), res.prod_rejected) == (
+            c_clean,
+            exp_rej,
+            exp_prod_rej,
+        )
+
+    # Non-None PrecompilePool defers spill capture until finalist selection and shares seen_hashes.
+    cap_hashes: list[set[str] | None] = []
+    spill_events: list[tuple[int, bool]] = []
+
+    class _Batch:
+        def wait(self) -> int:
+            return 1
+
+        def cancel(self) -> None:
+            pass
+
+    class _Pool:
+        def capture(
+            self, probes: Any, *, skip_errors: Any = (), seen_hashes: set[str] | None = None
+        ) -> list[str]:
+            _ = skip_errors
+            cap_hashes.append(seen_hashes)
+            tok = _precompile._CAPTURING.set(True)
+            try:
+                for probe in probes:
+                    probe()
+            finally:
+                _precompile._CAPTURING.reset(tok)
+            return ["job"]
+
+        def submit_batches(self, batches: Any) -> list[_Batch]:
+            return [_Batch() for _ in batches]
+
+    pool_last: list[_ValCfg] = []
+    monkeypatch.setattr(
+        triton.testing, "do_bench", lambda fn, **_kw: (fn(), float(pool_last[-1].val))[1]
+    )
+    pool_defn = _make_stage(
+        "synthetic.pool_lazy_spills",
+        backends=("hip",),
+        shapes=(64,),
+        candidates=lambda _t, _s: (_ValCfg(1), _ValCfg(20)),
+    )
+    pool_h = engine.StageHarness(
+        runners=lambda _s: lambda c: (pool_last.append(c), torch.ones(1))[1],
+        spills=lambda _s, c: (spill_events.append((c.val, _precompile.is_capturing())), 0)[1],
+    )
+    rep = engine.tune_stage(
+        pool_defn,
+        pool_h,
+        _GFX1201,
+        engine.TournamentConfig(require_zero_spill=True, compile_workers=2),
+        compile_pool=_Pool(),  # type: ignore[arg-type]
+    )
+    assert rep.results[0].winner == _ValCfg(1)
+    assert spill_events == [(1, True), (1, False)]
+    assert len(cap_hashes) == 2
+    assert cap_hashes[0] is not None
+    assert cap_hashes[0] is cap_hashes[1]
 
 
 def test_precompile_submit_batches_heaviest_first_and_cancel_cleanup(
@@ -2014,14 +2123,16 @@ def test_bench_cudagraph_ms_cold_l2_and_bounded_warm_unroll(
     cases = (
         # single-launch cold-L2 + read-only flush: 1 graph, 5 est + 20 warmup (capped) + 100 timed
         (True, 0.8, 0.0, 25, 1, 1, 5 + 20 + 100, 1, 5 + 100),
-        # heavy warm (>=2.0 ms): n_cal=1 reused (1 graph), 1 cal replay + 2 warmup + 40 timed
-        (False, 2.5, 0.0, 5, 1, 1, 1 + 2 + 40, 0, 0),
+        # ring/medium warm (2.5 ms) with short warmup=5: 40 ms floor -> 1 cal + 16 warmup + 40 timed
+        (False, 2.5, 0.0, 5, 1, 1, 1 + 16 + 40, 0, 0),
+        # ultra-heavy warm (25.0 ms): naturally stays at min 2 warmup replays (1 cal + 2 + 10 timed)
+        (False, 25.0, 0.0, 5, 1, 1, 1 + 2 + 10, 0, 0),
         # huge eager overhead (0.5 ms GPU, 2.0 ms eager): n_cal=1 sees 0.5 ms GPU -> recaptures n=4
-        (False, 0.5, 2.0, 25, 2, 4, 12 + 50, 0, 0),
-        # light warm (<0.3 ms) with short warmup=5: 2 graphs, floor raises warmup to 40 ms (20+50)
+        (False, 0.5, 2.0, 25, 2, 4, 20 + 50, 0, 0),
+        # light warm (0.04 ms) with short warmup=5: 2 graphs, floor raises warmup to 40 ms (20+50)
         (False, 0.04, 0.12, 5, 2, 50, 20 + 50, 0, 0),
-        # exact calibration match (0.4 ms >= 0.3 ms -> n_inner=5, warmup=25): 1 graph (1 cal+12+50)
-        (False, 0.4, 0.0, 25, 1, 5, 1 + 12 + 50, 0, 0),
+        # exact calibration match (0.4 ms -> n_inner=5, 40 ms warmup floor): 1 graph (1 cal+20+50)
+        (False, 0.4, 0.0, 25, 1, 5, 1 + 20 + 50, 0, 0),
         # tiny warm (0.001 ms): 2 graphs, n_inner capped at 500, n_warmup=30, n_repeat=50
         (False, 0.001, 0.1, 25, 2, 500, 30 + 50, 0, 0),
     )

@@ -8,8 +8,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "9cc3b308",
-        "src_hash": "5af70f2eac77",
+        "git": "c120feeb",
+        "src_hash": "a1019ed9fff8",
         "zero_spill": true,
         "cuda_graph": true
       },
@@ -19,8 +19,8 @@
         "arch": "gfx1201",
         "torch": "2.15.0+rocm10.2.0",
         "triton": "3.9.0",
-        "git": "e779c09e",
-        "src_hash": "5af70f2eac77",
+        "git": "c120feeb",
+        "src_hash": "a1019ed9fff8",
         "zero_spill": true,
         "cuda_graph": true
       }
@@ -28,12 +28,12 @@
     "preparation": {"block_size": 16, "num_warps": 4},
     "convolution": {
       "tiles": [
-        {"config": {"block_m": 32, "block_n": 64, "block_k": 128}, "wave_cost": 1.0, "cta_cost": 3.66},
-        {"config": {"block_m": 64, "block_n": 64, "block_k": 128}, "wave_cost": 1.5, "cta_cost": 5.8},
-        {"config": {"block_m": 64, "block_n": 128, "block_k": 64}, "wave_cost": 2.59, "cta_cost": 6.59},
-        {"config": {"block_m": 128, "block_n": 64, "block_k": 128}, "wave_cost": 2.75, "cta_cost": 5.18},
-        {"config": {"block_m": 128, "block_n": 128, "block_k": 128, "num_warps": 8}, "wave_cost": 5.08, "cta_cost": 6.47},
-        {"config": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8}, "wave_cost": 9.57, "cta_cost": 11.57}
+        {"config": {"block_m": 32, "block_n": 64, "block_k": 128}, "wave_cost": 1.0, "cta_cost": 3.02},
+        {"config": {"block_m": 64, "block_n": 64, "block_k": 128}, "wave_cost": 1.55, "cta_cost": 5.29},
+        {"config": {"block_m": 64, "block_n": 128, "block_k": 64}, "wave_cost": 2.71, "cta_cost": 4.88},
+        {"config": {"block_m": 128, "block_n": 64, "block_k": 128}, "wave_cost": 2.78, "cta_cost": 4.12},
+        {"config": {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 8}, "wave_cost": 5.2, "cta_cost": 5.77},
+        {"config": {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 1}, "wave_cost": 9.79, "cta_cost": 11.01}
       ]
     }
   },

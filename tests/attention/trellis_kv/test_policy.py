@@ -543,20 +543,17 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
     # AMD reduce respects AMD_LAST_CTA_MIN_WARPS floor when last_cta_quant activates.
     amd_be = _trellis_kv_amd_backend.make_backend(gfx1201)
     small_sk_inp = _cs.make_attention_inputs(
-        AttentionInputs, q_heads=32, kv_heads=2, max_pages=2, has_tail=False
+        AttentionInputs, q_heads=32, kv_heads=2, max_pages=3, has_tail=False
     )
     plan_no_rot = amd_be.plan(_GFX1201, small_sk_inp, num_wgps=32)
     plan_last_cta = amd_be.plan(_GFX1201, replace(small_sk_inp, needs_rot_buf=True), num_wgps=32)
-    assert (plan_no_rot.eff_split_k, plan_no_rot.reduce_block_s, plan_no_rot.reduce_num_warps) == (
-        4,
-        4,
-        1,
-    )
+    assert plan_no_rot.eff_split_k > 1
+    assert plan_no_rot.reduce_num_warps < _trellis_kv_amd_tuning.AMD_LAST_CTA_MIN_WARPS
     assert (
         plan_last_cta.use_last_cta_quant,
         plan_last_cta.reduce_block_s,
         plan_last_cta.reduce_num_warps,
-    ) == (True, 4, _trellis_kv_amd_tuning.AMD_LAST_CTA_MIN_WARPS)
+    ) == (True, plan_no_rot.reduce_block_s, _trellis_kv_amd_tuning.AMD_LAST_CTA_MIN_WARPS)
 
     # AMD encoder honors encoder.block_size (wgp_max_threads) instead of hardcoding 1024.
     plan_default = amd_be.plan_encoder_for_target(
