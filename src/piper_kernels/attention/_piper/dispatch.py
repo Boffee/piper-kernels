@@ -414,6 +414,7 @@ def prepare_quantized_sparse_piper_query(
     *,
     global_block_offset: int,
     logical_sequence_length: int | None = None,
+    compute_coarse: bool = True,
     validate: bool = True,
 ) -> tuple[PreparedSparseOperands, torch.Tensor | None]:
     """Bind (and route when sparse) one compact Q chunk against global K/V state."""
@@ -443,12 +444,11 @@ def prepare_quantized_sparse_piper_query(
         )
     route_counts: torch.Tensor | None = None
     coarse_output: torch.Tensor | None = None
+    want_coarse = compute_coarse and context.pooled_value is not None
     batch, heads, storage_rows, head_dim = query.shape
     query_blocks = storage_rows // TILE_ROWS
     resolved_summary = query_summary
-    if validate and (
-        not context.kernel_context.per_query_routes or context.pooled_value is not None
-    ):
+    if validate and (not context.kernel_context.per_query_routes or want_coarse):
         resolved_summary = validate_query_summary(
             query_summary,
             batch=batch,
@@ -463,9 +463,10 @@ def prepare_quantized_sparse_piper_query(
         chunk_slice = slice(global_block_offset, global_block_offset + query_blocks)
         route_indices = context.per_query_route_indices[:, :, chunk_slice]
         route_counts = context.per_query_route_counts[:, :, chunk_slice]
-        if context.pooled_value is not None:
+        if want_coarse:
             assert context.key_summary is not None
             assert context.key_aux is not None
+            assert context.pooled_value is not None
             assert context.routing_mode is not None
             assert resolved_summary is not None
             assert context.coarse_scale is not None
@@ -489,11 +490,22 @@ def prepare_quantized_sparse_piper_query(
             force_block_mask = force_block_mask[
                 global_block_offset : global_block_offset + query_blocks
             ]
-        if context.pooled_value is None:
+        if not want_coarse:
+            sparse_blocks = context.kernel_context.sparse_key_blocks
+            route_key_summary = (
+                context.key_summary[:, :, :sparse_blocks]
+                if context.key_summary.shape[2] != sparse_blocks
+                else context.key_summary
+            )
+            route_key_aux = (
+                context.key_aux[:, :, :sparse_blocks]
+                if context.key_aux.shape[2] > sparse_blocks
+                else context.key_aux
+            )
             routed = packed_routes_from_summaries(
                 resolved_summary,
-                context.key_summary,
-                context.key_aux,
+                route_key_summary,
+                route_key_aux,
                 context.route_layout,
                 context.routing_mode,
                 force_block_mask=force_block_mask,
@@ -501,6 +513,7 @@ def prepare_quantized_sparse_piper_query(
                 backend=context.backend,
             )
         else:
+            assert context.pooled_value is not None
             assert context.coarse_scale is not None
             routed, coarse_output = _packed_routes_and_coarse_from_summaries(
                 resolved_summary,
@@ -543,6 +556,7 @@ def prepare_quantized_dense_piper_context(  # noqa: PLR0913
     *,
     logical_sequence_length: int,
     num_query_heads: int,
+    block_lengths: torch.Tensor | None = None,
     backend: SparsePiperBackend | None = None,
     validate: bool = True,
 ) -> PreparedQuantizedSparsePiperContext:
@@ -559,6 +573,7 @@ def prepare_quantized_dense_piper_context(  # noqa: PLR0913
             value_mean,
             sparse_key_blocks=0,
             logical_sequence_length=logical_sequence_length,
+            block_lengths=block_lengths,
             is_dense_mode=True,
             num_query_heads=num_query_heads,
         )
@@ -573,7 +588,7 @@ def prepare_quantized_dense_piper_context(  # noqa: PLR0913
         route_head_offsets=None,
         head_keep_blocks=None,
         routes_per_query=0,
-        block_lengths=None,
+        block_lengths=block_lengths,
         sparse_key_blocks=0,
         sparse_query_blocks=None,
         logical_sequence_length=logical_sequence_length,
@@ -596,8 +611,8 @@ def build_dense_context(
 ) -> PreparedQuantizedSparsePiperContext:
     """Assemble a dense K64 attention context from separately prepared K and V operands."""
     if validate:
-        if key.block_lengths is not None or value.block_lengths is not None:
-            raise ValueError("dense Piper context does not support block_lengths")
+        if key.block_lengths is not value.block_lengths:
+            raise ValueError("dense Piper key and value block_lengths must match")
         if key.logical_sequence_length != value.logical_sequence_length:
             raise ValueError(
                 "dense Piper key and value logical sequence lengths must match, "
@@ -613,6 +628,7 @@ def build_dense_context(
         value.value_mean,
         logical_sequence_length=key.logical_sequence_length,
         num_query_heads=num_query_heads,
+        block_lengths=key.block_lengths,
         backend=backend,
         validate=validate,
     )

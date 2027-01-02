@@ -9,6 +9,8 @@ matching.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
 from piper_kernels._input_activations import PreparedActivation
@@ -16,8 +18,9 @@ from piper_kernels._norm.validation import Norm
 from piper_kernels._validation import is_unfused_linear_inputs
 from piper_kernels.attention._piper import SparsePiperConfig
 
-from .dispatch import dispatch_projected_attention
-from .validation import SparseSpec, WeightsSpec, validate_projected_attention
+from ._specs import AttentionStream
+from .dispatch import dispatch_joint_projected_attention, dispatch_projected_attention
+from .validation import SparseSpec, validate_projected_attention
 
 
 def projected_attention(  # noqa: PLR0913
@@ -104,20 +107,35 @@ def projected_attention(  # noqa: PLR0913
     ``o_proj``.
     """
     is_unfused_linear_inputs()
-    plan = validate_projected_attention(
+    stream = AttentionStream(
         input,
-        WeightsSpec(
-            q_weight,
-            k_weight,
-            v_weight,
-            o_weight,
-            q_bias,
-            k_bias,
-            v_bias,
-            o_bias,
-            attn_gate_weight,
-            attn_gate_bias,
-        ),
+        q_weight,
+        k_weight,
+        v_weight,
+        o_weight,
+        q_bias=q_bias,
+        k_bias=k_bias,
+        v_bias=v_bias,
+        o_bias=o_bias,
+        norm=norm,
+        q_norm=q_norm,
+        k_norm=k_norm,
+        cos=cos,
+        sin=sin,
+        attn_gate=attn_gate,
+        attn_gate_weight=attn_gate_weight,
+        attn_gate_bias=attn_gate_bias,
+        coarse_gate=coarse_gate,
+        coarse_gate_weight=coarse_gate_weight,
+        coarse_gate_bias=coarse_gate_bias,
+        residual=residual,
+        residual_gate=residual_gate,
+        residual_gate_indices=residual_gate_indices,
+        python_indexing=python_indexing,
+        out=out,
+    )
+    plan = validate_projected_attention(
+        (stream,),
         SparseSpec(
             config=sparse,
             key_blocks=sparse_key_blocks,
@@ -125,35 +143,95 @@ def projected_attention(  # noqa: PLR0913
             block_lengths=block_lengths,
             force_block_indices=force_block_indices,
             force_block_counts=force_block_counts,
-            coarse_gate=coarse_gate,
-            coarse_gate_weight=coarse_gate_weight,
-            coarse_gate_bias=coarse_gate_bias,
             coarse_scale=coarse_scale,
             coarse_key_blocks=coarse_key_blocks,
         ),
         head_dim=head_dim,
         kv_input=kv_input,
-        norm=norm,
-        q_norm=q_norm,
-        k_norm=k_norm,
-        cos=cos,
-        sin=sin,
         kv_cos=kv_cos,
         kv_sin=kv_sin,
         scale=scale,
         is_causal=is_causal,
         window_left=window_left,
         window_right=window_right,
-        residual=residual,
-        residual_gate=residual_gate,
-        residual_gate_indices=residual_gate_indices,
-        python_indexing=python_indexing,
-        out=out,
         workspace_bytes=workspace_bytes,
         sinks=sinks,
-        attn_gate=attn_gate,
+        operator="projected_attention",
+        allow_empty_streams=False,
     )
-    return dispatch_projected_attention(input, plan)
+    return dispatch_projected_attention(plan)
 
 
-__all__ = ["projected_attention"]
+def joint_projected_attention(  # noqa: PLR0913
+    streams: Sequence[AttentionStream],
+    *,
+    head_dim: int,
+    scale: float | None = None,
+    sparse: SparsePiperConfig | None = None,
+    sparse_key_blocks: int | None = None,
+    sparse_query_blocks: int | None = None,
+    block_lengths: torch.Tensor | None = None,
+    force_block_indices: torch.Tensor | None = None,
+    force_block_counts: torch.Tensor | None = None,
+    coarse_scale: float | None = None,
+    coarse_key_blocks: int | None = None,
+    workspace_bytes: int | None = None,
+    sinks: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Run inference-only GPU multi-stream (MMDiT) joint projected Piper Attention.
+
+    Each :class:`AttentionStream` contributes its own modality sequence ``[B, S_i, H_i]``
+    (or :class:`~piper_kernels.ops.PreparedActivation`), Q/K/V/O weights (unquantized,
+    ``ConvRotInt8Tensor``, ``ConvRotTrellisTensor``, or mixed across streams), optional
+    pre-attention ``norm``, per-head ``q_norm``/``k_norm``, split-half RoPE ``cos``/``sin``,
+    optional ``attn_gate`` or projected ``attn_gate_weight``/``attn_gate_bias``, optional
+    sparse coarse gate (``coarse_gate`` or ``coarse_gate_weight``/``coarse_gate_bias``),
+    and optional gated/indexed residual and ``out`` buffer. All streams share ``batch``,
+    ``device``, ``dtype`` (FP16/BF16), ``q_heads``, ``kv_heads``, and ``head_dim``
+    (64, 128, or 256), attending jointly over the concatenated stream K/V sequence in
+    stream order and returning one output tensor per input stream.
+
+    On eager dense and sparse GPU calls, executes through the same unified streaming
+    engine as :func:`projected_attention`: preallocates one shared Piper INT8 K/V context
+    written directly in-place per stream (with automatic K64 ``block_lengths`` masking for
+    unaligned dense streams and zero ``torch.cat`` copies), then streams each active
+    stream's queries through attention and output projection under ``workspace_bytes``.
+    Compiled (``torch.compile(fullgraph=True, dynamic=True)``), ``meta``/``FakeTensor``,
+    tiny-batch dense, and ``coarse_key_blocks < sparse_key_blocks`` calls route through
+    the unchunked :func:`piper_attention` / :func:`sparse_piper_attention` path.
+
+    Empty streams (``S_i == 0``) are permitted whenever the combined sequence satisfies the
+    mode minimum (``>= 1`` dense, ``>= 64`` sparse); they skip attention compute and return
+    ``out`` (if provided) or an empty ``[B, 0, out_features_i]`` tensor. In sparse mode,
+    non-final nonempty streams (and all nonempty streams when ``block_lengths`` is supplied)
+    must have K64-aligned sequence lengths, and ``coarse_scale`` is required iff any stream
+    supplies a coarse gate (partial-stream coarse gating computes coarse outputs only for
+    gated streams). Stream ``out`` buffers must not overlap each other, and cross-stream
+    operand/residual aliasing is handled without clobbering sibling reads. CPU, unsupported
+    GPUs, FP32/FP64, autograd, and validation errors raise before mutating any stream
+    ``out``.
+    """
+    is_unfused_linear_inputs()
+    plan = validate_projected_attention(
+        streams,
+        SparseSpec(
+            config=sparse,
+            key_blocks=sparse_key_blocks,
+            query_blocks=sparse_query_blocks,
+            block_lengths=block_lengths,
+            force_block_indices=force_block_indices,
+            force_block_counts=force_block_counts,
+            coarse_scale=coarse_scale,
+            coarse_key_blocks=coarse_key_blocks,
+        ),
+        head_dim=head_dim,
+        scale=scale,
+        workspace_bytes=workspace_bytes,
+        sinks=sinks,
+        operator="joint_projected_attention",
+        allow_empty_streams=True,
+    )
+    return dispatch_joint_projected_attention(plan)
+
+
+__all__ = ["AttentionStream", "joint_projected_attention", "projected_attention"]

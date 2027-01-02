@@ -607,6 +607,8 @@ def _validate_kv_chunk_offset(
     total_tiles: int,
     total_logical_length: int,
     name: str,
+    *,
+    has_block_lengths: bool = False,
 ) -> None:
     chunk_tiles = padded_sequence_length(chunk_logical_length) // TILE_ROWS
     if global_block_offset + chunk_tiles > total_tiles:
@@ -614,6 +616,8 @@ def _validate_kv_chunk_offset(
             f"{name} chunk blocks [{global_block_offset}:{global_block_offset + chunk_tiles}] "
             f"exceed out tile count ({total_tiles})"
         )
+    if has_block_lengths:
+        return
     if global_block_offset * TILE_ROWS + chunk_logical_length > total_logical_length:
         raise ValueError(
             f"{name} chunk rows exceed out logical_sequence_length ({total_logical_length})"
@@ -725,7 +729,12 @@ def _validate_key_out(
             specs.append(("out.key_aux", out.key_aux, exp_sum, torch.float32))
     _check_buffers(key.device, specs)
     _validate_kv_chunk_offset(
-        global_block_offset, logical_length, total_tiles, out.logical_sequence_length, "key"
+        global_block_offset,
+        logical_length,
+        total_tiles,
+        out.logical_sequence_length,
+        "key",
+        has_block_lengths=out.block_lengths is not None,
     )
 
 
@@ -757,7 +766,12 @@ def _validate_value_out(
         ),
     )
     _validate_kv_chunk_offset(
-        global_block_offset, logical_length, total_tiles, out.logical_sequence_length, "value"
+        global_block_offset,
+        logical_length,
+        total_tiles,
+        out.logical_sequence_length,
+        "value",
+        has_block_lengths=out.block_lengths is not None,
     )
 
 

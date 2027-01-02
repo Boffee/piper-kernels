@@ -352,10 +352,12 @@ def unfused_linear_inputs(enabled: bool = True) -> Generator[None]:
       consumers (:func:`~piper_kernels.ops.linear`,
       :func:`~piper_kernels.ops.linear_projections`,
       :func:`~piper_kernels.ops.ffn`, :func:`~piper_kernels.ops.moe_ffn`,
-      :func:`~piper_kernels.attention.projected_attention`) accept them natively.
+      :func:`~piper_kernels.attention.projected_attention`,
+      :func:`~piper_kernels.attention.joint_projected_attention`) accept them natively.
     - Composite 2-D projection ops (:func:`~piper_kernels.ops.linear`,
       :func:`~piper_kernels.ops.linear_projections`,
       :func:`~piper_kernels.attention.projected_attention`,
+      :func:`~piper_kernels.attention.joint_projected_attention`,
       :func:`~piper_kernels.ops.ffn`) materialize pre-linear transforms
       (``norm``, ``input_gate``, ``activation``, ``residual`` / ``mailbox``) in
       floating point and invoke :func:`torch.nn.functional.linear` with the

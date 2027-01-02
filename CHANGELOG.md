@@ -7,6 +7,14 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Added
 
+- `piper_kernels.attention`: added `AttentionStream` and `joint_projected_attention` for
+  multi-stream (MMDiT) dense and block-sparse projected attention on top of the unified
+  streaming GPU engine — supporting per-stream weights (unquantized, `ConvRotInt8Tensor`,
+  `ConvRotTrellisTensor`, or mixed across streams), pre-attention `norm`, `q_norm`/`k_norm`,
+  RoPE, `attn_gate` / `attn_gate_weight`, partial-stream sparse coarse gates, residuals,
+  empty streams (`S_i == 0`), zero-copy unaligned dense streams via K64 `block_lengths`,
+  `torch.compile(fullgraph=True, dynamic=True)`, and CUDA graphs without adding new
+  `custom_op`s or GPU kernels.
 - `piper_kernels.weights`: added zero-copy 3-D `dim=0` slot indexing (`w[i]` / `select(0, i)`,
   `w[a:b]` / `narrow(0, ...)` with `step=1`, and `torch.unbind(w, 0)` / iteration) across
   untransposed `ConvRotInt8Tensor`, uniform `ConvRotTrellisTensor` (`row_offsets=None`),
