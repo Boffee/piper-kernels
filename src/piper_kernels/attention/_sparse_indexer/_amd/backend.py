@@ -30,7 +30,6 @@ from .tuning import AmdArchTuning, resolve_arch_tuning
 _AMD_RADIX_POLICY = RadixVendorPolicy(
     single_tile_max_warps=32,
     cand_topk_mult=8,
-    fused_score_hist_max_h=16,
     fuse_hist_in_score=False,
 )
 # Maximum K-reuse Q sub-tiles per workgroup on RDNA4 single-D-tile INT8 score.

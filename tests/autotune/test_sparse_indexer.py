@@ -179,7 +179,13 @@ def test_sparse_indexer_stage_spill_probes(monkeypatch: pytest.MonkeyPatch) -> N
     assert hist_harness.spills is not None
     probed.clear()
     assert hist_harness.spills((128,), amd_prod.score_hist.select(head_dim=128)) == 0
-    assert probed == [("sparse_indexer_score_hist_kernel", True, 3)]
+    assert probed == [
+        (
+            "sparse_indexer_score_hist_kernel",
+            True,
+            len(indexer_harness.SCORE_HIST_WORKLOADS_BY_HEAD_DIM[128]),
+        )
+    ]
 
     scan_harness = amd_stages.RADIX_SCAN.prepare(cpu, gfx1201)
     assert scan_harness.spills is not None

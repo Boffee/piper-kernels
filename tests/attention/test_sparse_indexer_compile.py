@@ -20,6 +20,7 @@ from piper_kernels._triton.amd_compiler_workarounds import lds_only_fence_option
 from piper_kernels._triton.compiler import build_kernel_source
 from piper_kernels._triton.targets import AcceleratorTarget
 from piper_kernels.attention._sparse_indexer.contracts import (
+    FUSED_SCORE_HIST_MAX_H,
     SparseIndexerRadixInputs,
     SparseIndexerRadixPlan,
     SparseIndexerScoreInputs,
@@ -131,7 +132,12 @@ def _amd_radix_plan(
     [
         pytest.param("gfx1201", 32, 4, 128, id="gfx1201-h4-d128-decode"),
         pytest.param("gfx1201", 32, 16, 256, id="gfx1201-h16-d256-4chunk"),
+        pytest.param("gfx1201", 32, 32, 128, id="gfx1201-h32-d128-decode"),
+        pytest.param("gfx1201", 32, 48, 128, id="gfx1201-h48-d128-nonpow2"),
+        pytest.param("gfx1201", 32, 64, 128, id="gfx1201-h64-d128-decode"),
+        pytest.param("gfx1201", 32, 64, 256, id="gfx1201-h64-d256-4chunk"),
         pytest.param("gfx1200", 28, 4, 128, id="gfx1200-h4-d128-smoke"),
+        pytest.param("gfx1200", 28, 64, 128, id="gfx1200-h64-d128-smoke"),
     ],
 )
 def test_amd_score_hist_compiles_zero_spills(
@@ -143,7 +149,7 @@ def test_amd_score_hist_compiles_zero_spills(
     """Verify AMD RDNA4 score_hist (compute_hist=False + lds_only_fences) has 0 spills."""
     plan = _amd_radix_plan(arch, num_wgps, d_idx=d_idx)
     assert plan.fused_score_hist_splits > 0
-    assert h_idx <= plan.fused_score_hist_max_h
+    assert h_idx <= FUSED_SCORE_HIST_MAX_H
     block_k = plan.fused_score_hist_block_k
     block_h, block_d, d_chunks = fused_score_hist_geometry(h_idx, d_idx)
     _compile_zero_spills(
@@ -170,6 +176,8 @@ def test_amd_score_hist_compiles_zero_spills(
             "num_stages": plan.fused_score_hist_stages,
             **_AMD_LDS_OPTS,
         },
+        align_ptrs=True,
+        div16_ints=_SCORE_DIV16_STRIDES,
         context=f"{arch}-score-hist-h{h_idx}-d{d_idx}-nohist",
     )
 

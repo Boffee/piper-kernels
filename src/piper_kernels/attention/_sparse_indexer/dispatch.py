@@ -20,6 +20,7 @@ from ._amd.backend import BACKEND as _AMD_VENDOR
 from ._nvidia.backend import BACKEND as _NVIDIA_VENDOR
 from ._planning import next_power_of_2
 from .contracts import (
+    FUSED_SCORE_HIST_MAX_H,
     SparseIndexerBackend,
     SparseIndexerRadixInputs,
     SparseIndexerRadixPlan,
@@ -686,7 +687,7 @@ def sparse_indexer_topk_dispatch(  # noqa: PLR0913 - validated sparse_indexer_to
     use_fused_score = (
         is_int8_keys
         and radix_plan.fused_score_hist_splits > 0
-        and h_idx <= radix_plan.fused_score_hist_max_h
+        and h_idx <= FUSED_SCORE_HIST_MAX_H
         and d_idx <= 256
     )
     use_fused_hist = (

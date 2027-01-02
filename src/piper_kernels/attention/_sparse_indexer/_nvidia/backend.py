@@ -29,7 +29,6 @@ from .tuning import NvidiaArchTuning, resolve_arch_tuning
 _NVIDIA_RADIX_POLICY = RadixVendorPolicy(
     single_tile_max_warps=16,
     cand_topk_mult=16,
-    fused_score_hist_max_h=64,
     fuse_hist_in_score=True,
 )
 # Maximum K-reuse Q sub-tiles per CTA on NVIDIA single-D-tile INT8 score.
