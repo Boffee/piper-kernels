@@ -9,7 +9,7 @@ import triton.language as tl
 
 from piper_kernels._residual.kernels import add_residual
 
-from .paired import _fence_register_value
+from .paired import _fence_register_value, _swizzle_2d_pid
 
 
 @triton.jit
@@ -37,7 +37,7 @@ def _store_amd_residual_half(
     has_reusable_update: tl.constexpr,
     python_indexing: tl.constexpr,
 ):
-    """Dequantize, round, add gated residual, and store one 128-column half."""
+    """Dequantize, round, add gated residual, and store one ``half_n``-column tile."""
     result = (
         centered_accumulator.to(tl.float32)
         * row_scale[:, None]
@@ -94,8 +94,10 @@ def int8_residual_gemm_amd_kernel(
     m,
     n: tl.constexpr,
     k: tl.constexpr,
+    block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
+    group_m: tl.constexpr,
     has_bias: tl.constexpr,
     full_rows: tl.constexpr,
     gate_row_stride: tl.constexpr,
@@ -104,28 +106,21 @@ def int8_residual_gemm_amd_kernel(
     python_indexing: tl.constexpr,
     accumulator_seed: tl.constexpr,
 ):
-    """Project and fuse a gated residual update across one or two 128-column halves."""
-    pid = tl.program_id(0)
-    num_pid_n: tl.constexpr = n // block_n
-    row_block_count = tl.num_programs(0) // num_pid_n
-    group_id = pid // (8 * num_pid_n)
-    pid_in_group = pid % (8 * num_pid_n)
-    first_pid_m = group_id * 8
-    actual_group_m = tl.minimum(row_block_count - first_pid_m, 8)
-    pid_m = first_pid_m + pid_in_group % actual_group_m
-    pid_n = pid_in_group // actual_group_m
+    """Project and fuse a gated residual update across any RDNA4 GEMM tile."""
+    pid_m, pid_n = _swizzle_2d_pid(tl.program_id(0), tl.cdiv(m, block_m), n // block_n, group_m)
 
-    rows = pid_m * 128 + tl.arange(0, 128)
+    split_n: tl.constexpr = tl.constexpr(block_n == 256)
+    half_n: tl.constexpr = tl.constexpr(128 if split_n else block_n)
+    rows = pid_m * block_m + tl.arange(0, block_m)
     source_rows = rows if full_rows else tl.minimum(rows, m - 1)
-    first_cols = pid_n * block_n + tl.arange(0, 128)
+    first_cols = pid_n * block_n + tl.arange(0, half_n)
     offsets_k = tl.arange(0, block_k)
     activation_pointers = input_ptr + source_rows[:, None] * k + offsets_k[None, :]
     first_weight_pointers = weight_ptr + first_cols[None, :] * k + offsets_k[:, None]
-    first_accumulator = tl.full((128, 128), accumulator_seed, tl.int32)
-    split_n: tl.constexpr = tl.constexpr(block_n == 256)
-    second_cols = first_cols + 128
+    first_accumulator = tl.full((block_m, half_n), accumulator_seed, tl.int32)
+    second_cols = first_cols + half_n
     second_weight_pointers = weight_ptr + second_cols[None, :] * k + offsets_k[:, None]
-    second_accumulator = tl.full((128, 128), accumulator_seed, tl.int32)
+    second_accumulator = tl.full((block_m, half_n), accumulator_seed, tl.int32)
     for _ in range(k // block_k):
         activation = tl.load(activation_pointers)
         first_accumulator = tl.dot(activation, tl.load(first_weight_pointers), first_accumulator)

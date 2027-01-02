@@ -1884,8 +1884,9 @@ def test_gpu_streaming_sparse_workspace_bytes_bounds_peak_vram() -> None:
             outs.append(res.clone())
     torch.testing.assert_close(outs[1], outs[0], rtol=2e-2, atol=2e-2)
     assert peaks[0] - peaks[1] >= 55 * 1024 * 1024, f"saved {(peaks[0] - peaks[1]) / 1e6:.1f} MB"
-    # Tight working set is ~35 MB plus cuBLAS's constant 32 MiB transient bmm workspace.
-    assert peaks[1] <= 75 * 1024 * 1024, f"tight peak {peaks[1] / 1e6:.1f} MB"
+    # Tight working set is ~35 MB plus BLAS transient bmm workspace (32 MiB cuBLAS, 80 MiB hipBLAS).
+    tight_peak_cap = (125 if torch.version.hip else 75) * 1024 * 1024
+    assert peaks[1] <= tight_peak_cap, f"tight peak {peaks[1] / 1e6:.1f} MB"
 
 
 @_gpu
@@ -2242,5 +2243,9 @@ def test_gpu_streaming_long_context_residual_and_kv_vram_bounds() -> None:
             workspace_bytes=32 * 1024 * 1024,
         )
     )
-    # 16K prepared_k + prepared_v INT8 is ~142 MB; 32 MB budget bounds BF16 KV/Q chunk scratch.
-    assert peak_kv_tight < 260.0, f"16K BF16 ws=32MB peak {peak_kv_tight:.1f} MB >= 260 MB"
+    # 16K prepared_k + prepared_v INT8 is ~142 MB; 32 MB budget bounds BF16 KV/Q chunk scratch
+    # (hipBLASLt allocates an 80 MiB transient mm workspace vs cuBLAS's 32 MiB).
+    kv_tight_cap_mb = 310.0 if torch.version.hip else 260.0
+    assert peak_kv_tight < kv_tight_cap_mb, (
+        f"16K BF16 ws=32MB peak {peak_kv_tight:.1f} MB >= {kv_tight_cap_mb:.0f} MB"
+    )

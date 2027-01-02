@@ -701,30 +701,39 @@ def test_gfx1201_partial_m_aligned_nk_avoids_weight_tail_masking(cfg: TileConfig
 
 
 @pytest.mark.parametrize(
-    ("arch", "bn", "bk", "n", "k", "full_rows", "reusable"),
+    ("arch", "tile", "n", "k", "full_rows", "reusable"),
     arch_covering_params(
         [
-            (bn, bk, n, k, fr, reusable)
-            for bn, bk, n, k in ((128, 128, 6144, 16384), (256, 64, 5376, 14336))
+            (tile, n, k, fr, reusable)
+            for tile, n, k in (
+                ((32, 32, 256, 0, 4, 3), 256, 4096),
+                ((32, 64, 256, 0, 4, 3), 512, 4096),
+                ((64, 32, 256, 8, 8, 3), 512, 4096),
+                ((64, 64, 256, 8, 8, 3), 4096, 4096),
+                ((64, 128, 128, 8, 8, 3), 4096, 4096),
+                ((128, 128, 128, 8, 8, 2), 6144, 16384),
+                ((128, 256, 64, 8, 8, 2), 5376, 14336),
+            )
             for fr in (False, True)
             for reusable in (False, True)
         ],
         primary="gfx1201",
         canaries=[
-            ("gfx1200", (128, 128, 6144, 16384, False, True)),
-            ("gfx1200", (256, 64, 5376, 14336, False, True)),
+            ("gfx1200", ((32, 32, 256, 0, 4, 3), 256, 4096, False, True)),
+            ("gfx1200", ((128, 128, 128, 8, 8, 2), 6144, 16384, False, True)),
+            ("gfx1200", ((128, 256, 64, 8, 8, 2), 5376, 14336, False, True)),
         ],
     ),
 )
 def test_rdna4_residual_matmul_compiles_with_bounded_spills(
     arch: str,
-    bn: int,
-    bk: int,
+    tile: tuple[int, int, int, int, int, int],
     n: int,
     k: int,
     full_rows: bool,
     reusable: bool,
 ) -> None:
+    bm, bn, bk, gm, nw, ns = tile
     sig = {
         **_fill("input_ptr weight_ptr", "*i8"),
         **_fill("output_ptr bias_ptr base_ptr gate_ptr reusable_gate_ptr", "*bf16"),
@@ -735,8 +744,10 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
     ce: dict[str, object] = {
         "n": n,
         "k": k,
+        "block_m": bm,
         "block_n": bn,
         "block_k": bk,
+        "group_m": gm,
         "has_bias": True,
         "full_rows": full_rows,
         "gate_row_stride": n * 2,
@@ -750,13 +761,13 @@ def test_rdna4_residual_matmul_compiles_with_bounded_spills(
             amd_kernels.int8_residual_gemm_amd_kernel, sig, constexprs=ce, attrs=_ptr32_attrs(10)
         ),
         target=hip_target(arch),
-        options=_gemm_opts(8, 2, arch),
+        options=_gemm_opts(nw, ns, arch),
     )
     assert "v_wmma_i32" in compiled.asm["amdgcn"]
     if rocm_fences_only_lds():
         assert_amdgcn_clean(
             compiled,
-            max_vgpr_spills=0 if (bn == 128 or not reusable) else 16,
+            max_vgpr_spills=0 if (bn <= 128 or not reusable) else 16,
             max_private_scratch_bytes=None,
             check_lds_only_fences=True,
         )

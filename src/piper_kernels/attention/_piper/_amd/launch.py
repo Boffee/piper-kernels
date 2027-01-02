@@ -52,22 +52,16 @@ def build_llvm_fn_attrs(plan: AttentionPlan) -> tuple[tuple[str, str], ...]:
     return WGP_LLVM_FN_ATTRS if plan.wgp_mode else CU_LLVM_FN_ATTRS
 
 
-def _is_aligned_16b(
-    tensor: torch.Tensor,
-    strides: tuple[int, int, int] | None = None,
-) -> bool:
-    """Return whether 4-D row/feature accesses satisfy 16-byte vector alignment."""
+def _is_aligned(tensor: torch.Tensor, align_bytes: int) -> bool:
+    """Return whether 4-D row/feature accesses satisfy ``align_bytes`` vector alignment."""
     elem_bytes = tensor.element_size()
-    resolved = (
-        (tensor.stride(0), tensor.stride(1), tensor.stride(2)) if strides is None else strides
-    )
     return (
-        (8 * elem_bytes) % 16 == 0
+        (8 * elem_bytes) % align_bytes == 0
         and tensor.stride(3) == 1
-        and (tensor.shape[0] == 1 or (resolved[0] * elem_bytes) % 16 == 0)
-        and (tensor.shape[1] == 1 or (resolved[1] * elem_bytes) % 16 == 0)
-        and (resolved[2] * elem_bytes) % 16 == 0
-        and tensor.data_ptr() % 16 == 0
+        and (tensor.shape[0] == 1 or (tensor.stride(0) * elem_bytes) % align_bytes == 0)
+        and (tensor.shape[1] == 1 or (tensor.stride(1) * elem_bytes) % align_bytes == 0)
+        and (tensor.stride(2) * elem_bytes) % align_bytes == 0
+        and tensor.data_ptr() % align_bytes == 0
     )
 
 
@@ -130,7 +124,7 @@ def launch_query_preparation(
             mask_block_lengths,
             query_mask_rows,
             head_dim == 64 and (query_heads % 2 != 0),
-            _is_aligned_16b(query),
+            _is_aligned(query, 16),
             has_norm,
             has_norm_weight,
             has_rope,
@@ -208,7 +202,7 @@ def launch_key_preparation(
             mask_block_lengths,
             kv_mask_rows,
             mask_kv_heads,
-            _is_aligned_16b(key),
+            _is_aligned(key, 16),
             has_norm,
             has_norm_weight,
             has_rope,
@@ -260,7 +254,7 @@ def launch_value_preparation(
             mask_block_lengths,
             kv_mask_rows,
             mask_kv_heads,
-            _is_aligned_16b(value),
+            _is_aligned(value, 16),
             num_warps=8,
             num_stages=1,
             **lds_only_fence_options(True),
@@ -292,11 +286,11 @@ def launch_attention(
         sinks=sinks,
         dense=dense,
     )
-    use_64bit_query_offsets = launch.query_storage_sequence_length * (launch.head_dim // 8) > (
+    use_64bit_query_offsets = launch.query_storage_sequence_length * (launch.head_dim // 8) >= (
         1 << 31
     )
-    use_64bit_context_offsets = launch.storage_sequence_length * launch.head_dim > (1 << 32)
-    aligned_output = _is_aligned_16b(output, launch.output_strides)
+    use_64bit_context_offsets = launch.storage_sequence_length * launch.head_dim >= (1 << 32)
+    aligned_output = _is_aligned(output, 8)
     with device_context(output.device):
         grid = (launch.query_block_count, launch.heads, launch.batch)
         piper_attention_amd_kernel[grid](

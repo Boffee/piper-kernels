@@ -16,7 +16,16 @@ from piper_kernels.attention._trellis_kv._amd import backend as _trellis_kv_amd_
 from piper_kernels.attention._trellis_kv._amd import tuning as _trellis_kv_amd_tuning
 from piper_kernels.attention._trellis_kv._nvidia import backend as _trellis_kv_nv_backend
 from piper_kernels.attention._trellis_kv._nvidia import tuning as _trellis_kv_nv_tuning
-from piper_kernels.attention._trellis_kv.contracts import AttentionInputs
+from piper_kernels.attention._trellis_kv.contracts import (
+    DECODE_MAX_SPLITS,
+    PREFILL_MAX_SPLITS,
+    SPARSE_UNION_HASH_CAP_32K,
+    SPARSE_UNION_HASH_CAP_64K,
+    SPARSE_UNION_HASH_MAX_DUPS,
+    SPARSE_UNION_HASH_MAX_UCAP_32K,
+    SPARSE_UNION_HASH_MAX_UCAP_64K,
+    AttentionInputs,
+)
 
 from . import _compile_specs as _cs
 
@@ -118,12 +127,7 @@ def test_trellis_kv_nvidia_split_k_invariants(target: AcceleratorTarget, head_di
         _cs.make_attention_inputs(AttentionInputs, head_dim=head_dim, max_pages=512),
         num_sms=num_sms,
     )
-    assert (
-        1
-        <= p_short.eff_split_k
-        <= p_long.eff_split_k
-        <= _trellis_kv_nv_tuning.NVIDIA_DECODE_MAX_SPLITS
-    )
+    assert 1 <= p_short.eff_split_k <= p_long.eff_split_k <= DECODE_MAX_SPLITS
 
     # Single-page context needs no excessive splits; saturated batch drops to split_k=1.
     p_1page = be.plan(
@@ -167,7 +171,7 @@ def test_trellis_kv_amd_split_k_invariants(
         num_wgps=num_wgps,
     )
     assert p_128k.eff_split_k >= 3 * num_wgps
-    assert p_128k.eff_split_k <= _trellis_kv_amd_tuning.AMD_DECODE_MAX_SPLITS
+    assert p_128k.eff_split_k <= DECODE_MAX_SPLITS
 
     # Prefill M1 keeps bounded Split-K across consumer RDNA4 WGP counts.
     p_pre = be.plan(
@@ -179,7 +183,7 @@ def test_trellis_kv_amd_split_k_invariants(
     )
     assert p_pre.frozen_pass is not None
     assert p_pre.frozen_pass.block_m >= 64
-    assert 1 <= p_pre.eff_split_k <= _trellis_kv_amd_tuning.AMD_PREFILL_MAX_SPLITS
+    assert 1 <= p_pre.eff_split_k <= PREFILL_MAX_SPLITS
 
     # Wave-aligned saturated prefill uses split_k=1; encoder scales with WGP count and LLC.
     p_sat = be.plan(
@@ -210,7 +214,7 @@ def test_trellis_kv_nvidia_sparse_union_invariants(
     head_dim: int,
 ) -> None:
     be = _trellis_kv_nv_backend.BACKEND
-    max_hash_ucap = _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_64K
+    max_hash_ucap = SPARSE_UNION_HASH_MAX_UCAP_64K
     arch = _trellis_kv_nv_tuning.resolve_arch_tuning(target)
     assert arch is not None
     max_pad = arch.sparse_union.block_size
@@ -240,10 +244,9 @@ def test_trellis_kv_nvidia_sparse_union_invariants(
                     if plan.hash_union is not None:
                         assert plan.u_cap <= max_hash_ucap
                         expected_cap = (
-                            _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_CAP_32K
-                            if plan.u_cap
-                            <= _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_MAX_UCAP_32K
-                            else _trellis_kv_nv_tuning.NVIDIA_SPARSE_UNION_HASH_CAP_64K
+                            SPARSE_UNION_HASH_CAP_32K
+                            if plan.u_cap <= SPARSE_UNION_HASH_MAX_UCAP_32K
+                            else SPARSE_UNION_HASH_CAP_64K
                         )
                         assert plan.hash_union.kwargs["hash_cap"] == expected_cap
                     else:
@@ -282,6 +285,49 @@ def test_trellis_kv_nvidia_sparse_union_invariants(
     assert wide_shared.frozen_group_q == 32
 
 
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_trellis_kv_sparse_union_hash_max_dups_boundary(head_dim: int) -> None:
+    """Verify shared MAX_DUPS=31 fallback boundary on both NVIDIA and AMD."""
+    # gqa=16 with seq_q=4 caps group_q=4 <= SPARSE_UNION_HASH_MAX_RATIO=5 so u_cap never clips;
+    # batch=128 saturates 170 SMs so hash-union wins cleanly at max_blocks=31 and 32.
+    base_kw = {
+        "batch": 128,
+        "seq_q": 4,
+        "q_heads": 32,
+        "kv_heads": 2,
+        "head_dim": head_dim,
+        "max_pages": 64,
+        "is_sparse": True,
+        "sparse_per_query": True,
+        "block_tokens": 32,
+    }
+    for target, be, mps in (
+        (_SM120, _trellis_kv_nv_backend.BACKEND, 170),
+        (_GFX1201, _trellis_kv_amd_backend.BACKEND, 32),
+    ):
+        plan_kw = {"num_wgps": mps} if target.is_amd_hip else {"num_sms": mps}
+        p31 = be.plan(
+            target,
+            _cs.make_attention_inputs(
+                AttentionInputs, max_blocks=SPARSE_UNION_HASH_MAX_DUPS, **base_kw
+            ),
+            **plan_kw,
+        )
+        p32 = be.plan(
+            target,
+            _cs.make_attention_inputs(
+                AttentionInputs, max_blocks=SPARSE_UNION_HASH_MAX_DUPS + 1, **base_kw
+            ),
+            **plan_kw,
+        )
+        assert p31.use_sparse_union
+        assert p31.hash_union is not None
+        assert p32.use_sparse_union
+        assert p32.hash_union is not None
+        assert p31.fallback_pass is None
+        assert p32.fallback_pass is not None
+
+
 @pytest.mark.parametrize("target", [_GFX1200, _GFX1201])
 @pytest.mark.parametrize("head_dim", [128, 256])
 def test_trellis_kv_amd_sparse_union_invariants(
@@ -289,7 +335,7 @@ def test_trellis_kv_amd_sparse_union_invariants(
     head_dim: int,
 ) -> None:
     be = _trellis_kv_amd_backend.BACKEND
-    max_hash_ucap = _trellis_kv_amd_tuning.AMD_SPARSE_UNION_HASH_MAX_UCAP_64K
+    max_hash_ucap = SPARSE_UNION_HASH_MAX_UCAP_64K
 
     for gqa in (2, 4, 8, 16):
         for seq_q in (16, 64, 256):
@@ -461,12 +507,13 @@ def test_trellis_kv_validate_tuning_rejects_invalid_tables() -> None:
         _trellis_kv_nv_tuning.validate_tuning(
             replace(sm120, reduce=BlockConfig(block_size=16, num_warps=8)), arch="sm120"
         )
-    for bad_red in (
-        BlockConfig(block_size=64, num_warps=8),
-        BlockConfig(block_size=16, num_warps=8),
-    ):
-        with pytest.raises(ValueError, match="block_size == 4"):
-            _trellis_kv_amd_tuning.validate_tuning(replace(gfx1201, reduce=bad_red), arch="gfx1201")
+    _trellis_kv_amd_tuning.validate_tuning(
+        replace(gfx1201, reduce=BlockConfig(block_size=64, num_warps=8)), arch="gfx1201"
+    )
+    with pytest.raises(ValueError, match="num_warps <= block_size // 4"):
+        _trellis_kv_amd_tuning.validate_tuning(
+            replace(gfx1201, reduce=BlockConfig(block_size=16, num_warps=8)), arch="gfx1201"
+        )
 
     # Invalid sparse_union BlockConfig rejected.
     with pytest.raises(ValueError, match="sparse_union"):

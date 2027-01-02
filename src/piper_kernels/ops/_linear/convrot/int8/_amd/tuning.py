@@ -81,27 +81,8 @@ def _check_amd_gemm_tile(cfg: TileConfig, arch: str | None) -> None:
             f"{label}: AMD multi-row tiles (block_m >= 64) require group_size_m > 0: {cfg}"
         )
     # 128-row prefill tiles cap LDS at half the per-WGP budget (2 CTAs/WGP = 1 CTA/CU) to occupy
-    # both CUs of each RDNA4 WGP and match the 2-stage residual epilogue contract (which also pins
-    # 128x256 to block_k=64, num_warps=8, num_stages=2 together with the 128-VGPR ceiling).
+    # both CUs of each RDNA4 WGP.
     _check_amd_tile_resources(cfg, arch, lds_divisor=2 if cfg.block_m >= 128 else 1)
-
-
-def _is_rdna4_residual_tile(cfg: TileConfig) -> bool:
-    return (
-        cfg.block_m == 128
-        and (cfg.block_n, cfg.block_k) in ((128, 128), (256, 64))
-        and cfg.num_warps == 8
-        and cfg.num_stages == 2
-    )
-
-
-def _check_amd_table(tuning: AmdArchTuning, arch: str | None) -> None:
-    if not any(_is_rdna4_residual_tile(e.config) for e in tuning.gemm.tiles):
-        label = arch or "amd"
-        raise ValueError(
-            f"{label}: gemm WaveSchedule must include at least one 128m RDNA4 residual tile "
-            "(128x128x128 or 128x256x64, num_warps=8, num_stages=2)"
-        )
 
 
 SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
@@ -128,7 +109,6 @@ SCHEMA: TuningSchema[AmdArchTuning] = TuningSchema(
             extra_check=_check_amd_tile_resources,
         ),
     },
-    table_check=_check_amd_table,
 )
 
 

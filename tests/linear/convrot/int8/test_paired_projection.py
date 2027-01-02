@@ -2,10 +2,11 @@
 
 import pytest
 import torch
-from _accelerators import exact_sm120_available, rdna4_available, sm8x_available
+from _accelerators import rdna4_available, sm80_plus_available
 from _triton_inspection import capture_triton_launches
 from torch.nn import functional as F  # noqa: N812
 
+from piper_kernels._triton.targets import AcceleratorTarget, device_multiprocessor_count
 from piper_kernels.ops._linear.convrot.int8.dispatch import require_linear_backend
 
 
@@ -130,11 +131,13 @@ def test_prepared_swiglu_matches_paired_reference(shape, dtype, bias_dtypes) -> 
         )
         expected_fused = dtype in (torch.float16, torch.bfloat16) and expected_paired
     else:
+        sms = device_multiprocessor_count(qdata.device)
+        gluon_ctas = ((rows + 127) // 128) * ((2 * width + 255) // 256)
         expected_fused = (
             dtype in (torch.float16, torch.bfloat16)
-            and (exact_sm120_available() or sm8x_available())
-            and rows >= 1_024
+            and sm80_plus_available()
             and features % 16 == 0
+            and gluon_ctas * 2 >= sms
         )
     assert (
         implementation.supports_prepared_swiglu(weights[0], weights[1], dtype, rows=rows)
@@ -150,6 +153,13 @@ def test_prepared_swiglu_matches_paired_reference(shape, dtype, bias_dtypes) -> 
         actual = implementation.linear_prepared_swiglu(*arguments, second, dtype)
     if rdna4_available():
         assert ("int8_paired_gemm_amd_kernel" in launched) is expected_paired
+    elif sm80_plus_available():
+        nv_swiglu_kernel = (
+            "int8_tma_swiglu_gemm_nvidia_kernel"
+            if AcceleratorTarget.from_device(qdata.device).supports_tma
+            else "int8_async_copy_swiglu_gemm_nvidia_kernel"
+        )
+        assert (nv_swiglu_kernel in launched) is expected_fused
     if expected_fused:
         torch.testing.assert_close(
             actual,
@@ -226,7 +236,7 @@ def test_prepared_swiglu_validates_outputs_handles_3d_and_empty() -> None:
     expected = (up_part.float() * F.silu(gate_part.float())).to(dtype)
     actual = implementation.linear_prepared_swiglu(*args)
     assert actual.shape == (batch, seq, width)
-    if exact_sm120_available() or sm8x_available() or rdna4_available():
+    if sm80_plus_available() or rdna4_available():
         torch.testing.assert_close(
             actual,
             expected,

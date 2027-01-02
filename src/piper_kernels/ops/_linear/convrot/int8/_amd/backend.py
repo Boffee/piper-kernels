@@ -72,36 +72,35 @@ def _supports_rdna4_srd_bounds(
     return padded_rows * max(in_features, output_row_bytes) < _SRD_INT32_LIMIT
 
 
-def _supports_paired_tile(
+def _supports_rdna4_specialized_tile(
     target: AcceleratorTarget,
     plan: LinearExecutionPlan,
     *,
+    col_step: int,
+    half_n: int,
     in_features: int,
     out_features: int,
     rows: int | None,
     output_row_bytes: int,
 ) -> bool:
+    """Validate common RDNA4 WMMA tile-per-warp, alignment, and SRD bounds."""
     if (
         plan.gemm_split_k != 1
         or plan.gemm_block_m < 16
-        or plan.gemm_block_n < 32
-        or plan.gemm_block_n % 2 != 0
+        or half_n < 16
         or plan.gemm_block_k < 16
+        or not (
+            _is_power_of_two(plan.gemm_block_m)
+            and _is_power_of_two(half_n)
+            and _is_power_of_two(plan.gemm_block_k)
+        )
     ):
         return False
-    half_n = plan.gemm_block_n // 2
-    if not (
-        _is_power_of_two(plan.gemm_block_m)
-        and _is_power_of_two(half_n)
-        and _is_power_of_two(plan.gemm_block_k)
-    ):
-        return False
-    # Each half computes a (block_m, half_n) output tile in 16x16 RDNA4 WMMA blocks;
-    # require >=1 WMMA tile per warp so Triton avoids intra-CTA warp-split-K LDS reductions.
+    # Require >=1 16x16 RDNA4 WMMA tile per warp so Triton avoids warp-split-K LDS reductions.
     if (plan.gemm_block_m // 16) * (half_n // 16) < plan.gemm_num_warps:
         return False
     return (
-        out_features % half_n == 0
+        out_features % col_step == 0
         and in_features % plan.gemm_block_k == 0
         and _supports_rdna4_srd_bounds(
             target,
@@ -114,6 +113,30 @@ def _supports_paired_tile(
     )
 
 
+def _supports_paired_tile(
+    target: AcceleratorTarget,
+    plan: LinearExecutionPlan,
+    *,
+    in_features: int,
+    out_features: int,
+    rows: int | None,
+    output_row_bytes: int,
+) -> bool:
+    if plan.gemm_block_n < 32 or plan.gemm_block_n % 2 != 0:
+        return False
+    half_n = plan.gemm_block_n // 2
+    return _supports_rdna4_specialized_tile(
+        target,
+        plan,
+        col_step=half_n,
+        half_n=half_n,
+        in_features=in_features,
+        out_features=out_features,
+        rows=rows,
+        output_row_bytes=output_row_bytes,
+    )
+
+
 def _supports_residual_tile(
     target: AcceleratorTarget,
     plan: LinearExecutionPlan,
@@ -123,22 +146,18 @@ def _supports_residual_tile(
     in_features: int,
     out_features: int,
 ) -> bool:
-    return (
-        _is_fp16_or_bf16(logical_dtype)
-        and plan.gemm_block_m == 128
-        and plan.gemm_num_warps == 8
-        and plan.gemm_num_stages == 2
-        and (plan.gemm_block_n, plan.gemm_block_k) in ((128, 128), (256, 64))
-        and out_features % plan.gemm_block_n == 0
-        and in_features % plan.gemm_block_k == 0
-        and _supports_rdna4_srd_bounds(
-            target,
-            block_m=128,
-            rows=rows,
-            in_features=in_features,
-            out_features=out_features,
-            output_row_bytes=logical_dtype.itemsize * out_features,
-        )
+    if not _is_fp16_or_bf16(logical_dtype) or not 16 <= plan.gemm_block_n <= 256:
+        return False
+    half_n = 128 if plan.gemm_block_n == 256 else plan.gemm_block_n
+    return _supports_rdna4_specialized_tile(
+        target,
+        plan,
+        col_step=plan.gemm_block_n,
+        half_n=half_n,
+        in_features=in_features,
+        out_features=out_features,
+        rows=rows,
+        output_row_bytes=logical_dtype.itemsize * out_features,
     )
 
 
@@ -387,12 +406,16 @@ class AmdBackend:
             out_features=n,
         ):
             return False
-        output_tiles = ((m + 127) // 128) * (n // execution_plan.gemm_block_n)
+        output_tiles = ((m + execution_plan.gemm_block_m - 1) // execution_plan.gemm_block_m) * (
+            n // execution_plan.gemm_block_n
+        )
         launch.launch_residual_gemm(
             operands,
             AmdResidualLaunch(
+                block_m=execution_plan.gemm_block_m,
                 block_n=execution_plan.gemm_block_n,
                 block_k=execution_plan.gemm_block_k,
+                group_m=execution_plan.gemm_group_m,
                 num_warps=execution_plan.gemm_num_warps,
                 num_stages=execution_plan.gemm_num_stages,
                 accumulator_seed=gfx1201_int8_accumulator_seed(target, k, output_tiles),

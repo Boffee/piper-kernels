@@ -22,6 +22,11 @@ from piper_kernels.attention._trellis_kv._amd import backend as _amd_be
 from piper_kernels.attention._trellis_kv._amd import kernels as _amd_k
 from piper_kernels.attention._trellis_kv._amd import tuning as _amd_t
 from piper_kernels.attention._trellis_kv.contracts import (
+    SPARSE_UNION_HASH_CAP_32K,
+    SPARSE_UNION_HASH_CAP_64K,
+    SPARSE_UNION_HASH_WARPS,
+    STAGE1_CHUNK_S,
+    STAGE1_WARPS,
     TRELLIS_KV_CIRCULAR_OVERLAP_SPANS,
     TRELLIS_KV_INV_CODE_SCALE,
     TRELLIS_KV_STATE_BITS,
@@ -355,7 +360,7 @@ def test_trellis_kv_amd_prep_query_zero_spills(arch: str, spec: tuple[Any, ...])
             )
 
 
-_HASH_CAPS = (_amd_t.AMD_SPARSE_UNION_HASH_CAP_32K, _amd_t.AMD_SPARSE_UNION_HASH_CAP_64K)
+_HASH_CAPS = (SPARSE_UNION_HASH_CAP_32K, SPARSE_UNION_HASH_CAP_64K)
 _HASH_UNION_CASES = [
     *(
         pytest.param(arch, (cap, 16, True, 4, 16, 4, True), id=f"{arch}-cap{cap}")
@@ -372,7 +377,7 @@ _HASH_UNION_CASES = [
 @pytest.mark.parametrize(("arch", "spec"), _HASH_UNION_CASES)
 def test_trellis_kv_amd_sparse_union_hash_zero_spills(arch: str, spec: tuple[Any, ...]) -> None:
     hash_cap, g_q, sph, num_kv_heads, blks_per_page, bt, has_nb = spec
-    warps = _amd_t.AMD_SPARSE_UNION_HASH_WARPS
+    warps = SPARSE_UNION_HASH_WARPS
     src = GluonASTSource(
         _amd_k.trellis_kv_sparse_union_hash_amd_kernel,
         _cs.UNION_SIG,
@@ -392,7 +397,9 @@ def test_trellis_kv_amd_sparse_union_hash_zero_spills(arch: str, spec: tuple[Any
         },
         attrs=_cs.UNION_ATTRS,
     )
-    compiled, _ = _compile_clean(src, arch, num_warps=warps, lds_fence_opt=True)
+    compiled, isa = _compile_clean(src, arch, num_warps=warps, lds_fence_opt=True)
+    # Guard against (blk << 5) | dup_idx == 0xffffffff colliding with EMPTY sentinel.
+    assert any("v_cmp_eq_u32_e64" in line and "-1" in line for line in isa.splitlines())
     assert compiled.metadata.shared == hash_cap * 8
 
 
@@ -542,6 +549,80 @@ _REDUCE_ALL_CASES = [
         id="bt1-d256-ft",
     ),
 ]
+
+
+@pytest.mark.parametrize(
+    ("arch", "head_dim", "fpq", "mpq", "fgq"),
+    [
+        ("gfx1201", 128, False, 1, 1),
+        ("gfx1201", 256, False, 1, 1),
+        ("gfx1201", 128, True, 64, 8),
+        ("gfx1200", 256, False, 1, 1),
+    ],
+)
+def test_trellis_kv_amd_stage1_reduce_zero_spills(
+    arch: str, head_dim: int, fpq: bool, mpq: int, fgq: int
+) -> None:
+    src = ASTSource(
+        _trellis_triton.trellis_kv_split_reduce_stage1_kernel,
+        _cs.STAGE1_SIG,
+        constexprs={
+            "gqa": 8,
+            "pack_gqa": True,
+            "head_dim": head_dim,
+            "chunk_s": STAGE1_CHUNK_S,
+            "frozen_per_query": fpq,
+            "m_pad_per_q": mpq,
+            "frozen_group_q": fgq,
+            "pdl_launch_dependents": False,
+        },
+        attrs=_cs.STAGE1_ATTRS,
+    )
+    _compile_clean(
+        src, arch, num_warps=STAGE1_WARPS, lds_fence_opt=True, check_lds_only_fences=True
+    )
+
+
+@pytest.mark.parametrize(
+    ("arch", "head_dim", "block_s", "nw", "convrot"),
+    [
+        ("gfx1201", 128, 16, 4, False),
+        ("gfx1201", 256, 16, 4, False),
+        ("gfx1201", 128, 4, 4, True),
+        ("gfx1201", 256, 16, 4, True),
+        ("gfx1200", 256, 4, 4, True),
+    ],
+)
+def test_trellis_kv_amd_stage2_frozen_flat_reduce_zero_spills(
+    arch: str, head_dim: int, block_s: int, nw: int, convrot: bool
+) -> None:
+    """Verify stage-2 frozen_flat=True float & ConvRot last-CTA reduce compile spill-free."""
+    extra: dict[str, object] = (
+        {
+            "convrot": True,
+            "check_lds_only_fences": False,
+            "convrot_h4_groups": min(256, head_dim),
+            "needs_stride64": head_dim == 128,
+            "has_static_scale": False,
+            "use_last_cta_quant": True,
+            "num_heads_pad": 16,
+            "tail_mask_words": 2,
+        }
+        if convrot
+        else {"tail_mask_words": 2}
+    )
+    _compile_reduce(
+        arch,
+        head_dim=head_dim,
+        block_s=block_s,
+        num_warps=nw,
+        fused_tail=True,
+        has_frozen=True,
+        frozen_flat=True,
+        has_gate=True,
+        has_num_pages=True,
+        **extra,
+    )
 
 
 @pytest.mark.parametrize(("arch", "spec"), _REDUCE_ALL_CASES)
@@ -733,18 +814,28 @@ def test_trellis_kv_amd_stage_config_and_sparse_union_plans() -> None:
         32,
         8,
     )
-    assert (m1.use_fused_small_tail, m1.use_last_cta_quant, m1.run_pre_reduce) == (True, True, None)
-    assert (m1.prep_kwargs, m1.pdl_epilogue_max_tokens) == ({}, 0)
+    assert (m1.use_fused_small_tail, m1.use_last_cta_quant, m1.stage1_chunks) == (True, True, 0)
+    assert (m1.prep_kwargs, m1.stage1_kwargs, m1.pdl_epilogue_max_tokens) == ({}, {}, 0)
     assert m1.tail_kwargs == m1.reduce_kwargs == _LDS_FENCE
 
-    # Long-context decode (128K, 32:2 GQA) scales Split-KV >128 and widens 1-stage reduce to 64/16.
+    # Long-context decode (128K, 32:2 GQA -> total_rows=32 > 32//2) stays 1-stage (64/16).
     long_m1 = _plan(q_heads=32, kv_heads=2, max_pages=2048, **convrot_base)
     assert long_m1.eff_split_k > 128
     assert (
         long_m1.reduce_block_s,
         long_m1.reduce_num_warps,
-        long_m1.run_pre_reduce,
-    ) == (64, 16, None)
+        long_m1.stage1_chunks,
+        long_m1.stage1_kwargs,
+    ) == (64, 16, 0, {})
+
+    # Low-row wide Split-KV (128K, 16:1 GQA -> total_rows=16 <= 32//2) activates shared 2-stage.
+    long_s1 = _plan(q_heads=16, kv_heads=1, max_pages=2048, **convrot_base)
+    assert long_s1.eff_split_k > 128
+    assert (
+        long_s1.stage1_chunks,
+        long_s1.stage1_kwargs,
+        long_s1.reduce_block_s <= 16,
+    ) == ((long_s1.eff_split_k + STAGE1_CHUNK_S - 1) // STAGE1_CHUNK_S, _LDS_FENCE, True)
 
     # Medium-M verify (seq_q=4, 32:2 GQA -> m=64) uses prefill_m1 bm=64 instead of padding to 256.
     mtp4 = _plan(seq_q=4, q_heads=32, kv_heads=2, max_pages=2048)

@@ -364,25 +364,30 @@ def test_sm120_tma_residual_supports_cuda_graph_capture_and_replay():
 
 
 @pytest.mark.parametrize(
-    ("arch", "dtype", "block_m", "block_n", "block_k", "rows", "width", "features", "expected"),
+    ("arch", "dtype", "tile", "rows", "width", "features", "expected"),
     [
-        ("gfx1201", torch.float16, 128, 256, 64, 64, 256, 512, True),
-        ("gfx1201", torch.float16, 128, 256, 64, 65, 256, 512, True),
-        ("gfx1201", torch.bfloat16, 128, 256, 64, 129, 256, 512, True),
-        ("gfx1201", torch.bfloat16, 128, 128, 128, 1025, 8192, 2048, True),
-        ("gfx1200", torch.bfloat16, 128, 256, 64, 129, 256, 512, True),
-        ("gfx1100", torch.bfloat16, 128, 256, 64, 129, 256, 512, False),
-        ("gfx1201", torch.float32, 128, 256, 64, 129, 256, 512, False),
-        ("gfx1201", torch.bfloat16, 64, 256, 64, 64, 256, 512, False),
-        ("gfx1201", torch.bfloat16, 128, 256, 64, 129, 256, 335, False),
-        ("gfx1201", torch.bfloat16, 128, 256, 64, 129, 224, 512, False),
-        ("gfx1201", torch.bfloat16, 128, 64, 64, 129, 256, 512, False),
-        ("gfx1201", torch.bfloat16, 128, 128, 128, 300000, 8192, 2048, False),
+        ("gfx1201", torch.float16, (32, 32, 256, 4, 1), 16, 256, 256, True),
+        ("gfx1201", torch.float16, (64, 64, 256, 8, 1), 64, 256, 512, True),
+        ("gfx1201", torch.float16, (64, 256, 64, 8, 1), 64, 256, 512, True),
+        ("gfx1201", torch.float16, (128, 64, 64, 8, 1), 129, 256, 512, True),
+        ("gfx1201", torch.float16, (128, 256, 64, 8, 1), 64, 256, 512, True),
+        ("gfx1201", torch.bfloat16, (128, 256, 64, 8, 1), 129, 256, 512, True),
+        ("gfx1201", torch.bfloat16, (128, 128, 128, 8, 1), 1025, 8192, 2048, True),
+        ("gfx1200", torch.bfloat16, (128, 256, 64, 8, 1), 129, 256, 512, True),
+        ("gfx1100", torch.bfloat16, (128, 256, 64, 8, 1), 129, 256, 512, False),
+        ("gfx1201", torch.float32, (128, 256, 64, 8, 1), 129, 256, 512, False),
+        ("gfx1201", torch.bfloat16, (32, 32, 256, 4, 2), 16, 256, 256, False),
+        ("gfx1201", torch.bfloat16, (16, 32, 256, 8, 1), 16, 256, 256, False),
+        ("gfx1201", torch.bfloat16, (128, 512, 64, 8, 1), 129, 256, 512, False),
+        ("gfx1201", torch.bfloat16, (128, 256, 64, 8, 1), 129, 256, 335, False),
+        ("gfx1201", torch.bfloat16, (128, 256, 64, 8, 1), 129, 224, 512, False),
+        ("gfx1201", torch.bfloat16, (128, 128, 128, 8, 1), 300000, 8192, 2048, False),
     ],
 )
 def test_rdna4_residual_epilogue_selection_boundaries(
-    arch, dtype, block_m, block_n, block_k, rows, width, features, expected
+    arch, dtype, tile, rows, width, features, expected
 ):
+    block_m, block_n, block_k, num_warps, split_k = tile
     target = AcceleratorTarget("hip", arch)
     plan_target = target if target.is_supported else AcceleratorTarget("hip", "gfx1201")
     plan = replace(
@@ -392,8 +397,10 @@ def test_rdna4_residual_epilogue_selection_boundaries(
         gemm_block_m=block_m,
         gemm_block_n=block_n,
         gemm_block_k=block_k,
-        gemm_num_warps=8,
+        gemm_num_warps=num_warps,
         gemm_num_stages=2,
+        gemm_group_m=8 if block_m >= 64 else 0,
+        gemm_split_k=split_k,
     )
     operands = ResidualOperands(
         input_qdata=torch.empty((rows, width), device="meta", dtype=torch.int8),
@@ -432,11 +439,13 @@ def test_rdna4_residual_epilogue_selection_boundaries(
 @pytest.mark.parametrize(
     ("rows", "width", "features", "kind", "bias_dtype", "aligned"),
     [
+        (16, 256, 256, "gated", torch.bfloat16, True),
+        (48, 256, 256, "two", torch.float32, True),
+        (64, 256, 512, "gated", None, True),
         (129, 256, 4096, "gated", None, True),
         (129, 256, 4096, "two", torch.float32, True),
         (1025, 8192, 2048, "two", torch.bfloat16, True),
         (129, 192, 335, "gated", torch.float16, False),
-        (64, 256, 512, "gated", None, False),
     ],
 )
 def test_amd_residual_projection_preserves_math_and_storage(

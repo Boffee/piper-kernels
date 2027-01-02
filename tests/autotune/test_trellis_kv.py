@@ -382,8 +382,8 @@ def test_trellis_kv_reduce_stage_candidates_and_runners(
     cpu = torch.device("cpu")
 
     amd_cands = all_stage_candidates(amd_stages.REDUCE, _GFX1201, "reduce")
-    assert all(c.block_size == 4 * c.num_warps for c in amd_cands)
-    assert len(amd_cands) == 3
+    assert all(c.num_warps <= c.block_size // 4 for c in amd_cands)
+    assert len(amd_cands) == 6
     wide_cfg = BlockConfig(block_size=64, num_warps=16)
     assert wide_cfg in amd_cands
 
@@ -424,7 +424,7 @@ def test_trellis_kv_reduce_stage_candidates_and_runners(
         reduce_launches,
         shapes=("reduce",),
         device=cpu,
-        expected_count=3,
+        expected_count=6,
     )
 
     reduce_launches.clear()

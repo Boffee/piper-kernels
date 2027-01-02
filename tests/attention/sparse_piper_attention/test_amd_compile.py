@@ -151,9 +151,27 @@ def test_fused_amd_compilation(
     )
     amdgcn = assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
     assert "v_wmma_i32_16x16x16_iu8" in amdgcn
-    assert "v_wmma_f32_16x16x16_bf16" in amdgcn
+    assert amdgcn.count("v_wmma_f32_16x16x16_bf16") == head_dim // 16
     assert "v_dual_fmac_f32" in amdgcn
     assert compiled.metadata.shared <= (10240 if head_dim != 256 else 12288)
+
+
+@pytest.mark.parametrize("output_dtype", ["bf16", "fp16", "fp32"])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_amd_vmean_wmma_term_count_by_output_dtype(output_dtype: str, head_dim: int) -> None:
+    """BF16 outputs emit 1-term value_mean WMMA; FP16/FP32 emit 2-term, all with zero spills."""
+    compiled = _compile_attention(
+        "gfx1201",
+        mask_block_lengths=False,
+        has_dense_query_suffix=False,
+        apply_coarse_residual=False,
+        head_dim=head_dim,
+        output_dtype=output_dtype,
+        skip_dense_routing=True,
+    )
+    amdgcn = assert_amdgcn_clean(compiled, check_global_scratch=True, check_lds_only_fences=True)
+    expected_wmmas = (head_dim // 16) * (1 if output_dtype == "bf16" else 2)
+    assert amdgcn.count("v_wmma_f32_16x16x16_bf16") == expected_wmmas
 
 
 @pytest.mark.parametrize(
@@ -225,6 +243,7 @@ def test_sparse_amd_per_query_routes_and_sinks_compile_zero_spills(
         pytest.param(
             "gfx1201", 128, "windowed", False, True, True, False, id="1201-d128-win-lse-s"
         ),
+        pytest.param("gfx1201", 128, "none", False, True, False, False, id="1201-d128-none-lse"),
         pytest.param("gfx1201", 256, "none", True, True, True, False, id="1201-d256-none-lse-s"),
         pytest.param("gfx1201", 256, "causal", False, False, False, False, id="1201-d256-causal"),
         pytest.param(

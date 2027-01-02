@@ -7,7 +7,6 @@ from functools import partial
 
 from piper_kernels._triton.targets import resolve_max_warps_per_cu, resolve_multiprocessor_count
 from piper_kernels._tuning import WarpTileConfig, plan_split_k, select_splitk_tile
-from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 from ..contracts import (
     TRELLIS_GEMV_MAX_PART_BYTES,
@@ -17,6 +16,7 @@ from ..contracts import (
     MultiLaunchFn,
     PreparedLaunchFn,
     gemm_max_split_k,
+    resolve_stream_bytes,
 )
 from .launch import (
     NvidiaGemmLaunch,
@@ -42,17 +42,6 @@ _GEMM_MIN_K_PER_SPLIT = 1024
 _GEMM_SPLITK_MIN_WEIGHT_BYTES = 256 * 1024
 
 
-def _stream_bounds_ok(inp: LinearPlanInputs, blocks_per_row: int, *, check_min: bool) -> bool:
-    min_stored, max_stored = stored_bytes_bounds(inp.block_size)
-    if inp.has_row_offsets and inp.out_features * max_stored >= 2**31:
-        return False
-    if inp.stream_bytes is None:
-        return inp.out_features * blocks_per_row * max_stored < 2**33
-    if inp.stream_bytes >= 2**33:
-        return False
-    return not (check_min and inp.stream_bytes < inp.out_features * blocks_per_row * min_stored)
-
-
 def _select_gemv_launch(
     arch: NvidiaArchTuning,
     inp: LinearPlanInputs,
@@ -68,7 +57,7 @@ def _select_gemv_launch(
     ):
         return None
     blocks_per_row = inp.in_features // inp.block_size
-    if not _stream_bounds_ok(inp, blocks_per_row, check_min=False):
+    if resolve_stream_bytes(inp, blocks_per_row, check_min=False) is None:
         return None
 
     cfg = arch.gemv.select(block_size=inp.block_size)
@@ -160,13 +149,9 @@ def _select_gemm_launch(
         return None
 
     blocks_per_row = inp.in_features // inp.block_size
-    if not _stream_bounds_ok(inp, blocks_per_row, check_min=True):
+    weight_bytes = resolve_stream_bytes(inp, blocks_per_row, check_min=True)
+    if weight_bytes is None:
         return None
-    weight_bytes = (
-        inp.stream_bytes
-        if inp.stream_bytes is not None
-        else inp.out_features * blocks_per_row * (inp.block_size // 2)
-    )
 
     def _tile_fits_i32(tile: WarpTileConfig) -> bool:
         padded_rows = ((inp.rows + tile.block_m - 1) // tile.block_m) * tile.block_m

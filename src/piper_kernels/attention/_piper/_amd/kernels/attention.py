@@ -9,7 +9,8 @@ Architecture:
   and pipelined Single-K64 / Paired-K128 PV primitives via ``_tile_ops.py``.
 - **16-tile chunked BF16 WMMA ``value_mean``:** Buffers tile masses in-place over ``k_bias``
   and folds 16 BF16 ``value_mean`` rows at 100% WMMA utilization (both half-waves active)
-  straight into pinned accumulators via 2-term ``v_wmma_f32_16x16x16_bf16``.
+  straight into pinned accumulators via 1-term (BF16) or 2-term (FP16/FP32)
+  ``v_wmma_f32_16x16x16_bf16``.
 - **4-tile cooperative FP32 scale staging:** Stages ``key_scale``, ``log2(value_scale)``,
   and ``1 / (255 * value_scale)`` in 4-tile windows, keeping LDS at ``9,344 B``
   (Paired-K128, D=64/128) or ``11,392 B`` (Single-K64, D=256) with zero register spills.
@@ -475,7 +476,22 @@ def _single_tile_step(
     return (next_max, next_bias, denominator), new_accs
 
 
-# Pinned 2-term BF16 WMMA straight into v[16:143] for chunked value_mean folding.
+# Pinned 1-term and 2-term BF16 WMMA straight into v[16:143] for chunked value_mean folding.
+_WMMA_BF16_1TERM_ASM = gl.constexpr(
+    tuple(
+        f"v_wmma_f32_16x16x16_bf16 v[{16 + idx * 8}:{16 + idx * 8 + 7}], "
+        f"v[0:3], v[4:7], v[{16 + idx * 8}:{16 + idx * 8 + 7}];"
+        for idx in range(16)
+    )
+)
+_WMMA_BF16_1TERM_CON = gl.constexpr(
+    tuple(
+        ",".join(f"={{v{16 + idx * 8 + i}}}" for i in range(8))
+        + ",0,1,2,3,4,5,6,7,"
+        + ",".join(f"{{v{i}}}" for i in range(8))
+        for idx in range(16)
+    )
+)
 _WMMA_BF16_2TERM_ASM = gl.constexpr(
     tuple(
         f"v_wmma_f32_16x16x16_bf16 v[{16 + idx * 8}:{16 + idx * 8 + 7}], "
@@ -496,16 +512,33 @@ _WMMA_BF16_2TERM_CON = gl.constexpr(
 
 
 @gluon.jit
-def _wmma_bf16_2term_acc8_pinned(acc8, b4, ahi4, alo4, idx: gl.constexpr):
-    """Accumulate 2-term BF16 ``value_mean`` WMMA straight into pinned ``v[16 + idx*8 : +8]``."""
+def _wmma_bf16_acc8_pinned(acc8, b4, ahi4, alo4, idx: gl.constexpr, two_term_vmean: gl.constexpr):
+    """Accumulate 1- or 2-term BF16 ``value_mean`` WMMA into pinned ``v[16 + idx*8 : +8]``."""
+    if two_term_vmean:
+        return gl.inline_asm_elementwise(
+            _WMMA_BF16_2TERM_ASM[idx],
+            _WMMA_BF16_2TERM_CON[idx],
+            acc8 + b4 + ahi4 + alo4,
+            dtype=(gl.float32,) * 8,
+            is_pure=False,
+            pack=1,
+        )
     return gl.inline_asm_elementwise(
-        _WMMA_BF16_2TERM_ASM[idx],
-        _WMMA_BF16_2TERM_CON[idx],
-        acc8 + b4 + ahi4 + alo4,
+        _WMMA_BF16_1TERM_ASM[idx],
+        _WMMA_BF16_1TERM_CON[idx],
+        acc8 + b4 + ahi4,
         dtype=(gl.float32,) * 8,
         is_pure=False,
         pack=1,
     )
+
+
+@gluon.jit
+def _pack_bf16_1term_pair(w0, w1):
+    """Round two FP32 weights to one packed BF16x2 ``uint32`` word."""
+    hi0 = w0.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.uint32)
+    hi1 = w1.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.uint32)
+    return hi0 | (hi1 << 16)
 
 
 @gluon.jit
@@ -582,8 +615,9 @@ def _flush_vmean_chunk(
     head_dim: gl.constexpr,
     wide_context_offsets: gl.constexpr,
     skip_dense_routing: gl.constexpr,
+    two_term_vmean: gl.constexpr,
 ):
-    """Fold up to 16 buffered BF16 ``value_mean`` tiles via 2-term BF16 WMMA in place."""
+    """Fold up to 16 buffered BF16 ``value_mean`` tiles via 1- or 2-term BF16 WMMA in place."""
     wait_dscnt0()
     frame = running_max + running_bias
     k_base = half * 8
@@ -609,9 +643,12 @@ def _flush_vmean_chunk(
             wo = gl.where(
                 (c_o < chunk_len) & (tots[2 * p + 1] != 0.0), tots[2 * p + 1] * scale, 0.0
             )
-            hi_w, lo_w = _pack_bf16_2term_pair(we, wo)
-            ahi4 += (hi_w,)
-            alo4 += (lo_w,)
+            if two_term_vmean:
+                hi_w, lo_w = _pack_bf16_2term_pair(we, wo)
+                ahi4 += (hi_w,)
+                alo4 += (lo_w,)
+            else:
+                ahi4 += (_pack_bf16_1term_pair(we, wo),)
     else:
         scratch_slot: gl.constexpr = 1 if head_dim == 64 else (2 if head_dim == 128 else 3)
         tfs = lds_load_2b128_pinned(
@@ -622,9 +659,12 @@ def _flush_vmean_chunk(
             c0 = k_base + 2 * p
             w0 = _vmean_rebase_weight(tots[2 * p], tfs[2 * p], c0, chunk_len, frame)
             w1 = _vmean_rebase_weight(tots[2 * p + 1], tfs[2 * p + 1], c0 + 1, chunk_len, frame)
-            hi_w, lo_w = _pack_bf16_2term_pair(w0, w1)
-            ahi4 += (hi_w,)
-            alo4 += (lo_w,)
+            if two_term_vmean:
+                hi_w, lo_w = _pack_bf16_2term_pair(w0, w1)
+                ahi4 += (hi_w,)
+                alo4 += (lo_w,)
+            else:
+                ahi4 += (_pack_bf16_1term_pair(w0, w1),)
 
     vm_off_type: gl.constexpr = gl.int64 if wide_context_offsets else gl.uint32
     meta_half_addr = sm_addr + half * 32
@@ -654,7 +694,7 @@ def _flush_vmean_chunk(
             skip_dense_routing,
             recompute_tile_idx,
         )
-        new_accs += (_wmma_bf16_2term_acc8_pinned(accs[idx], b4, ahi4, alo4, idx),)
+        new_accs += (_wmma_bf16_acc8_pinned(accs[idx], b4, ahi4, alo4, idx, two_term_vmean),)
     return new_accs
 
 
@@ -1097,9 +1137,10 @@ def piper_attention_amd_kernel(
         else ("dynamic" if (mask_ragged_tail or is_window_active) else "none")
     )
     safe_softmax: gl.constexpr = (
-        mask_block_lengths or per_query_routes or store_lse or is_windowed_mode or mask_ragged_tail
+        mask_block_lengths or per_query_routes or is_windowed_mode or mask_ragged_tail
     )
     safe_empty: gl.constexpr = per_query_routes or store_lse or is_windowed_mode
+    two_term_vmean: gl.constexpr = output_ptr.dtype.element_ty != gl.bfloat16
     offset_type: gl.constexpr = gl.int64 if wide_context_offsets else gl.int32
     q_off_type: gl.constexpr = gl.int64 if wide_query_offsets else gl.int32
 
@@ -1334,6 +1375,7 @@ def piper_attention_amd_kernel(
                 accs, kb_row_addr, frame_row_addr, sm_addr, vm_base_ptr,
                 chunk_base, chunk_len, sequence_tiles, sm_state[0], sm_state[1],
                 lane16, half, paired_k128, head_dim, wide_context_offsets, skip_dense_routing,
+                two_term_vmean,
             )  # fmt: skip
             gl.barrier()
 

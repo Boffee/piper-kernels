@@ -48,6 +48,19 @@ def _amd_fast_swiglu(
     return up * (gate * _amd_rcp_f32(1.0 + tl.exp2(-gate * _LOG2E)))
 
 
+@triton.jit
+def _swizzle_2d_pid(pid, row_tiles, col_tiles: tl.constexpr, group_m: tl.constexpr):
+    """Map linear program ID to ``(pid_m, pid_n)`` with optional ``group_m`` L2 swizzle."""
+    if group_m > 0:
+        num_pid_in_group = group_m * col_tiles
+        group_id = pid // num_pid_in_group
+        pid_in_group = pid % num_pid_in_group
+        first_pid_m = group_id * group_m
+        actual_group_m = tl.minimum(row_tiles - first_pid_m, group_m)
+        return first_pid_m + pid_in_group % actual_group_m, pid_in_group // actual_group_m
+    return pid // col_tiles, pid % col_tiles
+
+
 @triton.jit(do_not_specialize=["m", "gate_bound", "up_bound", "gate_alpha_log2e", "up_bias"])
 def int8_paired_gemm_amd_kernel(
     input_ptr,
@@ -81,20 +94,7 @@ def int8_paired_gemm_amd_kernel(
 ):
     """Project one prepared input into two adjacent ``half_n``-column-tiled weights."""
     # Caller validates that 32-bit element indexing fits inputs, weights, and outputs.
-    pid = tl.program_id(0)
-    row_tiles = tl.cdiv(m, block_m)
-    col_tiles: tl.constexpr = n // half_n
-    if group_m > 0:
-        num_pid_in_group = group_m * col_tiles
-        group_id = pid // num_pid_in_group
-        pid_in_group = pid % num_pid_in_group
-        first_pid_m = group_id * group_m
-        actual_group_m = tl.minimum(row_tiles - first_pid_m, group_m)
-        pid_m = first_pid_m + pid_in_group % actual_group_m
-        pid_n = pid_in_group // actual_group_m
-    else:
-        pid_m = pid // col_tiles
-        pid_n = pid % col_tiles
+    pid_m, pid_n = _swizzle_2d_pid(tl.program_id(0), tl.cdiv(m, block_m), n // half_n, group_m)
     rows = pid_m * block_m + tl.arange(0, block_m)
     cols = pid_n * half_n + tl.arange(0, half_n)
     # Repeat the final valid input row on partial tiles; stores mask out-of-range rows.

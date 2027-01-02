@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from piper_kernels._triton.targets import AcceleratorTarget, resolve_last_level_cache_bytes
+from piper_kernels.weights.trellis._layout import stored_bytes_bounds
 
 if TYPE_CHECKING:
     import torch
@@ -135,14 +136,32 @@ class LinearPlanInputs:
     has_row_offsets: bool = True
 
 
+def resolve_stream_bytes(
+    inp: LinearPlanInputs, blocks_per_row: int, *, check_min: bool
+) -> int | None:
+    """Validate 32-bit row-offset and 8 GiB bitstream bounds; return effective stream bytes."""
+    min_stored, max_stored = stored_bytes_bounds(inp.block_size)
+    if inp.has_row_offsets and inp.out_features * max_stored >= 2**31:
+        return None
+    if inp.stream_bytes is None:
+        if inp.out_features * blocks_per_row * max_stored >= 2**33:
+            return None
+        return inp.out_features * blocks_per_row * (inp.block_size // 2)
+    if inp.stream_bytes < 4 or inp.stream_bytes % 4 != 0 or inp.stream_bytes >= 2**33:
+        return None
+    if check_min and inp.stream_bytes < inp.out_features * blocks_per_row * min_stored:
+        return None
+    return inp.stream_bytes
+
+
 def gemm_max_split_k(
     inp: LinearPlanInputs,
     *,
     blocks_per_row: int,
     weight_bytes: int,
     calibrated: bool,
-    min_weight_bytes: int,
-    min_k_per_split: int,
+    min_weight_bytes: int = 0,
+    min_k_per_split: int = 1,
 ) -> int:
     """Compute safe GEMM Split-K ceiling from partial-buffer memory budget and K depth."""
     if blocks_per_row < 2:
@@ -211,5 +230,6 @@ __all__ = [
     "align16",
     "default_w8a8_scratch_budget",
     "gemm_max_split_k",
+    "resolve_stream_bytes",
     "w8a8_chunk_rows",
 ]

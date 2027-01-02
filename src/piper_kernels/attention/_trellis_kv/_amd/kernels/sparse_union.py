@@ -41,7 +41,8 @@ def _hash_insert_amd(
     duplicate occurrences of ``blk`` within a single query. Because keys are never removed and
     every thread probes the same deterministic sequence starting at ``hash(blk << 5)``, each
     ``(blk, dup_idx)`` occupies a single canonical slot across the CTA; overflowing 32
-    duplicates per query or ``HASH_CAP`` probes sets ``ovf_out = 1`` for zero-sync fallback.
+    duplicates per query, hitting ``key == 0xffffffff``, or exceeding ``HASH_CAP`` probes sets
+    ``ovf_out = 1`` for zero-sync fallback.
     """
     hash_mask: gl.constexpr = hash_cap - 1
     ovf_out, _, _, _, _, _, _, _, _, _, _ = gl.inline_asm_elementwise(
@@ -74,6 +75,8 @@ def _hash_insert_amd(
         f"v_add_nc_u32 $4, 1, $4;\n\t"
         f"v_and_b32 $6, 31, $4;\n\t"
         f"v_cmp_eq_u32_e64 $10, $6, 0;\n\t"
+        f"v_cmp_eq_u32_e64 $9, -1, $4;\n\t"
+        f"s_or_b32 $10, $10, $9;\n\t"
         f"s_and_b32 exec_lo, exec_lo, $10;\n\t"
         f"v_mov_b32 $0, 1;\n\t"
         f"s_and_not1_b32 $8, $8, $10;\n\t"
@@ -182,8 +185,8 @@ def trellis_kv_sparse_union_hash_amd_kernel(
     """Build exact duplicate-preserving per-query block unions in 32 KB / 64 KB LDS on RDNA4.
 
     Emits per-token ``uint32`` query+window masks (``block_tokens`` words per block) for
-    ``max_valid_blk < 2^27``. Groups exceeding ``u_cap``, ``HASH_CAP`` probes, or 32 identical
-    duplicates within a single query emit ``out_cnt = -1`` for zero-sync fallback.
+    ``max_valid_blk < 2^27``. Groups exceeding ``u_cap``, ``HASH_CAP`` probes, or duplicate
+    multiplicity limits emit ``out_cnt = -1`` for zero-sync fallback.
     """
     threads: gl.constexpr = n_warps * 32
     slots_per_th: gl.constexpr = hash_cap // threads

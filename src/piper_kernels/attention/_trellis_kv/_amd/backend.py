@@ -20,13 +20,17 @@ from piper_kernels._triton.targets import (
 from piper_kernels._tuning import TileConfig
 
 from .._planning import (
-    AttentionVendorPolicy,
     build_attention_plan,
     cdiv,
     prepare_attention_stages,
     resolve_reduce_config,
 )
 from ..contracts import (
+    EMPTY_KWARGS,
+    SPARSE_UNION_HASH_CAP_32K,
+    SPARSE_UNION_HASH_CAP_64K,
+    SPARSE_UNION_HASH_MAX_UCAP_32K,
+    SPARSE_UNION_HASH_WARPS,
     TRELLIS_KV_STATE_BITS,
     AttentionInputs,
     AttentionPlan,
@@ -41,15 +45,7 @@ from .kernels import (
 )
 from .launch import AmdEncoderLaunch, launch_viterbi_encode
 from .tuning import (
-    AMD_DECODE_MAX_SPLITS,
     AMD_LAST_CTA_MIN_WARPS,
-    AMD_PREFILL_MAX_SPLITS,
-    AMD_SPARSE_UNION_HASH_CAP_32K,
-    AMD_SPARSE_UNION_HASH_CAP_64K,
-    AMD_SPARSE_UNION_HASH_MAX_DUPS,
-    AMD_SPARSE_UNION_HASH_MAX_UCAP_32K,
-    AMD_SPARSE_UNION_HASH_MAX_UCAP_64K,
-    AMD_SPARSE_UNION_HASH_WARPS,
     AmdArchTuning,
     resolve_arch_tuning,
     target_encoder_l2_budget_bytes,
@@ -58,24 +54,14 @@ from .tuning import (
 if TYPE_CHECKING:
     import torch
 
-# Uncalibrated prefill min-K guard (unused once 2-term k_ref is calibrated).
-_PREFILL_FALLBACK_MIN_K_PER_SPLIT = 256
-_AMD_ATTN_POLICY = AttentionVendorPolicy(
-    hash_max_ucap=AMD_SPARSE_UNION_HASH_MAX_UCAP_64K,
-    hash_max_dups=AMD_SPARSE_UNION_HASH_MAX_DUPS,
-    decode_max_splits=AMD_DECODE_MAX_SPLITS,
-    prefill_max_splits=AMD_PREFILL_MAX_SPLITS,
-    uncalibrated_prefill_min_k_per_split=_PREFILL_FALLBACK_MIN_K_PER_SPLIT,
-)
-
 _LDS_FENCE_OPTS: Mapping[str, object] = MappingProxyType(lds_only_fence_options(True))
 _HASH_UNION_32K = HashUnionPlan(
     kernel=trellis_kv_sparse_union_hash_amd_kernel,
     kwargs=MappingProxyType(
         {
-            "hash_cap": AMD_SPARSE_UNION_HASH_CAP_32K,
-            "n_warps": AMD_SPARSE_UNION_HASH_WARPS,
-            "num_warps": AMD_SPARSE_UNION_HASH_WARPS,
+            "hash_cap": SPARSE_UNION_HASH_CAP_32K,
+            "n_warps": SPARSE_UNION_HASH_WARPS,
+            "num_warps": SPARSE_UNION_HASH_WARPS,
             "num_stages": 1,
             **_LDS_FENCE_OPTS,
         }
@@ -85,9 +71,9 @@ _HASH_UNION_64K = HashUnionPlan(
     kernel=trellis_kv_sparse_union_hash_amd_kernel,
     kwargs=MappingProxyType(
         {
-            "hash_cap": AMD_SPARSE_UNION_HASH_CAP_64K,
-            "n_warps": AMD_SPARSE_UNION_HASH_WARPS,
-            "num_warps": AMD_SPARSE_UNION_HASH_WARPS,
+            "hash_cap": SPARSE_UNION_HASH_CAP_64K,
+            "n_warps": SPARSE_UNION_HASH_WARPS,
+            "num_warps": SPARSE_UNION_HASH_WARPS,
             "num_stages": 1,
             **_LDS_FENCE_OPTS,
         }
@@ -253,7 +239,6 @@ class AmdBackend:
             tail_schedule=tail_schedule,
             sparse_union=arch.sparse_union,
             fused_tail_max_cap=arch.fused_tail_max_cap,
-            policy=_AMD_ATTN_POLICY,
             num_mps=wgps,
             # Uncalibrated occupancy targets (37.5% frozen, 25% tail of 64-wave RDNA4 WGP).
             frozen_target_warps_per_mp=(3 * max_warps_per_wgp) // 8,
@@ -265,13 +250,13 @@ class AmdBackend:
         reduce_block_s, reduce_num_warps = resolve_reduce_config(
             arch.reduce,
             has_frozen=inp.has_frozen,
-            split_k=prep.eff_split_k,
+            split_k=prep.stage1_chunks or prep.eff_split_k,
             min_warps=AMD_LAST_CTA_MIN_WARPS if use_last_cta_quant else 1,
         )
         hash_union = (
             (
                 _HASH_UNION_32K
-                if prep.frozen.u_cap <= AMD_SPARSE_UNION_HASH_MAX_UCAP_32K
+                if prep.frozen.u_cap <= SPARSE_UNION_HASH_MAX_UCAP_32K
                 else _HASH_UNION_64K
             )
             if prep.frozen.use_hash_union
@@ -289,6 +274,7 @@ class AmdBackend:
             reduce_num_warps=reduce_num_warps,
             use_last_cta_quant=use_last_cta_quant,
             tail_kwargs=_LDS_FENCE_OPTS,
+            stage1_kwargs=_LDS_FENCE_OPTS if prep.stage1_chunks > 0 else EMPTY_KWARGS,
             reduce_kwargs=_LDS_FENCE_OPTS,
         )
 
