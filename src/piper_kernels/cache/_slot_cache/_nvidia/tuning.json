@@ -22,8 +22,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "34ef2713",
-        "src_hash": "7900eee379a0",
+        "git": "63c51b3f",
+        "src_hash": "54eae4ed1468",
         "zero_spill": true
       },
       "s3_fifo": {
@@ -32,8 +32,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "34ef2713",
-        "src_hash": "7900eee379a0",
+        "git": "63c51b3f",
+        "src_hash": "54eae4ed1468",
         "zero_spill": true
       },
       "transfer": {
@@ -42,8 +42,8 @@
         "arch": "sm120",
         "torch": "2.15.0+cu132",
         "triton": "3.9.0",
-        "git": "34ef2713",
-        "src_hash": "7900eee379a0",
+        "git": "63c51b3f",
+        "src_hash": "54eae4ed1468",
         "zero_spill": true
       }
     },

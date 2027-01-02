@@ -1249,7 +1249,7 @@ def test_trellis_kv_nvidia_sparse_union_and_encoder_plan() -> None:
     """Verify NVIDIA 1-shot plan handles 32K/64K hash, bitonic shared, and encoder tiers."""
     sp = {"is_sparse": True, "sparse_per_query": True, "block_tokens": 4}
 
-    h32 = _plan_nv(120, 170, seq_q=64, q_heads=8, max_pages=256, max_blocks=256, **sp)
+    h32 = _plan_nv(120, 170, seq_q=128, q_heads=8, max_pages=256, max_blocks=256, **sp)
     assert (h32.use_sparse_union, h32.prep_kwargs) == (True, {})
     assert h32.hash_union is not None
     assert h32.hash_union.kwargs["hash_cap"] == 4096

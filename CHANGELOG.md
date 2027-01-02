@@ -42,6 +42,12 @@ All notable changes to Piper Kernels are documented here. Versions follow the po
 
 ### Changed
 
+- NVIDIA `sm120` tuning tables: refreshed all 66 stale NVIDIA Blackwell (`sm120`) autotune
+  stages on RTX 5090 (Triton 3.9, PyTorch 2.15) to 72/72 `FRESH` with zero register/scratch
+  spills across all 12 updated operator tables — eliminating a 4B register spill in
+  `sparse_indexer.score_hist` (`head_dim=128`) and picking up speedups and refreshed Pareto
+  cost models in `trellis_linear.gemm`, `moe.trellis_gemm`, `hyper_connections.int8_*`,
+  `convrot_int8_conv3d.preparation`, `convrot_int8_linear.gemm`, and `ring_kv.attn_d64`.
 - `piper_kernels.attention`: unified INT8 `sparse_indexer_topk` decode `score_hist` head cap at
   `FUSED_SCORE_HIST_MAX_H = 64` across AMD RDNA4 and NVIDIA (removing the per-vendor
   `fused_score_hist_max_h` field from `RadixVendorPolicy` and `SparseIndexerRadixPlan`, lifting
